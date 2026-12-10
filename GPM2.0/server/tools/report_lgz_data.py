@@ -1,6 +1,7 @@
 """Allow-listed LGZ projection: never forward commands, original argv, native payloads or audit events."""
 
 from collections import Counter, defaultdict
+import csv
 import json
 import re
 
@@ -424,12 +425,27 @@ def chromosome_rows(final):
     return rows
 
 
-def collect(layout, *, recover_gap_positions=False):
-    base = layout.relative("report")
+_LGZ_PRODUCER_UNITS = frozenset({
+    "grt_prepare", "lgz_prepare", "backbone_q0",
+    "grt_step1", "grt_step2", "grt_step3", "grt_step12", "backbone_baseline",
+})
+_DOWNSTREAM_ONLY_UNITS = frozenset({
+    "finalize_evidence", "refinement", "telomere_refinement", "package_full", "package_light",
+})
+
+
+def _collect_report_dir(layout, base, *, recover_gap_positions=False):
     root = layout.root
     errors = []
     reference_order = []
     ref_tracks = {}
+    meta = {
+        "records": [],
+        "stage_files": [],
+        "final_summary_loaded": False,
+        "final_available": False,
+        "final_q_version": None,
+    }
     out = dict(
         status=None,
         run_id=None,
@@ -473,7 +489,7 @@ def collect(layout, *, recover_gap_positions=False):
         out.update(status=m["status"], run_id=run, ended_at=m.get("ended_at"))
     except failures:
         errors.append("manifest.json: missing_or_invalid")
-        return out
+        return out, meta
     try:
         inp = load("inputs.json", run)
         f = inp["facts"]
@@ -558,6 +574,7 @@ def collect(layout, *, recover_gap_positions=False):
         units, stages = [], []
         errors.append("steps: invalid_list")
     unit_names = set(units)
+    meta["stage_files"] = list(stages)
     for rel in [*units, *stages]:
         try:
             if not re.fullmatch(r"steps/(?:\d+|grt-[\w-]+)\.json", rel):
@@ -585,7 +602,13 @@ def collect(layout, *, recover_gap_positions=False):
                         if k in rec
                     }
                 )
-            if rec.get("status") != "success":
+            is_reused_upstream = (
+                rec.get("status") == "skipped"
+                and rec.get("not_executed_reason") == "upstream_of_breakpoint"
+                and bool(rec.get("facts_source_run_id"))
+                and isinstance(facts, dict)
+            )
+            if rec.get("status") != "success" and not is_reused_upstream:
                 continue
             versions(facts)
             if unit in ("step1", "step2", "step3") and rel in stages:
@@ -644,6 +667,7 @@ def collect(layout, *, recover_gap_positions=False):
                 (rel if isinstance(rel, str) and re.fullmatch(r"steps/[\w-]+\.json", rel) else "steps")
                 + ": missing_or_invalid"
             )
+    meta["records"] = list(records)
     out["timing"] = timing_summary(layout, records)
     out["donor_freeze"] = donor_summary
     out["failure_reasons"] = [
@@ -657,6 +681,9 @@ def collect(layout, *, recover_gap_positions=False):
     )
     try:
         final = load("final_summary.json", run)
+        meta["final_summary_loaded"] = True
+        meta["final_available"] = bool(final.get("available"))
+        meta["final_q_version"] = final.get("final_q_version")
         versions(final)
         out["final_fasta_sha256"] = (final.get("sequence_versions", {}).get(final.get("final_q_version")) or {}).get("sha256")
         q0 = final.get("q0_construction") or q0
@@ -693,4 +720,327 @@ def collect(layout, *, recover_gap_positions=False):
     except failures:
         errors.append("q0 selection: missing_or_invalid_tracks")
     out["reference_tracks"] = ref_tracks
+    return out, meta
+
+
+def _is_reduced_downstream_report(out, meta):
+    """Return True iff the current report is a downstream-only continuation missing LGZ snapshot data.
+
+    Never returns True after an LGZ/upstream failure, interruption, or tampered final_summary.
+    Allows post-LGZ downstream partial failures (e.g., a refinement tool failed while all LGZ
+    units were skipped upstream of the breakpoint or reused from cache).
+    """
+    status = out.get("status")
+    if status not in ("success", "failed"):
+        return False
+    if not meta.get("final_summary_loaded"):
+        return False
+    if meta.get("final_available") or out.get("chromosomes") or meta.get("stage_files"):
+        return False
+    sv = out.get("sequence_versions") or {}
+    final_q = meta.get("final_q_version") or "q3"
+    if final_q in sv or "q3" in sv or "q4" in sv:
+        return False
+    records = meta.get("records") or []
+    if not records:
+        return False
+    upstream_recs = [r for r in records if r.get("stage_id") not in _DOWNSTREAM_ONLY_UNITS]
+    downstream_recs = [r for r in records if r.get("stage_id") in _DOWNSTREAM_ONLY_UNITS]
+    if not downstream_recs:
+        return False
+    for r in upstream_recs:
+        is_bp_skipped = (
+            r.get("status") == "skipped"
+            and r.get("not_executed_reason") == "upstream_of_breakpoint"
+        )
+        is_cached_reuse = (
+            r.get("status") == "success"
+            and r.get("execution") in ("cache_reused", "frozen_original_lgz")
+        )
+        if not (is_bp_skipped or is_cached_reuse):
+            return False
+    if status == "failed":
+        return any(r.get("status") == "failed" for r in downstream_recs)
+    return True
+
+
+def _select_historical_lgz_report(layout):
+    """Locate the newest archived LGZ report cryptographically matching current published workspace proofs."""
+    try:
+        from server_report_collect import lgz_snapshot_matches_workspace
+    except ModuleNotFoundError:
+        from .server_report_collect import lgz_snapshot_matches_workspace
+
+    root = layout.root
+    history_rel = layout.relative(".report_history")
+    try:
+        history_dir = physical(root, history_rel)
+    except (OSError, ValueError):
+        return None
+    if not history_dir.is_dir() or history_dir.is_symlink():
+        return None
+
+    ranked = []
+    for entry in history_dir.iterdir():
+        if entry.is_symlink() or not entry.is_dir() or not safe_name(entry.name):
+            continue
+        rel = f"{history_rel}/{entry.name}"
+        try:
+            manifest = obj(root, rel + "/manifest.json")
+            if manifest.get("schema_version") != SCHEMA or not safe_name(manifest.get("run_id")):
+                continue
+            run_id = manifest["run_id"]
+            final = obj(root, rel + "/final_summary.json")
+            if final.get("schema_version") != SCHEMA or final.get("run_id") != run_id:
+                continue
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        if not lgz_snapshot_matches_workspace(root, final, layout=layout):
+            continue
+        has_stage_files = False
+        try:
+            steps_dir = physical(root, rel + "/steps")
+            has_stage_files = steps_dir.is_dir() and any(steps_dir.glob("grt-*.json"))
+        except (OSError, ValueError):
+            has_stage_files = False
+        stamp = str(manifest.get("ended_at") or manifest.get("started_at") or "")
+        ranked.append((1 if has_stage_files else 0, stamp, entry.name, rel))
+    if not ranked:
+        return None
+    ranked.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return ranked[0][3]
+
+
+def _merge_recovered_lgz(out, hist):
+    """Merge verified historical LGZ scientific projection while keeping the current run identity and timing."""
+    if safe_name(hist.get("run_id")):
+        out["snapshot_source_run_id"] = hist["run_id"]
+    for key in (
+        "assignment",
+        "funnel",
+        "q0",
+        "q0_scene",
+        "q0_scene_sha256",
+        "step1_scene",
+        "step2_scene",
+        "terminal_scene",
+        "stage_paths",
+        "sequence_versions",
+        "version_tracks",
+        "stage_events",
+        "outcome",
+        "chromosomes",
+        "donor_freeze",
+        "final_fasta_sha256",
+        "process_summary",
+        "final_event_summary",
+        "gap_inventory",
+    ):
+        if key in hist and (hist[key] or key not in out):
+            out[key] = hist[key]
+    if not out.get("reference_tracks") and hist.get("reference_tracks"):
+        out["reference_tracks"] = hist["reference_tracks"]
+    cur_inputs = out.get("inputs") or {}
+    hist_inputs = hist.get("inputs") or {}
+    for ikey in ("reference", "assemblies", "typed_reads", "annotations"):
+        if not cur_inputs.get(ikey) and hist_inputs.get(ikey):
+            cur_inputs[ikey] = hist_inputs[ikey]
+    return out
+
+
+def _stats_from_version_track(track_block):
+    chroms = (track_block or {}).get("chromosomes") or {}
+    if not chroms:
+        return {}
+    lengths = []
+    gap_count = 0
+    gap_bp = 0
+    for rec in chroms.values():
+        length = int(rec.get("length_bp") or 0)
+        lengths.append(length)
+        gap_count += int(rec.get("gap_count") or 0)
+        for seg in rec.get("segments") or []:
+            if seg.get("kind") in GAP_KINDS:
+                gap_bp += max(0, int(seg.get("end") or 0) - int(seg.get("start") or 0))
+    total = sum(lengths)
+    ordered = sorted(lengths, reverse=True)
+    n50 = n90 = 0
+    cum = 0
+    for length in ordered:
+        cum += length
+        if not n50 and cum * 2 >= total:
+            n50 = length
+        if not n90 and cum * 10 >= total * 9:
+            n90 = length
+            break
+    return {
+        "length_bp": total,
+        "sequence_count": len(lengths),
+        "n50_bp": n50,
+        "n90_bp": n90,
+        "gap_count": gap_count,
+        "gap_bp": gap_bp,
+    }
+
+
+def _recover_from_published_lgz_metadata(layout, out):
+    """Fallback when no historical report exists: recover LGZ stages from committed workspace metadata without opening FASTAs."""
+    try:
+        from server_report_collect import has_committed_lgz_completion, read_cached_sequence_stats
+    except ModuleNotFoundError:
+        from .server_report_collect import has_committed_lgz_completion, read_cached_sequence_stats
+
+    root = layout.root
+    if not has_committed_lgz_completion(root, layout=layout):
+        return out
+    try:
+        fp = obj(root, layout.relative("metadata/grt_final_path.json"))
+    except (OSError, ValueError):
+        return out
+    if not isinstance(fp, dict) or not fp.get("chromosomes"):
+        return out
+
+    final_q = "q3" if str(fp.get("q4_relpath") or "").endswith("q3.fa") else "q4"
+
+    # Collect SHA expectations from committed checkpoints / baseline publication (JSON only).
+    expected_shas = {}
+    if layout.version == 2:
+        try:
+            baseline = obj(root, ".runtime/refinement/lgz_baseline.json")
+            if baseline.get("schema") == "cgat.lgz-baseline-publication" and baseline.get("state") == "committed":
+                asm_sha = (baseline.get("binding") or {}).get("assembly_sha256")
+                if isinstance(asm_sha, str) and asm_sha:
+                    expected_shas[final_q] = asm_sha
+        except (OSError, ValueError):
+            pass
+    for ck_name, qv in (
+        ("donor_freeze", "q0"),
+        ("step1", "q1"),
+        ("step2", "q2"),
+        ("step3", "q3"),
+        ("backbone_baseline", "q3"),
+        ("step4_telomere", "q4"),
+        ("finalize", final_q),
+    ):
+        try:
+            ck = obj(root, layout.relative(f"grt/checkpoints/{ck_name}.json"))
+        except (OSError, ValueError):
+            continue
+        if ck.get("status") not in (None, "success"):
+            continue
+        hashes = ck.get("output_hashes") or {}
+        q_logical = f"grt/q/{qv}.fa"
+        sha = hashes.get(layout.relative(q_logical)) or hashes.get(q_logical)
+        if isinstance(sha, str) and sha and qv not in expected_shas:
+            expected_shas[qv] = sha
+
+    raw_sv = {}
+    for qv in ("q0", "q1", "q2", "q3", "q4"):
+        cached = read_cached_sequence_stats(root, f"grt/q/{qv}.fa", expected_shas.get(qv), layout=layout)
+        if cached:
+            raw_sv[qv] = cached
+            out["sequence_versions"][qv] = stats(cached)
+            if cached.get("sha256") and any("gap_intervals" in r for r in cached.get("sequences", ())):
+                out.setdefault("gap_inventory", {})[cached["sha256"]] = references(cached)
+    if final_q in expected_shas:
+        out["final_fasta_sha256"] = expected_shas[final_q]
+    elif final_q in raw_sv and raw_sv[final_q].get("sha256"):
+        out["final_fasta_sha256"] = raw_sv[final_q]["sha256"]
+
+    q_rows = []
+    try:
+        q_seg_path = physical(root, layout.relative("metadata/grt_q_segments.tsv"))
+        if q_seg_path.is_file():
+            with q_seg_path.open(encoding="utf-8", newline="") as handle:
+                q_rows = list(csv.DictReader(handle, delimiter="\t"))
+    except (OSError, ValueError):
+        q_rows = []
+    if q_rows:
+        extracted = _extract_version_tracks(
+            {"tables": {"q_segments": {"rows": q_rows}}, "sequence_versions": raw_sv},
+            "recovered",
+        )
+        if extracted:
+            out["version_tracks"].update(extracted)
+            for qv, block in extracted.items():
+                if qv not in out["sequence_versions"]:
+                    derived = _stats_from_version_track(block)
+                    if derived:
+                        out["sequence_versions"][qv] = derived
+        if out.get("q0_scene") is None:
+            try:
+                out["q0_scene"] = snapshot_tracks(
+                    {"available": True, "rows": q_rows},
+                    out.get("reference_tracks") or {},
+                    raw_sv.get("q0") or {},
+                )
+            except (ValueError, TypeError, KeyError):
+                pass
+
+    terminal_rows = []
+    for stage_dir in ("step3", "step4_telomere"):
+        try:
+            res = obj(root, layout.relative(f"grt/evidence/{stage_dir}/result.json"))
+            if isinstance(res.get("terminal_rows"), list) and res["terminal_rows"]:
+                terminal_rows = res["terminal_rows"]
+                break
+        except (OSError, ValueError):
+            continue
+    final_stub = {
+        "final_path": fp,
+        "final_q_version": final_q,
+        "sequence_versions": raw_sv,
+        "annotations": {"telomere": {"terminal_rows": terminal_rows}, "centromere": {"markers": []}},
+    }
+    try:
+        out["chromosomes"] = chromosome_rows(final_stub)
+    except (ValueError, TypeError, KeyError):
+        pass
+    if final_q not in out["sequence_versions"] and out["chromosomes"]:
+        lengths = [int(c.get("length_bp") or 0) for c in out["chromosomes"]]
+        gap_cnt = sum(
+            c["remaining_gap_count"] if isinstance(c.get("remaining_gap_count"), int)
+            else sum(1 for s in c.get("segments") or [] if s.get("kind") in GAP_KINDS)
+            for c in out["chromosomes"]
+        )
+        gap_bp = sum(
+            max(0, int(s.get("end") or 0) - int(s.get("start") or 0))
+            for c in out["chromosomes"]
+            for s in c.get("segments") or []
+            if s.get("kind") in GAP_KINDS
+        )
+        total = sum(lengths)
+        ordered = sorted(lengths, reverse=True)
+        n50 = n90 = cum = 0
+        for length in ordered:
+            cum += length
+            if not n50 and cum * 2 >= total:
+                n50 = length
+            if not n90 and cum * 10 >= total * 9:
+                n90 = length
+                break
+        out["sequence_versions"][final_q] = {
+            "length_bp": total,
+            "sequence_count": len(lengths),
+            "n50_bp": n50,
+            "n90_bp": n90,
+            "gap_count": gap_cnt,
+            "gap_bp": gap_bp,
+        }
+    return out
+
+
+def collect(layout, *, recover_gap_positions=False):
+    out, meta = _collect_report_dir(
+        layout, layout.relative("report"), recover_gap_positions=recover_gap_positions
+    )
+    if _is_reduced_downstream_report(out, meta):
+        hist_rel = _select_historical_lgz_report(layout)
+        if hist_rel:
+            hist_out, _ = _collect_report_dir(
+                layout, hist_rel, recover_gap_positions=recover_gap_positions
+            )
+            _merge_recovered_lgz(out, hist_out)
+        else:
+            _recover_from_published_lgz_metadata(layout, out)
     return out

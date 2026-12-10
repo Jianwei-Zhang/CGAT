@@ -20,6 +20,7 @@ try:
     from runtime_verification import strict_verify
 except ModuleNotFoundError:
     from .runtime_verification import strict_verify
+import re
 import shutil
 import sys
 import uuid
@@ -31,7 +32,8 @@ from pathlib import Path
 from report_privacy import hide_paths, private_reads, public_inputs
 from backbone_report import refinement_stage, run_overview, stages
 from server_report_collect import (
-    capture_final, collect_lgz_result, collect_unit, final_summary, inputs,
+    capture_final, collect_lgz_result, collect_unit, final_summary,
+    has_committed_lgz_completion, inputs, lgz_snapshot_matches_workspace,
 )
 from workspace_layout import WorkspaceLayout
 from server_report_io import layout_descriptor, timing_summary, SCHEMA, digest, local_path, now, read_json, write_json
@@ -100,6 +102,85 @@ def record_lgz_result(root: Path, result: dict) -> None:
                                facts=project_report_facts(collect_lgz_result(root, result))))
 
 
+POST_LGZ_ONLY_UNITS = frozenset({
+    "finalize_evidence", "refinement", "telomere_refinement", "package_full", "package_light",
+})
+LGZ_FINAL_SNAPSHOT_UNITS = frozenset({"grt_step3", "backbone_baseline"})
+_SNAPSHOT_SUMMARY_KEYS = (
+    "schema_version", "run_id", "available", "final_path", "final_q_version", "events",
+    "sequence_versions", "q0_construction", "source_contribution_bp",
+    "explicit_connector_segments", "annotations", "facts_source_run_id",
+)
+
+
+def _extract_final_snapshot(source: Path, expected_run_id: str | None = None) -> dict | None:
+    """Read a valid final snapshot (or complete final summary) from an archived report directory."""
+    manifest = read_json(source / "manifest.json", {})
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != SCHEMA:
+        return None
+    run_id = manifest.get("run_id")
+    if not isinstance(run_id, str) or not run_id or (expected_run_id and run_id != expected_run_id):
+        return None
+    snapshot = read_json(source / "final_snapshot.json", {})
+    if (
+        isinstance(snapshot, dict)
+        and snapshot.get("schema_version") == SCHEMA
+        and snapshot.get("run_id") == run_id
+    ):
+        return snapshot
+    summary = read_json(source / "final_summary.json", {})
+    if (
+        isinstance(summary, dict)
+        and summary.get("schema_version") == SCHEMA
+        and summary.get("run_id") == run_id
+        and summary.get("available") is True
+        and isinstance(summary.get("final_path"), dict)
+        and summary["final_path"].get("chromosomes")
+        and isinstance(summary.get("sequence_versions"), dict)
+        and summary["sequence_versions"]
+    ):
+        return {k: summary[k] for k in _SNAPSHOT_SUMMARY_KEYS if k in summary}
+    return None
+
+
+def _find_unit_in_report(source: Path, unit_id: str, preferred_filename: str | None = None) -> tuple[dict | None, str | None]:
+    """Locate a valid unit step record with facts inside an archived report directory."""
+    manifest = read_json(source / "manifest.json", {})
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != SCHEMA:
+        return None, None
+    run_id = manifest.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        return None, None
+    candidates: list[str] = []
+    if preferred_filename and re.fullmatch(r"steps/\d+\.json", preferred_filename):
+        candidates.append(preferred_filename)
+    for rel in manifest.get("steps") or []:
+        if isinstance(rel, str) and re.fullmatch(r"steps/\d+\.json", rel) and rel not in candidates:
+            candidates.append(rel)
+    for rel in candidates:
+        record = read_json(source / rel, {})
+        if not isinstance(record, dict):
+            continue
+        if (
+            record.get("schema_version") != SCHEMA
+            or record.get("run_id") != run_id
+            or record.get("stage_id") != unit_id
+            or not isinstance(record.get("facts"), dict)
+        ):
+            continue
+        usable = (
+            record.get("status") == "success"
+            or (
+                record.get("status") == "skipped"
+                and record.get("not_executed_reason") == "upstream_of_breakpoint"
+                and bool(record.get("facts_source_run_id"))
+            )
+        )
+        if usable:
+            return record, run_id
+    return None, None
+
+
 class ReportSession:
     def __init__(self, root: Path, units, run_id: str, *, trust_prefix=False):
         self.layout = WorkspaceLayout.detect(root)
@@ -107,6 +188,8 @@ class ReportSession:
         history = []
         self.report = fresh_directory(root, history)
         self.previous_report = history[0] if history else None
+        self._prior_candidates: list[Path] | None = None
+        self._verified_lgz_source: tuple[Path | None, str | None, dict | None] | None = None
         self.trust_prefix = trust_prefix
         self.run_id = run_id
         saved = read_json(workspace_join(root, "metadata/report_inputs.json"))
@@ -161,6 +244,8 @@ class ReportSession:
             self.records[unit.unit_id] = (filename, record)
             self.manifest["steps"].append(filename)
             write_json(self.report / filename, hide_paths(record,self.private_reads))
+        if units and all(unit.unit_id in POST_LGZ_ONLY_UNITS for unit in units):
+            self._carry_verified_lgz_for_downstream_only()
         self.manifest.update(self.snapshot_extensions())
         self.save()
         render(self.report)
@@ -168,27 +253,182 @@ class ReportSession:
     def save(self):
         write_json(self.report / "manifest.json", hide_paths(self.manifest,self.private_reads))
 
-    def _reuse_lgz_substages(self, unit_id, prior_run):
-        # A fast hit starts no LGZ child to republish these per-stage snapshots.
-        # Carry only the previous invocation's successful, checkpoint-bound facts.
-        for stage in {"grt_step1": ("step1",), "grt_step2": ("step2",),
-                      "grt_step12": ("step1", "step2"), "grt_step3": ("step3",)}.get(unit_id, ()):
-            rel = f"steps/grt-{stage}.json"
-            old = read_json(self.previous_report / rel, {})
-            if (old.get("schema_version"), old.get("run_id"), old.get("stage_id"), old.get("parent_unit"),
-                old.get("status")) != (SCHEMA, prior_run, stage, unit_id, "success"):
+    def _prior_report_candidates(self) -> list[Path]:
+        if self._prior_candidates is not None:
+            return self._prior_candidates
+        candidates: list[Path] = []
+        seen: set[Path] = set()
+        root_resolved = self.root.resolve()
+        if self.previous_report and not self.previous_report.is_symlink() and self.previous_report.is_dir():
+            resolved = self.previous_report.resolve()
+            if resolved.is_relative_to(root_resolved):
+                candidates.append(self.previous_report)
+                seen.add(resolved)
+        history_dir = workspace_join(self.root, ".report_history")
+        if not history_dir.is_symlink() and history_dir.is_dir():
+            ranked: list[tuple[str, str, Path]] = []
+            for entry in history_dir.iterdir():
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                resolved = entry.resolve()
+                if resolved in seen or not resolved.is_relative_to(root_resolved):
+                    continue
+                manifest = read_json(entry / "manifest.json", {})
+                if not isinstance(manifest, dict) or manifest.get("schema_version") != SCHEMA or not manifest.get("run_id"):
+                    continue
+                stamp = str(manifest.get("ended_at") or manifest.get("started_at") or "")
+                ranked.append((stamp, entry.name, entry))
+                seen.add(resolved)
+            ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            candidates.extend(entry for _, _, entry in ranked)
+        self._prior_candidates = candidates
+        return candidates
+
+    def _find_verified_lgz_report(self) -> tuple[Path | None, str | None, dict | None]:
+        if self._verified_lgz_source is not None:
+            return self._verified_lgz_source
+        fallback: tuple[Path | None, str | None, dict | None] = (None, None, None)
+        for source in self._prior_report_candidates():
+            snapshot = _extract_final_snapshot(source)
+            if not snapshot or not lgz_snapshot_matches_workspace(self.root, snapshot, layout=self.layout):
                 continue
-            result = old.get("facts", {}).get("result", {})
+            run_id = snapshot["run_id"]
+            has_stages = any((source / "steps").glob("grt-*.json"))
+            if has_stages:
+                self._verified_lgz_source = (source, run_id, snapshot)
+                return self._verified_lgz_source
+            if fallback[0] is None:
+                fallback = (source, run_id, snapshot)
+        self._verified_lgz_source = fallback
+        return fallback
+
+    def _carry_verified_lgz_for_downstream_only(self) -> None:
+        source, src_run, snapshot = self._find_verified_lgz_report()
+        if not source or not src_run or not snapshot:
+            return
+        write_json(self.report / "final_snapshot.json", {
+            **snapshot,
+            "run_id": self.run_id,
+            "facts_source_run_id": snapshot.get("facts_source_run_id", src_run),
+        })
+        for unit_id in ("grt_step1", "grt_step2", "grt_step12", "grt_step3"):
+            self._reuse_lgz_substages(unit_id, src_run, source)
+
+    def _prepare_facts_match_checkpoint(self, facts: dict) -> bool:
+        cp_path = self.layout.path("grt/checkpoints/donor_freeze.json")
+        if cp_path.is_symlink() or not cp_path.is_file():
+            return True
+        cp = read_json(cp_path, {})
+        if not isinstance(cp, dict) or cp.get("status") not in (None, "success"):
+            return False
+        hashes = cp.get("output_hashes") or {}
+        q0_rel = self.layout.relative("grt/q/q0.fa")
+        expected = hashes.get(q0_rel, hashes.get("grt/q/q0.fa"))
+        q0_sha = ((facts.get("sequence_versions") or {}).get("q0") or {}).get("sha256")
+        if expected and q0_sha and q0_sha != expected:
+            return False
+        return True
+
+    def _reuse_lgz_substages(self, unit_id, prior_run=None, source_report=None):
+        # A fast hit or upstream-of-breakpoint skip starts no LGZ child to republish
+        # these per-stage snapshots. Carry only checkpoint-bound facts.
+        stages = {"grt_step1": ("step1",), "grt_step2": ("step2",),
+                  "grt_step12": ("step1", "step2"), "grt_step3": ("step3",)}.get(unit_id, ())
+        if not stages:
+            return
+        sources: list[tuple[Path, str | None]] = []
+        seen: set[Path] = set()
+        if source_report and source_report.is_dir():
+            sources.append((source_report, prior_run))
+            seen.add(source_report.resolve())
+        for candidate in self._prior_report_candidates():
+            resolved = candidate.resolve()
+            if resolved not in seen:
+                sources.append((candidate, None))
+                seen.add(resolved)
+        for stage in stages:
+            rel = f"steps/grt-{stage}.json"
             cp = read_json(self.layout.path(f"grt/checkpoints/{stage}.json"), {})
             q_name = {"step1": "q1", "step2": "q2", "step3": "q3"}[stage]
             q_path = f"grt/q/{q_name}.fa"
             hashes = cp.get("output_hashes", {})
-            if (not result.get("input_fingerprint") or result["input_fingerprint"] != cp.get("input_fingerprint")
-                    or not result.get("q_output_sha256") or result["q_output_sha256"] !=
-                    hashes.get(self.layout.relative(q_path), hashes.get(q_path))):
+            expected_q = hashes.get(self.layout.relative(q_path), hashes.get(q_path))
+            for src, expected_run in sources:
+                manifest = read_json(src / "manifest.json", {})
+                run = expected_run or (manifest.get("run_id") if isinstance(manifest, dict) else None)
+                if not run:
+                    continue
+                old = read_json(src / rel, {})
+                if (old.get("schema_version"), old.get("run_id"), old.get("stage_id"), old.get("parent_unit"),
+                    old.get("status")) != (SCHEMA, run, stage, unit_id, "success"):
+                    continue
+                result = old.get("facts", {}).get("result", {})
+                if (not result.get("input_fingerprint") or result["input_fingerprint"] != cp.get("input_fingerprint")
+                        or not result.get("q_output_sha256") or result["q_output_sha256"] != expected_q):
+                    continue
+                write_json(self.report / rel, {**old, "run_id": self.run_id, "execution": "cache_reused",
+                           "facts_source_run_id": old.get("facts_source_run_id", run)})
+                break
+
+    def _carry_prior_unit(self, unit_id: str, filename: str, record: dict, *, strict_workspace_check: bool) -> None:
+        # Fast-path SKIP_VALID on the immediate previous report preserves existing behavior.
+        if not strict_workspace_check and self.previous_report:
+            prior = read_json(self.previous_report / filename, {})
+            if prior.get("stage_id") == unit_id and prior.get("status") == "success" and isinstance(prior.get("facts"), dict):
+                record.update(facts=prior["facts"], facts_source_run_id=prior.get("facts_source_run_id", prior["run_id"]))
+                self._reuse_lgz_substages(unit_id, prior["run_id"], self.previous_report)
+                if unit_id in LGZ_FINAL_SNAPSHOT_UNITS:
+                    snapshot = _extract_final_snapshot(self.previous_report, prior["run_id"])
+                    if snapshot:
+                        write_json(self.report / "final_snapshot.json", {
+                            **snapshot,
+                            "run_id": self.run_id,
+                            "facts_source_run_id": snapshot.get("facts_source_run_id", prior["run_id"]),
+                        })
+                        return
+                else:
+                    return
+
+        verified_source, verified_run, verified_snapshot = self._find_verified_lgz_report()
+        search_order: list[Path] = []
+        seen: set[Path] = set()
+        if verified_source is not None:
+            search_order.append(verified_source)
+            seen.add(verified_source.resolve())
+        for candidate in self._prior_report_candidates():
+            resolved = candidate.resolve()
+            if resolved not in seen:
+                search_order.append(candidate)
+                seen.add(resolved)
+
+        matched_source: Path | None = None
+        matched_run: str | None = None
+        for source in search_order:
+            prior, prior_run = _find_unit_in_report(source, unit_id, filename)
+            if not prior or not prior_run:
                 continue
-            write_json(self.report / rel, {**old, "run_id": self.run_id, "execution": "cache_reused",
-                       "facts_source_run_id": old.get("facts_source_run_id", prior_run)})
+            if unit_id in LGZ_PREPARE_IDS or unit_id == "backbone_q0":
+                if not self._prepare_facts_match_checkpoint(prior["facts"]):
+                    continue
+            record.update(facts=prior["facts"], facts_source_run_id=prior.get("facts_source_run_id", prior_run))
+            matched_source, matched_run = source, prior_run
+            break
+
+        self._reuse_lgz_substages(unit_id, matched_run, matched_source)
+
+        if unit_id in LGZ_FINAL_SNAPSHOT_UNITS:
+            if verified_snapshot and verified_run:
+                write_json(self.report / "final_snapshot.json", {
+                    **verified_snapshot,
+                    "run_id": self.run_id,
+                    "facts_source_run_id": verified_snapshot.get("facts_source_run_id", verified_run),
+                })
+            elif strict_workspace_check and has_committed_lgz_completion(self.root, layout=self.layout):
+                write_json(self.report / "final_snapshot.json", {
+                    "schema_version": SCHEMA,
+                    "run_id": self.run_id,
+                    **capture_final(self.root),
+                })
 
     def event(self, event: str, unit, message: str, row: dict | None):
         if unit is None:
@@ -217,17 +457,10 @@ class ReportSession:
             record["execution"] = "frozen_original_lgz"
         if event == "SKIP_BREAKPOINT":
             record.update(execution="not_run", not_executed_reason="upstream_of_breakpoint")
-        if event == "SKIP_VALID" and self.trust_prefix:
+            self._carry_prior_unit(unit.unit_id, filename, record, strict_workspace_check=True)
+        elif event == "SKIP_VALID" and self.trust_prefix:
             # Never re-scan the input FASTA/PAF just for a cache-hit report.
-            prior = read_json(self.previous_report / filename, {}) if self.previous_report else {}
-            if prior.get("stage_id") == unit.unit_id and prior.get("status") == "success" and "facts" in prior:
-                record.update(facts=prior["facts"], facts_source_run_id=prior.get("facts_source_run_id", prior["run_id"]))
-                self._reuse_lgz_substages(unit.unit_id, prior["run_id"])
-                if unit.unit_id in {"grt_step3", "backbone_baseline"}:
-                    snapshot = read_json(self.previous_report / "final_snapshot.json", {})
-                    if snapshot.get("run_id") == prior["run_id"] and snapshot.get("schema_version") == SCHEMA:
-                        write_json(self.report / "final_snapshot.json", {**snapshot, "run_id": self.run_id,
-                                   "facts_source_run_id": snapshot.get("facts_source_run_id", prior["run_id"])})
+            self._carry_prior_unit(unit.unit_id, filename, record, strict_workspace_check=False)
         elif event in {"SUCCESS", "SKIP_VALID", "SKIP_MIGRATED_LGZ"}:
             record["facts"] = project_report_facts(collect_unit(self.root, unit.unit_id, self.input_data))
             for path in (self.report / "steps").glob("grt-*.json"):
