@@ -31,7 +31,7 @@ from refinement_tools import ToolError, fingerprint, load_lock
 from run_orchestration import sha256_file
 from workspace_layout import initialize_workspace
 
-EXPECTED_REVISION = "be9e063bfe2559ae9d40772aa5983d41e7d58a7e"
+EXPECTED_REVISION = "30cd82a51b6ec8597db3687bbafacc0f283a2c35"
 
 
 def _write_fake_seqkit(bin_dir: Path) -> Path:

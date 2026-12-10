@@ -219,6 +219,19 @@ def _current_degap_engine_identity():
     }
 
 
+# Pre-30cd82a5 (single-read hifiasm skip) DEGAP TelSeeker engine identities whose
+# completed telomere refinement outputs remain scientifically identical.
+_COMPAT_DEGAP_ENGINES = (
+    {
+        "revision": "be9e063bfe2559ae9d40772aa5983d41e7d58a7e",
+        "source_sha256": "8a223ea1d5f1a92f713df5bb844dd943966a2be3e219678fdf79fbe7510de945",
+    },
+)
+_COMPAT_DEGAP_RUNTIME_SHAS = frozenset({
+    "974eb21b20234dd0166d46f4816264da53178471c183433ca0d83a7f9dab1a59",
+})
+
+
 def _degap_engine_matches(recipe):
     """Fail closed for old/unbound DEGAP TelSeeker engine results even if user presets are unchanged."""
     if not isinstance(recipe, dict):
@@ -227,19 +240,21 @@ def _degap_engine_matches(recipe):
     saved_engine = recipe.get("degap_engine")
     saved_rt = recipe.get("runtime_sha256")
     if saved_engine is not None:
-        if saved_engine != expected:
+        if saved_engine != expected and saved_engine not in _COMPAT_DEGAP_ENGINES:
             return False
         if saved_rt is not None:
             try:
-                if saved_rt != fingerprint(resolve_tool_runtime("degap")):
-                    return False
+                current_rt = fingerprint(resolve_tool_runtime("degap"))
             except Exception:
+                return False
+            if saved_rt != current_rt and saved_rt not in _COMPAT_DEGAP_RUNTIME_SHAS:
                 return False
         return True
     if not isinstance(saved_rt, str) or not saved_rt:
         return False
     try:
-        return saved_rt == fingerprint(resolve_tool_runtime("degap"))
+        current_rt = fingerprint(resolve_tool_runtime("degap"))
+        return saved_rt == current_rt or saved_rt in _COMPAT_DEGAP_RUNTIME_SHAS
     except Exception:
         return False
 

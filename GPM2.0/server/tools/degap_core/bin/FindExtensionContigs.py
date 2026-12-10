@@ -4,6 +4,7 @@ import os
 import sys
 import re
 import getopt
+import gzip
 import pysam
 from pysam import AlignmentFile
 import Bio
@@ -29,6 +30,55 @@ def hifiasm_peak_bytes(inputs):
 		st_size = os.stat(path).st_size
 		size += st_size * 4 if str(path).endswith('.gz') else st_size
 	return max((16 << 30) + 12 * size, (6 << 30) + 32 * size)
+
+
+def _count_input_reads(inputs, limit=2):
+	"""Count FASTA/FASTQ records across inputs up to limit; return None if format is unrecognized."""
+	total = 0
+	for path in inputs:
+		opener = gzip.open if str(path).endswith('.gz') else open
+		with opener(path, 'rt') as handle:
+			first = ''
+			for line in handle:
+				stripped = line.strip()
+				if stripped:
+					first = stripped
+					break
+			if not first:
+				return 0
+			if first.startswith('>'):
+				total += 1
+				if total >= limit:
+					return total
+				for line in handle:
+					if line.startswith('>'):
+						total += 1
+						if total >= limit:
+							return total
+			elif first.startswith('@'):
+				for _ in range(3):
+					if handle.readline() == '':
+						return None
+				total += 1
+				if total >= limit:
+					return total
+				while True:
+					hdr = handle.readline()
+					if not hdr:
+						break
+					if not hdr.strip():
+						continue
+					if not hdr.startswith('@'):
+						return None
+					for _ in range(3):
+						if handle.readline() == '':
+							return None
+					total += 1
+					if total >= limit:
+						return total
+			else:
+				return None
+	return total
 
 
 class FindExtensionContigs(object):
@@ -913,7 +963,7 @@ class FindExtensionContigs(object):
 		try:
 			with open(combined_file, 'w') as outfile:
 				# 合并HiFi reads
-				if os.path.exists(hifi_extension_fasta):
+				if hifi_extension_fasta and os.path.exists(hifi_extension_fasta):
 					print(f"添加HiFi reads: {hifi_extension_fasta}")
 					with open(hifi_extension_fasta, 'r') as hifi_file:
 						outfile.write(hifi_file.read())
@@ -921,7 +971,7 @@ class FindExtensionContigs(object):
 					print(f"Warning: HiFi extension reads file not found: {hifi_extension_fasta}")
 				
 				# 合并ONT reads
-				if os.path.exists(ont_extension_fasta):
+				if ont_extension_fasta and os.path.exists(ont_extension_fasta):
 					print(f"添加ONT reads: {ont_extension_fasta}")
 					with open(ont_extension_fasta, 'r') as ont_file:
 						outfile.write(ont_file.read())
@@ -1140,6 +1190,17 @@ class FindExtensionContigs(object):
 					raise FileNotFoundError("hifiasm is unavailable")
 				print("❌ Error: hifiasm not found in PATH")
 				print("Please ensure hifiasm is installed and accessible")
+				return
+
+			# Overlap-layout-consensus assembly cannot form overlaps from a single read
+			# (and hifiasm --ont can crash with SIGTRAP after allocating 16+ GiB RAM on 1 read).
+			# Skip hifiasm cleanly so __init__ proceeds directly to readCommon/onlyOneRead.
+			input_read_count = _count_input_reads(inputs, limit=2)
+			if input_read_count == 1:
+				print(f"Skipping hifiasm execution: only 1 input read across {len(inputs)} file(s); proceeding directly to readCommon/onlyOneRead fallback")
+				self.hifiasmCommand = "Skipped hifiasm (single input read)"
+				self.hifiasmResultDict = {}
+				self.hifiasmResultInput = None
 				return
 
 			# Capture pre-execution system snapshot (opt-in only)

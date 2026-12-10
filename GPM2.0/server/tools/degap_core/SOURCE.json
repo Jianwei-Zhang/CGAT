@@ -1,6 +1,6 @@
 {
   "files": {
-    "README.md": "41a3cb7d7d8a443ddce0df84088fe35b44b7cdfa19c4840fc135b6a4fd0e6094",
+    "README.md": "61442ce09f0e28ca884e4dd1874f8cfd971ea2d331c9ba21453b33ae1ad9a341",
     "bin/AutoGapfiller.py": "baee8be92b7a0f4e1848b11b1b0ba1bc93ebdc518cfc12bbc9f722196d123f32",
     "bin/AutoGapfillerPart1.py": "db52dbb3694542df8ccbea2364bd9c549181564ae9a9d5383eb31c845d9f6706",
     "bin/AutoGapfillerPart2.py": "a347c235c289ae1af5f755f9b61823415a10606796c41b40de6930c07658b526",
@@ -24,7 +24,7 @@
     "bin/FamilyRound.py": "c100dd28d326e36a6a98965043d851f829d5ed04d2d9f72f1f9386b35b98ecac",
     "bin/FamilyTelomere.py": "f2f5b32951caa253945c0678928a414de26a16ef62e38b4222ec7eca92356ffd",
     "bin/FamilyTools.py": "24d2be02a6af8f6526add2776a8fbfab169733d5d44e5269bfca95fc2cdd0d69",
-    "bin/FindExtensionContigs.py": "0b5174af868b96086af03072875e74e5920d4d2eeca643868e6cd88c542c7559",
+    "bin/FindExtensionContigs.py": "930372e2f3577901a7507cb54eca7dc486a4728677f5ccaceeb9fb3dc8f2cfa5",
     "bin/FindExtensionReads.py": "c108caa4ca6c496daf0e743bcf727cf7e58ccdaee9d32f0c8e5436508de0f49c",
     "bin/GapFillDefaults.py": "d686efe03f56108b4b4cc524efa32a9bc34d9108a00622a9dc2bbab1202aabdd",
     "bin/GapFiller.py": "dea3166b71b627557a3a20ed5284ebeff25eb90bb8b71bba562c26eb55cc2a48",
@@ -58,6 +58,6 @@
     "environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
   },
   "repository": "https://github.com/Jianwei-Zhang/DEGAP",
-  "revision": "be9e063bfe2559ae9d40772aa5983d41e7d58a7e",
+  "revision": "30cd82a51b6ec8597db3687bbafacc0f283a2c35",
   "schema": "gpm.degap.runtime.v1"
 }
