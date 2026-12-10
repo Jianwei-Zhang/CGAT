@@ -806,6 +806,165 @@ class Stage3ScoringAndRepeatBreakerTests(unittest.TestCase):
         self.assertEqual(merged_span.credible_spans, 1)
         self.assertFalse(merged_span.powered)
 
+    def test_wide_bracket_outward_control_centers_away_from_breakpoint_and_ont_control_clip(self):
+        from server.tools.lgz_core.q0_chimera_assay import (
+            CandidateJunction,
+            _find_outward_cis_control,
+            score_junction_alignments,
+        )
+
+        # Wide 53 kb bracket on a 600 kb contig: centered outward control should land at
+        # offset=75_000 (local_mid=75_000 inside the 150 kb window), NOT 25_000 in the
+        # chimera breakpoint shadow.
+        rng = random.Random(1234)
+        seq = "".join(rng.choices("ACGT", k=600_000))
+        cand = CandidateJunction(
+            dataset="DS1_hifiasm",
+            contig="ptg_wide",
+            contig_length=len(seq),
+            left_target="chr4",
+            left_strand="+",
+            left_edge=250_000,
+            left_ref_edge=16_980_000,
+            left_arm_bp=250_000,
+            right_target="chr6",
+            right_strand="-",
+            right_edge=303_073,
+            right_ref_edge=37_570_000,
+            right_arm_bp=len(seq) - 303_073,
+            primary_identity=0.99,
+            kind="wide_bracket_translocation",
+        )
+        cfg = AssayConfig()
+        seqs = {("DS1_hifiasm", "ptg_wide"): seq}
+        found_l = _find_outward_cis_control(
+            cand, "left", arm_bound=0, cfg=cfg, sequences=seqs, fasta_paths={}, fai_paths=None, fai_cache={}
+        )
+        found_r = _find_outward_cis_control(
+            cand, "right", arm_bound=len(seq), cfg=cfg, sequences=seqs, fasta_paths={}, fai_paths=None, fai_cache={}
+        )
+        assert found_l is not None and found_r is not None
+        w_l, mid_l = found_l
+        w_r, mid_r = found_r
+        self.assertEqual(len(w_l), 150_000)
+        self.assertEqual(mid_l, 75_000)
+        self.assertEqual(len(w_r), 150_000)
+        self.assertEqual(mid_r, 75_000)
+
+        # Short arm fallback (< half_win) must still locate an outward control without failing.
+        short_cand = CandidateJunction(
+            dataset="DS1_hifiasm",
+            contig="ptg_short",
+            contig_length=140_000,
+            left_target="chr4",
+            left_strand="+",
+            left_edge=40_000,
+            left_ref_edge=100_000,
+            left_arm_bp=40_000,
+            right_target="chr6",
+            right_strand="-",
+            right_edge=93_073,
+            right_ref_edge=200_000,
+            right_arm_bp=140_000 - 93_073,
+            primary_identity=0.99,
+            kind="wide_bracket_translocation",
+        )
+        found_short = _find_outward_cis_control(
+            short_cand,
+            "left",
+            arm_bound=0,
+            cfg=cfg,
+            sequences={("DS1_hifiasm", "ptg_short"): seq[:140_000]},
+            fasta_paths={},
+            fai_paths=None,
+            fai_cache={},
+        )
+        assert found_short is not None
+        self.assertEqual(found_short[1], 15_000)
+
+        # ONT outward control reads with ~21% distant-end clip (<= max_span_clip_fraction=0.25,
+        # > max_clip_fraction=0.15) must count for ONT controls while HiFi stays strict at 0.15.
+        spec = TargetSpec(
+            candidate_index=0,
+            junc_id="cand0__junc",
+            junc_len=209_219,
+            local_a=78_073,
+            local_b=131_146,
+            alt_left_id="cand0__altL",
+            alt_left_len=70_000,
+            local_alt_left=35_000,
+            alt_left_source=None,
+            alt_right_id="cand0__altR",
+            alt_right_len=70_000,
+            local_alt_right=35_000,
+            alt_right_source=None,
+            left_shoulder_complexity=0.8,
+            right_shoulder_complexity=0.8,
+            cross_shoulder_overlap=0.0,
+            pre_breaker_reason=None,
+            ctrl_left_id="cand0__ctrlL",
+            ctrl_left_len=150_000,
+            local_ctrl_left=75_000,
+            ctrl_right_id="cand0__ctrlR",
+            ctrl_right_len=150_000,
+            local_ctrl_right=75_000,
+        )
+        ont_alns = [
+            # 3 zero-clip left controls (>=55k)
+            *[
+                ReadAlignment(
+                    read_id=f"ont_l{i}", qlen=68_000, qs=20, qe=67_980, strand="+",
+                    target_id="cand0__ctrlL", tlen=150_000, ts=40_000, te=108_000,
+                    nm=60_000, al=68_000, mq=60, library_idx=0,
+                )
+                for i in range(3)
+            ],
+            # 3 right controls with 21% distant clip (qs=16800 on 80kb read, aligned 63.2kb across mid=75k)
+            *[
+                ReadAlignment(
+                    read_id=f"ont_r{i}", qlen=80_000, qs=16_800, qe=79_990, strand="+",
+                    target_id="cand0__ctrlR", tlen=150_000, ts=38_000, te=101_200,
+                    nm=56_000, al=63_200, mq=60, library_idx=0,
+                )
+                for i in range(3)
+            ],
+            # 5 left + 5 right alternative reads
+            *[
+                ReadAlignment(
+                    read_id=f"alt_l{i}", qlen=30_000, qs=10, qe=29_990, strand="+",
+                    target_id="cand0__altL", tlen=70_000, ts=20_000, te=50_000,
+                    nm=26_000, al=30_000, mq=60, library_idx=0,
+                )
+                for i in range(5)
+            ],
+            *[
+                ReadAlignment(
+                    read_id=f"alt_r{i}", qlen=30_000, qs=10, qe=29_990, strand="+",
+                    target_id="cand0__altR", tlen=70_000, ts=20_000, te=50_000,
+                    nm=26_000, al=30_000, mq=60, library_idx=0,
+                )
+                for i in range(5)
+            ],
+        ]
+        m_ont = score_junction_alignments(
+            spec, ont_alns, library_hashes=["o" * 64], library_presets=["map-ont"]
+        )
+        self.assertEqual((m_ont.left_controls, m_ont.right_controls), (3, 3))
+        self.assertTrue(m_ont.powered)
+
+        # Under HiFi preset, 21% clip must still be rejected (> max_clip_fraction=0.15)
+        hifi_ctrl_r = [
+            ReadAlignment(
+                read_id="hifi_r0", qlen=80_000, qs=16_800, qe=79_990, strand="+",
+                target_id="cand0__ctrlR", tlen=150_000, ts=38_000, te=101_200,
+                nm=62_000, al=63_200, mq=60, library_idx=0,
+            )
+        ]
+        m_hifi = score_junction_alignments(
+            spec, hifi_ctrl_r, library_hashes=["h" * 64], library_presets=["map-hifi"]
+        )
+        self.assertEqual(m_hifi.right_controls, 0)
+
 
 class Section5StreamingAndScalingTests(unittest.TestCase):
     def test_bgzf_header_detection_and_memory_aware_k_scaling(self):

@@ -17,7 +17,7 @@ WIDE_TRANSLOCATION_KIND = "wide_bracket_translocation"
 ULTRA_WIDE_BRACKET_BP = 30_000
 ULTRA_WIDE_MIN_CONTROLS_EACH = 2
 ULTRA_WIDE_MIN_CONTROLS_TOTAL = 4
-ULTRA_WIDE_MIN_ALT_EACH = 10
+ULTRA_WIDE_MIN_ALT_EACH = 5
 
 # Cross-chromosome junctions carrying two large collinear arms are admitted on raw-read
 # evidence alone. Assembly agreement is not independent corroboration, so requiring two

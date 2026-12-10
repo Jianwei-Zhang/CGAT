@@ -1708,19 +1708,19 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
             target = Path(tmp) / "windows.fa"
             spec, = build_local_assay_targets([a], target, fasta_paths={}, sequences={("asm", "q"): seq})
             windows = dict(read_fasta(target))
-            self.assertEqual(windows[spec.ctrl_left_id], seq[74_000:200_000])
-            self.assertEqual(windows[spec.ctrl_right_id], seq[238_000:364_000])
-            self.assertEqual((spec.local_ctrl_left, spec.local_ctrl_right), (101_000, 25_000))
-            # Each 100 kb molecule has a 41 kb target-edge overhang. Include
+            self.assertEqual(windows[spec.ctrl_left_id], seq[62_000:188_000])
+            self.assertEqual(windows[spec.ctrl_right_id], seq[250_000:376_000])
+            self.assertEqual((spec.local_ctrl_left, spec.local_ctrl_right), (63_000, 63_000))
+            # Each 100 kb molecule has a 36 kb target-edge overhang. Include
             # both orientations, the inclusive 2 kb boundary and two near misses.
             rows = []
-            for name, strand, start, end in ((spec.ctrl_left_id, "+", 65_000, 124_000),
-                                             (spec.ctrl_right_id, "-", 2_000, 61_000)):
+            for name, strand, start, end in ((spec.ctrl_left_id, "+", 60_000, 124_000),
+                                             (spec.ctrl_right_id, "-", 2_000, 66_000)):
                 for i in range(7):
                     delta = (1 if strand == "-" else -1) if i == 5 else 0
-                    nm = 47_199 if i == 6 else 47_200  # 0.80 * 59 kb
-                    rows.append(f"{name}{i}\t100000\t0\t59000\t{strand}\t{name}\t126000\t"
-                                f"{start + delta}\t{end + delta}\t{nm}\t59000\t60")
+                    nm = 51_199 if i == 6 else 51_200  # 0.80 * 64 kb
+                    rows.append(f"{name}{i}\t100000\t0\t64000\t{strand}\t{name}\t126000\t"
+                                f"{start + delta}\t{end + delta}\t{nm}\t64000\t60")
             # This junction hit would span under 2 kb slack but not the original
             # span clip budget. The ONT control relaxation must not change that test.
             rows.append(f"overhang\t220000\t70000\t220000\t+\t{spec.junc_id}\t{spec.junc_len}"
@@ -2444,7 +2444,7 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
 
     def test_ultra_wide_ont_control_floor_2_each_4_total_with_strong_bilateral_alt(self):
         """For >30 kb wide-bracket ONT assays with 0 spans and strong bilateral alternatives
-        (>=10 each) + 2 opposing methods, 2/2 ultra-long controls (sum>=4) must be powered and
+        (>=5 each) + 2 opposing methods, 2/2 ultra-long controls (sum>=4) must be powered and
         admitted, while <=30 kb, HiFi-only, weak-alt, 1-span, or <2 controls remain rejected.
         """
         from server.tools.lgz_core.q0_breakpoints import is_junction_admitted
@@ -2505,10 +2505,10 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
         m_hifi = score_junction_alignments(spec, alns, library_hashes=["a" * 64], library_presets=["map-hifi"])
         self.assertFalse(m_hifi.powered)
 
-        # Negative 2: weak alt (min < 10) must stay unpowered & rejected!
+        # Negative 2: weak alt (min < 5) must stay unpowered & rejected!
         alns_weak_alt = [a for a in alns if not a.read_id.startswith("ar")] + [
             ReadAlignment(f"ar{i}", 20_000, 0, 20_000, "+", "cand0__altR", 70_000, 25_000, 45_000, 18_000, 20_000, 60)
-            for i in range(9)
+            for i in range(4)
         ]
         m_weak = score_junction_alignments(spec, alns_weak_alt, library_hashes=["a" * 64], library_presets=["map-ont"])
         self.assertFalse(m_weak.powered)
@@ -2517,7 +2517,7 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
                 read_evidence=False, is_internal_collapse=False, is_intra_rearrangement=True,
                 shared_junction=False, opposing_method_count=2, powered=True,
                 credible_spans=0, left_controls=2, right_controls=2,
-                left_alternative=12, right_alternative=9, bracket_bp=bracket,
+                left_alternative=12, right_alternative=4, bracket_bp=bracket,
             )
         )
 

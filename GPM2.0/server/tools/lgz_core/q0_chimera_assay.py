@@ -2083,16 +2083,28 @@ def _iter_outward_cis_controls(
     half_win = win_bp // 2
     min_half = max(cfg.complexity_k, cfg.min_anchor_bp)
 
-    for offset in range(step, max_dist + 1, step):
+    if wide and half_win > step:
+        # Place wide-bracket control sites at least half_win away from the breakpoint
+        # first so >=min_capable_len reads can span the control midpoint cleanly without
+        # colliding with the chimera breakpoint itself; fall back to closer offsets on
+        # shorter arms.
+        first_centered = ((half_win + step - 1) // step) * step
+        offsets = list(range(first_centered, max_dist + 1, step)) + list(
+            range(step, min(first_centered, max_dist + 1), step)
+        )
+    else:
+        offsets = list(range(step, max_dist + 1, step))
+
+    for offset in offsets:
         if side == "left":
             center = a - offset
             if center - arm_bound < min_half:
-                break
+                continue
             lo, hi = arm_bound, a
         else:
             center = b + offset
             if arm_bound - center < min_half:
-                break
+                continue
             lo, hi = b, arm_bound
         if wide:
             # Slide the window, not the control site: keep the full runway where
@@ -2945,7 +2957,8 @@ def score_junction_alignments(
 
         qlen = group[0].qlen
         control_slack = cfg.ont_edge_slack_bp if is_ont else cfg.edge_slack_bp
-        control_clip_budget = max(control_slack, int(round(cfg.max_clip_fraction * qlen)))
+        control_max_clip = max(cfg.max_clip_fraction, span_max_clip)
+        control_clip_budget = max(control_slack, int(round(control_max_clip * qlen)))
         if ctrl_L is not None and qlen >= min_capable_len:
             for h in junc_hits:
                 if (
@@ -2984,7 +2997,7 @@ def score_junction_alignments(
                     h.identity >= min_id
                     and h.ts <= spec.local_ctrl_left - anchor
                     and h.te >= spec.local_ctrl_left + anchor
-                    and _clip_ok(h, cfg.max_clip_fraction, control_slack)
+                    and _clip_ok(h, control_max_clip, control_slack)
                 ):
                     outward_left_controls += 1
                     break
@@ -2995,7 +3008,7 @@ def score_junction_alignments(
                     h.identity >= min_id
                     and h.ts <= spec.local_ctrl_right - anchor
                     and h.te >= spec.local_ctrl_right + anchor
-                    and _clip_ok(h, cfg.max_clip_fraction, control_slack)
+                    and _clip_ok(h, control_max_clip, control_slack)
                 ):
                     outward_right_controls += 1
                     break
