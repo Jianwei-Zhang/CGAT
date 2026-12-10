@@ -155,7 +155,7 @@ class CGATPerfP1Tests(unittest.TestCase):
                 "schema": "degap.read-subtraction.v1",
                 "mode": "auto",
                 "counts": {"output_reads": 2, "output_bp": 16},
-                "output_fasta": {"path": str(sub_fa), "sha256": sub_sha},
+                "output_fasta": {"path": str(sub_fa), "size": sub_fa.stat().st_size, "sha256": sub_sha},
             }))
             sub_info = {
                 "mode": "auto",
@@ -951,7 +951,7 @@ class CGATRound2ReviewFixTests(unittest.TestCase):
             receipt_missing_cnt.write_text(json.dumps({
                 "schema": "degap.read-subtraction.v1",
                 "mode": "auto",
-                "output_fasta": {"path": str(zero_fa.resolve()), "sha256": empty_sha},
+                "output_fasta": {"path": str(zero_fa.resolve()), "size": 0, "sha256": empty_sha},
                 "counts": {"total": 5},
             }))
             with self.assertRaises(ToolError):
@@ -966,7 +966,7 @@ class CGATRound2ReviewFixTests(unittest.TestCase):
             receipt_missing_fa.write_text(json.dumps({
                 "schema": "degap.read-subtraction.v1",
                 "mode": "auto",
-                "output_fasta": {"path": str(missing_fa.resolve()), "sha256": empty_sha},
+                "output_fasta": {"path": str(missing_fa.resolve()), "size": 0, "sha256": empty_sha},
                 "counts": {"output_reads": 0},
             }))
             with self.assertRaises(ToolError):
@@ -975,6 +975,246 @@ class CGATRound2ReviewFixTests(unittest.TestCase):
                     "receipt_sha256": sha256_file(receipt_missing_fa),
                     "output_fasta": str(missing_fa),
                 })
+
+
+class CGATRound3ReviewFixTests(unittest.TestCase):
+    """Regression tests closing ALL Round 2 independent-review P1/P2 findings on CGAT."""
+
+    def test_r3_p1_2_same_size_changed_pool_and_legacy_stat_v1_upgrade_and_reject(self):
+        degap_bin = str(TOOLS_DIR / "degap_core" / "bin")
+        if degap_bin not in sys.path:
+            sys.path.insert(0, degap_bin)
+        import ExternalReads as degap_ext
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            conv_dir = root / "converted" / ("d" * 64)
+            conv_dir.mkdir(parents=True)
+            big_fa = conv_dir / "reads_dddddddddddddddd.fa"
+            seq_a = "ACGT" * 280_000  # 1.12 MiB
+            seq_b = "TGCA" * 280_000  # exact same size, different bases
+            orig_bytes = f">cgat_dddddddddddddddd_1_1\n{seq_a}\n".encode("ascii")
+            alt_bytes = f">cgat_dddddddddddddddd_1_1\n{seq_b}\n".encode("ascii")
+            self.assertEqual(len(orig_bytes), len(alt_bytes))
+            big_fa.write_bytes(orig_bytes)
+            orig_st = big_fa.stat()
+            orig_sha = sha256_file(big_fa)
+            seal = "e" * 64
+
+            def fake_seqkit(cmd, check=True, **_kw):
+                out_dir = Path(cmd[cmd.index("-O") + 1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "reads.part_001.fa").write_bytes(big_fa.read_bytes())
+
+            with patch.object(ref_reads.subprocess, "run", side_effect=fake_seqkit):
+                parts_dir = ref_reads.prepare_degap_parts_for_pool(
+                    big_fa, 1, seal, expected_fasta_sha=orig_sha
+                )
+            manifest = parts_dir / "parts.json"
+            chunk = parts_dir / "chunk-00000001.fa"
+            rec = json.loads(manifest.read_text())
+            self.assertEqual(rec["digest_mode"], "stat-v2")
+            self.assertEqual(rec["pool_sha256"], orig_sha)
+            self.assertEqual(rec["pool_stat"]["size"], orig_st.st_size)
+
+            out_dir = root / "job_out"
+            out_dir.mkdir()
+            # Warm hit succeeds in BOTH CGAT and DEGAP.
+            with patch.object(ref_reads.subprocess, "run", side_effect=AssertionError("must reuse")):
+                self.assertEqual(
+                    ref_reads.prepare_degap_parts_for_pool(big_fa, 1, seal, expected_fasta_sha=orig_sha),
+                    parts_dir,
+                )
+            degap_ext._validate_manifest_parts(
+                big_fa, parts_dir, out_dir, seal_sha256=seal, expected_reads=1, strict=False, expected_pool_sha=orig_sha
+            )
+
+            # (a) Same-size, same-mtime changed-bases effective FASTA MUST fail closed in BOTH CGAT and DEGAP!
+            repl_fa = conv_dir / "repl.fa"
+            repl_fa.write_bytes(alt_bytes)
+            os.utime(repl_fa, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            os.replace(repl_fa, big_fa)
+            self.assertEqual(big_fa.stat().st_size, orig_st.st_size)
+            self.assertEqual(big_fa.stat().st_mtime_ns, orig_st.st_mtime_ns)
+            with self.assertRaises(ToolError):
+                ref_reads.prepare_degap_parts_for_pool(big_fa, 1, seal, expected_fasta_sha=orig_sha)
+            with self.assertRaisesRegex(ValueError, "Invalid or changed prepared FASTA parts"):
+                degap_ext._validate_manifest_parts(
+                    big_fa, parts_dir, out_dir, seal_sha256=seal, expected_reads=1, strict=False, expected_pool_sha=orig_sha
+                )
+
+            # Restore original big_fa.
+            restore_fa = conv_dir / "restore.fa"
+            restore_fa.write_bytes(orig_bytes)
+            os.replace(restore_fa, big_fa)
+
+            # (b) Legacy stat-v1 receipt (no digest_mode/pool_stat/pool_sha256) with altered ordered chunk content
+            # MUST fail closed in BOTH CGAT and DEGAP (never grandfathered as content proof)!
+            chunk.chmod(0o644)
+            chunk.write_bytes(alt_bytes)
+            chunk.chmod(0o444)
+            legacy_receipt = {
+                "schema": "cgat.degap-parts.v1",
+                "size": 100000,
+                "conversion_sha256": seal,
+                "outputs": {chunk.name: ref_reads._fast_digest(chunk)},
+            }
+            manifest.chmod(0o644)
+            manifest.write_text(json.dumps(legacy_receipt))
+            with self.assertRaises(ToolError):
+                ref_reads.prepare_degap_parts_for_pool(big_fa, 1, seal, expected_fasta_sha=orig_sha)
+            with self.assertRaisesRegex(ValueError, "Invalid or changed prepared FASTA parts"):
+                degap_ext._validate_manifest_parts(
+                    big_fa, parts_dir, out_dir, seal_sha256=seal, expected_reads=1, strict=False, expected_pool_sha=orig_sha
+                )
+
+            # (c) Legacy stat-v1 receipt whose ordered shard ACTUALLY matches the sealed pool:
+            # DEGAP read-only validator still rejects >=1 MiB legacy stat-v1, while CGAT's builder
+            # stream-verifies exact ordered bytes once and atomically upgrades parts.json to v2!
+            chunk.chmod(0o644)
+            chunk.write_bytes(orig_bytes)
+            chunk.chmod(0o444)
+            legacy_valid = {
+                "schema": "cgat.degap-parts.v1",
+                "size": 100000,
+                "conversion_sha256": seal,
+                "outputs": {chunk.name: ref_reads._fast_digest(chunk)},
+            }
+            manifest.chmod(0o644)
+            manifest.write_text(json.dumps(legacy_valid))
+            with self.assertRaisesRegex(ValueError, "Invalid or changed prepared FASTA parts"):
+                degap_ext._validate_manifest_parts(
+                    big_fa, parts_dir, out_dir, seal_sha256=seal, expected_reads=1, strict=False, expected_pool_sha=orig_sha
+                )
+            with patch.object(ref_reads.subprocess, "run", side_effect=AssertionError("upgrade must not re-split")):
+                self.assertEqual(
+                    ref_reads.prepare_degap_parts_for_pool(big_fa, 1, seal, expected_fasta_sha=orig_sha),
+                    parts_dir,
+                )
+            upgraded = json.loads(manifest.read_text())
+            self.assertEqual(upgraded["digest_mode"], "stat-v2")
+            self.assertEqual(upgraded["pool_sha256"], orig_sha)
+            self.assertEqual(upgraded["pool_stat"], ref_reads._full_stat_identity(big_fa))
+            # Now DEGAP validates the upgraded v2 receipt cleanly!
+            degap_ext._validate_manifest_parts(
+                big_fa, parts_dir, out_dir, seal_sha256=seal, expected_reads=1, strict=False, expected_pool_sha=orig_sha
+            )
+
+    def test_r3_p2_2_independent_cache_root_and_0700_ont_quality_cache_dir(self):
+        import stat as stat_mod
+        old_umask = os.umask(0o022)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                trusted_root = root / "trusted" / "converted"
+                (trusted_root / "k1").mkdir(parents=True)
+                ont_fa = trusted_root / "k1" / "reads_k1.fa"
+                ont_fa.write_text(">r1\nACGT\n")
+                (trusted_root / "k1" / "conversion.json").write_text("{}\n")
+
+                # Valid under independent trusted cache_root creates mode 0700 directory!
+                cdir = ref_reads.prepare_ont_quality_cache_dir({"fasta": str(ont_fa)}, cache_root=trusted_root)
+                self.assertEqual(cdir, trusted_root / "k1" / "ont-quality-cache-v1")
+                self.assertEqual(stat_mod.S_IMODE(cdir.stat().st_mode), 0o700)
+
+                # Escaping independent cache_root fails closed!
+                outside = root / "outside" / "converted" / "k2"
+                outside.mkdir(parents=True)
+                out_fa = outside / "reads_k2.fa"
+                out_fa.write_text(">r1\nACGT\n")
+                with self.assertRaises(ToolError):
+                    ref_reads.prepare_ont_quality_cache_dir({"fasta": str(out_fa)}, cache_root=trusted_root)
+
+                # Symlinked ancestor above trusted_root fails closed!
+                link_top = root / "link_trusted"
+                link_top.symlink_to(root / "trusted")
+                with self.assertRaises(ToolError):
+                    ref_reads.prepare_ont_quality_cache_dir(
+                        {"fasta": str(link_top / "converted" / "k1" / "reads_k1.fa")},
+                        cache_root=link_top / "converted",
+                    )
+
+                # Production callers (make_invocation & post_lgz_telseeker.invocation) enforce independent cache_root!
+                baseline = root / "genome.fa"
+                baseline.write_text(">chr1\n" + "A" * 100 + "N" * 100 + "C" * 100 + "\n")
+                raw_ont = root / "raw.fq"
+                raw_ont.write_text("@r1\nACGT\n+\nIIII\n")
+                lock = load_lock()
+                with self.assertRaises(ToolError):
+                    make_invocation(
+                        "degap", baseline, {"hifi": [], "ont": [str(raw_ont)]}, root / "nat", 2,
+                        runtime={"lock_sha256": fingerprint(lock)}, lock=lock,
+                        shared_degap={"ont": {"fasta": str(out_fa), "manifest": str(outside / "conversion.json")}},
+                        ont_cache_root=trusted_root,
+                    )
+                ws = root / "ws"
+                workspace(ws)
+                ts_out = root / "ts_out"
+                ts_out.mkdir()
+                with self.assertRaises(ToolError):
+                    post_lgz_telseeker.invocation(
+                        ws, ts_out, baseline, "TTTAGGG",
+                        {"conversions": {"ont": {"fasta": str(out_fa), "manifest": str(outside / "conversion.json")}},
+                         "prepared": {"ont": [str(raw_ont)]}},
+                        1, 4, None, 1, cache_root=trusted_root,
+                    )
+        finally:
+            os.umask(old_umask)
+
+    def test_r3_p2_5_prepare_degap_parts_for_subtraction_rejects_missing_digest_and_contradictory_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty_sha = hashlib.sha256(b"").hexdigest()
+            zero_fa = root / "zero.fa"
+            zero_fa.write_bytes(b"")
+            nonempty_fa = root / "nonempty.fa"
+            nonempty_fa.write_text(">r1\nACGT\n")
+            nonempty_sha = sha256_file(nonempty_fa)
+            nonempty_sz = nonempty_fa.stat().st_size
+
+            def _call(name, fa_path, out_meta, output_reads):
+                rp = root / f"{name}.json"
+                rp.write_text(json.dumps({
+                    "schema": "degap.read-subtraction.v1",
+                    "mode": "auto",
+                    "output_fasta": out_meta,
+                    "counts": {"output_reads": output_reads},
+                }))
+                return ref_reads.prepare_degap_parts_for_subtraction({
+                    "receipt_path": str(rp),
+                    "receipt_sha256": sha256_file(rp),
+                    "output_fasta": str(fa_path),
+                })
+
+            # Valid empty pool with exact EMPTY_SHA256 and size=0 returns None cleanly.
+            self.assertIsNone(_call("empty_ok", zero_fa, {"path": str(zero_fa), "size": 0, "sha256": empty_sha}, 0))
+
+            # Empty pool negative controls: missing sha256, invalid sha256, wrong sha256, missing size, bad size.
+            for label, meta in [
+                ("empty_no_sha", {"path": str(zero_fa), "size": 0}),
+                ("empty_none_sha", {"path": str(zero_fa), "size": 0, "sha256": None}),
+                ("empty_bad_sha", {"path": str(zero_fa), "size": 0, "sha256": "not-a-sha"}),
+                ("empty_wrong_sha", {"path": str(zero_fa), "size": 0, "sha256": "a" * 64}),
+                ("empty_no_size", {"path": str(zero_fa), "sha256": empty_sha}),
+                ("empty_wrong_size", {"path": str(zero_fa), "size": 5, "sha256": empty_sha}),
+                ("empty_bool_size", {"path": str(zero_fa), "size": False, "sha256": empty_sha}),
+            ]:
+                with self.assertRaises(ToolError, msg=label):
+                    _call(label, zero_fa, meta, 0)
+
+            # Non-empty pool negative controls: missing sha256, None sha256, invalid sha256, empty sha256, missing size, contradictory size/bytes.
+            for label, meta in [
+                ("ne_no_sha", {"path": str(nonempty_fa), "size": nonempty_sz}),
+                ("ne_none_sha", {"path": str(nonempty_fa), "size": nonempty_sz, "sha256": None}),
+                ("ne_bad_sha", {"path": str(nonempty_fa), "size": nonempty_sz, "sha256": "xyz"}),
+                ("ne_empty_sha", {"path": str(nonempty_fa), "size": nonempty_sz, "sha256": empty_sha}),
+                ("ne_no_size", {"path": str(nonempty_fa), "sha256": nonempty_sha}),
+                ("ne_wrong_size", {"path": str(nonempty_fa), "size": nonempty_sz + 1, "sha256": nonempty_sha}),
+                ("ne_wrong_bytes", {"path": str(nonempty_fa), "size": nonempty_sz, "bytes": 1, "sha256": nonempty_sha}),
+                ("ne_str_size", {"path": str(nonempty_fa), "size": str(nonempty_sz), "sha256": nonempty_sha}),
+            ]:
+                with self.assertRaises(ToolError, msg=label):
+                    _call(label, nonempty_fa, meta, 1)
 
 
 if __name__ == "__main__":

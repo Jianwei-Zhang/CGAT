@@ -226,7 +226,7 @@ def scan_ends(fasta, ends, rules):
 
 
 def invocation(run, out, genome, motif, prepared, target_count, threads, work, remove, *,
-               degap_parameters=None, read_subtraction=None):
+               degap_parameters=None, read_subtraction=None, cache_root=None):
     work = worker_limit("TELSEEKER", threads, work)
     if min(target_count, threads, work) < 1 or remove not in (1, 2, 3):
         raise ValueError('Invalid TelSeeker resource/retention budget')
@@ -278,7 +278,7 @@ def invocation(run, out, genome, motif, prepared, target_count, threads, work, r
         for key, path in items:
             command.extend([f'--prepared-{kind}-{key}', str(path)])
     if 'ont' in prepared.get('conversions', {}):
-        ont_cache_dir = prepare_ont_quality_cache_dir(prepared['conversions']['ont'])
+        ont_cache_dir = prepare_ont_quality_cache_dir(prepared['conversions']['ont'], cache_root=cache_root)
         native_safe_path(ont_cache_dir)
         env['DEGAP_ONT_QUALITY_CACHE'] = str(ont_cache_dir)
     recipe = {**policy, 'workers': workers, 'threads_per_worker': per_worker, 'degap_presets': params}
@@ -379,7 +379,7 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1)
         (out / 'target_ends.txt').write_text(''.join(end + '\n' for end in targets))
         cmd, env, recipe = invocation(
             run, out, genome, motif, prepared, len(targets), threads, work, remove,
-            degap_parameters=params, read_subtraction=read_subtraction,
+            degap_parameters=params, read_subtraction=read_subtraction, cache_root=cache,
         )
         recipe['argv'] = cmd
         with (out / 'native.log').open('x') as log:

@@ -635,8 +635,12 @@ class TelSeeker:
             # does not retain every round log in RAM until Part2 exits.
             import subprocess
             env = os.environ.copy()
-            if not (env.get('DEGAP_ONT_QUALITY_CACHE') or '').strip():
-                env['DEGAP_ONT_QUALITY_CACHE'] = str((self.out / 'ont-quality-cache').resolve())
+            if (env.get('DEGAP_ONT_QUALITY_CACHE') or '').strip():
+                from ONTAssemblyReads import validate_quality_cache_path
+                env['DEGAP_ONT_QUALITY_CACHE'] = str(validate_quality_cache_path(env['DEGAP_ONT_QUALITY_CACHE'].strip()))
+            else:
+                raw_default = os.path.join(str(self.out), 'ont-quality-cache')
+                env['DEGAP_ONT_QUALITY_CACHE'] = raw_default if os.path.isabs(raw_default) else os.path.join(os.getcwd(), raw_default)
             subprocess.run(cmd, check=True, env=env)
 
             print(f"\n[Step 2/4] Chromosome end extension complete ✓")

@@ -223,7 +223,8 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
                     *, prefix: Path | None = None, runtime: dict | None = None, lock=None, jobs_dir: Path | None = None,
                     shared_degap=None, bridge_pool=None, project_root: Path | None = None, degap_parameters: dict | None = None,
                     tool_parameters: dict | None = None, include_degap_parts: bool | None = None,
-                    read_subtraction: dict | None = None, read_subtraction_override: str | None = None) -> Invocation:
+                    read_subtraction: dict | None = None, read_subtraction_override: str | None = None,
+                    ont_cache_root: Path | None = None) -> Invocation:
     if "CGAT_RESOURCE_BROKER" in os.environ:
         raise ToolError("native invocation requires the attempt lease owner")
     prefix = Path(prefix or sys.prefix).resolve()
@@ -346,7 +347,7 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
                 native_safe_path(path)
                 command.extend([f"--prepared-{kind}-{key}", str(path)])
         if shared_degap and "ont" in shared_degap:
-            ont_cache_dir = prepare_ont_quality_cache_dir(shared_degap["ont"])
+            ont_cache_dir = prepare_ont_quality_cache_dir(shared_degap["ont"], cache_root=ont_cache_root)
             native_safe_path(ont_cache_dir)
             environment["DEGAP_ONT_QUALITY_CACHE"] = str(ont_cache_dir)
         outputs = ("03.gap_filling/gap_filling_results.json", "04.genome_integration/genome.filled.fasta")

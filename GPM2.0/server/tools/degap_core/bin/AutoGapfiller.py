@@ -14,6 +14,7 @@ AutoGapfiller v2.0 - Main Pipeline Script
 作者：DEGAPv2 Team
 """
 
+import os
 import sys
 from ResourceLeaseClient import positive, cli_threads
 import OutputRetention
@@ -381,7 +382,8 @@ class AutoGapfiller:
         if 'read_subtraction' not in params and effective_read_sub is not None:
             params['read_subtraction'] = effective_read_sub
         if getattr(self.args, 'ont_quality_cache', None):
-            params['ont_quality_cache'] = str(Path(self.args.ont_quality_cache).resolve())
+            from ONTAssemblyReads import validate_quality_cache_path
+            params['ont_quality_cache'] = str(validate_quality_cache_path(self.args.ont_quality_cache))
         if self.args.kmer_size is not None:
             params['kmer_size'] = self.args.kmer_size
         if self.args.kmer_num is not None:

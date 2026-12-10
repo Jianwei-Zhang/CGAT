@@ -383,7 +383,8 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
                                         runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"],
                                         degap_parameters=parameters, shared_degap=shared, bridge_pool=pool,
                                         read_subtraction=read_subtraction or None,
-                                        read_subtraction_override=("off" if gaps and shared else None))
+                                        read_subtraction_override=("off" if gaps and shared else None),
+                                        ont_cache_root=(shared_cache(layout) if shared else None))
     # This reader validates native terminal receipts as well as downstream edits.
     # Reuse a native completion only under the same reader and lineage bindings.
     native_invocation = replace(native_invocation, recipe={**native_invocation.recipe,

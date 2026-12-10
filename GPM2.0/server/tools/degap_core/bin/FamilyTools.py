@@ -226,9 +226,8 @@ def stat_fingerprint(path):
     return hashlib.sha256(f"stat-v1:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
 
 
-def file_stat_identity(path):
-    """Return full POSIX stat identity (size, mtime_ns, ctime_ns, dev, ino) to detect same-size/mtime replacements."""
-    st = os.stat(path)
+def file_stat_identity_from_stat(st):
+    """Build full POSIX stat identity dict from an os.stat_result."""
     return {
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,
@@ -236,6 +235,11 @@ def file_stat_identity(path):
         "dev": st.st_dev,
         "ino": st.st_ino,
     }
+
+
+def file_stat_identity(path):
+    """Return full POSIX stat identity (size, mtime_ns, ctime_ns, dev, ino) to detect same-size/mtime replacements."""
+    return file_stat_identity_from_stat(os.stat(path))
 
 
 def full_stat_fingerprint(path):

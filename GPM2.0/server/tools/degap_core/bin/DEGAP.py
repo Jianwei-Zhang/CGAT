@@ -527,7 +527,8 @@ def getoptions():
 
 parameter, kparameters, resume_params, external, routing = getoptions()
 if routing.get("ont_quality_cache"):
-    os.environ["DEGAP_ONT_QUALITY_CACHE"] = str(Path(routing["ont_quality_cache"]).resolve())
+    from ONTAssemblyReads import validate_quality_cache_path
+    os.environ["DEGAP_ONT_QUALITY_CACHE"] = str(validate_quality_cache_path(routing["ont_quality_cache"]))
 
 #parameter: mode,remove,thread,reads,out,seqleft,seqright,flag,edge,filterDepthHifi,filterDepthOnt,MaximumExtensionLength,MaximumExtensionRound,data_type,ont_reads
 

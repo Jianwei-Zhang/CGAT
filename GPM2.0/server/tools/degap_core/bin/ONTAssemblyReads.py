@@ -31,11 +31,12 @@ from Bio import SeqIO
 from Bio.Seq import Seq
 from Bio.SeqIO.QualityIO import FastqGeneralIterator
 
-from ExtensionFamilies import atomic_json, fingerprint
+from ExtensionFamilies import fingerprint
 from FamilyTools import (
     content_hash as true_content_hash,
     drop_file_cache,
     file_stat_identity,
+    file_stat_identity_from_stat,
     read_digest as content_hash,
 )
 
@@ -48,12 +49,31 @@ _QBLOCK_MAGIC = b"DEGAPQBLK\x00\x00\x00\x00\x00\x00\x01"
 _SQL_IN_BATCH = 500
 _SQL_INSERT_BATCH = 50_000
 _PLAIN_KEEP_MEM_LIMIT = 50_000
+# Paged sparse bitset for prefixed ordinals: 65,536 bits = 8 KiB per page,
+# capped at 512 resident pages (4 MiB total RAM) with disk SQLite spill.
+_BITSET_PAGE_SHIFT = 16
+_BITSET_PAGE_MASK = (1 << _BITSET_PAGE_SHIFT) - 1
+_BITSET_PAGE_BYTES = 1 << (_BITSET_PAGE_SHIFT - 3)  # 8192 bytes
+_MAX_BITSET_PAGES = 512
 _BAD_QUAL_BYTES = re.compile(rb"[^\x21-\x7e]")
 _BAD_QUAL_STR = re.compile(r"[^\x21-\x7e]")
+_STAT_KEYS = frozenset({"size", "mtime_ns", "ctime_ns", "dev", "ino"})
 
 
 def _strict_verify():
     return os.environ.get("CGAT_STRICT_VERIFY") == "1"
+
+
+def _is_hex64(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _is_stat_identity(value):
+    return (
+        isinstance(value, dict)
+        and set(value) == _STAT_KEYS
+        and all(type(v) is int and v >= 0 for v in value.values())
+    )
 
 
 def _canonical_positive_int(text):
@@ -106,60 +126,116 @@ def working_ont(base):
     return None
 
 
+def _lexical_parts(raw_path):
+    """Split a path lexically from '/' without resolving symlinks or collapsing '..'."""
+    raw_str = os.fspath(raw_path)
+    if not raw_str or not raw_str.strip():
+        raise ValueError("Empty ONT quality cache directory path")
+    if not os.path.isabs(raw_str):
+        cwd = os.getcwd()
+        raw_str = os.path.join(cwd, raw_str)
+    parts = [p for p in raw_str.split("/") if p and p != "."]
+    if not parts:
+        raise ValueError("Refusing root directory as ONT quality cache: " + raw_str)
+    return raw_str, parts
+
+
+def validate_quality_cache_path(raw_path):
+    """Validate every existing path component of raw_path with O_NOFOLLOW; return lexical normalized Path."""
+    raw_str, parts = _lexical_parts(raw_path)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                # Non-existent trailing components are allowed (will be created under O_NOFOLLOW),
+                # but check lstat in case of any unexpected dangling symlink and reject '..' after missing.
+                try:
+                    st = os.lstat(part, dir_fd=cur_fd)
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                        raise ValueError("Refusing symlinked or non-directory ONT quality cache: " + raw_str)
+                except FileNotFoundError:
+                    pass
+                if any(rem == ".." for rem in parts[idx + 1 :]):
+                    raise ValueError("Refusing parent traversal through non-existent ONT quality cache path: " + raw_str)
+                break
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError("Refusing symlinked or non-directory ONT quality cache: " + raw_str) from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+    return Path(os.path.normpath("/" + "/".join(parts)))
+
+
 def resolve_quality_cache_dir(base=None, default_out=None):
-    """Resolve ONT quality cache directory in precedence order:
+    """Resolve ONT quality cache directory lexically in precedence order:
     explicit base.ont_quality_cache -> DEGAP_ONT_QUALITY_CACHE env var -> <out>/ont-quality-cache.
-    Refuses symlinked cache directories before resolving.
+    Refuses symlinked cache directories or symlinked ancestor components without resolving symlinks.
     """
     explicit = getattr(base, "ont_quality_cache", None) if base is not None else None
     if explicit:
-        raw = Path(explicit)
-        if raw.is_symlink():
-            raise ValueError("Refusing symlinked ONT quality cache directory: " + str(raw))
-        return raw.resolve()
+        return validate_quality_cache_path(explicit)
     env_dir = (os.environ.get("DEGAP_ONT_QUALITY_CACHE") or "").strip()
     if env_dir:
-        raw = Path(env_dir)
-        if raw.is_symlink():
-            raise ValueError("Refusing symlinked ONT quality cache directory: " + str(raw))
-        return raw.resolve()
+        return validate_quality_cache_path(env_dir)
     out_dir = getattr(base, "out", None) if base is not None else None
     if not out_dir:
         out_dir = default_out
     if not out_dir:
         raise ValueError("Cannot resolve ONT quality cache directory without base.out or DEGAP_ONT_QUALITY_CACHE")
-    raw_out = Path(out_dir)
-    if raw_out.is_symlink():
-        raise ValueError("Refusing symlinked ONT quality cache directory: " + str(raw_out))
-    candidate = raw_out.resolve() / "ont-quality-cache"
-    if candidate.is_symlink():
-        raise ValueError("Refusing symlinked ONT quality cache directory: " + str(candidate))
-    return candidate
+    out_str = os.fspath(out_dir)
+    candidate = os.path.join(out_str, "ont-quality-cache")
+    return validate_quality_cache_path(candidate)
 
 
 @contextlib.contextmanager
 def _open_cache_dir(directory):
-    """Ensure cache directory exists, refuse symlinks, and yield (resolved_path, dir_fd)."""
-    raw = Path(directory)
-    if raw.is_symlink():
-        raise ValueError("Refusing symlinked ONT quality cache directory: " + str(raw))
-    if not raw.exists():
-        if raw.parent.is_symlink():
-            raise ValueError("Refusing symlinked ONT quality cache parent directory: " + str(raw.parent))
-        raw.mkdir(parents=True, exist_ok=True)
-    if raw.is_symlink():
-        raise ValueError("Refusing symlinked ONT quality cache directory: " + str(raw))
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    """Walk directory from '/' with O_NOFOLLOW, create missing leaf/sub-dirs at mode 0700, yield (Path, dir_fd)."""
+    raw_str, parts = _lexical_parts(directory)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
-        dir_fd = os.open(raw, flags)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise ValueError("Refusing symlinked or non-directory ONT quality cache: " + str(raw)) from exc
-        raise
-    try:
-        yield raw.resolve(), dir_fd
+        for part in parts:
+            created = False
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if part == "..":
+                    raise ValueError("Refusing invalid ONT quality cache path: " + raw_str)
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError("Refusing symlinked or non-directory ONT quality cache: " + raw_str) from exc
+                    raise
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError("Refusing symlinked or non-directory ONT quality cache: " + raw_str) from exc
+                    raise
+                if created:
+                    os.fchmod(next_fd, 0o700)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError("Refusing symlinked or non-directory ONT quality cache: " + raw_str) from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        lexical_path = Path(os.path.normpath("/" + "/".join(parts)))
+        yield lexical_path, cur_fd
     finally:
-        os.close(dir_fd)
+        if cur_fd >= 0:
+            os.close(cur_fd)
 
 
 @contextlib.contextmanager
@@ -174,8 +250,9 @@ def _open_lock_nofollow(dir_fd, name):
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            os.close(fd)
             raise ValueError("Refusing non-regular ONT quality cache lock: " + name)
+        if (st.st_mode & 0o777) != 0o600:
+            os.fchmod(fd, 0o600)
     except BaseException:
         try:
             os.close(fd)
@@ -194,6 +271,49 @@ def _exists_regular_nofollow(dir_fd, name):
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise ValueError("ONT quality cache changed: " + name)
     return True
+
+
+def _unlink_uncommitted_nofollow(dir_fd, *names):
+    """Safely remove uncommitted final-name artifacts for an identity without a receipt (refusing symlinks)."""
+    for name in names:
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError("Refusing symlinked or non-regular ONT quality cache artifact: " + name)
+        os.unlink(name, dir_fd=dir_fd)
+
+
+def _fd_sha256(fd):
+    """Compute true content SHA-256 of an open file descriptor from offset 0, then rewind to 0."""
+    hasher = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        block = os.read(fd, 4 * 1024 * 1024)
+        if not block:
+            break
+        hasher.update(block)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return hasher.hexdigest()
+
+
+def _fstat_regular_nofollow(dir_fd, name, *, compute_sha256=False):
+    """Open name via dir_fd with O_NOFOLLOW, verify regular file, return stat identity (and optional true sha256)."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as exc:
+        raise ValueError("ONT quality cache changed: " + name) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("ONT quality cache changed: " + name)
+        ident = file_stat_identity_from_stat(st)
+        if compute_sha256:
+            return ident, _fd_sha256(fd)
+        return ident
+    finally:
+        os.close(fd)
 
 
 def _read_json_nofollow(dir_fd, name):
@@ -216,63 +336,191 @@ def _read_json_nofollow(dir_fd, name):
 
 
 @contextlib.contextmanager
-def _open_ro_nofollow(dir_fd, name):
+def _open_regular_ro_pinned(dir_fd, name, *, expected_stat=None, expected_sha256=None):
+    """Open a cached regular file via dir_fd + O_NOFOLLOW, verify stat/sha256 on the SAME fd, and verify after read."""
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
     except OSError as exc:
         raise ValueError("ONT quality cache changed: " + name) from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            os.close(fd)
-            raise ValueError("ONT quality cache changed: " + name)
-    except BaseException:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
-    with os.fdopen(fd, "rb") as stream:
-        yield stream
-
-
-def _connect_sqlite_ro_nofollow(dir_fd, directory, name):
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    except OSError as exc:
-        raise ValueError("ONT quality cache changed: " + name) from exc
+    stream = None
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise ValueError("ONT quality cache changed: " + name)
+        actual_stat = file_stat_identity_from_stat(fst)
+        if expected_stat is not None and actual_stat != expected_stat:
+            raise ValueError("ONT quality cache changed: " + name)
+        if expected_sha256 is not None and _fd_sha256(fd) != expected_sha256:
+            raise ValueError("ONT quality cache changed: " + name)
+        stream = os.fdopen(fd, "rb")
+        fd = -1
+        yield stream
+        # Confirm underlying pinned inode was never mutated or replaced during read.
+        after_stat = file_stat_identity_from_stat(os.fstat(stream.fileno()))
+        if expected_stat is not None and after_stat != expected_stat:
+            raise ValueError("ONT quality cache changed: " + name)
+        lst = os.lstat(name, dir_fd=dir_fd)
+        if stat.S_ISLNK(lst.st_mode) or (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino):
+            raise ValueError("ONT quality cache changed: " + name)
+    finally:
+        if stream is not None:
+            stream.close()
+        elif fd >= 0:
+            os.close(fd)
+
+
+def _has_other_fd_for_inode(exclude_fd, dev, ino):
+    """Best-effort Linux /proc/self/fd confirmation that SQLite holds an open fd for the pinned inode."""
+    proc_fd = "/proc/self/fd"
+    if not os.path.isdir(proc_fd):
+        return True
+    try:
+        entries = os.listdir(proc_fd)
+    except OSError:
+        return True
+    for entry in entries:
+        try:
+            cfd = int(entry)
+        except ValueError:
+            continue
+        if cfd == exclude_fd:
+            continue
+        try:
+            cst = os.fstat(cfd)
+        except OSError:
+            continue
+        if cst.st_dev == dev and cst.st_ino == ino:
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def _connect_sqlite_ro_pinned(dir_fd, directory, name, *, expected_stat=None, expected_sha256=None):
+    """Open SQLite read-only while holding a verified O_NOFOLLOW fd open to eliminate check-close-reopen races."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as exc:
+        raise ValueError("ONT quality cache changed: " + name) from exc
+    conn = None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError("ONT quality cache changed: " + name)
+        actual_stat = file_stat_identity_from_stat(fst)
+        if expected_stat is not None and actual_stat != expected_stat:
+            raise ValueError("ONT quality cache changed: " + name)
+        if expected_sha256 is not None and _fd_sha256(fd) != expected_sha256:
+            raise ValueError("ONT quality cache changed: " + name)
+        dir_st = os.fstat(dir_fd)
+        path_dir_st = os.lstat(directory)
+        if stat.S_ISLNK(path_dir_st.st_mode) or (dir_st.st_dev, dir_st.st_ino) != (path_dir_st.st_dev, path_dir_st.st_ino):
+            raise ValueError("ONT quality cache changed: " + str(directory))
         path = directory / name
         lst = os.lstat(path)
         if stat.S_ISLNK(lst.st_mode) or (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
             raise ValueError("ONT quality cache changed: " + str(path))
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
+        # Force SQLite to open its file descriptor immediately and verify it opened the pinned inode.
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        lst_after_open = os.lstat(name, dir_fd=dir_fd)
+        if (
+            stat.S_ISLNK(lst_after_open.st_mode)
+            or (lst_after_open.st_dev, lst_after_open.st_ino) != (fst.st_dev, fst.st_ino)
+            or not _has_other_fd_for_inode(fd, fst.st_dev, fst.st_ino)
+        ):
+            raise ValueError("ONT quality cache changed: " + str(path))
+        yield conn
+        # Re-verify pinned inode and directory entry after queries complete.
+        post_fst = os.fstat(fd)
+        if expected_stat is not None and file_stat_identity_from_stat(post_fst) != expected_stat:
+            raise ValueError("ONT quality cache changed: " + str(path))
+        lst_post = os.lstat(name, dir_fd=dir_fd)
+        if stat.S_ISLNK(lst_post.st_mode) or (lst_post.st_dev, lst_post.st_ino) != (fst.st_dev, fst.st_ino):
+            raise ValueError("ONT quality cache changed: " + str(path))
+    except sqlite3.DatabaseError as error:
+        raise ValueError("ONT quality cache changed: " + name) from error
+    finally:
+        if conn is not None:
+            conn.close()
+        os.close(fd)
+
+
+def _rmtree_nofollow_at(dir_fd, name):
+    """Safely remove a private staging subdirectory via dir_fd without following symlinks."""
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError("Refusing symlinked or non-directory ONT staging directory: " + name)
+    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        for entry in os.listdir(sub_fd):
+            est = os.lstat(entry, dir_fd=sub_fd)
+            if stat.S_ISDIR(est.st_mode):
+                _rmtree_nofollow_at(sub_fd, entry)
+            else:
+                os.unlink(entry, dir_fd=sub_fd)
+    finally:
+        os.close(sub_fd)
+    os.rmdir(name, dir_fd=dir_fd)
+
+
+@contextlib.contextmanager
+def _open_staging_dir(dir_fd, cache_dir, identity):
+    """Create a clean 0700 identity-specific staging dir via dir_fd under LOCK_EX, yielding (Path, staging_fd)."""
+    staging_name = f".staging-{identity}"
+    _rmtree_nofollow_at(dir_fd, staging_name)
+    os.mkdir(staging_name, 0o700, dir_fd=dir_fd)
+    staging_fd = os.open(staging_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        os.fchmod(staging_fd, 0o700)
+        yield cache_dir / staging_name, staging_fd
+    finally:
+        os.close(staging_fd)
+        try:
+            _rmtree_nofollow_at(dir_fd, staging_name)
+        except OSError:
+            pass
+
+
+def _precreate_file_0600(dir_fd, name):
+    """Atomically create a new regular file at mode 0600 via dir_fd + O_NOFOLLOW (immune to umask)."""
+    fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
-    return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
 
 
-def _prepare_staging_dir(directory, identity):
-    """Create a clean identity-specific staging dir under LOCK_EX, reclaiming only prior crashes of this identity."""
-    staging = directory / f".staging-{identity}"
-    if staging.is_symlink():
-        raise ValueError("Refusing symlinked ONT staging directory: " + str(staging))
-    if staging.exists():
-        shutil.rmtree(staging)
-    staging.mkdir(mode=0o700)
-    return staging
+def _finalize_staged_file_0600(staging_fd, name):
+    """Ensure staged file is regular, mode 0600, fsynced, and return its true SHA-256."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=staging_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Refusing non-regular staged ONT cache file: " + name)
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+        return _fd_sha256(fd)
+    finally:
+        os.close(fd)
 
 
-def _atomic_json_via_staging(staging, target, payload):
-    tmp_receipt = staging / "receipt.json"
-    with open(tmp_receipt, "w", encoding="utf-8") as stream:
-        json.dump(payload, stream, indent=2, sort_keys=True)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(tmp_receipt, target)
+def _atomic_json_via_staging(staging_fd, dir_fd, target_name, payload):
+    fd = os.open("receipt.json", os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=staging_fd)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            fd = -1
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    os.replace("receipt.json", target_name, src_dir_fd=staging_fd, dst_dir_fd=dir_fd)
 
 
 def _total_source_bytes(contract):
@@ -335,113 +583,83 @@ def _validate_fastq_record_bytes(header, seq, plus, qual, path):
         raise ValueError("ONT-only assembly requires valid original FASTQ with genuine qualities (not FASTA): " + str(path))
 
 
-def _parse_fai_line(line):
-    parts = line.rstrip(b"\r\n").split(b"\t")
-    if len(parts) != 5 or not parts[0]:
-        return None
-    try:
-        seq_len = int(parts[1])
-        offset = int(parts[2])
-        linebases = int(parts[3])
-        linewidth = int(parts[4])
-    except ValueError:
-        return None
-    if seq_len <= 0 or offset <= 0 or linebases <= 0 or linewidth < linebases:
-        return None
-    nl_len = linewidth - linebases
-    if nl_len not in (1, 2):
-        return None
-    return parts[0], seq_len, offset, linebases, linewidth
+def _iter_working_fasta_ids(wf, *, chunk_size=4 * 1024 * 1024):
+    """Yield retained read ID bytes directly from working_fasta via fast 4 MiB binary scans.
 
-
-def _fai_record_header_matches(wf_stream, name, offset):
-    if offset <= len(name) + 1:
-        return False
-    probe_start = max(0, offset - len(name) - 1024)
-    wf_stream.seek(probe_start)
-    chunk = wf_stream.read(offset - probe_start)
-    gt = chunk.rfind(b">")
-    if gt < 0:
-        return False
-    header_line = chunk[gt + 1 :].splitlines()[0] if chunk[gt + 1 :] else b""
-    tokens = header_line.split(None, 1)
-    return bool(tokens) and tokens[0] == name
-
-
-def _validated_fai_path(wf):
-    """Return sibling .fai path only if fresh, well-formed, and spot-checked against working_fasta EOF."""
-    wf_stat = wf.stat()
-    if wf_stat.st_size <= 0:
-        return None
-    fai = Path(str(wf) + ".fai")
-    if fai.is_symlink() or not fai.is_file():
-        return None
-    fai_stat = fai.stat()
-    if fai_stat.st_size <= 0 or fai_stat.st_mtime_ns < wf_stat.st_mtime_ns:
-        return None
-    try:
-        with fai.open("rb") as f_stream:
-            first_line = f_stream.readline()
-            first = _parse_fai_line(first_line)
-            if first is None:
-                return None
-            tail_start = max(0, fai_stat.st_size - 8192)
-            f_stream.seek(tail_start)
-            tail_lines = [ln for ln in f_stream.read().splitlines() if ln]
-            if not tail_lines:
-                return None
-            last = _parse_fai_line(tail_lines[-1])
-            if last is None:
-                return None
-        last_name, seq_len, offset, linebases, linewidth = last
-        nl_len = linewidth - linebases
-        full_lines, rem = divmod(seq_len, linebases)
-        expected_with_nl = offset + full_lines * linewidth + (rem + nl_len if rem else 0)
-        expected_no_nl = offset + full_lines * linewidth + rem
-        if wf_stat.st_size not in (expected_with_nl, expected_no_nl):
-            return None
-        with wf.open("rb") as wf_stream:
-            if not _fai_record_header_matches(wf_stream, first[0], first[2]):
-                return None
-            if not _fai_record_header_matches(wf_stream, last_name, offset):
-                return None
-        return fai
-    except OSError:
-        return None
-
-
-def _iter_working_fasta_ids(wf):
-    """Yield retained read ID bytes from working_fasta (preferring validated sibling .fai)."""
+    Zero reliance on external sibling .fai files so truncated or interior-omitted .fai files
+    can never silently drop retained reads from qblocks.
+    """
     wf = Path(wf).resolve()
     if wf.stat().st_size == 0:
         return
-    fai = _validated_fai_path(wf)
-    if fai is not None:
-        valid_fai = True
-        with fai.open("rb", buffering=4 * 1024 * 1024) as stream:
-            for line in stream:
-                tab = line.find(b"\t")
-                if tab <= 0:
-                    valid_fai = False
-                    break
-                yield line[:tab]
-        if valid_fai:
-            return
-    with wf.open("rb", buffering=4 * 1024 * 1024) as stream:
-        for line in stream:
-            if line.startswith(b">"):
-                rest = line[1:].strip()
+    in_header = False
+    header_buf = bytearray()
+    prev_ended_nl = True  # start of file acts as after newline
+    with wf.open("rb") as stream:
+        while True:
+            chunk = stream.read(chunk_size)
+            if not chunk:
+                break
+            pos = 0
+            n = len(chunk)
+            if in_header:
+                nl = chunk.find(b"\n")
+                if nl < 0:
+                    header_buf.extend(chunk)
+                    prev_ended_nl = False
+                    continue
+                header_buf.extend(chunk[:nl])
+                rest = bytes(header_buf).strip()
                 if rest:
                     yield rest.split(None, 1)[0]
+                header_buf.clear()
+                in_header = False
+                pos = nl  # keep pos on '\n' so chunk.find(b"\n>", pos) catches adjacent headers
+                prev_ended_nl = False
+            if prev_ended_nl and pos < n and chunk[pos] == 62:  # ord('>') == 62
+                nl = chunk.find(b"\n", pos + 1)
+                if nl < 0:
+                    header_buf.extend(chunk[pos + 1 :])
+                    in_header = True
+                    prev_ended_nl = False
+                    continue
+                rest = chunk[pos + 1 : nl].strip()
+                if rest:
+                    yield rest.split(None, 1)[0]
+                pos = nl
+            while pos < n:
+                idx = chunk.find(b"\n>", pos)
+                if idx < 0:
+                    break
+                hdr_start = idx + 2
+                nl = chunk.find(b"\n", hdr_start)
+                if nl < 0:
+                    header_buf.extend(chunk[hdr_start:])
+                    in_header = True
+                    break
+                rest = chunk[hdr_start:nl].strip()
+                if rest:
+                    yield rest.split(None, 1)[0]
+                pos = nl
+            if not in_header:
+                prev_ended_nl = chunk[-1] == 10  # ord('\n') == 10
+    if in_header and header_buf:
+        rest = bytes(header_buf).strip()
+        if rest:
+            yield rest.split(None, 1)[0]
     drop_file_cache(wf)
 
 
 class _WorkingFastaFilter:
-    """Memory-bounded working_fasta membership filter (bytearray bitsets for prefixed, disk SQLite spill for plain)."""
+    """Memory-bounded working_fasta membership filter (paged bitsets + SQLite spill for sparse ordinals & plain IDs)."""
 
-    def __init__(self, working_fasta_path, contract, staging_dir):
-        self.bitsets = {}
+    def __init__(self, working_fasta_path, contract, staging_dir, *, staging_fd=None):
+        self.bitsets = {}  # input_index -> {page_id: bytearray(_BITSET_PAGE_BYTES)}
         self.max_ordinals = {}
+        self._total_pages = 0
+        self._ord_db = None
+        self._ord_conn = None
+        self._ord_spill_inputs = set()
         self._plain_mem = None
         self._plain_db = None
         self._plain_conn = None
@@ -453,49 +671,96 @@ class _WorkingFastaFilter:
             if prefix is not None:
                 tag_bytes = f"{prefix}_{input_index}_".encode("utf-8")
                 prefixed_tags.append((input_index, tag_bytes, len(tag_bytes)))
-                self.bitsets[input_index] = bytearray()
+                self.bitsets[input_index] = {}
                 self.max_ordinals[input_index] = 0
             else:
                 has_plain = True
 
         plain_batch = []
+        ord_batch = []
         if has_plain:
             self._plain_mem = set()
 
         for rid_b in _iter_working_fasta_ids(working_fasta_path):
-            matched_prefixed = False
             for input_index, tag_bytes, tag_len in prefixed_tags:
                 if rid_b.startswith(tag_bytes):
                     ord_idx = _canonical_positive_int_bytes(rid_b[tag_len:])
                     if ord_idx is not None:
-                        bs = self.bitsets[input_index]
-                        byte_idx = ord_idx >> 3
-                        if byte_idx >= len(bs):
-                            bs.extend(b"\x00" * (byte_idx - len(bs) + 1))
-                        bs[byte_idx] |= (1 << (ord_idx & 7))
-                        if ord_idx > self.max_ordinals[input_index]:
-                            self.max_ordinals[input_index] = ord_idx
-                        matched_prefixed = True
+                        self._add_ordinal(input_index, ord_idx, staging_dir, staging_fd, ord_batch)
                         break
-            if has_plain and not matched_prefixed:
+            # When ANY source uses plain IDs, record EVERY retained ID in plain membership
+            # even if it also matched a prefixed source's ordinal tag so mixed-source duplicates
+            # are ALWAYS detected on subset hits as well as subset misses and full builds.
+            if has_plain:
                 if self._plain_mem is not None:
                     self._plain_mem.add(rid_b)
                     if len(self._plain_mem) > _PLAIN_KEEP_MEM_LIMIT:
-                        self._spill_plain_to_disk(staging_dir)
+                        self._spill_plain_to_disk(staging_dir, staging_fd)
                 else:
                     plain_batch.append((rid_b.decode("utf-8", errors="surrogateescape"),))
                     if len(plain_batch) >= _SQL_INSERT_BATCH:
                         self._plain_conn.executemany("INSERT OR IGNORE INTO keep_ids VALUES (?)", plain_batch)
                         plain_batch.clear()
 
+        if self._ord_conn is not None:
+            if ord_batch:
+                self._ord_conn.executemany("INSERT OR IGNORE INTO keep_ordinals VALUES (?, ?)", ord_batch)
+                ord_batch.clear()
+            self._ord_conn.commit()
         if self._plain_conn is not None:
             if plain_batch:
                 self._plain_conn.executemany("INSERT OR IGNORE INTO keep_ids VALUES (?)", plain_batch)
                 plain_batch.clear()
             self._plain_conn.commit()
 
-    def _spill_plain_to_disk(self, staging_dir):
+    def _ensure_ord_db(self, staging_dir, staging_fd):
+        if self._ord_conn is not None:
+            return
+        self._ord_db = staging_dir / "keep_ordinals.sqlite"
+        if staging_fd is not None:
+            _precreate_file_0600(staging_fd, "keep_ordinals.sqlite")
+        else:
+            fd = os.open(self._ord_db, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            os.fchmod(fd, 0o600)
+            os.close(fd)
+        conn = sqlite3.connect(self._ord_db)
+        conn.execute("PRAGMA journal_mode = OFF")
+        conn.execute("PRAGMA synchronous = OFF")
+        conn.execute("PRAGMA temp_store = FILE")
+        conn.execute("PRAGMA cache_size = -16384")
+        conn.execute("CREATE TABLE keep_ordinals (input_idx INTEGER NOT NULL, ord_text TEXT NOT NULL, PRIMARY KEY (input_idx, ord_text))")
+        self._ord_conn = conn
+
+    def _add_ordinal(self, input_index, ord_idx, staging_dir, staging_fd, ord_batch):
+        if ord_idx > self.max_ordinals[input_index]:
+            self.max_ordinals[input_index] = ord_idx
+        pages = self.bitsets[input_index]
+        page_id = ord_idx >> _BITSET_PAGE_SHIFT
+        page = pages.get(page_id)
+        if page is None:
+            if self._total_pages < _MAX_BITSET_PAGES:
+                page = bytearray(_BITSET_PAGE_BYTES)
+                pages[page_id] = page
+                self._total_pages += 1
+            else:
+                self._ensure_ord_db(staging_dir, staging_fd)
+                self._ord_spill_inputs.add(input_index)
+                ord_batch.append((input_index, str(ord_idx)))
+                if len(ord_batch) >= _SQL_INSERT_BATCH:
+                    self._ord_conn.executemany("INSERT OR IGNORE INTO keep_ordinals VALUES (?, ?)", ord_batch)
+                    ord_batch.clear()
+                return
+        local_bit = ord_idx & _BITSET_PAGE_MASK
+        page[local_bit >> 3] |= (1 << (local_bit & 7))
+
+    def _spill_plain_to_disk(self, staging_dir, staging_fd):
         self._plain_db = staging_dir / "keep_ids.sqlite"
+        if staging_fd is not None:
+            _precreate_file_0600(staging_fd, "keep_ids.sqlite")
+        else:
+            fd = os.open(self._plain_db, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            os.fchmod(fd, 0o600)
+            os.close(fd)
         conn = sqlite3.connect(self._plain_db)
         conn.execute("PRAGMA journal_mode = OFF")
         conn.execute("PRAGMA synchronous = OFF")
@@ -516,12 +781,26 @@ class _WorkingFastaFilter:
         self._plain_mem = None
         self._plain_conn = conn
 
+    def allocated_bitset_bytes(self):
+        return sum(len(page) for pages in self.bitsets.values() for page in pages.values())
+
     def has_ordinal(self, input_index, rec_idx):
         max_ord = self.max_ordinals.get(input_index, 0)
         if rec_idx > max_ord or rec_idx <= 0:
             return False
-        bs = self.bitsets[input_index]
-        return bool(bs[rec_idx >> 3] & (1 << (rec_idx & 7)))
+        page = self.bitsets[input_index].get(rec_idx >> _BITSET_PAGE_SHIFT)
+        if page is not None:
+            local_bit = rec_idx & _BITSET_PAGE_MASK
+            return bool(page[local_bit >> 3] & (1 << (local_bit & 7)))
+        if self._ord_conn is not None and input_index in self._ord_spill_inputs:
+            return (
+                self._ord_conn.execute(
+                    "SELECT 1 FROM keep_ordinals WHERE input_idx = ? AND ord_text = ?",
+                    (input_index, str(rec_idx)),
+                ).fetchone()
+                is not None
+            )
+        return False
 
     def max_ordinal(self, input_index):
         return self.max_ordinals.get(input_index, 0)
@@ -537,6 +816,19 @@ class _WorkingFastaFilter:
     def close(self):
         self.bitsets.clear()
         self.max_ordinals.clear()
+        self._total_pages = 0
+        self._ord_spill_inputs.clear()
+        if self._ord_conn is not None:
+            try:
+                self._ord_conn.close()
+            finally:
+                self._ord_conn = None
+        if self._ord_db is not None and self._ord_db.exists():
+            try:
+                self._ord_db.unlink()
+            except OSError:
+                pass
+            self._ord_db = None
         if self._plain_mem is not None:
             self._plain_mem.clear()
             self._plain_mem = None
@@ -553,89 +845,172 @@ class _WorkingFastaFilter:
             self._plain_db = None
 
 
+def _build_full_index(contract, source_stats, cache_dir, dir_fd, identity, db_name, receipt_name):
+    """Build small full compressed SQLite quality store at mode 0600 with true SHA-256 and db_stat."""
+    _unlink_uncommitted_nofollow(dir_fd, db_name)
+    with _open_staging_dir(dir_fd, cache_dir, identity) as (staging, staging_fd):
+        tmp_name = "qualities.sqlite"
+        temporary = staging / tmp_name
+        _precreate_file_0600(staging_fd, tmp_name)
+        source_content_shas = []
+        connection = sqlite3.connect(temporary)
+        try:
+            connection.execute("PRAGMA journal_mode = OFF")
+            connection.execute("PRAGMA synchronous = OFF")
+            connection.execute("CREATE TABLE reads (id TEXT PRIMARY KEY, record BLOB NOT NULL)")
+            count = 0
+            for input_index, source in enumerate(contract, 1):
+                path = source["path"]
+                opener = gzip.open if _is_compressed_path(path) else open
+                with opener(path, "rt") as stream:
+                    try:
+                        for index, (title, sequence, quality) in enumerate(FastqGeneralIterator(stream), 1):
+                            if not sequence or _BAD_QUAL_STR.search(quality):
+                                raise ValueError("Invalid ONT sequence or Phred+33 quality: " + title)
+                            read_id = (
+                                f"{source['id_prefix']}_{input_index}_{index}"
+                                if "id_prefix" in source
+                                else title.split()[0]
+                            )
+                            payload = zlib.compress((sequence + "\n" + quality).encode("ascii"))
+                            try:
+                                connection.execute("INSERT INTO reads VALUES (?, ?)", (read_id, payload))
+                            except sqlite3.IntegrityError as error:
+                                raise ValueError("Duplicate ONT read ID across original inputs: " + read_id) from error
+                            count += 1
+                    except ValueError as error:
+                        raise ValueError("ONT-only assembly requires valid original FASTQ with genuine "
+                                         "qualities (not FASTA): " + path + ": " + str(error)) from error
+                source_content_shas.append(true_content_hash(path))
+                if content_hash(path) != source["sha256"] or file_stat_identity(path) != source_stats[input_index - 1]:
+                    raise ValueError("Original ONT FASTQ changed while indexing: " + path)
+            if not count:
+                raise ValueError("Original ONT FASTQ is empty")
+            connection.commit()
+        finally:
+            connection.close()
+        db_sha256 = _finalize_staged_file_0600(staging_fd, tmp_name)
+        os.replace(tmp_name, db_name, src_dir_fd=staging_fd, dst_dir_fd=dir_fd)
+        db_stat = _fstat_regular_nofollow(dir_fd, db_name)
+        _atomic_json_via_staging(
+            staging_fd,
+            dir_fd,
+            receipt_name,
+            {
+                "schema": 2,
+                "mode": "full",
+                "sources": contract,
+                "source_stats": source_stats,
+                "source_content_sha256": source_content_shas,
+                "sha256": db_sha256,
+                "db_sha256": db_sha256,
+                "db_stat": db_stat,
+                "reads": count,
+            },
+        )
+
+
+def _validate_full_index_receipt(saved, contract, source_stats, dir_fd, db_name, database, *, strict):
+    if (
+        saved.get("schema") != 2
+        or saved.get("mode") != "full"
+        or saved.get("sources") != contract
+        or saved.get("source_stats") != source_stats
+        or not _is_stat_identity(saved.get("db_stat"))
+        or not _is_hex64(saved.get("db_sha256"))
+        or saved.get("sha256") != saved.get("db_sha256")
+        or not _exists_regular_nofollow(dir_fd, db_name)
+    ):
+        raise ValueError("ONT quality cache changed: " + str(database))
+    if strict:
+        src_shas = saved.get("source_content_sha256")
+        if not isinstance(src_shas, list) or len(src_shas) != len(contract):
+            raise ValueError("ONT quality cache changed: " + str(database))
+        for idx, source in enumerate(contract):
+            if true_content_hash(source["path"]) != src_shas[idx]:
+                raise ValueError("Original ONT FASTQ changed: " + source["path"])
+
+
 def _quality_index(contract, directory):
     if not contract:
         raise ValueError("ONT-only assembly requires original FASTQ with genuine qualities; "
                          "ONT FASTA alone is not supported. Supply --ont reads.fastq[.gz].")
+    strict = _strict_verify()
     with _open_cache_dir(directory) as (cache_dir, dir_fd):
         source_stats = [file_stat_identity(s["path"]) for s in contract]
-        identity = fingerprint({"schema": 1, "sources": contract, "source_stats": source_stats})
+        identity = fingerprint({"schema": 2, "mode": "full", "sources": contract, "source_stats": source_stats})
         db_name = identity + ".sqlite"
         receipt_name = identity + ".json"
         lock_name = identity + ".lock"
         database = cache_dir / db_name
-        receipt = cache_dir / receipt_name
         with _open_lock_nofollow(dir_fd, lock_name) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_SH)
             _verify_sources(contract)
-            if _exists_regular_nofollow(dir_fd, receipt_name):
-                saved = _read_json_nofollow(dir_fd, receipt_name)
-                if (
-                    saved.get("sources") != contract
-                    or saved.get("source_stats") != source_stats
-                    or not _exists_regular_nofollow(dir_fd, db_name)
-                    or saved.get("sha256") != content_hash(database)
-                ):
-                    raise ValueError("ONT quality cache changed: " + str(database))
-                return database
-            staging = _prepare_staging_dir(cache_dir, identity)
-            temporary = staging / "qualities.sqlite"
-            try:
-                connection = sqlite3.connect(temporary)
-                try:
-                    connection.execute("CREATE TABLE reads (id TEXT PRIMARY KEY, record BLOB NOT NULL)")
-                    count = 0
-                    for input_index, source in enumerate(contract, 1):
-                        path = source["path"]
-                        opener = gzip.open if _is_compressed_path(path) else open
-                        with opener(path, "rt") as stream:
-                            try:
-                                for index, (title, sequence, quality) in enumerate(FastqGeneralIterator(stream), 1):
-                                    if not sequence or _BAD_QUAL_STR.search(quality):
-                                        raise ValueError("Invalid ONT sequence or Phred+33 quality: " + title)
-                                    read_id = (
-                                        f"{source['id_prefix']}_{input_index}_{index}"
-                                        if "id_prefix" in source
-                                        else title.split()[0]
-                                    )
-                                    payload = zlib.compress((sequence + "\n" + quality).encode("ascii"))
-                                    try:
-                                        connection.execute("INSERT INTO reads VALUES (?, ?)", (read_id, payload))
-                                    except sqlite3.IntegrityError as error:
-                                        raise ValueError("Duplicate ONT read ID across original inputs: " + read_id) from error
-                                    count += 1
-                            except ValueError as error:
-                                raise ValueError("ONT-only assembly requires valid original FASTQ with genuine "
-                                                 "qualities (not FASTA): " + path + ": " + str(error)) from error
-                        if content_hash(path) != source["sha256"] or file_stat_identity(path) != source_stats[input_index - 1]:
-                            raise ValueError("Original ONT FASTQ changed while indexing: " + path)
-                    if not count:
-                        raise ValueError("Original ONT FASTQ is empty")
-                    connection.commit()
-                finally:
-                    connection.close()
-                os.replace(temporary, database)
-                _atomic_json_via_staging(
-                    staging,
-                    receipt,
-                    {
-                        "sources": contract,
-                        "source_stats": source_stats,
-                        "sha256": content_hash(database),
-                        "reads": count,
-                    },
-                )
-            finally:
-                if staging.exists() and not staging.is_symlink():
-                    shutil.rmtree(staging, ignore_errors=True)
-    return database
+            if not _exists_regular_nofollow(dir_fd, receipt_name):
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                _verify_sources(contract)
+                if not _exists_regular_nofollow(dir_fd, receipt_name):
+                    _build_full_index(contract, source_stats, cache_dir, dir_fd, identity, db_name, receipt_name)
+            saved = _read_json_nofollow(dir_fd, receipt_name)
+            _validate_full_index_receipt(saved, contract, source_stats, dir_fd, db_name, database, strict=strict)
+            db_stat, db_sha = _fstat_regular_nofollow(dir_fd, db_name, compute_sha256=True)
+            if db_stat != saved["db_stat"] or db_sha != saved["db_sha256"]:
+                raise ValueError("ONT quality cache changed: " + str(database))
+            return database
 
 
-def _build_offset_index(contract, source_stats, directory, identity, database, receipt):
+def _full_index_lookup(selected_ids, contract, directory):
+    """Pinned O(K) lookup from the <=64 MiB full compressed SQLite quality store."""
+    if not contract:
+        raise ValueError("ONT-only assembly requires original FASTQ with genuine qualities; "
+                         "ONT FASTA alone is not supported. Supply --ont reads.fastq[.gz].")
+    strict = _strict_verify()
+    with _open_cache_dir(directory) as (cache_dir, dir_fd):
+        source_stats = [file_stat_identity(s["path"]) for s in contract]
+        identity = fingerprint({"schema": 2, "mode": "full", "sources": contract, "source_stats": source_stats})
+        db_name = identity + ".sqlite"
+        receipt_name = identity + ".json"
+        lock_name = identity + ".lock"
+        database = cache_dir / db_name
+        with _open_lock_nofollow(dir_fd, lock_name) as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            _verify_sources(contract)
+            if not _exists_regular_nofollow(dir_fd, receipt_name):
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                _verify_sources(contract)
+                if not _exists_regular_nofollow(dir_fd, receipt_name):
+                    _build_full_index(contract, source_stats, cache_dir, dir_fd, identity, db_name, receipt_name)
+            saved = _read_json_nofollow(dir_fd, receipt_name)
+            _validate_full_index_receipt(saved, contract, source_stats, dir_fd, db_name, database, strict=strict)
+            resolved = {}
+            with _connect_sqlite_ro_pinned(
+                dir_fd,
+                cache_dir,
+                db_name,
+                expected_stat=saved["db_stat"],
+                expected_sha256=saved["db_sha256"],
+            ) as connection:
+                for rid in dict.fromkeys(selected_ids):
+                    row = connection.execute("SELECT record FROM reads WHERE id=?", (rid,)).fetchone()
+                    if row is None:
+                        raise ValueError("Selected ONT read missing from original FASTQ: " + rid)
+                    try:
+                        seq, qual = zlib.decompress(row[0]).decode("ascii").split("\n")
+                    except (zlib.error, UnicodeDecodeError, ValueError) as error:
+                        raise ValueError("ONT quality cache changed: " + str(database)) from error
+                    resolved[rid] = (seq, qual)
+    return resolved
+
+
+def _build_offset_index(contract, source_stats, cache_dir, dir_fd, identity, db_name, receipt_name):
     """One-time linear binary pass recording read_id -> (source_idx, byte_offset) for uncompressed FASTQ."""
-    staging = _prepare_staging_dir(directory, identity)
-    temporary = staging / "offset.sqlite"
-    try:
+    _unlink_uncommitted_nofollow(dir_fd, db_name)
+    with _open_staging_dir(dir_fd, cache_dir, identity) as (staging, staging_fd):
+        tmp_name = "offset.sqlite"
+        temporary = staging / tmp_name
+        _precreate_file_0600(staging_fd, tmp_name)
         connection = sqlite3.connect(temporary)
         try:
             connection.execute("PRAGMA journal_mode = OFF")
@@ -651,11 +1026,16 @@ def _build_offset_index(contract, source_stats, directory, identity, database, r
             for source_idx, source in enumerate(contract):
                 input_index = source_idx + 1
                 path = source["path"]
+                expected_stat = source_stats[source_idx]
                 prefix = source.get("id_prefix")
                 rec_idx = 0
                 byte_offset = 0
                 src_hasher = hashlib.sha256()
-                with open(path, "rb", buffering=4 * 1024 * 1024) as stream:
+                raw_fd = os.open(path, os.O_RDONLY)
+                with os.fdopen(raw_fd, "rb", buffering=4 * 1024 * 1024) as stream:
+                    st_before = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(st_before.st_mode) or file_stat_identity_from_stat(st_before) != expected_stat:
+                        raise ValueError("Original ONT FASTQ changed while indexing: " + path)
                     readline = stream.readline
                     while True:
                         rec_offset = byte_offset
@@ -693,10 +1073,13 @@ def _build_offset_index(contract, source_stats, directory, identity, database, r
                             connection.executemany("INSERT INTO offsets VALUES (?, ?, ?)", batch)
                             batch.clear()
                         byte_offset += len(header) + len(seq_line) + len(plus) + len(qual_line)
+                    st_after = os.fstat(stream.fileno())
+                    if file_stat_identity_from_stat(st_after) != expected_stat:
+                        raise ValueError("Original ONT FASTQ changed while indexing: " + path)
                 count += rec_idx
                 source_content_shas.append(src_hasher.hexdigest())
                 drop_file_cache(path)
-                if content_hash(path) != source["sha256"] or file_stat_identity(path) != source_stats[source_idx]:
+                if content_hash(path) != source["sha256"] or file_stat_identity(path) != expected_stat:
                     raise ValueError("Original ONT FASTQ changed while indexing: " + path)
             if batch:
                 connection.executemany("INSERT INTO offsets VALUES (?, ?, ?)", batch)
@@ -710,12 +1093,13 @@ def _build_offset_index(contract, source_stats, directory, identity, database, r
             connection.commit()
         finally:
             connection.close()
-        db_sha256 = true_content_hash(temporary)
-        os.replace(temporary, database)
-        db_stat = file_stat_identity(database)
+        db_sha256 = _finalize_staged_file_0600(staging_fd, tmp_name)
+        os.replace(tmp_name, db_name, src_dir_fd=staging_fd, dst_dir_fd=dir_fd)
+        db_stat = _fstat_regular_nofollow(dir_fd, db_name)
         _atomic_json_via_staging(
-            staging,
-            receipt,
+            staging_fd,
+            dir_fd,
+            receipt_name,
             {
                 "schema": 4,
                 "mode": "offset",
@@ -727,13 +1111,10 @@ def _build_offset_index(contract, source_stats, directory, identity, database, r
                 "reads": count,
             },
         )
-    finally:
-        if staging.exists() and not staging.is_symlink():
-            shutil.rmtree(staging, ignore_errors=True)
 
 
 def _offset_index_lookup(selected_ids, contract, directory):
-    """O(K) direct-seek lookup for uncompressed FASTQ sources."""
+    """O(K) direct-seek lookup for uncompressed FASTQ sources with pinned raw FASTQ descriptors."""
     if not contract:
         raise ValueError("ONT-only assembly requires original FASTQ with genuine qualities; "
                          "ONT FASTA alone is not supported. Supply --ont reads.fastq[.gz].")
@@ -745,7 +1126,6 @@ def _offset_index_lookup(selected_ids, contract, directory):
         receipt_name = identity + ".offset.json"
         lock_name = identity + ".offset.lock"
         database = cache_dir / db_name
-        receipt = cache_dir / receipt_name
 
         with _open_lock_nofollow(dir_fd, lock_name) as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
@@ -755,20 +1135,19 @@ def _offset_index_lookup(selected_ids, contract, directory):
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 _verify_sources(contract)
                 if not _exists_regular_nofollow(dir_fd, receipt_name):
-                    _build_offset_index(contract, source_stats, cache_dir, identity, database, receipt)
+                    _build_offset_index(contract, source_stats, cache_dir, dir_fd, identity, db_name, receipt_name)
             saved = _read_json_nofollow(dir_fd, receipt_name)
             if (
                 saved.get("schema") != 4
                 or saved.get("mode") != "offset"
                 or saved.get("sources") != contract
                 or saved.get("source_stats") != source_stats
+                or not _is_stat_identity(saved.get("db_stat"))
+                or not _is_hex64(saved.get("db_sha256"))
                 or not _exists_regular_nofollow(dir_fd, db_name)
-                or saved.get("db_stat") != file_stat_identity(database)
             ):
                 raise ValueError("ONT quality cache changed: " + str(database))
             if strict:
-                if saved.get("db_sha256") != true_content_hash(database):
-                    raise ValueError("ONT quality cache changed: " + str(database))
                 src_shas = saved.get("source_content_sha256")
                 if not isinstance(src_shas, list) or len(src_shas) != len(contract):
                     raise ValueError("ONT quality cache changed: " + str(database))
@@ -778,8 +1157,13 @@ def _offset_index_lookup(selected_ids, contract, directory):
 
             by_source = {}
             found_ids = set()
-            connection = _connect_sqlite_ro_nofollow(dir_fd, cache_dir, db_name)
-            try:
+            with _connect_sqlite_ro_pinned(
+                dir_fd,
+                cache_dir,
+                db_name,
+                expected_stat=saved["db_stat"],
+                expected_sha256=(saved["db_sha256"] if strict else None),
+            ) as connection:
                 unique_ids = list(dict.fromkeys(selected_ids))
                 for i in range(0, len(unique_ids), _SQL_IN_BATCH):
                     chunk = unique_ids[i : i + _SQL_IN_BATCH]
@@ -791,10 +1175,6 @@ def _offset_index_lookup(selected_ids, contract, directory):
                     for rid, source_idx, byte_offset in rows:
                         found_ids.add(rid)
                         by_source.setdefault(source_idx, []).append((byte_offset, rid))
-            except sqlite3.DatabaseError as error:
-                raise ValueError("ONT quality cache changed: " + str(database)) from error
-            finally:
-                connection.close()
 
             for rid in selected_ids:
                 if rid not in found_ids:
@@ -806,9 +1186,16 @@ def _offset_index_lookup(selected_ids, contract, directory):
                     raise ValueError("ONT quality cache changed: " + str(database))
                 source = contract[source_idx]
                 path = source["path"]
+                expected_stat = source_stats[source_idx]
+                if "stat" in source and source["stat"] != expected_stat:
+                    raise ValueError("Original ONT FASTQ changed: " + path)
                 has_prefix = "id_prefix" in source
                 entries.sort(key=lambda item: item[0])
-                with open(path, "rb") as stream:
+                raw_fd = os.open(path, os.O_RDONLY)
+                with os.fdopen(raw_fd, "rb") as stream:
+                    st_before = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(st_before.st_mode) or file_stat_identity_from_stat(st_before) != expected_stat:
+                        raise ValueError("Original ONT FASTQ changed: " + path)
                     for byte_offset, rid in entries:
                         if byte_offset < 0:
                             raise ValueError("ONT quality cache changed: " + str(database))
@@ -827,218 +1214,237 @@ def _offset_index_lookup(selected_ids, contract, directory):
                             if not parts or parts[0].decode("utf-8") != rid:
                                 raise ValueError("ONT quality cache changed: " + str(database))
                         resolved[rid] = (seq.decode("ascii"), qual.decode("ascii"))
+                    st_after = os.fstat(stream.fileno())
+                    if file_stat_identity_from_stat(st_after) != expected_stat:
+                        raise ValueError("Original ONT FASTQ changed: " + path)
+                if file_stat_identity(path) != expected_stat:
+                    raise ValueError("Original ONT FASTQ changed: " + path)
     return resolved
 
 
 def _build_qblocks_sidecar(
     contract,
     source_stats,
-    directory,
+    cache_dir,
+    dir_fd,
     identity,
-    bin_path,
-    db_path,
-    receipt,
+    bin_name,
+    db_name,
+    receipt_name,
     *,
     working_fasta_spec=None,
 ):
     """One-time streaming build of chunked-zlib random-access quality sidecar for .fastq.gz/.bgz inputs."""
-    staging = _prepare_staging_dir(directory, identity)
-    tmp_bin = staging / "qblocks.bin"
-    tmp_db = staging / "qblocks.sqlite"
+    _unlink_uncommitted_nofollow(dir_fd, bin_name, db_name)
     wf_filter = None
-    try:
-        if working_fasta_spec is not None:
-            wf_filter = _WorkingFastaFilter(working_fasta_spec["path"], contract, staging)
-
-        connection = sqlite3.connect(tmp_db)
+    with _open_staging_dir(dir_fd, cache_dir, identity) as (staging, staging_fd):
+        tmp_bin_name = "qblocks.bin"
+        tmp_db_name = "qblocks.sqlite"
+        tmp_db = staging / tmp_db_name
         try:
-            connection.execute("PRAGMA journal_mode = OFF")
-            connection.execute("PRAGMA synchronous = OFF")
-            connection.execute("PRAGMA temp_store = FILE")
-            connection.execute("PRAGMA cache_size = -16384")
-            connection.execute(
-                "CREATE TABLE blocks ("
-                "block_offset INTEGER PRIMARY KEY, "
-                "block_len INTEGER NOT NULL, "
-                "block_sha256 BLOB NOT NULL)"
-            )
-            connection.execute(
-                "CREATE TABLE reads ("
-                "id TEXT NOT NULL, "
-                "block_offset INTEGER NOT NULL, "
-                "block_len INTEGER NOT NULL, "
-                "item_idx INTEGER NOT NULL)"
-            )
-            sql_batch = []
-            block_batch = []
-            block_items = []
-            block_raw_bytes = 0
-            block_count = 0
-            kept_count = 0
-            total_count = 0
-            bin_hasher = hashlib.sha256()
+            if working_fasta_spec is not None:
+                wf_filter = _WorkingFastaFilter(
+                    working_fasta_spec["path"], contract, staging, staging_fd=staging_fd
+                )
 
-            with open(tmp_bin, "wb", buffering=4 * 1024 * 1024) as bin_stream:
-                bin_stream.write(_QBLOCK_MAGIC)
-                bin_hasher.update(_QBLOCK_MAGIC)
-                bin_offset = len(_QBLOCK_MAGIC)
+            _precreate_file_0600(staging_fd, tmp_db_name)
+            connection = sqlite3.connect(tmp_db)
+            try:
+                connection.execute("PRAGMA journal_mode = OFF")
+                connection.execute("PRAGMA synchronous = OFF")
+                connection.execute("PRAGMA temp_store = FILE")
+                connection.execute("PRAGMA cache_size = -16384")
+                connection.execute(
+                    "CREATE TABLE blocks ("
+                    "block_offset INTEGER PRIMARY KEY, "
+                    "block_len INTEGER NOT NULL, "
+                    "block_sha256 BLOB NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE TABLE reads ("
+                    "id TEXT NOT NULL, "
+                    "block_offset INTEGER NOT NULL, "
+                    "block_len INTEGER NOT NULL, "
+                    "item_idx INTEGER NOT NULL)"
+                )
+                sql_batch = []
+                block_batch = []
+                block_items = []
+                block_raw_bytes = 0
+                block_count = 0
+                kept_count = 0
+                total_count = 0
+                bin_hasher = hashlib.sha256()
 
-                def flush_block():
-                    nonlocal block_raw_bytes, block_count, bin_offset
-                    if not block_items:
-                        return
-                    raw = bytearray()
-                    for rid_b, seq_b, qual_b in block_items:
-                        raw += struct.pack("<II", len(rid_b), len(seq_b))
-                        raw += rid_b
-                        raw += seq_b
-                        raw += qual_b
-                    compressed = zlib.compress(raw, level=1)
-                    comp_len = len(compressed)
-                    block_sha = hashlib.sha256(compressed).digest()
-                    offset = bin_offset
-                    bin_stream.write(compressed)
-                    bin_hasher.update(compressed)
-                    bin_offset += comp_len
-                    block_batch.append((offset, comp_len, block_sha))
-                    for item_idx, (rid_b, _, _) in enumerate(block_items):
-                        sql_batch.append((rid_b.decode("utf-8"), offset, comp_len, item_idx))
-                    if len(block_batch) >= 1000:
-                        connection.executemany("INSERT INTO blocks VALUES (?, ?, ?)", block_batch)
-                        block_batch.clear()
-                    if len(sql_batch) >= _SQL_INSERT_BATCH:
-                        connection.executemany("INSERT INTO reads VALUES (?, ?, ?, ?)", sql_batch)
-                        sql_batch.clear()
-                    block_items.clear()
-                    block_raw_bytes = 0
-                    block_count += 1
+                bin_fd = os.open(
+                    tmp_bin_name,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=staging_fd,
+                )
+                os.fchmod(bin_fd, 0o600)
+                with os.fdopen(bin_fd, "wb", buffering=4 * 1024 * 1024) as bin_stream:
+                    bin_stream.write(_QBLOCK_MAGIC)
+                    bin_hasher.update(_QBLOCK_MAGIC)
+                    bin_offset = len(_QBLOCK_MAGIC)
 
-                for input_index, source in enumerate(contract, 1):
-                    path = source["path"]
-                    prefix = source.get("id_prefix")
-                    is_prefixed = prefix is not None
-                    max_ordinal = wf_filter.max_ordinal(input_index) if (is_prefixed and wf_filter is not None) else None
+                    def flush_block():
+                        nonlocal block_raw_bytes, block_count, bin_offset
+                        if not block_items:
+                            return
+                        raw = bytearray()
+                        for rid_b, seq_b, qual_b in block_items:
+                            raw += struct.pack("<II", len(rid_b), len(seq_b))
+                            raw += rid_b
+                            raw += seq_b
+                            raw += qual_b
+                        compressed = zlib.compress(raw, level=1)
+                        comp_len = len(compressed)
+                        block_sha = hashlib.sha256(compressed).digest()
+                        offset = bin_offset
+                        bin_stream.write(compressed)
+                        bin_hasher.update(compressed)
+                        bin_offset += comp_len
+                        block_batch.append((offset, comp_len, block_sha))
+                        for item_idx, (rid_b, _, _) in enumerate(block_items):
+                            sql_batch.append((rid_b.decode("utf-8"), offset, comp_len, item_idx))
+                        if len(block_batch) >= 1000:
+                            connection.executemany("INSERT INTO blocks VALUES (?, ?, ?)", block_batch)
+                            block_batch.clear()
+                        if len(sql_batch) >= _SQL_INSERT_BATCH:
+                            connection.executemany("INSERT INTO reads VALUES (?, ?, ?, ?)", sql_batch)
+                            sql_batch.clear()
+                        block_items.clear()
+                        block_raw_bytes = 0
+                        block_count += 1
 
-                    with _open_fastq_binary(path) as (stream, early_stop):
-                        readline = stream.readline
-                        rec_idx = 0
-                        while True:
-                            header = readline()
-                            if not header:
-                                break
-                            seq_line = readline()
-                            plus = readline()
-                            qual_line = readline()
-                            if not (seq_line and plus and qual_line) or not header.startswith(b"@") or not plus.startswith(b"+"):
-                                raise ValueError(
-                                    "ONT-only assembly requires valid original FASTQ with genuine qualities (not FASTA): "
-                                    + path
-                                )
-                            rec_idx += 1
-                            if rec_idx == 1:
-                                _validate_fastq_record_bytes(
-                                    header, seq_line.rstrip(b"\r\n"), plus, qual_line.rstrip(b"\r\n"), path
-                                )
+                    for input_index, source in enumerate(contract, 1):
+                        path = source["path"]
+                        prefix = source.get("id_prefix")
+                        is_prefixed = prefix is not None
+                        max_ordinal = wf_filter.max_ordinal(input_index) if (is_prefixed and wf_filter is not None) else None
 
-                            if is_prefixed:
-                                if wf_filter is not None:
-                                    if not wf_filter.has_ordinal(input_index, rec_idx):
-                                        if rec_idx >= max_ordinal:
-                                            early_stop[0] = True
-                                            break
-                                        continue
-                                rid_b = f"{prefix}_{input_index}_{rec_idx}".encode("utf-8")
-                            else:
-                                parts = header[1:].split(None, 1)
-                                if not parts or not parts[0]:
+                        with _open_fastq_binary(path) as (stream, early_stop):
+                            readline = stream.readline
+                            rec_idx = 0
+                            while True:
+                                header = readline()
+                                if not header:
+                                    break
+                                seq_line = readline()
+                                plus = readline()
+                                qual_line = readline()
+                                if not (seq_line and plus and qual_line) or not header.startswith(b"@") or not plus.startswith(b"+"):
                                     raise ValueError(
                                         "ONT-only assembly requires valid original FASTQ with genuine qualities (not FASTA): "
                                         + path
                                     )
-                                rid_b = parts[0]
-                                if wf_filter is not None and not wf_filter.has_plain(rid_b):
-                                    continue
+                                rec_idx += 1
+                                if rec_idx == 1:
+                                    _validate_fastq_record_bytes(
+                                        header, seq_line.rstrip(b"\r\n"), plus, qual_line.rstrip(b"\r\n"), path
+                                    )
 
-                            seq = seq_line.rstrip(b"\r\n")
-                            qual = qual_line.rstrip(b"\r\n")
-                            _validate_fastq_record_bytes(header, seq, plus, qual, path)
-                            block_items.append((rid_b, seq, qual))
-                            block_raw_bytes += 8 + len(rid_b) + len(seq) + len(qual)
-                            kept_count += 1
-                            if len(block_items) >= QBLOCK_RECORDS or block_raw_bytes >= QBLOCK_MAX_RAW_BYTES:
-                                flush_block()
-                            if is_prefixed and wf_filter is not None and rec_idx >= max_ordinal:
-                                early_stop[0] = True
-                                break
+                                if is_prefixed:
+                                    if wf_filter is not None:
+                                        if not wf_filter.has_ordinal(input_index, rec_idx):
+                                            if rec_idx >= max_ordinal:
+                                                early_stop[0] = True
+                                                break
+                                            continue
+                                    rid_b = f"{prefix}_{input_index}_{rec_idx}".encode("utf-8")
+                                else:
+                                    parts = header[1:].split(None, 1)
+                                    if not parts or not parts[0]:
+                                        raise ValueError(
+                                            "ONT-only assembly requires valid original FASTQ with genuine qualities (not FASTA): "
+                                            + path
+                                        )
+                                    rid_b = parts[0]
+                                    if wf_filter is not None and not wf_filter.has_plain(rid_b):
+                                        continue
 
-                        total_count += rec_idx
+                                seq = seq_line.rstrip(b"\r\n")
+                                qual = qual_line.rstrip(b"\r\n")
+                                _validate_fastq_record_bytes(header, seq, plus, qual, path)
+                                block_items.append((rid_b, seq, qual))
+                                block_raw_bytes += 8 + len(rid_b) + len(seq) + len(qual)
+                                kept_count += 1
+                                if len(block_items) >= QBLOCK_RECORDS or block_raw_bytes >= QBLOCK_MAX_RAW_BYTES:
+                                    flush_block()
+                                if is_prefixed and wf_filter is not None and rec_idx >= max_ordinal:
+                                    early_stop[0] = True
+                                    break
 
-                    if content_hash(path) != source["sha256"] or file_stat_identity(path) != source_stats[input_index - 1]:
-                        raise ValueError("Original ONT FASTQ changed while indexing: " + path)
+                            total_count += rec_idx
 
-                flush_block()
+                        if content_hash(path) != source["sha256"] or file_stat_identity(path) != source_stats[input_index - 1]:
+                            raise ValueError("Original ONT FASTQ changed while indexing: " + path)
 
-            if total_count == 0:
-                raise ValueError("Original ONT FASTQ is empty")
+                    flush_block()
+                    bin_stream.flush()
+                    os.fsync(bin_stream.fileno())
 
-            if block_batch:
-                connection.executemany("INSERT INTO blocks VALUES (?, ?, ?)", block_batch)
-                block_batch.clear()
-            if sql_batch:
-                connection.executemany("INSERT INTO reads VALUES (?, ?, ?, ?)", sql_batch)
-                sql_batch.clear()
+                if total_count == 0:
+                    raise ValueError("Original ONT FASTQ is empty")
 
-            # Free working_fasta filter memory BEFORE SQLite builds the unique index.
+                if block_batch:
+                    connection.executemany("INSERT INTO blocks VALUES (?, ?, ?)", block_batch)
+                    block_batch.clear()
+                if sql_batch:
+                    connection.executemany("INSERT INTO reads VALUES (?, ?, ?, ?)", sql_batch)
+                    sql_batch.clear()
+
+                # Free working_fasta filter memory BEFORE SQLite builds the unique index.
+                if wf_filter is not None:
+                    wf_filter.close()
+                    wf_filter = None
+
+                try:
+                    connection.execute("CREATE UNIQUE INDEX idx_reads_id ON reads(id)")
+                except sqlite3.IntegrityError as error:
+                    raise ValueError("Duplicate ONT read ID across original inputs") from error
+                connection.commit()
+            finally:
+                connection.close()
+
+            if working_fasta_spec is not None:
+                if (
+                    content_hash(working_fasta_spec["path"]) != working_fasta_spec["sha256"]
+                    or file_stat_identity(working_fasta_spec["path"]) != working_fasta_spec["stat"]
+                ):
+                    raise ValueError("Working ONT FASTA changed while indexing: " + working_fasta_spec["path"])
+
+            bin_sha256 = bin_hasher.hexdigest()
+            db_sha256 = _finalize_staged_file_0600(staging_fd, tmp_db_name)
+
+            os.replace(tmp_bin_name, bin_name, src_dir_fd=staging_fd, dst_dir_fd=dir_fd)
+            os.replace(tmp_db_name, db_name, src_dir_fd=staging_fd, dst_dir_fd=dir_fd)
+            drop_file_cache(cache_dir / bin_name)
+            bin_stat = _fstat_regular_nofollow(dir_fd, bin_name)
+            db_stat = _fstat_regular_nofollow(dir_fd, db_name)
+            _atomic_json_via_staging(
+                staging_fd,
+                dir_fd,
+                receipt_name,
+                {
+                    "schema": 5,
+                    "mode": "qblocks",
+                    "sources": contract,
+                    "source_stats": source_stats,
+                    "working_fasta": working_fasta_spec,
+                    "bin_sha256": bin_sha256,
+                    "bin_stat": bin_stat,
+                    "db_sha256": db_sha256,
+                    "db_stat": db_stat,
+                    "reads": kept_count,
+                    "total_source_reads": total_count,
+                    "blocks": block_count,
+                },
+            )
+        finally:
             if wf_filter is not None:
                 wf_filter.close()
-                wf_filter = None
-
-            try:
-                connection.execute("CREATE UNIQUE INDEX idx_reads_id ON reads(id)")
-            except sqlite3.IntegrityError as error:
-                raise ValueError("Duplicate ONT read ID across original inputs") from error
-            connection.commit()
-        finally:
-            connection.close()
-
-        if working_fasta_spec is not None:
-            if (
-                content_hash(working_fasta_spec["path"]) != working_fasta_spec["sha256"]
-                or file_stat_identity(working_fasta_spec["path"]) != working_fasta_spec["stat"]
-            ):
-                raise ValueError("Working ONT FASTA changed while indexing: " + working_fasta_spec["path"])
-
-        bin_sha256 = bin_hasher.hexdigest()
-        db_sha256 = true_content_hash(tmp_db)
-
-        os.replace(tmp_bin, bin_path)
-        os.replace(tmp_db, db_path)
-        drop_file_cache(bin_path)
-        bin_stat = file_stat_identity(bin_path)
-        db_stat = file_stat_identity(db_path)
-        _atomic_json_via_staging(
-            staging,
-            receipt,
-            {
-                "schema": 5,
-                "mode": "qblocks",
-                "sources": contract,
-                "source_stats": source_stats,
-                "working_fasta": working_fasta_spec,
-                "bin_sha256": bin_sha256,
-                "bin_stat": bin_stat,
-                "db_sha256": db_sha256,
-                "db_stat": db_stat,
-                "reads": kept_count,
-                "total_source_reads": total_count,
-                "blocks": block_count,
-            },
-        )
-    finally:
-        if wf_filter is not None:
-            wf_filter.close()
-        if staging.exists() and not staging.is_symlink():
-            shutil.rmtree(staging, ignore_errors=True)
 
 
 def _qblocks_lookup(selected_ids, contract, directory, *, working_fasta=None):
@@ -1069,7 +1475,6 @@ def _qblocks_lookup(selected_ids, contract, directory, *, working_fasta=None):
         lock_name = identity + ".qblocks.lock"
         bin_path = cache_dir / bin_name
         db_path = cache_dir / db_name
-        receipt = cache_dir / receipt_name
 
         with _open_lock_nofollow(dir_fd, lock_name) as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
@@ -1083,10 +1488,11 @@ def _qblocks_lookup(selected_ids, contract, directory, *, working_fasta=None):
                         contract,
                         source_stats,
                         cache_dir,
+                        dir_fd,
                         identity,
-                        bin_path,
-                        db_path,
-                        receipt,
+                        bin_name,
+                        db_name,
+                        receipt_name,
                         working_fasta_spec=working_fasta_spec,
                     )
             saved = _read_json_nofollow(dir_fd, receipt_name)
@@ -1096,23 +1502,24 @@ def _qblocks_lookup(selected_ids, contract, directory, *, working_fasta=None):
                 or saved.get("sources") != contract
                 or saved.get("source_stats") != source_stats
                 or saved.get("working_fasta") != working_fasta_spec
+                or not _is_stat_identity(saved.get("bin_stat"))
+                or not _is_stat_identity(saved.get("db_stat"))
+                or not _is_hex64(saved.get("bin_sha256"))
+                or not _is_hex64(saved.get("db_sha256"))
                 or not _exists_regular_nofollow(dir_fd, bin_name)
                 or not _exists_regular_nofollow(dir_fd, db_name)
-                or saved.get("bin_stat") != file_stat_identity(bin_path)
-                or saved.get("db_stat") != file_stat_identity(db_path)
             ):
                 raise ValueError("ONT quality cache changed: " + str(db_path))
-            if strict:
-                if (
-                    saved.get("bin_sha256") != true_content_hash(bin_path)
-                    or saved.get("db_sha256") != true_content_hash(db_path)
-                ):
-                    raise ValueError("ONT quality cache changed: " + str(db_path))
 
             blocks = {}
             block_hashes = {}
-            connection = _connect_sqlite_ro_nofollow(dir_fd, cache_dir, db_name)
-            try:
+            with _connect_sqlite_ro_pinned(
+                dir_fd,
+                cache_dir,
+                db_name,
+                expected_stat=saved["db_stat"],
+                expected_sha256=(saved["db_sha256"] if strict else None),
+            ) as connection:
                 unique_ids = list(dict.fromkeys(selected_ids))
                 for i in range(0, len(unique_ids), _SQL_IN_BATCH):
                     chunk = unique_ids[i : i + _SQL_IN_BATCH]
@@ -1127,14 +1534,15 @@ def _qblocks_lookup(selected_ids, contract, directory, *, working_fasta=None):
                         key = (block_offset, block_len)
                         blocks.setdefault(key, []).append((item_idx, rid))
                         block_hashes[key] = bytes(block_sha)
-            except sqlite3.DatabaseError as error:
-                raise ValueError("ONT quality cache changed: " + str(db_path)) from error
-            finally:
-                connection.close()
 
             resolved = {}
             if blocks:
-                with _open_ro_nofollow(dir_fd, bin_name) as bin_stream:
+                with _open_regular_ro_pinned(
+                    dir_fd,
+                    bin_name,
+                    expected_stat=saved["bin_stat"],
+                    expected_sha256=(saved["bin_sha256"] if strict else None),
+                ) as bin_stream:
                     if bin_stream.read(len(_QBLOCK_MAGIC)) != _QBLOCK_MAGIC:
                         raise ValueError("ONT quality cache changed: " + str(bin_path))
                     for (block_offset, block_len) in sorted(blocks):
@@ -1176,6 +1584,14 @@ def _qblocks_lookup(selected_ids, contract, directory, *, working_fasta=None):
                                 resolved[expected_rid] = (seq_b.decode("ascii"), qual_b.decode("ascii"))
                             pos = rec_end
                             cur_idx += 1
+            else:
+                # Even when all selected IDs miss a subsetted sidecar, still verify bin_stat (and bin_sha256 in strict mode).
+                actual_bin_stat = _fstat_regular_nofollow(dir_fd, bin_name, compute_sha256=strict)
+                if strict:
+                    if actual_bin_stat[0] != saved["bin_stat"] or actual_bin_stat[1] != saved["bin_sha256"]:
+                        raise ValueError("ONT quality cache changed: " + str(bin_path))
+                elif actual_bin_stat != saved["bin_stat"]:
+                    raise ValueError("ONT quality cache changed: " + str(bin_path))
 
     missing = [rid for rid in selected_ids if rid not in resolved]
     if missing:
@@ -1200,7 +1616,7 @@ def _stream_missing_reads(contract, missing_ids):
     prefixed_targets = {}
     for input_index, source in enumerate(contract, 1):
         prefix = source.get("id_prefix")
-        if prefix:
+        if prefix is not None:
             tag = f"{prefix}_{input_index}_"
             tag_len = len(tag)
             targets = {}
@@ -1286,34 +1702,43 @@ def _streaming_quality_lookup(selected_ids, contract, directory):
                          "ONT FASTA alone is not supported. Supply --ont reads.fastq[.gz].")
     with _open_cache_dir(directory) as (cache_dir, dir_fd):
         source_stats = [file_stat_identity(s["path"]) for s in contract]
-        identity = fingerprint({"schema": 2, "mode": "streaming", "sources": contract, "source_stats": source_stats})
+        identity = fingerprint({"schema": 3, "mode": "streaming", "sources": contract, "source_stats": source_stats})
         db_name = identity + ".sqlite"
         receipt_name = identity + ".json"
         lock_name = identity + ".lock"
         database = cache_dir / db_name
-        receipt = cache_dir / receipt_name
         resolved = {}
         with _open_lock_nofollow(dir_fd, lock_name) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             _verify_sources(contract)
-            if _exists_regular_nofollow(dir_fd, receipt_name):
+            has_existing = _exists_regular_nofollow(dir_fd, receipt_name)
+            if has_existing:
                 saved = _read_json_nofollow(dir_fd, receipt_name)
                 if (
-                    saved.get("sources") != contract
+                    saved.get("schema") != 3
+                    or saved.get("mode") != "streaming"
+                    or saved.get("sources") != contract
                     or saved.get("source_stats") != source_stats
+                    or not _is_stat_identity(saved.get("db_stat"))
+                    or not _is_hex64(saved.get("db_sha256"))
+                    or saved.get("sha256") != saved.get("db_sha256")
                     or not _exists_regular_nofollow(dir_fd, db_name)
-                    or saved.get("sha256") != content_hash(database)
                 ):
                     raise ValueError("ONT quality cache changed: " + str(database))
-                connection = _connect_sqlite_ro_nofollow(dir_fd, cache_dir, db_name)
-                try:
+                with _connect_sqlite_ro_pinned(
+                    dir_fd,
+                    cache_dir,
+                    db_name,
+                    expected_stat=saved["db_stat"],
+                    expected_sha256=saved["db_sha256"],
+                ) as connection:
                     for rid in selected_ids:
                         row = connection.execute("SELECT record FROM reads WHERE id=?", (rid,)).fetchone()
                         if row is not None:
                             seq, qual = zlib.decompress(row[0]).decode("ascii").split("\n")
                             resolved[rid] = (seq, qual)
-                finally:
-                    connection.close()
+            else:
+                _unlink_uncommitted_nofollow(dir_fd, db_name)
             missing = [rid for rid in selected_ids if rid not in resolved]
             if missing:
                 fetched = _stream_missing_reads(contract, missing)
@@ -1321,13 +1746,19 @@ def _streaming_quality_lookup(selected_ids, contract, directory):
                     if rid not in fetched:
                         raise ValueError("Selected ONT read missing from original FASTQ: " + rid)
                 resolved.update(fetched)
-                staging = _prepare_staging_dir(cache_dir, identity)
-                temporary = staging / "streaming.sqlite"
-                try:
-                    if database.is_file():
-                        shutil.copyfile(database, temporary)
+                with _open_staging_dir(dir_fd, cache_dir, identity) as (staging, staging_fd):
+                    tmp_name = "streaming.sqlite"
+                    temporary = staging / tmp_name
+                    _precreate_file_0600(staging_fd, tmp_name)
+                    if has_existing:
+                        with _open_regular_ro_pinned(dir_fd, db_name) as src_stream:
+                            dst_fd = os.open(tmp_name, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, dir_fd=staging_fd)
+                            with os.fdopen(dst_fd, "wb") as dst_stream:
+                                shutil.copyfileobj(src_stream, dst_stream)
                     connection = sqlite3.connect(temporary)
                     try:
+                        connection.execute("PRAGMA journal_mode = OFF")
+                        connection.execute("PRAGMA synchronous = OFF")
                         connection.execute("CREATE TABLE IF NOT EXISTS reads (id TEXT PRIMARY KEY, record BLOB NOT NULL)")
                         for rid, (seq, qual) in fetched.items():
                             payload = zlib.compress((seq + "\n" + qual).encode("ascii"))
@@ -1335,20 +1766,23 @@ def _streaming_quality_lookup(selected_ids, contract, directory):
                         connection.commit()
                     finally:
                         connection.close()
-                    os.replace(temporary, database)
+                    db_sha256 = _finalize_staged_file_0600(staging_fd, tmp_name)
+                    os.replace(tmp_name, db_name, src_dir_fd=staging_fd, dst_dir_fd=dir_fd)
+                    db_stat = _fstat_regular_nofollow(dir_fd, db_name)
                     _atomic_json_via_staging(
-                        staging,
-                        receipt,
+                        staging_fd,
+                        dir_fd,
+                        receipt_name,
                         {
+                            "schema": 3,
                             "sources": contract,
                             "source_stats": source_stats,
                             "mode": "streaming",
-                            "sha256": content_hash(database),
+                            "sha256": db_sha256,
+                            "db_sha256": db_sha256,
+                            "db_stat": db_stat,
                         },
                     )
-                finally:
-                    if staging.exists() and not staging.is_symlink():
-                        shutil.rmtree(staging, ignore_errors=True)
     return resolved
 
 
@@ -1391,43 +1825,26 @@ def restore_fastq(selected_fasta, contract, output_fastq, cache_directory, *, wo
     output = Path(output_fastq)
     output.parent.mkdir(parents=True, exist_ok=True)
     use_indexed = _total_source_bytes(contract) > FULL_INDEX_MAX_BYTES
+    selected_ids = [rid for rid, _ in selected_records]
 
     if use_indexed:
-        selected_ids = [rid for rid, _ in selected_records]
         all_uncompressed = all(not _is_compressed_path(source["path"]) for source in contract)
         if all_uncompressed:
             resolved = _offset_index_lookup(selected_ids, contract, cache_directory)
         else:
             resolved = _qblocks_lookup(selected_ids, contract, cache_directory, working_fasta=working_fasta)
-        fd, temporary = tempfile.mkstemp(prefix=".ont-selected-", dir=output.parent)
-        try:
-            with os.fdopen(fd, "w") as stream:
-                for rid, seq in selected_records:
-                    original, quality = resolved[rid]
-                    scores = _selected_quality(seq, original, quality, rid)
-                    stream.write("@" + rid + "\n" + seq + "\n+\n" + scores + "\n")
-            os.replace(temporary, output)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-        return str(output)
+    else:
+        resolved = _full_index_lookup(selected_ids, contract, cache_directory)
 
-    database = _quality_index(contract, cache_directory)
     fd, temporary = tempfile.mkstemp(prefix=".ont-selected-", dir=output.parent)
     try:
-        connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
-        try:
-            with os.fdopen(fd, "w") as stream:
-                for rid, seq in selected_records:
-                    row = connection.execute("SELECT record FROM reads WHERE id=?", (rid,)).fetchone()
-                    if row is None:
-                        raise ValueError("Selected ONT read missing from original FASTQ: " + rid)
-                    original, quality = zlib.decompress(row[0]).decode("ascii").split("\n")
-                    scores = _selected_quality(seq, original, quality, rid)
-                    stream.write("@" + rid + "\n" + seq + "\n+\n" + scores + "\n")
-            os.replace(temporary, output)
-        finally:
-            connection.close()
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            for rid, seq in selected_records:
+                original, quality = resolved[rid]
+                scores = _selected_quality(seq, original, quality, rid)
+                stream.write("@" + rid + "\n" + seq + "\n+\n" + scores + "\n")
+        os.replace(temporary, output)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)

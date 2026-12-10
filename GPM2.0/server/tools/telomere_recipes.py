@@ -701,6 +701,7 @@ def execute(
             threads,
             degap_parameters=degap_params,
             read_subtraction=read_subtraction,
+            cache_root=shared_cache(layout),
         )
     else:
         from telomere_teloclip import TeloclipProjection
