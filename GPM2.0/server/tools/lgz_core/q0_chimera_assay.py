@@ -324,6 +324,7 @@ class AssayMetrics:
     right_shoulder_complexity: float | None = None
     cross_shoulder_overlap: float | None = None
     total_candidate_hits: int = 0
+    outward_control_rescued: bool = False
 
     def to_certificate_dict(self) -> dict[str, object]:
         return {
@@ -363,6 +364,7 @@ class TargetSpec:
     ctrl_right_id: str | None = None
     ctrl_right_len: int = 0
     local_ctrl_right: int = 0
+    outward_control_rescued: bool = False
 
 
 @dataclass(frozen=True)
@@ -2040,7 +2042,12 @@ def _select_best_alt_witness(
     )
 
 
-def _find_outward_cis_control(
+def _kmer_cross_overlap(kmers_a: set[str], kmers_b: set[str]) -> float:
+    denom = min(len(kmers_a), len(kmers_b))
+    return (len(kmers_a & kmers_b) / denom) if denom > 0 else 1.0
+
+
+def _iter_outward_cis_controls(
     cand: CandidateJunction,
     side: str,
     *,
@@ -2050,18 +2057,13 @@ def _find_outward_cis_control(
     fasta_paths: Mapping[str, Path],
     fai_paths: Mapping[str, Path | None] | None,
     fai_cache: dict[Path, dict[str, _FaiEntry]],
-) -> tuple[str, int] | None:
-    """Step outward along the same contig arm to locate a unique cis-control window.
-
-    Bounded by ``cfg.outward_control_max_dist_bp`` and ``arm_bound`` (contig end or
-    nearest neighbouring candidate bracket on the same contig). Returns
-    ``(window_seq, local_midpoint)`` or ``None`` if no unique window is found.
-    """
+):
+    """Yield ``(offset, window_seq, local_midpoint, core_kmers)`` stepping outward along an arm."""
     a, b = cand.bracket
     step = max(1, int(cfg.outward_control_step_bp))
     max_dist = int(cfg.outward_control_max_dist_bp)
     if max_dist < step:
-        return None
+        return
     win_bp = max(
         2 * cfg.min_anchor_bp,
         min(int(cfg.outward_control_window_bp), 2 * int(cfg.flank_bp)),
@@ -2104,10 +2106,10 @@ def _find_outward_cis_control(
         right_sh_len = min(cfg.shoulder_bp, len(w_seq) - local_mid)
         if left_sh_len < min_half or right_sh_len < min_half:
             continue
-        l_comp, l_valid, _ = _shoulder_kmer_profile(
+        l_comp, l_valid, l_kmers = _shoulder_kmer_profile(
             w_seq[local_mid - left_sh_len : local_mid], cfg.complexity_k
         )
-        r_comp, r_valid, _ = _shoulder_kmer_profile(
+        r_comp, r_valid, r_kmers = _shoulder_kmer_profile(
             w_seq[local_mid : local_mid + right_sh_len], cfg.complexity_k
         )
         if (
@@ -2116,7 +2118,98 @@ def _find_outward_cis_control(
             and l_comp >= cfg.outward_control_min_complexity
             and r_comp >= cfg.outward_control_min_complexity
         ):
-            return w_seq, local_mid
+            yield offset, w_seq, local_mid, (l_kmers | r_kmers)
+
+
+def _find_outward_cis_control(
+    cand: CandidateJunction,
+    side: str,
+    *,
+    arm_bound: int,
+    cfg: AssayConfig,
+    sequences: Mapping[tuple[str, str], object] | None,
+    fasta_paths: Mapping[str, Path],
+    fai_paths: Mapping[str, Path | None] | None,
+    fai_cache: dict[Path, dict[str, _FaiEntry]],
+) -> tuple[str, int] | None:
+    """Step outward along the same contig arm to locate a unique cis-control window.
+
+    Bounded by ``cfg.outward_control_max_dist_bp`` and ``arm_bound`` (contig end or
+    nearest neighbouring candidate bracket on the same contig). Returns
+    ``(window_seq, local_midpoint)`` or ``None`` if no unique window is found.
+    """
+    for _offset, w_seq, local_mid, _core_kmers in _iter_outward_cis_controls(
+        cand,
+        side,
+        arm_bound=arm_bound,
+        cfg=cfg,
+        sequences=sequences,
+        fasta_paths=fasta_paths,
+        fai_paths=fai_paths,
+        fai_cache=fai_cache,
+    ):
+        return w_seq, local_mid
+    return None
+
+
+def _find_nonhomologous_outward_cis_controls(
+    cand: CandidateJunction,
+    *,
+    left_bound: int,
+    right_bound: int,
+    cfg: AssayConfig,
+    sequences: Mapping[tuple[str, str], object] | None,
+    fasta_paths: Mapping[str, Path],
+    fai_paths: Mapping[str, Path | None] | None,
+    fai_cache: dict[Path, dict[str, _FaiEntry]],
+) -> tuple[tuple[str, int], tuple[str, int]] | None:
+    """Find the closest pair of unique, mutually non-homologous outward cis-controls.
+
+    Rescues wide-bracket misjoins flanked by a local repeat block (e.g.
+    ``homologous_repeat_shoulders``) while keeping true tandem/homologous repeat
+    arrays strictly blocked by verifying ``cross_overlap < max_cross_shoulder_overlap``
+    between the outward left and right control windows.
+    """
+    left_cands = list(
+        _iter_outward_cis_controls(
+            cand,
+            "left",
+            arm_bound=left_bound,
+            cfg=cfg,
+            sequences=sequences,
+            fasta_paths=fasta_paths,
+            fai_paths=fai_paths,
+            fai_cache=fai_cache,
+        )
+    )
+    if not left_cands:
+        return None
+    right_cands = list(
+        _iter_outward_cis_controls(
+            cand,
+            "right",
+            arm_bound=right_bound,
+            cfg=cfg,
+            sequences=sequences,
+            fasta_paths=fasta_paths,
+            fai_paths=fai_paths,
+            fai_cache=fai_cache,
+        )
+    )
+    if not right_cands:
+        return None
+
+    pairs = [
+        (l_off + r_off, max(l_off, r_off), l_off, r_off, l_idx, r_idx)
+        for l_idx, (l_off, _ls, _lm, _lk) in enumerate(left_cands)
+        for r_idx, (r_off, _rs, _rm, _rk) in enumerate(right_cands)
+    ]
+    pairs.sort()
+    for _sum_off, _max_off, _l_off, _r_off, l_idx, r_idx in pairs:
+        _lo, l_seq, l_mid, l_kmers = left_cands[l_idx]
+        _ro, r_seq, r_mid, r_kmers = right_cands[r_idx]
+        if _kmer_cross_overlap(l_kmers, r_kmers) < cfg.max_cross_shoulder_overlap:
+            return (l_seq, l_mid), (r_seq, r_mid)
     return None
 
 
@@ -2134,10 +2227,12 @@ def build_local_assay_targets(
     Applies Layer 1 of the repeat circuit breaker: candidates whose flanking shoulders
     lack unique sequence complexity are NOT written into ``target_fasta`` (preventing
     minimap2 satellite stalls) and are marked with ``pre_breaker_reason``.
-    For ``internal_collapse_deletion`` candidates whose proximal shoulder sits inside a
-    centromeric/satellite array (with low cross-shoulder overlap), probes outward along
-    the same contig arm for a unique cis-control window (``cand{idx}__ctrlL`` /
-    ``cand{idx}__ctrlR``).
+    For wide-bracket candidates (``internal_collapse_deletion``, ``intra_rearrangement``,
+    ``wide_bracket_translocation``) whose proximal shoulder hits a local repeat block
+    (``low_complexity_repeat_flank`` or ``homologous_repeat_shoulders``), probes outward
+    along the contig arm(s) for unique cis-control window(s) (``cand{idx}__ctrlL`` /
+    ``cand{idx}__ctrlR``); homologous-shoulder rescue requires unique outward controls on
+    BOTH arms that are verified mutually non-homologous.
     """
     cfg = assay_config or AssayConfig()
     flank = cfg.flank_bp
@@ -2185,73 +2280,98 @@ def build_local_assay_targets(
             ctrl_right_len = 0
             local_ctrl_right = 0
             ctrl_right_seq: str | None = None
+            outward_control_rescued = False
 
-            if (
-                cand.is_wide_bracket
-                and x_ovl < cfg.max_cross_shoulder_overlap
-                and (
-                    pre_reason == "low_complexity_repeat_flank"
-                    or (pre_reason is None and cand.bracket_bp > MAX_BRACKET_BP)
-                )
-            ):
+            if cand.is_wide_bracket and pre_reason in {
+                None,
+                "low_complexity_repeat_flank",
+                "homologous_repeat_shoulders",
+            }:
                 same_ctg = brackets_by_contig[(cand.dataset, cand.contig)]
                 left_bound = max((ob for j, _oa, ob in same_ctg if j != idx and ob <= a), default=0)
                 right_bound = min(
                     (oa for j, oa, _ob in same_ctg if j != idx and oa >= b),
                     default=cand.contig_length,
                 )
-                is_rescue = pre_reason == "low_complexity_repeat_flank"
-                need_left = (l_comp < cfg.min_shoulder_complexity) if is_rescue else True
-                need_right = (r_comp < cfg.min_shoulder_complexity) if is_rescue else True
-                rescued = True
-                if need_left:
-                    found_l = _find_outward_cis_control(
+                if pre_reason == "homologous_repeat_shoulders" or (
+                    pre_reason == "low_complexity_repeat_flank"
+                    and x_ovl >= cfg.max_cross_shoulder_overlap
+                ):
+                    pair = _find_nonhomologous_outward_cis_controls(
                         cand,
-                        "left",
-                        arm_bound=left_bound,
+                        left_bound=left_bound,
+                        right_bound=right_bound,
                         cfg=cfg,
                         sequences=sequences,
                         fasta_paths=fasta_paths,
                         fai_paths=fai_paths,
                         fai_cache=fai_cache,
                     )
-                    if found_l is None:
-                        if is_rescue:
-                            rescued = False
-                    else:
-                        ctrl_left_seq, local_ctrl_left = found_l
+                    if pair is not None:
+                        (ctrl_left_seq, local_ctrl_left), (ctrl_right_seq, local_ctrl_right) = pair
                         ctrl_left_id = f"cand{idx}__ctrlL"
                         ctrl_left_len = len(ctrl_left_seq)
-                if rescued and need_right:
-                    found_r = _find_outward_cis_control(
-                        cand,
-                        "right",
-                        arm_bound=right_bound,
-                        cfg=cfg,
-                        sequences=sequences,
-                        fasta_paths=fasta_paths,
-                        fai_paths=fai_paths,
-                        fai_cache=fai_cache,
-                    )
-                    if found_r is None:
-                        if is_rescue:
-                            rescued = False
-                    else:
-                        ctrl_right_seq, local_ctrl_right = found_r
                         ctrl_right_id = f"cand{idx}__ctrlR"
                         ctrl_right_len = len(ctrl_right_seq)
-                if is_rescue:
-                    if rescued:
                         pre_reason = None
-                    else:
-                        ctrl_left_id = None
-                        ctrl_left_len = 0
-                        local_ctrl_left = 0
-                        ctrl_left_seq = None
-                        ctrl_right_id = None
-                        ctrl_right_len = 0
-                        local_ctrl_right = 0
-                        ctrl_right_seq = None
+                        outward_control_rescued = True
+                elif x_ovl < cfg.max_cross_shoulder_overlap and (
+                    pre_reason == "low_complexity_repeat_flank"
+                    or (pre_reason is None and cand.bracket_bp > MAX_BRACKET_BP)
+                ):
+                    is_rescue = pre_reason == "low_complexity_repeat_flank"
+                    need_left = (l_comp < cfg.min_shoulder_complexity) if is_rescue else True
+                    need_right = (r_comp < cfg.min_shoulder_complexity) if is_rescue else True
+                    rescued = True
+                    if need_left:
+                        found_l = _find_outward_cis_control(
+                            cand,
+                            "left",
+                            arm_bound=left_bound,
+                            cfg=cfg,
+                            sequences=sequences,
+                            fasta_paths=fasta_paths,
+                            fai_paths=fai_paths,
+                            fai_cache=fai_cache,
+                        )
+                        if found_l is None:
+                            if is_rescue:
+                                rescued = False
+                        else:
+                            ctrl_left_seq, local_ctrl_left = found_l
+                            ctrl_left_id = f"cand{idx}__ctrlL"
+                            ctrl_left_len = len(ctrl_left_seq)
+                    if rescued and need_right:
+                        found_r = _find_outward_cis_control(
+                            cand,
+                            "right",
+                            arm_bound=right_bound,
+                            cfg=cfg,
+                            sequences=sequences,
+                            fasta_paths=fasta_paths,
+                            fai_paths=fai_paths,
+                            fai_cache=fai_cache,
+                        )
+                        if found_r is None:
+                            if is_rescue:
+                                rescued = False
+                        else:
+                            ctrl_right_seq, local_ctrl_right = found_r
+                            ctrl_right_id = f"cand{idx}__ctrlR"
+                            ctrl_right_len = len(ctrl_right_seq)
+                    if is_rescue:
+                        if rescued:
+                            pre_reason = None
+                            outward_control_rescued = True
+                        else:
+                            ctrl_left_id = None
+                            ctrl_left_len = 0
+                            local_ctrl_left = 0
+                            ctrl_left_seq = None
+                            ctrl_right_id = None
+                            ctrl_right_len = 0
+                            local_ctrl_right = 0
+                            ctrl_right_seq = None
 
             if pre_reason is not None:
                 specs.append(
@@ -2370,6 +2490,7 @@ def build_local_assay_targets(
                     ctrl_right_id=ctrl_right_id,
                     ctrl_right_len=ctrl_right_len,
                     local_ctrl_right=local_ctrl_right,
+                    outward_control_rescued=outward_control_rescued,
                 )
             )
     return specs
@@ -2856,6 +2977,7 @@ def score_junction_alignments(
         right_shoulder_complexity=spec.right_shoulder_complexity,
         cross_shoulder_overlap=spec.cross_shoulder_overlap,
         total_candidate_hits=total_hits,
+        outward_control_rescued=spec.outward_control_rescued,
     )
 
 
@@ -3885,8 +4007,13 @@ def generate_q0_breakpoints_certificate(
             for i, (assessment, metrics) in enumerate(zip(selected, assays))
             if (
                 not metrics.powered
+                and metrics.repeat_breaker_reason is None
                 and assessment.candidate.is_wide_bracket
-                and assessment.candidate.bracket_bp > MAX_BRACKET_BP
+                and (
+                    assessment.candidate.bracket_bp > MAX_BRACKET_BP
+                    or metrics.outward_control_rescued
+                    or assessment.candidate.bracket_bp >= 5_000
+                )
                 and not assessment.shared_junction
                 and len(assessment.distinct_opposing_methods) >= 2
             )

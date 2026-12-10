@@ -46,12 +46,14 @@ from server.tools.lgz_core.q0_chimera_assay import (
     _is_locus_relevant_hit,
     analyze_workspace_pafs,
     assess_opposing_assemblies,
+    build_local_assay_targets,
     discover_chimera_candidates,
     discover_hifi_reads,
     discover_ont_reads,
     generate_q0_breakpoints_certificate,
     parse_dataset_paf,
     read_evidence_eligible,
+    score_junction_alignments,
 )
 from server.tools.lgz_core.q0_dataset_backbone import (
     GAP_SCALE,
@@ -1805,6 +1807,382 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
             }
             cuts, _ = review(cert, h_ref, h_fa, h_paf, all_lens, {"chr4", "chr6"})
             self.assertEqual(cuts, {("DS2_hifiasm", "ptg000019l_04"): [(16_980_026, 17_033_099)]})
+
+    def test_homologous_repeat_shoulders_rescue_and_ont_fallback_for_05_dm_style_intra_chimera(self):
+        """05_Dm_nT2T CM113954.1 ptg000019l-style rescue:
+        - Minus-strand intra_rearrangement with bracket_bp = 9_586 (<= MAX_BRACKET_BP)
+        - Unique left shoulder (l_comp >= 0.80) vs 35 kb local repeat at right edge
+          (r_comp ~ 0.35-0.45, x_ovl > 0.50 -> proximal 'homologous_repeat_shoulders')
+        - Unique non-homologous sequence 60 kb outward on the right arm
+        -> Rescued via mutually non-homologous outward ctrlL/ctrlR (pre_reason=None,
+           altL/altR emitted), and triggers ONT fallback when HiFi is unpowered!
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "dm05_ws"
+            # Build a 2.5 Mb reference chromosome with distinct unique arms and a 55 kb local repeat
+            # at the right-arm entry that shares ~68% of its 11-mers with the left shoulder.
+            # Reference layout on CM113954.1 (2_500_000 bp):
+            # - [0 .. 450_000): left region (left arm aligns to [100_000 .. 400_000] on '-')
+            # - [450_000 .. 1_750_000): skipped interior (1.30 Mb >= 1 Mb)
+            # - [1_750_000 .. 2_145_000): unique right arm (395 kb)
+            # - [2_145_000 .. 2_200_000): 55 kb local repeat block (proximal right edge on '-')
+            # - [2_200_000 .. 2_500_000): distal unique tail (for opposing witnesses spanning 2_200_000)
+            left_ref = _fast_dna(450_000, 5101)
+            mid_ref = _fast_dna(1_300_000, 5102)
+            right_unique = _fast_dna(395_000, 5103)
+            tail_ref = _fast_dna(300_000, 5104)
+
+            # On '-' strand, ptg left arm [0..300_000] = reverse_complement(left_ref[100_000:400_000]).
+            # Its proximal left shoulder [290_000..300_000] corresponds to revcomp(left_ref[100_000:110_000]).
+            left_arm_ctg = reverse_complement(left_ref[100_000:400_000])
+            left_shoulder = left_arm_ctg[-10_000:]
+            # Build a 3_800 bp repeat motif mixing 2_600 bp from left_shoulder + 1_200 bp unique:
+            # -> r_comp ~ 3800/9990 = 0.38 (in [0.35, 0.45]), x_ovl ~ 2600/3800 = 0.68 (> 0.50).
+            motif = left_shoulder[2_000:4_600] + _fast_dna(1_200, 5105)
+            local_rep_ctg = (motif * 16)[:55_000]  # 35+ kb local repeat block on right edge
+            local_rep_ref = reverse_complement(local_rep_ctg)
+
+            chr_seq = left_ref + mid_ref + right_unique + local_rep_ref + tail_ref
+            chr_len = len(chr_seq)  # 2_500_000
+            self.assertEqual(chr_len, 2_500_000)
+
+            # Chimeric contig ptg000019l:
+            # - q[0 .. 300_000]: CM113954.1[100_000 .. 400_000] (-) (unique left arm)
+            # - q[300_000 .. 309_586]: 9_586 bp unaligned pocket (bracket_bp = 9_586 <= MAX_BRACKET_BP)
+            # - q[309_586 .. 344_586]: 35 kb local repeat fragment -> CM113954.1[2_165_000 .. 2_200_000] (-)
+            # - q[344_586 .. 364_586]: 20 kb repeat gap -> CM113954.1[2_145_000 .. 2_165_000] (-)
+            # - q[364_586 .. 759_586]: 395 kb unique right arm -> CM113954.1[1_750_000 .. 2_145_000] (-)
+            pocket = _fast_dna(9_586, 5106)
+            right_arm_ctg = reverse_complement(chr_seq[1_750_000:2_200_000])  # 55 kb local_rep_ctg + 395 kb unique
+            ptg_seq = left_arm_ctg + pocket + right_arm_ctg
+            ptg_len = len(ptg_seq)  # 759_586
+            left_edge = 300_000
+            right_edge = 309_586
+
+            ref_fa = root / "data/reference/ref.fa"
+            write_fasta(ref_fa, [("CM113954.1", chr_seq)])
+            _write_fai(ref_fa)
+            ds_hi_fa = root / "data/datasets/DS2_hifiasm.fa"
+            ds_vk_fa = root / "data/datasets/DS3_verkko.fa"
+            ds_fl_fa = root / "data/datasets/DS4_flye.fa"
+            write_fasta(ds_hi_fa, [("ptg000019l", ptg_seq)])
+            _write_fai(ds_hi_fa)
+            write_fasta(ds_vk_fa, [("vk_chr", chr_seq)])
+            _write_fai(ds_vk_fa)
+            write_fasta(ds_fl_fa, [("fl_1", chr_seq[:1_300_000]), ("fl_2", chr_seq[1_200_000:])])
+            _write_fai(ds_fl_fa)
+
+            def write_paf(ds_name: str, lines: list[str]) -> None:
+                p = root / "runs" / f"{ds_name}_vs_ref" / "result.paf"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            # Model the 35 kb repeat fragment merged into the 395 kb unique right block (like 05_Dm_nT2T).
+            write_paf(
+                "DS2_hifiasm",
+                [
+                    f"ptg000019l\t{ptg_len}\t0\t{left_edge}\t-\tCM113954.1\t{chr_len}\t100000\t400000\t300000\t300000\t60\tcg:Z:300000=",
+                    f"ptg000019l\t{ptg_len}\t{right_edge}\t{right_edge + 35_000}\t-\tCM113954.1\t{chr_len}\t2165000\t2200000\t35000\t35000\t60\tcg:Z:35000=",
+                    f"ptg000019l\t{ptg_len}\t{right_edge + 55_000}\t{ptg_len}\t-\tCM113954.1\t{chr_len}\t1750000\t2145000\t395000\t395000\t60\tcg:Z:395000=",
+                ],
+            )
+            write_paf(
+                "DS3_verkko",
+                [f"vk_chr\t{chr_len}\t0\t{chr_len}\t+\tCM113954.1\t{chr_len}\t0\t{chr_len}\t{chr_len}\t{chr_len}\t60\tcg:Z:{chr_len}="],
+            )
+            write_paf(
+                "DS4_flye",
+                [
+                    f"fl_1\t1300000\t0\t1300000\t+\tCM113954.1\t{chr_len}\t0\t1300000\t1300000\t1300000\t60\tcg:Z:1300000=",
+                    f"fl_2\t1300000\t0\t1300000\t+\tCM113954.1\t{chr_len}\t1200000\t2500000\t1300000\t1300000\t60\tcg:Z:1300000=",
+                ],
+            )
+
+            meta = root / "metadata"
+            meta.mkdir(parents=True, exist_ok=True)
+            (meta / "reference.tsv").write_text(
+                "fasta_relpath\tfai_relpath\ndata/reference/ref.fa\tdata/reference/ref.fa.fai\n",
+                encoding="utf-8",
+            )
+            (meta / "datasets.tsv").write_text(
+                "dataset_name\tfasta_relpath\tfai_relpath\tassembler\n"
+                "DS2_hifiasm\tdata/datasets/DS2_hifiasm.fa\tdata/datasets/DS2_hifiasm.fa.fai\thifiasm\n"
+                "DS3_verkko\tdata/datasets/DS3_verkko.fa\tdata/datasets/DS3_verkko.fa.fai\tverkko\n"
+                "DS4_flye\tdata/datasets/DS4_flye.fa\tdata/datasets/DS4_flye.fa.fai\tflye\n",
+                encoding="utf-8",
+            )
+
+            cfg = ChimeraConfig(
+                min_arm_bp=250_000,
+                min_subblock_bp=100_000,
+                internal_jump_min_ref_gap_bp=1_000_000,
+                internal_jump_min_block_bp=250_000,
+                internal_jump_max_q_gap_bp=75_000,
+            )
+
+            # 1. Verify Stage 1+2 discovery and Stage 3 build_local_assay_targets() rescue directly.
+            stage12 = analyze_workspace_pafs(root, config=cfg)
+            self.assertEqual(len(stage12["assessments"]), 1)
+            assessment = stage12["assessments"][0]
+            self.assertEqual(assessment.candidate.kind, INTRA_REARRANGEMENT_KIND)
+            self.assertEqual(assessment.candidate.bracket_bp, 9_586)
+            self.assertTrue(assessment.has_opposing_consensus)
+
+            target_fa = Path(tmp) / "direct_targets.fa"
+            specs = build_local_assay_targets(
+                [assessment],
+                target_fa,
+                fasta_paths={"DS2_hifiasm": ds_hi_fa, "DS3_verkko": ds_vk_fa, "DS4_flye": ds_fl_fa},
+            )
+            self.assertEqual(len(specs), 1)
+            spec = specs[0]
+            self.assertGreaterEqual(spec.left_shoulder_complexity, 0.80)
+            self.assertGreaterEqual(spec.right_shoulder_complexity, 0.35)
+            self.assertLessEqual(spec.right_shoulder_complexity, 0.45)
+            self.assertGreater(spec.cross_shoulder_overlap, 0.50)
+            self.assertIsNone(spec.pre_breaker_reason)
+            self.assertTrue(spec.outward_control_rescued)
+            self.assertEqual(spec.ctrl_left_id, "cand0__ctrlL")
+            self.assertEqual(spec.ctrl_right_id, "cand0__ctrlR")
+            self.assertEqual(spec.alt_left_id, "cand0__altL")
+            self.assertEqual(spec.alt_right_id, "cand0__altR")
+            written_ids = {name for name, _seq in read_fasta(target_fa)}
+            self.assertEqual(
+                written_ids,
+                {"cand0__junc", "cand0__ctrlL", "cand0__ctrlR", "cand0__altL", "cand0__altR"},
+            )
+
+            # 2. End-to-end: short 10 kb HiFi reads (< min_capable_len 11_586 bp) leave HiFi unpowered ->
+            # ONT fallback MUST trigger for rescued wide-bracket intra_rearrangement (bracket_bp=9_586 <= 10 kb)!
+            hifi_ivs = [("CM113954.1", 120_000 + i * 200, 130_000 + i * 200, "+") for i in range(6)]
+            hifi_reads = _sample_reads({"CM113954.1": chr_seq}, hifi_ivs, Path(tmp) / "HiFi_short.fa")
+
+            # ONT 20 kb reads from true CM113954.1:
+            # - Left outward ctrlL (ptg 250k..300k -> ref 100k..150k, midpoint ref 125k)
+            # - Right outward ctrlR (ptg b+50k..b+100k -> ref 2_100k..2_150k, midpoint ref 2_125k)
+            # - Left alternative spanning ref 100k (altL)
+            ont_ivs: list[tuple[str, int, int, str]] = []
+            for i in range(10):
+                off = i * 300
+                st = "+" if i % 2 == 0 else "-"
+                ont_ivs.append(("CM113954.1", 114_000 + off, 134_000 + off, st))
+                ont_ivs.append(("CM113954.1", 2_114_000 + off, 2_134_000 + off, st))
+                ont_ivs.append(("CM113954.1", 89_000 + off, 109_000 + off, st))
+            ont_reads = _sample_reads({"CM113954.1": chr_seq}, ont_ivs, Path(tmp) / "ONT_ul.fa")
+
+            with mock.patch.object(
+                q0_chimera_assay,
+                "stream_hash_and_align_library",
+                wraps=q0_chimera_assay.stream_hash_and_align_library,
+            ) as stream_spy:
+                cert, report = generate_q0_breakpoints_certificate(
+                    root,
+                    [hifi_reads],
+                    ont_reads=[ont_reads],
+                    preset="map-hifi",
+                    threads=2,
+                    work_dir=Path(tmp) / "work_dm05",
+                    chimera_config=cfg,
+                    short_circuit_no_opposing=True,
+                )
+                # HiFi pass (unpowered) + ONT fallback pass (powered) = 2 calls!
+                self.assertEqual(stream_spy.call_count, 2)
+
+            assert cert is not None
+            self.assertEqual(
+                report["admitted_contigs"],
+                {"DS2_hifiasm:ptg000019l": [[left_edge, right_edge]]},
+            )
+            assay = cert["junctions"][0]["assay"]
+            self.assertTrue(assay["powered"])
+            self.assertEqual(assay["credible_spans"], 0)
+            self.assertGreaterEqual(assay["left_controls"], 8)
+            self.assertGreaterEqual(assay["right_controls"], 8)
+            self.assertGreaterEqual(assay["left_alternative"], 6)
+            self.assertEqual(assay["libraries"], [sha256_file(ont_reads)])
+            self.assertTrue(report["assessments"][0]["assay"]["outward_control_rescued"])
+            self.assertIsNone(report["assessments"][0]["assay"]["repeat_breaker_reason"])
+
+            # 3. Biological SV protection: if ONT reads cleanly span ptg000019l[left_edge..right_edge],
+            # credible_spans MUST veto the cut ('protected') even after homologous_repeat_shoulders rescue!
+            ont_sv_ivs = list(ont_ivs) + [
+                ("ptg000019l", left_edge - 6_000 + i * 200, right_edge + 6_000 + i * 200, "+" if i % 2 == 0 else "-")
+                for i in range(4)
+            ]
+            ont_sv_reads = _sample_reads(
+                {"CM113954.1": chr_seq, "ptg000019l": ptg_seq},
+                ont_sv_ivs,
+                Path(tmp) / "ONT_true_sv.fa",
+            )
+            cert_sv, report_sv = generate_q0_breakpoints_certificate(
+                root,
+                [hifi_reads],
+                ont_reads=[ont_sv_reads],
+                preset="map-hifi",
+                threads=2,
+                work_dir=Path(tmp) / "work_dm05_sv",
+                chimera_config=cfg,
+                short_circuit_no_opposing=True,
+            )
+            assert cert_sv is not None
+            self.assertTrue(cert_sv["junctions"][0]["assay"]["powered"])
+            self.assertGreaterEqual(cert_sv["junctions"][0]["assay"]["credible_spans"], 3)
+            self.assertEqual(report_sv["admitted_contigs"], {})
+            self.assertEqual(report_sv["review_diagnostics"][0]["status"], "protected")
+
+    def test_true_homologous_tandem_repeat_locus_remains_strictly_blocked(self):
+        """Negative control: when outward arms remain homologous (x_ovl >= 0.50) or stay
+        low-complexity beyond outward_control_max_dist_bp, homologous_repeat_shoulders stays
+        strictly blocked (powered=False, no targets emitted, no ONT fallback triggered).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tandem_ws"
+            # Case A: High-complexity 8 kb repeat monomer repeated across 300 kb on BOTH arms
+            # -> every 10 kb shoulder has complexity ~0.80 (>= 0.50), but EVERY outward pair
+            #    (ctrlL, ctrlR) shares 100% of 11-mers (x_ovl = 1.0 >= 0.50) -> MUST stay blocked!
+            monomer_8k = _fast_dna(8_000, 5201)
+            tandem_300k = (monomer_8k * 40)[:300_000]
+            mid_unique = _fast_dna(1_300_000, 5202)
+            chr_seq = tandem_300k + mid_unique + tandem_300k
+            chr_len = len(chr_seq)  # 1_900_000
+
+            pocket = _fast_dna(9_500, 5203)
+            # Align left arm to [0..300k] (+) and right arm to [1_600k..1_900k] (+) (1.30 Mb collapse)
+            ptg_seq = tandem_300k + pocket + tandem_300k
+            ptg_len = len(ptg_seq)
+
+            ref_fa = root / "data/reference/ref.fa"
+            write_fasta(ref_fa, [("chr1", chr_seq)])
+            _write_fai(ref_fa)
+            ds_hi_fa = root / "data/datasets/DS1_hifiasm.fa"
+            ds_vk_fa = root / "data/datasets/DS2_verkko.fa"
+            ds_fl_fa = root / "data/datasets/DS3_flye.fa"
+            write_fasta(ds_hi_fa, [("ptg_rep", ptg_seq)])
+            _write_fai(ds_hi_fa)
+            write_fasta(ds_vk_fa, [("vk_chr", chr_seq)])
+            _write_fai(ds_vk_fa)
+            write_fasta(ds_fl_fa, [("fl_1", chr_seq[:1_000_000]), ("fl_2", chr_seq[900_000:])])
+            _write_fai(ds_fl_fa)
+
+            def write_paf(ds_name: str, lines: list[str]) -> None:
+                p = root / "runs" / f"{ds_name}_vs_ref" / "result.paf"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            write_paf(
+                "DS1_hifiasm",
+                [
+                    f"ptg_rep\t{ptg_len}\t0\t300000\t+\tchr1\t{chr_len}\t0\t300000\t300000\t300000\t60\tcg:Z:300000=",
+                    f"ptg_rep\t{ptg_len}\t309500\t{ptg_len}\t+\tchr1\t{chr_len}\t1600000\t1900000\t300000\t300000\t60\tcg:Z:300000=",
+                ],
+            )
+            write_paf(
+                "DS2_verkko",
+                [f"vk_chr\t{chr_len}\t0\t{chr_len}\t+\tchr1\t{chr_len}\t0\t{chr_len}\t{chr_len}\t{chr_len}\t60\tcg:Z:{chr_len}="],
+            )
+            write_paf(
+                "DS3_flye",
+                [
+                    f"fl_1\t1000000\t0\t1000000\t+\tchr1\t{chr_len}\t0\t1000000\t1000000\t1000000\t60\tcg:Z:1000000=",
+                    f"fl_2\t1000000\t0\t1000000\t+\tchr1\t{chr_len}\t900000\t1900000\t1000000\t1000000\t60\tcg:Z:1000000=",
+                ],
+            )
+            meta = root / "metadata"
+            meta.mkdir(parents=True, exist_ok=True)
+            (meta / "reference.tsv").write_text(
+                "fasta_relpath\tfai_relpath\ndata/reference/ref.fa\tdata/reference/ref.fa.fai\n",
+                encoding="utf-8",
+            )
+            (meta / "datasets.tsv").write_text(
+                "dataset_name\tfasta_relpath\tfai_relpath\tassembler\n"
+                "DS1_hifiasm\tdata/datasets/DS1_hifiasm.fa\tdata/datasets/DS1_hifiasm.fa.fai\thifiasm\n"
+                "DS2_verkko\tdata/datasets/DS2_verkko.fa\tdata/datasets/DS2_verkko.fa.fai\tverkko\n"
+                "DS3_flye\tdata/datasets/DS3_flye.fa\tdata/datasets/DS3_flye.fa.fai\tflye\n",
+                encoding="utf-8",
+            )
+
+            cfg = ChimeraConfig(
+                min_arm_bp=250_000,
+                min_subblock_bp=100_000,
+                internal_jump_min_ref_gap_bp=1_000_000,
+                internal_jump_min_block_bp=250_000,
+                internal_jump_max_q_gap_bp=75_000,
+            )
+            stage12 = analyze_workspace_pafs(root, config=cfg)
+            self.assertEqual(len(stage12["assessments"]), 1)
+            assessment = stage12["assessments"][0]
+
+            target_fa = Path(tmp) / "blocked_targets.fa"
+            specs = build_local_assay_targets(
+                [assessment],
+                target_fa,
+                fasta_paths={"DS1_hifiasm": ds_hi_fa, "DS2_verkko": ds_vk_fa, "DS3_flye": ds_fl_fa},
+            )
+            self.assertEqual(len(specs), 1)
+            spec = specs[0]
+            self.assertEqual(spec.pre_breaker_reason, "homologous_repeat_shoulders")
+            self.assertFalse(spec.outward_control_rescued)
+            self.assertIsNone(spec.ctrl_left_id)
+            self.assertIsNone(spec.ctrl_right_id)
+            self.assertEqual(target_fa.read_text(encoding="utf-8"), "")
+
+            # End-to-end with BOTH HiFi and ONT reads: remains blocked with 0 minimap2 calls!
+            dummy_reads = _sample_reads(
+                {"chr1": chr_seq},
+                [("chr1", 100_000, 120_000, "+")],
+                Path(tmp) / "reads_hifi.fa",
+            )
+            dummy_ont = _sample_reads(
+                {"chr1": chr_seq},
+                [("chr1", 100_000, 130_000, "+")],
+                Path(tmp) / "reads_ont.fa",
+            )
+            with mock.patch.object(
+                q0_chimera_assay,
+                "stream_hash_and_align_library",
+                wraps=q0_chimera_assay.stream_hash_and_align_library,
+            ) as stream_spy:
+                cert, report = generate_q0_breakpoints_certificate(
+                    root,
+                    [dummy_reads],
+                    ont_reads=[dummy_ont],
+                    preset="map-hifi",
+                    threads=2,
+                    work_dir=Path(tmp) / "work_blocked",
+                    chimera_config=cfg,
+                    short_circuit_no_opposing=True,
+                )
+                self.assertEqual(stream_spy.call_count, 0)
+
+            assert cert is not None
+            self.assertFalse(cert["junctions"][0]["assay"]["powered"])
+            self.assertEqual(
+                report["assessments"][0]["assay"]["repeat_breaker_reason"],
+                "homologous_repeat_shoulders",
+            )
+            self.assertFalse(report["assessments"][0]["assay"]["outward_control_rescued"])
+            self.assertEqual(report["admitted_contigs"], {})
+
+            # Case B: Unique left arm + 300 kb low-complexity right arm (r_comp ~ 0.38, x_ovl > 0.50,
+            # never recovers >= 0.50 complexity within outward_control_max_dist_bp=250_000) -> blocked!
+            unique_left_300k = _fast_dna(300_000, 5210)
+            motif_3800 = unique_left_300k[-8_000:-5_400] + _fast_dna(1_200, 5211)
+            lowcomp_right_300k = (motif_3800 * 80)[:300_000]
+            ptg_lc = unique_left_300k + pocket + lowcomp_right_300k
+            target_lc = Path(tmp) / "blocked_lc_targets.fa"
+            specs_lc = build_local_assay_targets(
+                [assessment],
+                target_lc,
+                fasta_paths={"DS1_hifiasm": ds_hi_fa, "DS2_verkko": ds_vk_fa, "DS3_flye": ds_fl_fa},
+                sequences={("DS1_hifiasm", "ptg_rep"): ptg_lc},
+            )
+            self.assertEqual(specs_lc[0].pre_breaker_reason, "homologous_repeat_shoulders")
+            self.assertFalse(specs_lc[0].outward_control_rescued)
+            m_lc = score_junction_alignments(
+                specs_lc[0], [], library_hashes=["a" * 64], library_presets=["map-hifi"]
+            )
+            self.assertFalse(m_lc.powered)
+            self.assertEqual(m_lc.repeat_breaker_reason, "homologous_repeat_shoulders")
 
 
 if __name__ == "__main__":
