@@ -244,13 +244,19 @@ def publish_search(search, name=None, *, unclosed_families=None, bridge=None):
         insert = "" if trim else candidate["seq"]
         if trim:
             if homologous_trim is not None:
-                from DirectBridge import homologous_overlap
+                import DirectBridge as _direct_bridge
                 l_ov = candidate.get("left_overlap") or trim
-                if not (
-                    0 < trim <= len(right)
-                    and 0 < l_ov <= len(left)
-                    and homologous_overlap(left[-l_ov:], right[:trim])
-                ):
+                _verify_ov = getattr(_direct_bridge, "verified_original_overlap", None)
+                ok = (
+                    _verify_ov(left, right, trim, l_ov)
+                    if _verify_ov is not None
+                    else (
+                        0 < trim <= len(right)
+                        and 0 < l_ov <= len(left)
+                        and _direct_bridge.homologous_overlap(left[-l_ov:], right[:trim])
+                    )
+                )
+                if not ok:
                     raise ValueError(
                         "Overlapping bridge does not reconstruct homologous ends"
                     )

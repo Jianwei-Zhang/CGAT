@@ -116,7 +116,10 @@ def run_gap(base):
     job_started_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     overlap = MummerOverlap(Path(local.out) / "family-overlaps", int(local.edge))
     context = prepare_context(local, overlap.contract)
+    import DirectBridge as _direct_bridge
     from DirectBridge import windows, scan, external_winners, read_bridge, plan_winner
+    extract_baseline_internal_islands = getattr(_direct_bridge, "extract_baseline_internal_islands", None)
+    bridge_preserves_or_proves_islands = getattr(_direct_bridge, "bridge_preserves_or_proves_islands", None)
     from ExtensionFamilies import read_json
 
     context["code"]["DirectBridge.py"] = content_hash(
@@ -130,6 +133,7 @@ def run_gap(base):
     bridge = None
     alternatives = {}
     baseline = getattr(local,"tandem_baseline",None)
+    internal_island_seqs = []
     if baseline:
         path = Path(local.out) / "bridge-locus.json"
         if path.is_file():
@@ -140,6 +144,14 @@ def run_gap(base):
             context['bridge_locus'] = {k: getattr(local, k, None) for k in
                                        ('chromosome','gap_span0','internal_islands','certify_locus')}
             local.locus_baseline_sha256 = context['files'][str(Path(baseline).resolve())]
+        if (extract_baseline_internal_islands is not None
+                and getattr(local, "internal_islands", False)
+                and getattr(local, "chromosome", None)
+                and getattr(local, "gap_span0", None)):
+            internal_island_seqs = extract_baseline_internal_islands(
+                baseline, local.chromosome, local.gap_span0
+            )
+            local.internal_island_seqs = internal_island_seqs
     if getattr(local, "bridge_plan", None) or getattr(local, "bridge_contigs", None) or getattr(local, "read_bridge_plan", None):
         wing_pair = windows(local.seqleft, local.seqright, int(local.edge))
     if getattr(local, "read_bridge_plan", None):
@@ -161,6 +173,12 @@ def run_gap(base):
                 local.out, baseline=baseline, alternatives=alternatives,
             )
         ).get("gap")
+    if bridge and getattr(local, "internal_islands", False):
+        if internal_island_seqs:
+            if bridge_preserves_or_proves_islands is not None and not bridge_preserves_or_proves_islands(bridge, internal_island_seqs):
+                bridge = None
+        elif bridge[0].get("length", 0) <= 0:
+            bridge = None
     seeds = [("L", "rightward", local.seqleft), ("R", "leftward", local.seqright)]
     overlap.configure_boundaries(local, seeds)
     prep_elapsed = round(max(0.0, time.monotonic() - t_job0), 3)
@@ -198,6 +216,12 @@ def run_gap(base):
         bridge = None
     elif not bridge and not (Path(local.out) / "family-result.json").is_file():
         bridge = read_bridge(search, local, wing_pair)
+        if bridge and getattr(local, "internal_islands", False):
+            if internal_island_seqs:
+                if bridge_preserves_or_proves_islands is not None and not bridge_preserves_or_proves_islands(bridge, internal_island_seqs):
+                    bridge = None
+            elif bridge[0].get("length", 0) <= 0:
+                bridge = None
     for attr in ("bridge_plan", "read_bridge_plan"):
         path = getattr(local, attr, None)
         if path:

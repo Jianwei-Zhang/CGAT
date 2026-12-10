@@ -226,10 +226,16 @@ def clip_at_boundary(record, side):
     return record["qlen"]-record["qe"] if side == "L" else record["qs"]
 
 
+def _effective_repair_window(length, policy):
+    """Shrink terminal repair window on short flanks while preserving >=1,000 bp core."""
+    return min(policy["repair_window"], max(0, length - 1000))
+
+
 def has_interior_anchor(record, side, length, policy):
     # Check aligned query coverage *inside* the protected core, not just the
     # total alignment span (which could mostly be within the repair window).
-    start, end = (0, length-policy["repair_window"]) if side == "L" else (policy["repair_window"], length)
+    window = _effective_repair_window(length, policy)
+    start, end = (0, length - window) if side == "L" else (window, length)
     q = record["qs"]
     matched = 0
     for op, _, qn, _, _ in record["ops"]:
@@ -264,13 +270,15 @@ def read_support(ref, edits, records, *, side, left_length, gap_length, policy=P
         strands = set()
         unresolved = 0
         pad = min(policy["projection_padding"], policy["read_margin"]) if projected else 0
+        l_window = _effective_repair_window(left_length, policy)
+        r_window = _effective_repair_window(max(0, len(ref) - left_length - gap_length), policy)
         for rid, record in unique.items():
             if record["ts"] > start-policy["read_margin"] or record["te"] < end+policy["read_margin"]:
                 continue
             # Require an interior original anchor, not only reads of the draft extension.
-            if side == "L" and record["ts"] > left_length-policy["repair_window"]-policy["anchor"]:
+            if side == "L" and record["ts"] > left_length - l_window - policy["anchor"]:
                 continue
-            if side == "R" and record["te"] < left_length+gap_length+policy["repair_window"]+policy["anchor"]:
+            if side == "R" and record["te"] < left_length + gap_length + r_window + policy["anchor"]:
                 continue
             if projected:
                 allele = terminal_projection_allele(record, ref, start, end, pad,
@@ -331,7 +339,7 @@ def consensus_proposals(ref, records, *, side, left_length, gap_length, policy=P
     """
     offset = 0 if side == "L" else left_length+gap_length
     length = left_length if side == "L" else len(ref)-offset
-    window = min(policy["repair_window"], max(0, length-1000))
+    window = _effective_repair_window(length, policy)
     lo, hi = (length-window, length) if side == "L" else (offset, offset+window)
     alleles = {}
     for platform, record in records:
@@ -560,7 +568,7 @@ class BoundaryVerifier:
         anchors = {}
         for side in ("L", "R"):
             length = len(original[side])
-            window = min(self.policy["repair_window"], max(0, length-1000))
+            window = _effective_repair_window(length, self.policy)
             hits = [r for r in mapped if r["name"] == side and r["primary"] and r["strand"] == "+"
                     and r["qlen"] == length and r["tlen"] == len(draft)
                     and r["mapq"] >= self.policy["min_mapq"]
@@ -634,6 +642,11 @@ class BoundaryVerifier:
                 return None, "unresolved_original_overlap_cut"
             if (candidate.evidence or {}).get("tandem_cuts"):
                 return None,"tandem_overhang_not_original_overlap_dedup"
+            from DirectBridge import verified_original_overlap
+            if not verified_original_overlap(original["L"], original["R"], trim):
+                return None, "unproven_original_overlap"
+            if getattr(self.base, "internal_islands", False):
+                return None, "overlap_cannot_preserve_internal_island"
             if requires_seam:
                 if not self.sources:
                     return None, "insufficient_spanning_reads_for_medium_overlap"
@@ -673,7 +686,7 @@ class BoundaryVerifier:
             proposals = {}
             for side in ("L", "R"):
                 proposed = original_edits(anchors[side])
-                window = min(self.policy["repair_window"], max(0, len(original[side])-1000))
+                window = _effective_repair_window(len(original[side]), self.policy)
                 proposals[side] = []
                 for edit in proposed:
                     # A normalized event must also remain inside its permitted end.
@@ -685,7 +698,7 @@ class BoundaryVerifier:
                     else:
                         summary["repairs"].append(dict(edit, side=side, status="protected", reason="outside_bounded_terminal_window"))
             support_records = []
-            if self.sources and (requires_seam or preserve or projected or any(len(original[side]) >= self.policy["repair_window"]+self.policy["anchor"] for side in ("L", "R"))):
+            if self.sources and (requires_seam or preserve or projected or any(len(original[side]) >= 1000 + self.policy["anchor"] for side in ("L", "R"))):
                 reference = root/"protected.fa"
                 reference.write_text(">protected\n"+protected+"\n")
                 margin = self.policy["repair_window"] + self.policy["anchor"] + 5000
@@ -819,6 +832,22 @@ class BoundaryVerifier:
             max([r["end0"] for r in accepted if r["side"] == "R"] or [0]))
         plan = {"schema": 1, "identity": identity, "summary": summary, "pieces": pieces,
                 "originals": {"L": a.__dict__, "R": b.__dict__}}
+        if summary["mode"] == "gap" and getattr(self.base, "internal_islands", False):
+            islands = getattr(self.base, "internal_island_seqs", None)
+            if islands is None and self.baseline and getattr(self.base, "chromosome", None) and getattr(self.base, "gap_span0", None):
+                from DirectBridge import extract_baseline_internal_islands
+                islands = extract_baseline_internal_islands(
+                    self.baseline, self.base.chromosome, self.base.gap_span0
+                )
+                self.base.internal_island_seqs = islands
+            if islands:
+                from DirectBridge import islands_uniquely_retained_in_order
+                delivered_gap = plan_sequence(plan)
+                left_keep = len(original["L"]) - summary["left_replace_bases"]
+                right_keep = len(original["R"]) - summary["right_replace_bases"]
+                integration_slice = delivered_gap[left_keep : len(delivered_gap) - right_keep]
+                if not islands_uniquely_retained_in_order(integration_slice, islands):
+                    return None, "merged_gap_does_not_preserve_internal_islands"
         if (candidate.evidence or {}).get("tandem_cuts"):
             # Verify the delivered allele, not a clamped gap coordinate or an
             # intermediate draft that did not retain the original flanks.
