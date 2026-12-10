@@ -69,8 +69,12 @@ from .q0_breakpoints import (
     INTERNAL_COLLAPSE_KIND,
     MAX_BRACKET_BP,
     MAX_INTERNAL_COLLAPSE_BRACKET_BP,
+    MIN_INTRA_WITNESS_SEPARATION_BP,
+    MIN_READ_EVIDENCE_ARM_BP,
+    READ_EVIDENCE_ADMISSION,
     SCHEMA,
     arms,
+    is_junction_admitted,
     review,
 )
 from .q0_sources import Q0EvidenceError
@@ -1048,7 +1052,17 @@ def _filter_nonredundant_blocks(
     ranked = sorted(unique_blocks, key=lambda b: (-b.q_cov, -b.r_cov, b.q_start, b.target, b.strand))
     kept: list[CollinearBlock] = []
     for cand in ranked:
-        if any(other.q_start <= cand.q_start and cand.q_end <= other.q_end for other in kept):
+        # Containment is only redundancy on the same reference chromosome. A block on a
+        # different chromosome that a merged host block happens to span is the
+        # cross-chromosome junction itself; dropping it would hide the translocation from
+        # Stage 1. Same-chromosome opposite-strand inversions remain contained so a
+        # continuous host carrier is not split into bogus intra-chromosomal pairs.
+        if any(
+            other.target == cand.target
+            and other.q_start <= cand.q_start
+            and cand.q_end <= other.q_end
+            for other in kept
+        ):
             continue
         same_chr_ivs = [iv for other in kept if other.target == cand.target for iv in other.q_ivs]
         if same_chr_ivs:
@@ -1059,6 +1073,185 @@ def _filter_nonredundant_blocks(
         kept.append(cand)
     kept.sort(key=lambda b: (b.q_start, b.q_end, b.target, b.strand))
     return kept
+
+
+def _collinear_block_from_pairs(
+    target: str,
+    strand: str,
+    ivs: Sequence[tuple[tuple[int, int], tuple[int, int]]],
+) -> CollinearBlock | None:
+    """Reconstruct a CollinearBlock from paired (q_iv, r_iv) hits respecting strand orientation."""
+    if not ivs:
+        return None
+    q_ivs = tuple(q for q, _ in ivs)
+    r_ivs = tuple(r for _, r in ivs)
+    q_cov = covered_bp(q_ivs)
+    if q_cov <= 0:
+        return None
+    q_start = min(q[0] for q in q_ivs)
+    q_end = max(q[1] for q in q_ivs)
+    r_start = min(r[0] for r in r_ivs)
+    r_end = max(r[1] for r in r_ivs)
+    if strand == "+":
+        qs_refs = [r[0] for q, r in ivs if q[0] == q_start]
+        qe_refs = [r[1] for q, r in ivs if q[1] == q_end]
+        ref_at_q_start = min(qs_refs) if qs_refs else r_start
+        ref_at_q_end = max(qe_refs) if qe_refs else r_end
+    else:
+        qs_refs = [r[1] for q, r in ivs if q[0] == q_start]
+        qe_refs = [r[0] for q, r in ivs if q[1] == q_end]
+        ref_at_q_start = max(qs_refs) if qs_refs else r_end
+        ref_at_q_end = min(qe_refs) if qe_refs else r_start
+    return CollinearBlock(
+        target=target,
+        strand=strand,
+        q_start=q_start,
+        q_end=q_end,
+        r_start=r_start,
+        r_end=r_end,
+        q_cov=q_cov,
+        r_cov=covered_bp(r_ivs),
+        ref_at_q_start=ref_at_q_start,
+        ref_at_q_end=ref_at_q_end,
+        q_ivs=q_ivs,
+        r_ivs=r_ivs,
+    )
+
+
+def _split_block_at_foreign_pocket(
+    block: CollinearBlock,
+    pocket_start: int,
+    pocket_end: int,
+    *,
+    max_boundary_tol_bp: int = MAX_BRACKET_BP,
+) -> list[CollinearBlock]:
+    """Split one merged host block into the two flanks outside an embedded foreign pocket.
+
+    Every constituent hit of ``block`` must sit cleanly on the left or right flank (allowing
+    bounded micro-homology overlap or unaligned gap up to ``max_boundary_tol_bp`` at each
+    pocket boundary). If any host hit bridges across or lies inside the pocket interior, or
+    if either flank does not meet the pocket within ``max_boundary_tol_bp``, returns ``[]``
+    so the caller keeps the original block rather than fabricating coordinates.
+    """
+    if (
+        max_boundary_tol_bp < 0
+        or not (block.q_start < pocket_start < pocket_end < block.q_end)
+        or len(block.q_ivs) != len(block.r_ivs)
+        or len(block.q_ivs) < 2
+    ):
+        return []
+
+    left_ivs: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    right_ivs: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    for q, r in zip(block.q_ivs, block.r_ivs):
+        qs, qe = q
+        is_left = (qe <= pocket_start) or (
+            qs < pocket_start < qe <= pocket_start + max_boundary_tol_bp and qe < pocket_end
+        )
+        is_right = (qs >= pocket_end) or (
+            pocket_end - max_boundary_tol_bp <= qs < pocket_end < qe and qs > pocket_start
+        )
+        if is_left and not is_right:
+            left_ivs.append((q, r))
+        elif is_right and not is_left:
+            right_ivs.append((q, r))
+        else:
+            # Hit bridges across the pocket interior, lies inside the pocket, or protrudes
+            # deeper than max_boundary_tol_bp: never drop host hits or fabricate a split.
+            return []
+
+    if not left_ivs or not right_ivs:
+        return []
+
+    left_q_end = max(q[1] for q, _ in left_ivs)
+    right_q_start = min(q[0] for q, _ in right_ivs)
+    if (
+        abs(pocket_start - left_q_end) > max_boundary_tol_bp
+        or abs(right_q_start - pocket_end) > max_boundary_tol_bp
+    ):
+        return []
+
+    left_piece = _collinear_block_from_pairs(block.target, block.strand, left_ivs)
+    right_piece = _collinear_block_from_pairs(block.target, block.strand, right_ivs)
+    if left_piece is None or right_piece is None:
+        return []
+    return [left_piece, right_piece]
+
+
+def _candidate_foreign_pockets(
+    block: CollinearBlock,
+    all_blocks: Sequence[CollinearBlock],
+    max_boundary_tol_bp: int,
+) -> list[tuple[int, int]]:
+    """Return deterministic candidate foreign pocket spans strictly inside ``block``."""
+    embedded = [
+        other
+        for other in all_blocks
+        if other.target != block.target
+        and block.q_start < other.q_start
+        and other.q_end < block.q_end
+    ]
+    if not embedded:
+        return []
+    embedded.sort(key=lambda b: (-b.q_cov, b.q_start, b.q_end, b.target, b.strand))
+    spans: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for other in embedded:
+        span = (other.q_start, other.q_end)
+        if span not in seen:
+            seen.add(span)
+            spans.append(span)
+    # Also include merged contiguous runs of embedded foreign blocks (e.g. an inverted or
+    # multi-block foreign insertion whose outer edges meet the host flanks).
+    by_pos = sorted(embedded, key=lambda b: (b.q_start, b.q_end))
+    run_start, run_end = by_pos[0].q_start, by_pos[0].q_end
+    for other in by_pos[1:]:
+        if other.q_start <= run_end + max_boundary_tol_bp:
+            run_end = max(run_end, other.q_end)
+        else:
+            if (run_start, run_end) not in seen:
+                seen.add((run_start, run_end))
+                spans.append((run_start, run_end))
+            run_start, run_end = other.q_start, other.q_end
+    if (run_start, run_end) not in seen:
+        seen.add((run_start, run_end))
+        spans.append((run_start, run_end))
+    return spans
+
+
+def _expose_embedded_foreign_blocks(
+    blocks: Sequence[CollinearBlock],
+    *,
+    max_boundary_tol_bp: int = MAX_BRACKET_BP,
+) -> list[CollinearBlock]:
+    """Iteratively split host mega-blocks around all qualifying embedded foreign pockets.
+
+    ``merge_collinear_blocks`` joins same-axis rows that are collinear in reference order, so a
+    query that inserts one or more foreign-chromosome arms between flanking arms of a host
+    chromosome collapses the host into one mega-block. Each split strictly partitions the host
+    block's constituent hits into smaller pieces, guaranteeing deterministic termination.
+    """
+    worklist: list[CollinearBlock] = list(blocks)
+    result: list[CollinearBlock] = []
+    while worklist:
+        block = worklist.pop(0)
+        pockets = _candidate_foreign_pockets(block, blocks, max_boundary_tol_bp)
+        split_pieces: list[CollinearBlock] = []
+        for pocket_start, pocket_end in pockets:
+            split_pieces = _split_block_at_foreign_pocket(
+                block,
+                pocket_start,
+                pocket_end,
+                max_boundary_tol_bp=max_boundary_tol_bp,
+            )
+            if split_pieces:
+                break
+        if split_pieces:
+            worklist = split_pieces + worklist
+        else:
+            result.append(block)
+    result.sort(key=lambda b: (b.q_start, b.q_end, b.target, b.strand))
+    return result
 
 
 def _all_clipped_rows_have_cigar(
@@ -1113,6 +1306,11 @@ def discover_chimera_candidates(
             if len(blocks) >= 2
             else []
         )
+        if len(nonredundant) >= 2:
+            nonredundant = _expose_embedded_foreign_blocks(
+                nonredundant,
+                max_boundary_tol_bp=cfg.max_bracket_bp,
+            )
 
         raw_pairs: list[tuple[str, int, CollinearBlock, str, int, CollinearBlock, str]] = []
         if len(nonredundant) >= 2:
@@ -1367,6 +1565,11 @@ def _dataset_shares_junction(
         )
         if len(blocks) < 2:
             continue
+        if not candidate.is_intra_chromosomal:
+            blocks = _expose_embedded_foreign_blocks(
+                blocks,
+                max_boundary_tol_bp=cfg.max_bracket_bp,
+            )
         left_blocks = [b for b in blocks if b.target == candidate.left_target]
         right_blocks = [b for b in blocks if b.target == candidate.right_target]
         for lb in left_blocks:
@@ -1660,23 +1863,51 @@ def assess_opposing_assemblies(
     )
 
 
+def read_evidence_eligible(candidate: CandidateJunction, config: ChimeraConfig | None = None) -> bool:
+    """Cross-chromosome junction with two large arms: raw reads must decide it.
+
+    Stage 1 only builds such pairs from ``major_arms`` whose covered arm bases already
+    reached ``min_arm_bp``; this predicate re-states the same bound explicitly (along
+    with geometric contig bounds and the bracket limit) so the certificate producer and
+    the independent ``q0_breakpoints.review()`` validator share one definition.
+    """
+    cfg = config or ChimeraConfig()
+    arm_floor = max(cfg.min_arm_bp, MIN_READ_EVIDENCE_ARM_BP)
+    max_bracket = min(cfg.max_bracket_bp, MAX_BRACKET_BP)
+    return (
+        not candidate.is_intra_chromosomal
+        and not candidate.is_internal_collapse
+        and candidate.left_arm_bp >= arm_floor
+        and candidate.right_arm_bp >= arm_floor
+        and candidate.left_arm_bp <= candidate.left_edge
+        and candidate.right_arm_bp <= candidate.contig_length - candidate.right_edge
+        and candidate.bracket_bp <= max_bracket
+    )
+
+
 def select_proposed_parent_assessments(
     assessments: Sequence[OpposingAssessment],
+    config: ChimeraConfig | None = None,
 ) -> list[OpposingAssessment]:
     """Select candidate switches requiring Stage 3 read assay.
 
-    Returns ``[]`` when zero candidates pass Stage 1+2 opposing consensus, enabling a
-    zero-overhead short-circuit before touching any raw HiFi read files.
+    Returns ``[]`` when zero candidates pass Stage 1+2 opposing consensus or qualify
+    for large-arm cross-chromosome read-evidence admission, enabling a zero-overhead
+    short-circuit before touching any raw HiFi read files.
     When a parent contig has any proposed cross-chromosome switch, ALL cross-chromosome
     switches on that parent are kept so ``q0_breakpoints.review()`` preserves strict
     cross-chromosome parent-atomicity. Intra-chromosomal switches are selected when
     they individually achieve opposing consensus so shared biological inversions do
     not trigger unnecessary read assay or veto unrelated cross-chromosome cuts.
+    Cross-chromosome switches with both collinear arms ``>= max(min_arm_bp, 1 Mb)`` are
+    always selected: assembly agreement is not independent evidence, so those joins are
+    decided by raw-read support alone.
     """
     proposed_cross_parents = {
         (a.candidate.dataset, a.candidate.contig)
         for a in assessments
-        if a.has_opposing_consensus and not a.candidate.is_intra_chromosomal
+        if not a.candidate.is_intra_chromosomal
+        and (a.has_opposing_consensus or read_evidence_eligible(a.candidate, config))
     }
     selected = [
         a
@@ -2395,7 +2626,10 @@ def score_junction_alignments(
                         if direct_span or shifted_span:
                             left_alternative += 1
                             break
-            elif spec.alt_left_id is not None:
+            else:
+                # Fallback when no spanning opposing witness exists (terminal witness or
+                # read-evidence-only junction without opposing assemblies): count reads
+                # cleanly anchored on the left flank and clipped right at the junction.
                 for h in junc_hits:
                     if (
                         h.identity >= min_id
@@ -2427,7 +2661,10 @@ def score_junction_alignments(
                         if direct_span or shifted_span:
                             right_alternative += 1
                             break
-            elif spec.alt_right_id is not None:
+            else:
+                # Fallback when no spanning opposing witness exists (terminal witness or
+                # read-evidence-only junction without opposing assemblies): count reads
+                # cleanly anchored on the right flank and clipped right at the junction.
                 for h in junc_hits:
                     if (
                         h.identity >= min_id
@@ -3165,14 +3402,17 @@ def build_breakpoint_certificate(
     fasta_hashes: Mapping[str, str],
     paf_hashes: Mapping[str, str],
     only_admitted: bool = False,
+    config: ChimeraConfig | None = None,
 ) -> dict[str, object]:
     """Emit a deterministic, hash-bound ``lgz_q0_reviewed_breakpoints_v1`` certificate."""
     if len(assessments) != len(assays):
         raise ValueError("assessments and assays length mismatch")
+    cfg = config or ChimeraConfig()
 
-    junctions: list[dict[str, object]] = []
+    evaluated: list[tuple[CandidateJunction, dict[str, object], bool]] = []
     for assessment, metrics in zip(assessments, assays):
         cand = assessment.candidate
+        read_evidence = read_evidence_eligible(cand, cfg)
         item = {
             "dataset": cand.dataset,
             "contig": cand.contig,
@@ -3207,29 +3447,65 @@ def build_breakpoint_certificate(
             ],
             "assay": metrics.to_certificate_dict(),
         }
+        if read_evidence:
+            item["admission"] = READ_EVIDENCE_ADMISSION
+            item["arms_bp"] = {"left": int(cand.left_arm_bp), "right": int(cand.right_arm_bp)}
+
+        admit = True
         if only_admitted:
-            max_bracket = MAX_INTERNAL_COLLAPSE_BRACKET_BP if cand.is_internal_collapse else MAX_BRACKET_BP
-            spans_ok = (metrics.credible_spans == 0) or (
-                cand.is_internal_collapse
-                and metrics.credible_spans <= 1
-                and min(metrics.left_controls, metrics.right_controls) >= 10
+            opposing_methods: set[str] = set()
+            seen_digests: set[str] = set()
+            source_digest = fasta_hashes[cand.dataset]
+            for w in assessment.opposing_witnesses:
+                digest = fasta_hashes[w.dataset]
+                distinct_or_sep = (
+                    w.left_contig != w.right_contig
+                    or (
+                        cand.is_intra_chromosomal
+                        and w.collinear_separation_bp is not None
+                        and w.collinear_separation_bp >= MIN_INTRA_WITNESS_SEPARATION_BP
+                    )
+                )
+                if (
+                    digest != source_digest
+                    and digest not in seen_digests
+                    and w.method
+                    and w.method not in opposing_methods
+                    and w.left_contig
+                    and w.right_contig
+                    and distinct_or_sep
+                ):
+                    opposing_methods.add(w.method)
+                    seen_digests.add(digest)
+            admit = is_junction_admitted(
+                read_evidence=read_evidence,
+                is_internal_collapse=cand.is_internal_collapse,
+                shared_junction=bool(item["shared_junction"]),
+                opposing_method_count=len(opposing_methods),
+                powered=bool(metrics.powered),
+                credible_spans=int(metrics.credible_spans),
+                left_controls=int(metrics.left_controls),
+                right_controls=int(metrics.right_controls),
+                left_alternative=int(metrics.left_alternative),
+                right_alternative=int(metrics.right_alternative),
+                bracket_bp=cand.bracket_bp,
             )
-            alt_ok = (min(metrics.left_alternative, metrics.right_alternative) >= 3) or (
-                cand.is_internal_collapse
-                and max(metrics.left_alternative, metrics.right_alternative) >= 6
-            )
-            admit = (
-                not item["shared_junction"]
-                and spans_ok
-                and metrics.powered
-                and min(metrics.left_controls, metrics.right_controls) >= 5
-                and alt_ok
-                and len({w.method for w in assessment.opposing_witnesses}) >= 2
-                and cand.bracket_bp <= max_bracket
-            )
-            if not admit:
-                continue
-        junctions.append(item)
+        evaluated.append((cand, item, admit))
+
+    if only_admitted:
+        # Match q0_breakpoints.review() strict cross-chromosome parent atomicity exactly.
+        failed_cross_parents = {
+            (cand.dataset, cand.contig)
+            for cand, _item, admit in evaluated
+            if not cand.is_intra_chromosomal and not admit
+        }
+        junctions = [
+            item
+            for cand, item, admit in evaluated
+            if admit and (cand.is_intra_chromosomal or (cand.dataset, cand.contig) not in failed_cross_parents)
+        ]
+    else:
+        junctions = [item for _cand, item, _admit in evaluated]
 
     junctions.sort(
         key=lambda j: (
@@ -3439,7 +3715,11 @@ def generate_q0_breakpoints_certificate(
         keep_cigar=True,
     )
     all_assessments: list[OpposingAssessment] = stage12["assessments"]
-    selected = select_proposed_parent_assessments(all_assessments) if short_circuit_no_opposing else all_assessments
+    selected = (
+        select_proposed_parent_assessments(all_assessments, chimera_config)
+        if short_circuit_no_opposing
+        else all_assessments
+    )
 
     if short_circuit_no_opposing and not selected:
         report = {
@@ -3499,6 +3779,7 @@ def generate_q0_breakpoints_certificate(
         fasta_hashes=fa_hashes,
         paf_hashes=p_hashes,
         only_admitted=only_admitted,
+        config=chimera_config,
     )
 
     flat_lengths = {(ds, ctg): length for ds, ctg_map in ds_lens.items() for ctg, length in ctg_map.items()}
