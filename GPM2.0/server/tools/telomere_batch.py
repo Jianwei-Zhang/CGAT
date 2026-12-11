@@ -221,12 +221,17 @@ def _current_degap_engine_identity():
     }
 
 
-# Pre-30cd82a5 (single-read hifiasm skip) DEGAP TelSeeker engine identities whose
-# completed telomere refinement outputs remain scientifically identical.
+# Pre-9e024c86 (DEGAP batch rough-scan cap / single-read hifiasm skip) DEGAP
+# TelSeeker engine identities whose completed telomere refinement outputs remain
+# scientifically identical.
 _COMPAT_DEGAP_ENGINES = (
     {
         "revision": "be9e063bfe2559ae9d40772aa5983d41e7d58a7e",
         "source_sha256": "8a223ea1d5f1a92f713df5bb844dd943966a2be3e219678fdf79fbe7510de945",
+    },
+    {
+        "revision": "30cd82a51b6ec8597db3687bbafacc0f283a2c35",
+        "source_sha256": "4637f1ddee069914d2185b1f911988308ec2ad1dc172c373ff7a44b3d3021846",
     },
 )
 _COMPAT_DEGAP_RUNTIME_SHAS = frozenset({

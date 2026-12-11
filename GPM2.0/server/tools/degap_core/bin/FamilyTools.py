@@ -575,7 +575,9 @@ class _RoughRouter:
 
 def _rough_wave(manifest, requests, scratch=None, progress=None):
     """Only route canonical records. rg still decides rough hits and longest ties."""
-    if len(requests) > MAX_MEMBERS or sum(Path(r['patterns']).stat().st_size for r in requests) > MAX_PATTERNS:
+    if (len(requests) > MAX_MEMBERS or
+            sum(row[2] for row in manifest) > _batch_scan_max_bytes() or
+            sum(Path(r['patterns']).stat().st_size for r in requests) > MAX_PATTERNS):
         return False
     remaining = scratch if scratch is not None else MAX_SPOOL
     words = []
@@ -632,6 +634,22 @@ def _rough_wave(manifest, requests, scratch=None, progress=None):
 MAX_MEMBERS = 16
 MAX_PATTERNS = 1 << 20
 MAX_SPOOL = 4 << 30
+# Pure-Python Aho-Corasick routing in _rough_wave is ~100-300x slower than
+# multi-core SIMD rg on GiB-scale read pools and pins waves to 1 CPU core.
+# Keep batched routing strictly for small inputs; large pools fall straight
+# through to parallel native rg.
+MAX_BATCH_INPUT_BYTES = 16 << 20
+
+
+def _batch_scan_max_bytes():
+    raw = os.environ.get('DEGAP_BATCH_SCAN_MAX_BYTES')
+    if raw is None or not raw.strip():
+        return MAX_BATCH_INPUT_BYTES
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return MAX_BATCH_INPUT_BYTES
+    return max(0, value)
 
 
 def _publish(path, data):
@@ -696,7 +714,8 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
     if not root or os.environ.get('RIPGREP_CONFIG_PATH') or os.environ.get('DEGAP_DISABLE_BATCH_SCAN'):
         return False
     manifest = _manifest(parts)
-    if len({row[0] for row in manifest}) != len(manifest):
+    if (len({row[0] for row in manifest}) != len(manifest) or
+            sum(row[2] for row in manifest) > _batch_scan_max_bytes()):
         return False
     with Path(patterns).open('rb') as stream:
         data = stream.read(MAX_PATTERNS+1)

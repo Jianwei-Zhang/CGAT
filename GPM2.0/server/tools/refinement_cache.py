@@ -62,6 +62,7 @@ _COMPAT_ADAPTER_SHAS = {
         "029f2dcb35c49a5397d52b4e60032d7b98bd7aade67ff9e1d80d471d86eae749",
         "251258c9339ff719429292d1a356c03a2698a52c37849f8b7ce326bde57f96d9",
         "d225f76a69aea16a2b04928c38a2f4ed4006b8577ecf1fee13f6865fc65577e4",
+        "afd8f8714ea192f0b3487b1302e17bca5a3b2592a3780360cd04ca44e785c06c",
     }),
     "refinement_lr_units.py": frozenset({
         "96812685c792e96853d14f53aa10e6a1723ed361c17055d6bbf3a96d42c62bbf",
@@ -116,6 +117,7 @@ _COMPAT_TOOL_REVISIONS = {
     "degap": frozenset({
         "f33576f6b0f3ed74470233bcc563be6d1ffa392a",
         "be9e063bfe2559ae9d40772aa5983d41e7d58a7e",
+        "30cd82a51b6ec8597db3687bbafacc0f283a2c35",
     }),
 }
 

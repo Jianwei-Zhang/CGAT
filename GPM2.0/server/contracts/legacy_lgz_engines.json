@@ -2,7 +2,7 @@
   "current_degap_core": {
     "files_sha256": {
       "tools/degap_core/README.md": "61442ce09f0e28ca884e4dd1874f8cfd971ea2d331c9ba21453b33ae1ad9a341",
-      "tools/degap_core/SOURCE.json": "4637f1ddee069914d2185b1f911988308ec2ad1dc172c373ff7a44b3d3021846",
+      "tools/degap_core/SOURCE.json": "84a960e1111d568841965bf4726e4396dc0c61cb3801a5147b4ff9ab72fba483",
       "tools/degap_core/bin/AutoGapfiller.py": "baee8be92b7a0f4e1848b11b1b0ba1bc93ebdc518cfc12bbc9f722196d123f32",
       "tools/degap_core/bin/AutoGapfillerPart1.py": "db52dbb3694542df8ccbea2364bd9c549181564ae9a9d5383eb31c845d9f6706",
       "tools/degap_core/bin/AutoGapfillerPart2.py": "a347c235c289ae1af5f755f9b61823415a10606796c41b40de6930c07658b526",
@@ -25,7 +25,7 @@
       "tools/degap_core/bin/FamilyResult.py": "3ad9d0d5e36cbc43b473834afcfadad3c3225703281a64add80e85754664a4b4",
       "tools/degap_core/bin/FamilyRound.py": "c100dd28d326e36a6a98965043d851f829d5ed04d2d9f72f1f9386b35b98ecac",
       "tools/degap_core/bin/FamilyTelomere.py": "f2f5b32951caa253945c0678928a414de26a16ef62e38b4222ec7eca92356ffd",
-      "tools/degap_core/bin/FamilyTools.py": "24d2be02a6af8f6526add2776a8fbfab169733d5d44e5269bfca95fc2cdd0d69",
+      "tools/degap_core/bin/FamilyTools.py": "ece15e18cb64e270859f8f264ab413e2b2f6e0515896772a4e4778006bb925ba",
       "tools/degap_core/bin/FindExtensionContigs.py": "930372e2f3577901a7507cb54eca7dc486a4728677f5ccaceeb9fb3dc8f2cfa5",
       "tools/degap_core/bin/FindExtensionReads.py": "c108caa4ca6c496daf0e743bcf727cf7e58ccdaee9d32f0c8e5436508de0f49c",
       "tools/degap_core/bin/GapFillDefaults.py": "d686efe03f56108b4b4cc524efa32a9bc34d9108a00622a9dc2bbab1202aabdd",
@@ -59,7 +59,7 @@
       "tools/degap_core/bin/selectRawReads.py": "a774e41010848e859dab2376a96cf18e1606d36b8151440eb359dea53fcd1e3c",
       "tools/degap_core/environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
     },
-    "revision": "30cd82a51b6ec8597db3687bbafacc0f283a2c35"
+    "revision": "9e024c86c567d5dc07892212eef73d24ec0df177"
   },
   "engines": [
     {
