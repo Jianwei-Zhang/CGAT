@@ -1101,20 +1101,20 @@ class CGATRound3ReviewFixTests(unittest.TestCase):
             )
 
             # (d) Cross-node shared-filesystem st_dev drift (e.g. Lustre/GPFS compute node change)
-            # where every byte's SHA-256 matches MUST verify & refresh stat-v2 instead of failing.
+            # where every byte's SHA-256 matches MUST verify without failing AND keep parts.json
+            # strictly immutable so sealed native_complete.json input digests remain valid.
             drifted = json.loads(manifest.read_text())
             drifted["pool_stat"]["dev"] = int(drifted["pool_stat"]["dev"]) + 1
             drifted["outputs"][chunk.name] = "0" * 64
             manifest.chmod(0o644)
             manifest.write_text(json.dumps(drifted))
+            drifted_bytes = manifest.read_bytes()
             with patch.object(ref_reads.subprocess, "run", side_effect=AssertionError("cross-node drift must not re-split")):
                 self.assertEqual(
                     ref_reads.prepare_degap_parts_for_pool(big_fa, 1, seal, expected_fasta_sha=orig_sha),
                     parts_dir,
                 )
-            refreshed = json.loads(manifest.read_text())
-            self.assertEqual(refreshed["pool_stat"], ref_reads._full_stat_identity(big_fa))
-            self.assertEqual(refreshed["outputs"][chunk.name], ref_reads._shard_stat_digest(chunk))
+            self.assertEqual(manifest.read_bytes(), drifted_bytes)
 
     def test_r3_p2_2_independent_cache_root_and_0700_ont_quality_cache_dir(self):
         import stat as stat_mod

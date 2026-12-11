@@ -72,6 +72,7 @@ _COMPAT_ADAPTER_SHAS = {
     "refinement_reads.py": frozenset({
         "9185dc6496a06a4b0287e2f5c1083b92d74b372749dbd447f0ea49d57c1d02f1",
         "83c292e3f0e4664ac71a4f17445f0d9547fb0993dbbee3b2cf190761244e3954",
+        "3bc7d26007d4de9198b94207c3a6478df1ef413f56584ea71f45617248a8b76e",
     }),
     "refinement_recipes.py": frozenset({
         "dc2af1392814d1dd881c3863bb1d9e44514efcb9a97f88d6e0598369cb4ccaef",

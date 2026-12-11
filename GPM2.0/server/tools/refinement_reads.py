@@ -812,17 +812,10 @@ def _verify_parts_receipt(
         combined_sha, per_shard, streamed_bytes = _stream_ordered_shards(files, reads_count)
         if streamed_bytes != fasta_size or combined_sha != actual_pool_sha or per_shard != sha_map:
             raise ToolError('Existing DEGAP parts changed; preserve them for inspection')
-        if digest_mode == 'stat-v2':
-            refreshed_outputs = {
-                p.name: (per_shard[p.name] if p.stat().st_size < _FAST_STAT_MIN_BYTES else _shard_stat_digest(p))
-                for p in files
-            }
-            if allow_legacy_upgrade and (pool_stat != current_pool_stat or refreshed_outputs != outputs):
-                # Every shard and the full pool already passed cryptographic SHA-256
-                # verification above; refresh node-local stat-v2 metadata (e.g. when
-                # shared Lustre/GPFS mounts report different st_dev across compute nodes).
-                refreshed = dict(receipt, pool_stat=current_pool_stat, outputs=refreshed_outputs)
-                _write_parts_receipt_atomic(destination, refreshed)
+        # Keep parts.json strictly immutable after cryptographic SHA-256 verification succeeds:
+        # its file digest is bound into native_complete.json['binding']['native_inputs'], so
+        # rewriting node-local stat-v2 metadata (e.g. cross-node Lustre/GPFS st_dev drift)
+        # would break sealed DEGAP native checkpoint reuse.
     else:
         for p in files:
             recorded = outputs[p.name]
