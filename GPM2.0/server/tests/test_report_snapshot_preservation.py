@@ -658,6 +658,65 @@ class ReportSnapshotPreservationTests(unittest.TestCase):
         self.assertEqual(set(lgz["sequence_versions"]), {"q0", "q1", "q2", "q3"})
         self.assertTrue(lgz["chromosomes"])
 
+    def test_skipped_assign_recovers_chr_groups_from_metadata_on_collect_and_session(self):
+        workspace(self.root, "success")
+        layout = WorkspaceLayout.detect(self.root)
+        _attach_lgz_checkpoints(self.root, layout)
+        text(
+            layout.path("metadata/chr_assignments.tsv"),
+            "dataset_name\tseq_name\tassigned_chr_name\tseq_length_bp\tsource_orientation\tsupport_percent\n"
+            "A\tchr1\tchr1\t1000\t+\t100.0\n",
+        )
+
+        # Simulate a --from-stage resume where assign was upstream_of_breakpoint with no prior facts
+        # (and no .report_history snapshot to fall back to), while metadata/chr_assignments.tsv is intact.
+        report = layout.path("report")
+        assign_step = None
+        for p in sorted((report / "steps").glob("*.json")):
+            rec = read_json(p)
+            if rec.get("stage_id") == "assign":
+                assign_step = p
+                rec["status"] = "skipped"
+                rec["execution"] = "not_run"
+                rec["not_executed_reason"] = "upstream_of_breakpoint"
+                rec.pop("facts", None)
+                write_json(p, rec)
+                break
+        self.assertIsNotNone(assign_step)
+
+        lgz = collect_lgz(layout)
+        self.assertIsInstance(lgz["assignment"]["groups"], list)
+        self.assertTrue(lgz["assignment"]["groups"])
+        self.assertEqual(lgz["assignment"]["groups"][0]["chr"], "chr1")
+        html = render_lgz(report).read_text(encoding="utf-8")
+        self.assertNotIn("未记录完整的分组成员表", html)
+        self.assertIn("chr1", html)
+
+        # Also verify cache_reused assign step without facts recovers from metadata/chr_assignments.tsv.
+        rec = read_json(assign_step)
+        rec["status"] = "success"
+        rec["execution"] = "cache_reused"
+        rec.pop("not_executed_reason", None)
+        write_json(assign_step, rec)
+        lgz_reused = collect_lgz(layout)
+        self.assertIsInstance(lgz_reused["assignment"]["groups"], list)
+        self.assertTrue(lgz_reused["assignment"]["groups"])
+
+        # Verify ReportSession populates assign facts on SKIP_BREAKPOINT and trusted SKIP_VALID
+        # even when prior report history has no assign facts.
+        units = _make_plan_units(self.root, ["assign"])
+        for ev, trust in (("SKIP_BREAKPOINT", False), ("SKIP_VALID", True)):
+            session = ReportSession(self.root, units, f"run-assign-{ev.lower()}", trust_prefix=trust)
+            session.event(
+                ev,
+                units[0],
+                "skipped",
+                {"state": "skipped" if ev == "SKIP_BREAKPOINT" else "success", "elapsed_seconds": "0.000"},
+            )
+            step_rec = read_json(report / "steps/001.json")
+            self.assertIn("facts", step_rec)
+            self.assertTrue(step_rec["facts"]["tables"]["assignments"]["rows"])
+
 
 if __name__ == "__main__":
     unittest.main()

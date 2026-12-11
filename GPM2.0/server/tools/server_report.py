@@ -458,9 +458,23 @@ class ReportSession:
         if event == "SKIP_BREAKPOINT":
             record.update(execution="not_run", not_executed_reason="upstream_of_breakpoint")
             self._carry_prior_unit(unit.unit_id, filename, record, strict_workspace_check=True)
+            if (
+                unit.unit_id == "assign"
+                and "facts" not in record
+                and self.layout.path("metadata/chr_assignments.tsv").is_file()
+            ):
+                record["facts"] = project_report_facts(collect_unit(self.root, unit.unit_id, self.input_data))
+                record.setdefault("facts_source_run_id", self.run_id)
         elif event == "SKIP_VALID" and self.trust_prefix:
             # Never re-scan the input FASTA/PAF just for a cache-hit report.
             self._carry_prior_unit(unit.unit_id, filename, record, strict_workspace_check=False)
+            if (
+                unit.unit_id == "assign"
+                and "facts" not in record
+                and self.layout.path("metadata/chr_assignments.tsv").is_file()
+            ):
+                record["facts"] = project_report_facts(collect_unit(self.root, unit.unit_id, self.input_data))
+                record.setdefault("facts_source_run_id", self.run_id)
         elif event in {"SUCCESS", "SKIP_VALID", "SKIP_MIGRATED_LGZ"}:
             record["facts"] = project_report_facts(collect_unit(self.root, unit.unit_id, self.input_data))
             for path in (self.report / "steps").glob("grt-*.json"):

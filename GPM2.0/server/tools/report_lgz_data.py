@@ -490,9 +490,12 @@ def _collect_report_dir(layout, base, *, recover_gap_positions=False):
     except failures:
         errors.append("manifest.json: missing_or_invalid")
         return out, meta
+    input_facts: dict = {}
     try:
         inp = load("inputs.json", run)
         f = inp["facts"]
+        if isinstance(f, dict):
+            input_facts = f
         datasets = f.get("datasets", [])
         primary_ds = str((f.get("parameters") or {}).get("grt_primary_dataset") or "").strip()
         for d in datasets:
@@ -668,6 +671,30 @@ def _collect_report_dir(layout, base, *, recover_gap_positions=False):
                 + ": missing_or_invalid"
             )
     meta["records"] = list(records)
+    if out["assignment"]["groups"] is None and any(
+        r.get("stage_id") == "assign"
+        and (
+            (r.get("status") == "skipped" and r.get("not_executed_reason") == "upstream_of_breakpoint")
+            or (r.get("status") == "success" and r.get("execution") == "cache_reused")
+        )
+        for r in records
+    ):
+        try:
+            assign_tsv = physical(root, layout.relative("metadata/chr_assignments.tsv"))
+            if assign_tsv.is_file():
+                from server_report_collect import collect_assignment
+                assign_facts = collect_assignment(root, input_facts)
+                assign_tab = assign_facts.get("tables", {}).get("assignments", {})
+                if assign_tab.get("available") is not False:
+                    out["funnel"].update(counts(assign_facts.get("summary", {}), ("assigned_unique_contigs", "unassigned_contigs")))
+                    out["assignment"]["groups"] = assignment_groups(
+                        assign_tab, reference_order, assign_facts.get("assignment_members")
+                    )
+                    unassigned_info = extract_unassigned(assign_facts.get("tables", {}).get("unassigned"))
+                    if unassigned_info is not None:
+                        out["assignment"]["unassigned"] = unassigned_info
+        except failures:
+            pass
     out["timing"] = timing_summary(layout, records)
     out["donor_freeze"] = donor_summary
     out["failure_reasons"] = [
