@@ -823,8 +823,7 @@ def _verify_parts_receipt(
             if digest_mode == 'stat-v2':
                 actual = sha256_file(p) if size < _FAST_STAT_MIN_BYTES else _shard_stat_digest(p)
                 if actual != recorded:
-                    if sha256_file(p) != sha_map[p.name]:
-                        raise ToolError('Existing DEGAP parts changed; preserve them for inspection')
+                    raise ToolError('Existing DEGAP parts changed; preserve them for inspection')
             else:
                 if sha256_file(p) != recorded:
                     raise ToolError('Existing DEGAP parts changed; preserve them for inspection')
