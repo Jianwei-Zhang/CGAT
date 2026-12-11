@@ -144,6 +144,14 @@ def native_diagnostics(root, tool, run_id, execution):
                 job_dir = Path(item["job_dir"])
                 if not job_dir.is_absolute():
                     job_dir = root / native / job_dir
+                elif not job_dir.resolve().is_relative_to((root / native).resolve()):
+                    job_name = item.get("job_name")
+                    if (isinstance(job_name, str) and job_name
+                            and Path(job_name).name == job_name and job_name not in {".", ".."}
+                            and job_dir.parts[-2:] == ("03.gap_filling", job_name)):
+                        relocated = root / native / "03.gap_filling" / job_name
+                        if relocated.is_dir() and not relocated.is_symlink():
+                            job_dir = relocated
                 if not job_dir.resolve().is_relative_to((root / native).resolve()):
                     raise ReportError("native job diagnostics leave their attempt")
                 files = []

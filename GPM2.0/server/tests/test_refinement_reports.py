@@ -255,6 +255,26 @@ class RefinementReportTests(unittest.TestCase):
             self.assertTrue(all(row["availability"] == "server_only_size_limit" for row in summary["artifacts"]))
             self.assertFalse(list((Path(built["directory"]) / "assets").iterdir()))
 
+    def test_relocated_degap_job_dir_within_attempt_is_resolved_safely(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "workspace"
+            result = fixture(root)
+            config = root / "04_refinement/01_degap/03_native" / result["run_id"] / "03.gap_filling/job_manager_config.json"
+            data = json.loads(config.read_text())
+            data["jobs"][0]["job_name"] = "chr1.1.left"
+            data["jobs"][0]["job_dir"] = str(Path(directory) / "other_clone/04_refinement/01_degap/03_native" / result["run_id"] / "03.gap_filling/chr1.1.left")
+            dump(config, data)
+            rel_cfg = config.relative_to(root).as_posix()
+            result["provenance"]["execution"]["artifacts"][rel_cfg] = reports.digest(config)
+            prov_path = Path(result["staging"]) / "provenance.json"
+            dump(prov_path, result["provenance"])
+            inv_path = root / "04_refinement/01_degap/02_jobs" / result["run_id"] / "invocation.json"
+            inv = json.loads(inv_path.read_text())
+            inv["provenance_sha256"] = reports.digest(prov_path)
+            dump(inv_path, inv)
+            built = reports.build_tool_report(root, result)
+            self.assertTrue(Path(built["report"]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
