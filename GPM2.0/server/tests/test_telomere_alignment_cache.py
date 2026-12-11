@@ -83,6 +83,7 @@ def _samtools_pysam_shim(samtools_bin: Path):
             self.is_secondary = bool(flag & 0x100)
             self.is_supplementary = bool(flag & 0x800)
             self.reference_start = int(fields[3]) - 1
+            self.mapping_quality = int(fields[4])
             self.cigartuples = [(cigar_ops[op], int(n)) for n, op in cigar_re.findall(fields[5])]
             ref_consumed = sum(length for op, length in self.cigartuples if op in (0, 2, 3, 7, 8))
             self.reference_end = self.reference_start + ref_consumed

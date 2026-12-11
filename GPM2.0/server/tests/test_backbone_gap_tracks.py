@@ -55,10 +55,13 @@ class GapTrackTests(unittest.TestCase):
         overlay_tracks(final,references(stats),final=True)
         stages,_=_build_stage_tracks({'lgz_summary':lgz},list(counts),{'DS1':1},{'tool':'quartet','tracks':final},None,{'available':False},True)
         self.assertIn('input_assembly_gap',_GAP_KINDS)
-        for i,stage in enumerate(stages):
-            for c,ns in counts.items():
-                row=stage['rows'][c]; self.assertEqual(row['gaps'],ns[min(i,3)])
-                self.assertEqual(sum(s[2]==9 for s in row['segs']),row['gaps'])
+        stage_index = {'q0': 0, 'q1': 1, 'q2': 2, 'q3': 3, 'final': 3}
+        self.assertEqual([stage['key'] for stage in stages], ['q0', 'q3', 'final'])
+        for stage in stages:
+            idx = stage_index[stage['key']]
+            for c, ns in counts.items():
+                row = stage['rows'][c]; self.assertEqual(row['gaps'], ns[idx])
+                self.assertEqual(sum(s[2] == 9 for s in row['segs']), row['gaps'])
 
     def test_gap_count_and_coverage_govern_selection(self):
         a=PathScore('a',('x',),100,100,3); b=PathScore('b',('y','z'),100,100)

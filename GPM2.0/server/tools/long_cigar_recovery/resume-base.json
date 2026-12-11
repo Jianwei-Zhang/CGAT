@@ -393,7 +393,7 @@
         "tools/telomere_teloclip.py": "14c3b7d30e69549c5b353df1b051bf0df0f03ae07c399732290bc004b32366f6",
         "tools/telomere_telocomp.py": "c1ef9acbd0a21f913f089f2f077ca73a05ed638ff47501e570b22b0e91dcccfb",
         "tools/telomere_telseeker.py": "1a9e99d3bb33d031137dc8f51d0a140a50d5773aafd20afaa6169bb752ad35b9",
-        "tools/telomere_tools.py": "913d9772e98980ce75bb4808895ac7ff7f1a8f2ed6b3332a3be542c8788210cf",
+        "tools/telomere_tools.py": "b22d92194b89fb1cfba963e817a51d7b19d4bb8d95466dbe50fd7b2ff971f4c5",
         "tools/track_member_order.py": "427418428bbf08da5ec11442bcacf4621898ea7ba3bc5da7e32a8d1840a6604e",
         "tools/update_server.py": "3c637af45f1cb54f6ac176355201b825c60dd5733d1ff365785ca34cc2f748ab",
         "tools/update_workspace_runtime.py": "3dc7d036b449149954dc52fecc876d8d6e8b37f81d1bf4ca93ba7d5799286701",
