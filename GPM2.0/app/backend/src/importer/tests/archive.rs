@@ -50,11 +50,13 @@ fn imports_tar_gz_and_tgz_with_the_same_catalog_as_zip() {
             "entry progress must start after the extractor banner"
         );
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        assert!(
-            streaming_steps
-                .iter()
-                .any(|step| step.stage == "extract_native_archive")
-        );
+        if should_use_native_tar_for_paths(cfg!(target_os = "windows"), &path, &workspace) {
+            assert!(
+                streaming_steps
+                    .iter()
+                    .any(|step| step.stage == "extract_native_archive")
+            );
+        }
         assert!(outcome.project_db_path.exists());
         assert_eq!(count_rows(&outcome.project_db_path, "dataset"), 1);
         assert_eq!(count_rows(&outcome.project_db_path, "source_seq"), 1);
@@ -296,4 +298,53 @@ fn zip_delivery_import_rejects_traversal_and_removes_the_failed_workspace() {
     );
     assert!(!workspace.exists());
     assert!(!temp.path().join("escape.fa").exists());
+}
+
+#[test]
+fn imports_tar_gz_and_zip_from_non_ascii_chinese_paths() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    create_bundle_root(&source);
+    let non_ascii_dir = temp.path().join("有点意思");
+    fs::create_dir_all(&non_ascii_dir).unwrap();
+
+    for suffix in ["tar.gz", "zip"] {
+        let archive_path = non_ascii_dir.join(format!("04_maize_LH244.light.{suffix}"));
+        if suffix == "tar.gz" {
+            tar_bundle(&archive_path, &source);
+        } else {
+            write_bundle_zip(&archive_path);
+        }
+        let workspace = non_ascii_dir.join(format!("04_maize_LH244.light_工作区_{suffix}"));
+        let mut streaming_steps = Vec::new();
+        let (outcome, progress) = import_from_zip_with_hooks(
+            &archive_path,
+            &workspace,
+            &mut |step| streaming_steps.push(step.clone()),
+            &mut || false,
+        )
+        .unwrap();
+
+        assert!(
+            streaming_steps.iter().any(|step| {
+                step.stage == "extract_entry"
+                    && step.detail.ends_with("gpm_server/metadata/reference.tsv")
+            }),
+            "{suffix} import from non-ASCII paths must report entry progress"
+        );
+        #[cfg(target_os = "windows")]
+        if suffix == "tar.gz" {
+            assert!(
+                !streaming_steps
+                    .iter()
+                    .any(|step| step.stage == "extract_native_archive"),
+                "non-ASCII Windows tar.gz import must bypass System32\\tar.exe"
+            );
+        }
+        assert!(outcome.project_db_path.exists());
+        assert_eq!(count_rows(&outcome.project_db_path, "dataset"), 1);
+        assert_eq!(count_rows(&outcome.project_db_path, "source_seq"), 1);
+        assert_eq!(progress.last().unwrap().stage, "complete");
+        assert!(!workspace.join("gpm_server").exists());
+    }
 }
