@@ -404,6 +404,27 @@ fn native_tar_executable() -> Option<PathBuf> {
     None
 }
 
+fn windows_native_tar_path_is_safe(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|text| text.is_ascii() && !text.starts_with(r"\\?\"))
+}
+
+/// Windows `System32\tar.exe` (bsdtar) receives command-line arguments through
+/// the active ANSI code page on many locales, mangling non-ASCII paths such as
+/// Chinese directories into `????` and failing to open or extract archives.
+/// Skip system tar when running on Windows with non-ASCII or verbatim paths so
+/// the caller falls back to the pure-Rust UTF-16-safe extractor.
+pub(super) fn should_use_native_tar_for_paths(
+    is_windows: bool,
+    archive_path: &Path,
+    extract_root: &Path,
+) -> bool {
+    if !is_windows {
+        return true;
+    }
+    windows_native_tar_path_is_safe(archive_path) && windows_native_tar_path_is_safe(extract_root)
+}
+
 fn configure_native_tar_command(_command: &mut std::process::Command) {
     #[cfg(target_os = "windows")]
     {
@@ -506,11 +527,17 @@ fn spawn_native_tar_readers(
         let Some(stdout) = stdout else {
             return;
         };
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            let Some(label) = native_tar_entry_label(&line) else {
+        let mut reader = BufReader::new(stdout);
+        let mut buffer = Vec::new();
+        loop {
+            buffer.clear();
+            match reader.read_until(b'\n', &mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            let text = String::from_utf8_lossy(&buffer);
+            let Some(label) = native_tar_entry_label(&text) else {
                 continue;
             };
             if stdout_entries.send(label).is_err() {
@@ -591,6 +618,22 @@ fn extract_tar_gz_with_system_tar(
     let Some(executable) = native_tar_executable() else {
         return Ok(false);
     };
+    if !should_use_native_tar_for_paths(cfg!(target_os = "windows"), path, extract_root) {
+        return Ok(false);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if !windows_native_tar_path_is_safe(&executable) {
+            return Ok(false);
+        }
+        if (!path.is_absolute() || !extract_root.is_absolute())
+            && !std::env::current_dir()
+                .ok()
+                .is_some_and(|cwd| windows_native_tar_path_is_safe(&cwd))
+        {
+            return Ok(false);
+        }
+    }
     check_import_cancel(should_cancel)?;
     on_progress(step(
         "extract_native_archive",
@@ -668,7 +711,8 @@ fn extract_tar_gz_to_root(
 ) -> Result<()> {
     let file =
         File::open(path).with_context(|| format!("failed to open archive: {}", path.display()))?;
-    let mut archive = tar::Archive::new(flate2::read::MultiGzDecoder::new(file));
+    let reader = BufReader::with_capacity(256 * 1024, file);
+    let mut archive = tar::Archive::new(flate2::bufread::MultiGzDecoder::new(reader));
     let mut seen = HashSet::new();
     for entry in archive.entries()? {
         check_import_cancel(should_cancel)?;
@@ -689,12 +733,22 @@ fn extract_tar_gz_to_root(
                 relative.display()
             );
         }
-        if !seen.insert(relative.clone()) {
-            bail!("duplicate tar entry: {}", relative.display());
-        }
         let kind = entry.header().entry_type();
         if !kind.is_dir() && !kind.is_file() {
             bail!("unsupported tar entry type: {}", relative.display());
+        }
+        let normalized_key: PathBuf = relative
+            .components()
+            .filter(|component| !matches!(component, Component::CurDir))
+            .collect();
+        if normalized_key.as_os_str().is_empty() && !kind.is_dir() {
+            bail!(
+                "tar entry contains unsafe path traversal: {}",
+                relative.display()
+            );
+        }
+        if !seen.insert(normalized_key) {
+            bail!("duplicate tar entry: {}", relative.display());
         }
         let output = extract_root.join(&relative);
         on_progress(step(
@@ -702,13 +756,27 @@ fn extract_tar_gz_to_root(
             relative.to_string_lossy().into_owned(),
         ));
         if kind.is_dir() {
-            fs::create_dir_all(&output)?;
+            fs::create_dir_all(&output).with_context(|| {
+                format!("failed to create extracted directory {}", output.display())
+            })?;
         } else {
             if let Some(parent) = output.parent() {
-                fs::create_dir_all(parent)?;
+                fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed to create extracted file parent {}",
+                        parent.display()
+                    )
+                })?;
             }
-            let mut writer = File::create(&output)?;
-            copy_with_import_cancel(&mut entry, &mut writer, should_cancel)?;
+            let mut writer = File::create(&output)
+                .with_context(|| format!("failed to create extracted file {}", output.display()))?;
+            copy_with_import_cancel(&mut entry, &mut writer, should_cancel).with_context(|| {
+                format!(
+                    "failed to extract tar entry {} to {}",
+                    relative.display(),
+                    output.display()
+                )
+            })?;
         }
     }
     // Consume padding and the gzip trailer so truncation/CRC errors cannot
@@ -1136,5 +1204,128 @@ mod tests {
         assert_eq!(native_tar_marked_entry_label("gpm_server/top.txt"), None);
         assert_eq!(native_tar_entry_label("   "), None);
         assert_eq!(native_tar_entry_label(""), None);
+    }
+
+    fn write_test_tar_gz(path: &Path, entries: &[(&str, &[u8])]) {
+        let encoder =
+            flate2::write::GzEncoder::new(File::create(path).unwrap(), flate2::Compression::fast());
+        let mut archive = tar::Builder::new(encoder);
+        for (name, bytes) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(bytes.len() as u64);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            archive.append_data(&mut header, *name, *bytes).unwrap();
+        }
+        archive.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn native_tar_path_eligibility_skips_non_ascii_and_verbatim_paths_on_windows() {
+        assert!(should_use_native_tar_for_paths(
+            true,
+            Path::new(r"D:\work\04_maize_LH244.light.tar.gz"),
+            Path::new(r"D:\work\04_maize_LH244.light_20261211_140854"),
+        ));
+        assert!(!should_use_native_tar_for_paths(
+            true,
+            Path::new(r"D:\有点意思\04_maize_LH244.light.tar.gz"),
+            Path::new(r"D:\work\04_maize_LH244.light_20261211_140854"),
+        ));
+        assert!(!should_use_native_tar_for_paths(
+            true,
+            Path::new(r"D:\work\04_maize_LH244.light.tar.gz"),
+            Path::new(r"D:\有点意思\04_maize_LH244.light_20261211_140854"),
+        ));
+        assert!(!should_use_native_tar_for_paths(
+            true,
+            Path::new(r"D:\有点意思\04_maize_LH244.light.tar.gz"),
+            Path::new(r"D:\有点意思\04_maize_LH244.light_20261211_140854"),
+        ));
+        assert!(!should_use_native_tar_for_paths(
+            true,
+            Path::new(r"\\?\D:\work\04_maize_LH244.light.tar.gz"),
+            Path::new(r"D:\work\out"),
+        ));
+        assert!(!should_use_native_tar_for_paths(
+            true,
+            Path::new(r"D:\work\04_maize_LH244.light.tar.gz"),
+            Path::new(r"\\?\D:\work\out"),
+        ));
+        assert!(should_use_native_tar_for_paths(
+            false,
+            Path::new("/Users/测试/有点意思/04_maize_LH244.light.tar.gz"),
+            Path::new("/Users/测试/有点意思/04_maize_LH244.light_20261211_140854"),
+        ));
+    }
+
+    #[test]
+    fn extracts_tar_gz_with_non_ascii_chinese_archive_and_destination_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let non_ascii_dir = temp.path().join("有点意思");
+        fs::create_dir_all(&non_ascii_dir).unwrap();
+        let archive_path = non_ascii_dir.join("04_maize_LH244.light.tar.gz");
+        let entries = synthetic_entries(6);
+        let borrowed = entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect::<Vec<_>>();
+        write_test_tar_gz(&archive_path, &borrowed);
+
+        let extract_root = non_ascii_dir.join("04_maize_LH244.light_20261211_140854");
+        fs::create_dir_all(&extract_root).unwrap();
+        let mut steps = Vec::new();
+        extract_delivery_to_root(
+            &archive_path,
+            &extract_root,
+            4,
+            &mut |step| steps.push(step),
+            &mut || false,
+        )
+        .unwrap();
+
+        assert_fixture_tree(&extract_root, &entries);
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|step| step.stage == "extract_entry")
+                .count(),
+            entries.len()
+        );
+        #[cfg(target_os = "windows")]
+        assert!(
+            !steps
+                .iter()
+                .any(|step| step.stage == "extract_native_archive"),
+            "non-ASCII Windows paths must fall back to the pure-Rust tar.gz extractor"
+        );
+    }
+
+    #[test]
+    fn extracts_zip_with_non_ascii_chinese_archive_and_destination_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let non_ascii_dir = temp.path().join("有点意思");
+        fs::create_dir_all(&non_ascii_dir).unwrap();
+        let zip_path = non_ascii_dir.join("04_maize_LH244.light.zip");
+        let entries = synthetic_entries(8);
+        let borrowed = entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect::<Vec<_>>();
+        write_test_zip(&zip_path, &borrowed);
+
+        for workers in [1, 4] {
+            let extract_root = non_ascii_dir.join(format!("workdir_中文_{workers}"));
+            let steps = extract_zip_fixture(&zip_path, &extract_root, workers).unwrap();
+            assert_fixture_tree(&extract_root, &entries);
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|step| step.stage == "extract_entry")
+                    .count(),
+                entries.len()
+            );
+        }
     }
 }
