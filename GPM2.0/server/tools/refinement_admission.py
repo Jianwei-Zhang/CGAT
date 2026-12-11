@@ -18,6 +18,10 @@ except ModuleNotFoundError:
 
 TANDEM_REPEAT_COLLAPSE = "suspect_tandem_repeat_collapse"
 MIN_COLLAPSE_CHECK_BP = 80
+SHORT_COLLAPSE_MIN_FLANK_BP = 400
+SHORT_COLLAPSE_TIP_BP = 2000
+SHORT_COLLAPSE_MIN_FLANK_PAIR_SHARED = 0.45
+SHORT_COLLAPSE_MIN_FILL_IN_FLANKS = 0.70
 MAX_COLLAPSE_PERIOD = 60
 COLLAPSE_FLANK_BP = 2000
 MACRO_FLANK_BP = 5000
@@ -940,6 +944,117 @@ def _has_certified_unique_span(edit: Edit) -> bool:
     )
 
 
+def _assess_short_tandem_flank_collapse(
+    clean: str,
+    left_flank: str,
+    right_flank: str,
+    *,
+    tool: str = "",
+) -> dict:
+    """Catch extreme <MIN_COLLAPSE_CHECK_BP collapses bridging two homologous tandem flanks.
+
+    Example: a gap inside an 18 kb macro-satellite array closed with only 45 bp
+    (one partial monomer) and no multi-molecule unique-anchor spanning proof.
+    Unique-DNA short gaps have near-zero flank-to-flank 15-mer sharing and exit in O(1).
+    """
+    n = len(clean)
+    bypass = {
+        "reject": False,
+        "reason": None,
+        "bypass": "below_min_length",
+        "fill_length_bp": n,
+        "tool": tool,
+    }
+    if n <= 0 or not left_flank or not right_flank:
+        return bypass
+    l_match = re.search(r"[ACGT]+$", left_flank.upper())
+    r_match = re.match(r"[ACGT]+", right_flank.upper())
+    left_adj = l_match.group(0)[-MACRO_FLANK_BP:] if l_match else ""
+    right_adj = r_match.group(0)[:MACRO_FLANK_BP] if r_match else ""
+    if len(left_adj) < SHORT_COLLAPSE_MIN_FLANK_BP or len(right_adj) < SHORT_COLLAPSE_MIN_FLANK_BP:
+        return bypass
+
+    left_tip = left_adj[-SHORT_COLLAPSE_TIP_BP:]
+    right_tip = right_adj[:SHORT_COLLAPSE_TIP_BP]
+    l_rc = left_tip.translate(_STR_COMP)[::-1]
+    r_rc = right_tip.translate(_STR_COMP)[::-1]
+    l_kmers = {left_tip[i : i + 15] for i in range(len(left_tip) - 14)}
+    r_kmers = {right_tip[i : i + 15] for i in range(len(right_tip) - 14)}
+    if not l_kmers or not r_kmers:
+        return bypass
+    l_both = l_kmers | {l_rc[i : i + 15] for i in range(len(l_rc) - 14)}
+    r_both = r_kmers | {r_rc[i : i + 15] for i in range(len(r_rc) - 14)}
+    l_in_r = sum(1 for km in l_kmers if km in r_both) / len(l_kmers)
+    r_in_l = sum(1 for km in r_kmers if km in l_both) / len(r_kmers)
+    flank_pair_shared = min(l_in_r, r_in_l)
+    if flank_pair_shared < SHORT_COLLAPSE_MIN_FLANK_PAIR_SHARED:
+        return bypass
+
+    fill_in_flanks = 1.0
+    if n >= 15:
+        flank_all_both = {left_adj[i : i + 15] for i in range(len(left_adj) - 14)}
+        flank_all_both.update(right_adj[i : i + 15] for i in range(len(right_adj) - 14))
+        la_rc = left_adj.translate(_STR_COMP)[::-1]
+        ra_rc = right_adj.translate(_STR_COMP)[::-1]
+        flank_all_both.update(la_rc[i : i + 15] for i in range(len(la_rc) - 14))
+        flank_all_both.update(ra_rc[i : i + 15] for i in range(len(ra_rc) - 14))
+        fill_n15 = n - 14
+        fill_hits = sum(1 for i in range(fill_n15) if clean[i : i + 15] in flank_all_both)
+        fill_in_flanks = fill_hits / fill_n15
+        if fill_in_flanks < SHORT_COLLAPSE_MIN_FILL_IN_FLANKS:
+            return bypass
+
+    junction = left_tip + clean + right_tip
+    j_prof = sequence_repeat_profile(junction)
+    j_intrinsic_str = (
+        j_prof["repetitive_window_fraction"] >= 0.70
+        and (j_prof["top10_5mer_fraction"] >= 0.65 or j_prof["base_homogeneity"] >= 0.65)
+    )
+    j_intrinsic_monomer = (
+        j_prof["repetitive_window_fraction"] >= 0.70
+        and 1 <= j_prof["dominant_period"] <= MAX_COLLAPSE_PERIOD
+        and j_prof["median_period_identity"] >= 0.75
+        and (
+            (j_prof["dominant_period"] <= 12 and (j_prof["median_period_excess"] >= 0.25 or j_prof["base_homogeneity"] >= 0.45))
+            or (j_prof["dominant_period"] >= 13 and j_prof["median_period_excess"] >= 0.40)
+        )
+    )
+    if j_intrinsic_str or j_intrinsic_monomer:
+        j_macro = {
+            "triggered": False,
+            "macro_period": 0,
+            "macro_copies": 0.0,
+            "macro_match_fraction": 0.0,
+            "flank_shared_15mer_fraction": round(flank_pair_shared, 4),
+        }
+    else:
+        j_macro = _assess_macro_satellite(
+            junction,
+            left_adj,
+            right_adj,
+            distinct_15mer_ratio=j_prof["distinct_15mer_ratio"],
+            base_homogeneity=j_prof["base_homogeneity"],
+        )
+
+    if not (j_intrinsic_str or j_intrinsic_monomer or j_macro["triggered"]):
+        return bypass
+
+    return {
+        "reject": True,
+        "reason": TANDEM_REPEAT_COLLAPSE,
+        "triggers": ["short_fill_tandem_flank_collapse"],
+        "tool": tool,
+        "fill_length_bp": n,
+        "anchored_unique_ends": False,
+        "flank_pair_shared_15mer_fraction": round(flank_pair_shared, 4),
+        "fill_in_flanks_15mer_fraction": round(fill_in_flanks, 4),
+        "macro_period": j_macro["macro_period"],
+        "macro_copies": j_macro["macro_copies"],
+        "macro_match_fraction": j_macro["macro_match_fraction"],
+        "flank_shared_15mer_fraction": j_macro["flank_shared_15mer_fraction"],
+    }
+
+
 def assess_tandem_repeat_collapse(
     fill_seq: str,
     left_flank: str = "",
@@ -953,10 +1068,10 @@ def assess_tandem_repeat_collapse(
     n = len(clean)
     if certified_span:
         return {"reject": False, "reason": None, "bypass": "certified_multi_read_span", "fill_length_bp": n, "tool": tool}
-    if n < MIN_COLLAPSE_CHECK_BP:
-        return {"reject": False, "reason": None, "bypass": "below_min_length", "fill_length_bp": n, "tool": tool}
     if any(ch not in "ACGT" for ch in clean):
         return {"reject": False, "reason": None, "bypass": "contains_non_acgt", "fill_length_bp": n, "tool": tool}
+    if n < MIN_COLLAPSE_CHECK_BP:
+        return _assess_short_tandem_flank_collapse(clean, left_flank, right_flank, tool=tool)
 
     anchored_unique_ends = _has_unique_end_anchors(clean)
     if anchored_unique_ends:
@@ -1087,7 +1202,7 @@ def filter_tandem_repeat_collapses(
             accepted.append(edit)
             continue
         fill_len = edit.replacement["end"] - edit.replacement["start"] + 1
-        if fill_len < MIN_COLLAPSE_CHECK_BP or _has_certified_unique_span(edit):
+        if fill_len <= 0 or _has_certified_unique_span(edit):
             accepted.append(edit)
             continue
         raw_fill = _extract_fill_sample(edit.replacement, catalog)

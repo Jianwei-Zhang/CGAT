@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import sys
 import uuid
@@ -27,7 +28,7 @@ from telomere_anchor import (
 )
 from telomere_config import HOME, canonical_tool, load_record
 from telomere_baseline import resolve, census, scan
-from telomere_admission import admit
+from telomere_admission import ADMISSION_POLICY_VERSION, admit
 from telomere_catalog import current, valid_key, catalog_rows
 from telomere_commit import Transaction, identity, recover
 from telomere_path import Genome, write_assembly, write_assembly_and_sha256
@@ -137,6 +138,7 @@ def materialize(
         directory / "provenance.json",
         dict(
             schema="cgat.telomere-provenance.v1",
+            admission_policy=ADMISSION_POLICY_VERSION,
             key=key,
             parent=lineage,
             recipe=recipe,
@@ -378,6 +380,93 @@ def check_telomere_publication_presence(layout, state):
                     raise ValueError("malformed catalog telomere assembly: " + direct_name)
 
 
+def _backfill_anchor_alignment_metrics(tool, job, evidence):
+    """Populate MAPQ / proximal soft-clip from the job BAM for legacy cached native completions."""
+    if tool not in ("teloclip", "telocomp") or not job or not evidence:
+        return
+    needs = [
+        (k, c)
+        for k, c in evidence.items()
+        if isinstance(c, dict)
+        and (c.get("mapping_quality") is None or c.get("proximal_clip_bp") is None)
+        and c.get("reads")
+        and isinstance(c.get("interval"), list)
+        and len(c["interval"]) == 2
+    ]
+    if not needs:
+        return
+    mapping_path = Path(job) / "mapping.json"
+    bams = {}
+    if mapping_path.is_file():
+        try:
+            raw_bams = json.loads(mapping_path.read_bytes()).get("bams") or {}
+            if isinstance(raw_bams, dict):
+                bams = {str(k): str(v) for k, v in raw_bams.items()}
+        except (OSError, ValueError):
+            bams = {}
+    prefix_sam = Path(sys.prefix) / "bin/samtools"
+    sam = str(prefix_sam) if prefix_sam.is_file() else shutil.which("samtools")
+    if not sam:
+        return
+    cigar_re = re.compile(r"(\d+)([MIDNSHP=X])")
+    for key, cert in needs:
+        if "." not in key:
+            continue
+        chrom, side = key.rsplit(".", 1)
+        if side not in ("L", "R"):
+            continue
+        rname = cert["reads"][0]
+        iv_start, iv_end = int(cert["interval"][0]), int(cert["interval"][1])
+        pos = iv_start if side == "L" else max(0, iv_end - 1)
+        candidates = []
+        plat = cert.get("platform")
+        if plat and plat in bams:
+            candidates.append(Path(job) / bams[plat])
+        combined = Path(job) / "combined.bam"
+        if combined.is_file():
+            candidates.append(combined)
+        for rel in bams.values():
+            p = Path(job) / rel
+            if p not in candidates:
+                candidates.append(p)
+        matched = None
+        for bam in candidates:
+            if not bam.is_file():
+                continue
+            try:
+                out = subprocess.check_output(
+                    [sam, "view", "-F", "2308", str(bam), f"{chrom}:{pos + 1}-{pos + 1}"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            for line in out.splitlines():
+                cols = line.split("\t")
+                if len(cols) < 10 or cols[0] != rname:
+                    continue
+                ops = [(int(n), op) for n, op in cigar_re.findall(cols[5])]
+                if not ops:
+                    continue
+                ref_start = int(cols[3]) - 1
+                ref_bp = sum(n for n, op in ops if op in "MDN=X")
+                ref_end = ref_start + ref_bp
+                if ref_start != iv_start or ref_end != iv_end:
+                    continue
+                prox_len, prox_op = ops[-1] if side == "L" else ops[0]
+                prox_clip = prox_len if prox_op in ("S", "H") else 0
+                matched = (int(cols[4]), int(prox_clip), int(ref_bp), len(cols[9]))
+                break
+            if matched is not None:
+                break
+        if matched is not None:
+            mq, prox_clip, ref_bp, qlen = matched
+            cert.setdefault("mapping_quality", mq)
+            cert.setdefault("proximal_clip_bp", prox_clip)
+            cert.setdefault("aligned_bp", ref_bp)
+            cert.setdefault("query_length", qlen)
+
+
 def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
     """Fast O(1) reuse check: parent/policy/targets/ordered read stats + published files exist."""
     try:
@@ -424,6 +513,9 @@ def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
                     if saved_degap != current_degap:
                         return False
                 elif current_degap != default_degap(include_env=False):
+                    return False
+            elif tool in ("teloclip", "telocomp") and prov.get("accepted_edits", 0) > 0:
+                if prov.get("admission_policy") != ADMISSION_POLICY_VERSION:
                     return False
         overview = layout.path("06_report/report.html")
         if not overview.is_file() or overview.stat().st_size <= 0:
@@ -980,6 +1072,7 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                             for k, v in raw_evidence.items()
                         }
                     record.update(native_executed=not bool(record.get("reused_from")), native_status=native_status)
+                    _backfill_anchor_alignment_metrics(tool, job, evidence)
                     if proposal == parent.path:
                         decisions, accepted = admit(parent, parent, evidence, counts["targets"], rules)
                     else:

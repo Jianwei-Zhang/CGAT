@@ -941,3 +941,46 @@ class Batch(Case):
         finally:
             os.chdir(orig_cwd)
         self.assertEqual(nw_seen, [("telocomp", 13, True, 30)])
+
+    def test_backfill_anchor_alignment_metrics_and_admission_policy_gate(self):
+        from telomere_fixture import TRACT, SUPPORT, RULES
+        from telomere_batch import _backfill_anchor_alignment_metrics
+        from telomere_admission import ADMISSION_POLICY_VERSION, admit
+
+        job = self.dir / "legacy_teloclip_job"
+        job.mkdir()
+        (job / "mapping.json").write_text(json.dumps({"bams": {"ont": "ont.bam"}}), encoding="utf-8")
+        (job / "ont.bam").write_bytes(b"fakebam")
+
+        sam_line = (
+            "read_low_mq\t16\tchr\t58192279\t1\t1314S11254M8419S\t*\t0\t0\t"
+            + ("A" * 20987)
+            + "\t*\n"
+        )
+        evidence = {
+            "chr.R": {
+                "net": len(TRACT),
+                "trim": 0,
+                "reads": ["read_low_mq"],
+                "interval": [58192278, 58203532],
+                "support_tier": "tool_native_read_support",
+                "bindings": SUPPORT["bindings"],
+            }
+        }
+        with patch("telomere_batch.shutil.which", return_value="/usr/bin/samtools"), patch(
+            "telomere_batch.subprocess.check_output", return_value=sam_line
+        ):
+            _backfill_anchor_alignment_metrics("teloclip", job, evidence)
+
+        self.assertEqual(evidence["chr.R"]["mapping_quality"], 1)
+        self.assertEqual(evidence["chr.R"]["proximal_clip_bp"], 1314)
+        self.assertEqual(evidence["chr.R"]["aligned_bp"], 11254)
+        self.assertEqual(evidence["chr.R"]["query_length"], 20987)
+
+        # Backfilled metrics now fail closed in admit()
+        base = self.genome("bp", BODY)
+        cand = self.genome("cp", BODY + TRACT)
+        rows, adds = admit(base, cand, evidence, ["chr.R"], RULES)
+        self.assertFalse(adds)
+        self.assertEqual(rows["chr.R"]["reason"], "unanchored_low_mapq")
+        self.assertEqual(ADMISSION_POLICY_VERSION, "cgat.telomere-admission.v2")

@@ -222,6 +222,8 @@ const reasonMap={
   insufficient_support:['候选延伸未达到最小独立分子佐证要求，按严格准入规则不予采纳','Candidate below minimum independent molecule corroboration; withheld'],
   insufficient_read_support:['候选比对未达到独立 read 佐证下界，未予采纳','Below minimum independent read corroboration; withheld'],
   anchor_mismatch:['候选序列未完整保留父本末端非重复侧翼锚点，拒绝采纳','Candidate altered parent subtelomeric anchor; rejected'],
+  unanchored_low_mapq:['支持 read 比对质量过低（MAPQ < 20，落入多拷贝重复区），缺乏唯一染色体锚定，拒绝采纳','Supporting read has low mapping quality (MAPQ < 20, multi-mapped repeat); unanchored, rejected'],
+  unanchored_proximal_clip:['支持 read 内侧存在大段软截断（> 500 bp），与父本非重复区不一致，拒绝采纳','Supporting read has large proximal soft-clip (> 500 bp), disagreeing with unique parent flank; rejected'],
   missing_after_motif:['延伸后末端未检出有效端粒重复信号，未予采纳','Extended sequence lacked qualifying terminal motif; withheld'],
   internal_n_introduced:['延伸引入了内部未知碱基 N，拒绝采纳','Extension introduced internal N bases; rejected'],
   failed:['工具在该批次执行失败','Tool execution failed in this batch'],

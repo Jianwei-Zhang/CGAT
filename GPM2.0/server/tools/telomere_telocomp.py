@@ -95,14 +95,30 @@ def build():
                     if clip.upper() == ext and (
                         aln.reference_start == 0 if s == "L" else aln.reference_end == n
                     ):
-                        matches.add((platform, aln.is_reverse, aln.reference_start, aln.reference_end))
+                        prox_op, prox_len = aln.cigartuples[-1 if s == "L" else 0]
+                        prox_clip = prox_len if prox_op in (4, 5) else 0
+                        matches.add(
+                            (
+                                platform,
+                                aln.is_reverse,
+                                aln.reference_start,
+                                aln.reference_end,
+                                int(aln.mapping_quality),
+                                int(prox_clip),
+                                len(seq),
+                            )
+                        )
         if len(matches) != 1:
             raise ValueError("ambiguous or missing Max winning alignment")
-        platform, reverse, start, end = matches.pop()
+        platform, reverse, start, end, mq, prox_clip, qlen = matches.pop()
         evidence[key] = dict(
             platform=platform,
             reverse=reverse,
             interval=[start, end],
+            mapping_quality=mq,
+            proximal_clip_bp=prox_clip,
+            aligned_bp=end - start,
+            query_length=qlen,
             trim=0,
             net=len(ext),
             extension=ext,

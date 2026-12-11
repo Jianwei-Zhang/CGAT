@@ -47,3 +47,44 @@ class Admission(Case):
             rows, adds = admit(a, b, {"chr.L": dict(net=len(TRACT), **support)}, ["chr.L"], RULES)
             self.assertFalse(adds)
             self.assertEqual(rows["chr.L"]["reason"], reason)
+
+    def test_reject_unanchored_low_mapq_and_large_proximal_clip(self):
+        base = self.genome("a", BODY)
+        other = self.genome("b", BODY + TRACT)
+
+        # Multi-mapping read trapped in shared subtelomeric repeat (MQ=1, proximal clip=1314) -> rejected
+        rows, adds = admit(
+            base,
+            other,
+            {"chr.R": dict(net=len(TRACT), mapping_quality=1, proximal_clip_bp=1314, **SUPPORT)},
+            ["chr.R"],
+            RULES,
+        )
+        self.assertFalse(adds)
+        self.assertEqual(rows["chr.R"]["decision"], "rejected")
+        self.assertEqual(rows["chr.R"]["reason"], "unanchored_low_mapq")
+
+        # High MAPQ but large proximal soft-clip (>500 bp) -> rejected
+        rows, adds = admit(
+            base,
+            other,
+            {"chr.R": dict(net=len(TRACT), mapping_quality=60, proximal_clip_bp=1314, **SUPPORT)},
+            ["chr.R"],
+            RULES,
+        )
+        self.assertFalse(adds)
+        self.assertEqual(rows["chr.R"]["decision"], "rejected")
+        self.assertEqual(rows["chr.R"]["reason"], "unanchored_proximal_clip")
+
+        # Uniquely anchored read with small proximal clip (and exact boundary MQ=20, clip=500) -> accepted
+        for mq, clip in ((60, 39), (56, 11), (20, 500)):
+            rows, adds = admit(
+                base,
+                other,
+                {"chr.R": dict(net=len(TRACT), mapping_quality=mq, proximal_clip_bp=clip, **SUPPORT)},
+                ["chr.R"],
+                RULES,
+            )
+            self.assertEqual(adds, {"chr.R": TRACT})
+            self.assertEqual(rows["chr.R"]["decision"], "accepted")
+            self.assertEqual(rows["chr.R"]["reason"], "verified_terminal_addition")

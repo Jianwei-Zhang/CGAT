@@ -98,7 +98,13 @@ class TeloclipProjection:
                     pos = t if side == "L" else n - t - 1
                     clips = set()
                     for a in alignments.fetch(chrom, pos, pos + 1):
-                        if a.query_name != read or not a.cigartuples or not a.query_sequence:
+                        if (
+                            a.is_secondary
+                            or a.is_supplementary
+                            or a.query_name != read
+                            or not a.cigartuples
+                            or not a.query_sequence
+                        ):
                             continue
                         op, length = a.cigartuples[0 if side == "L" else -1]
                         if (
@@ -107,10 +113,22 @@ class TeloclipProjection:
                             or (a.reference_start if side == "L" else n - a.reference_end) != t
                         ):
                             continue
+                        prox_op, prox_len = a.cigartuples[-1 if side == "L" else 0]
+                        prox_clip = prox_len if prox_op in (4, 5) else 0
                         seq = a.query_sequence[:length] if side == "L" else a.query_sequence[-length:]
-                        clips.add((seq, a.is_reverse, a.reference_start, a.reference_end))
+                        clips.add(
+                            (
+                                seq,
+                                a.is_reverse,
+                                a.reference_start,
+                                a.reference_end,
+                                int(a.mapping_quality),
+                                int(prox_clip),
+                                len(a.query_sequence),
+                            )
+                        )
                     require(len(clips) == 1, "ambiguous or missing winning alignment: " + read)
-                    seq, reverse, start, end = clips.pop()
+                    seq, reverse, start, end, mq, prox_clip, qlen = clips.pop()
                     result[chrom + "." + side] = dict(
                         net=net,
                         trim=t,
@@ -118,6 +136,10 @@ class TeloclipProjection:
                         reads=[read],
                         reverse=reverse,
                         interval=[start, end],
+                        mapping_quality=mq,
+                        proximal_clip_bp=prox_clip,
+                        aligned_bp=end - start,
+                        query_length=qlen,
                         support_tier="tool_native_read_support",
                         method="teloclip.extend",
                     )

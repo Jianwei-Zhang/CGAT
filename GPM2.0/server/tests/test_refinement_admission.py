@@ -780,13 +780,16 @@ class RefinementAdmissionTests(unittest.TestCase):
         import random
         import time
 
-        # Empty, tiny, and non-ACGT inputs bypass cleanly
+        # Empty, tiny (in unique flanks), and non-ACGT inputs bypass cleanly
+        u_rng = random.Random(20261214)
+        u_left = "".join(u_rng.choices("ACGT", k=2000))
+        u_right = "".join(u_rng.choices("ACGT", k=2000))
         for bad_seq, expected_bypass in (
             ("", "below_min_length"),
             ("ACGT" * 10, "below_min_length"),
             ("ACGT" * 50 + "N" + "ACGT" * 50, "contains_non_acgt"),
         ):
-            res = assess_tandem_repeat_collapse(bad_seq, "ACGT" * 500, "ACGT" * 500, tool="quartet")
+            res = assess_tandem_repeat_collapse(bad_seq, u_left, u_right, tool="quartet")
             self.assertFalse(res["reject"])
             self.assertEqual(res.get("bypass"), expected_bypass)
 
@@ -821,6 +824,60 @@ class RefinementAdmissionTests(unittest.TestCase):
         macro_median_ms = sorted(macro_times)[len(macro_times) // 2]
         self.assertLess(uniq_median_ms, 15.0, msg=f"18 kb unique assess too slow: {uniq_median_ms:.2f} ms")
         self.assertLess(macro_median_ms, 15.0, msg=f"18 kb macro detector too slow: {macro_median_ms:.2f} ms")
+
+    def test_short_fill_tandem_flank_collapse_gate(self):
+        """Regression for <80 bp extreme collapse bridging homologous macro-satellite / STR flanks."""
+        import random
+
+        # 1. Exact replica of 06_Mishima-AB NC_141024.2 LR_Gapcloser 45 bp collapse inside 176 bp satellite
+        m176 = (
+            "CGTTGGCTATTTAAATCAGCTGCCAAATGAAGCACTTCGAAAAGCTTACAGCACCTG"
+            "GTATTCCCAGGCGGTCTCCCATCCAAGTACTAACCAGGCCCGACCCTGCTTTACTTCC"
+            "GAGTTCAGATGAGATCGGGCATTTCCAGGGTGGTATGGCCGTAAGCGAAAGAGGATGTCAA"
+        )
+        self.assertEqual(len(m176), 176)
+        left_sat = (m176 * 30) + m176[:12]
+        fill_45 = m176[12:57]
+        right_sat = m176[57:] + (m176 * 30)
+        res_45 = assess_tandem_repeat_collapse(fill_45, left_sat[-5000:], right_sat[:5000], tool="lrgapcloser")
+        self.assertTrue(res_45["reject"], msg=f"45 bp macro-satellite collapse was not rejected: {res_45}")
+        self.assertEqual(res_45["reason"], TANDEM_REPEAT_COLLAPSE)
+        self.assertEqual(res_45["triggers"], ["short_fill_tandem_flank_collapse"])
+        self.assertEqual(res_45["macro_period"], 176)
+
+        # End-to-end via filter_tandem_repeat_collapses (fill_len = 45 < MIN_COLLAPSE_CHECK_BP = 80)
+        base_seq = left_sat[-5000:] + ("N" * 100) + right_sat[:5000]
+        baseline = Genome("chr1", base_seq)
+        catalog = _MemoryCatalog({("patch", "lr45"): fill_45})
+        rep = {"dataset": "patch", "contig": "lr45", "start": 1, "end": len(fill_45), "orientation": "+"}
+        edit = Edit("lr-45", "lrgapcloser", "chr1", 5000, 5100, rep, ("gap-sat45",), "native/lr", {"method": "validated_native_trace"})
+        kept, rejected = filter_tandem_repeat_collapses([edit], baseline, catalog, tool="lrgapcloser")
+        self.assertEqual(kept, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["reason"], TANDEM_REPEAT_COLLAPSE)
+
+        # 2. Short STR collapse (30 bp of AT repeat between (AT)n flanks) -> REJECTED
+        res_str = assess_tandem_repeat_collapse("AT" * 15, "AT" * 1500, "AT" * 1500, tool="lrgapcloser")
+        self.assertTrue(res_str["reject"])
+        self.assertEqual(res_str["triggers"], ["short_fill_tandem_flank_collapse"])
+
+        # 3. Certified multi-read span still passes even on short tandem collapse
+        res_cert = assess_tandem_repeat_collapse(fill_45, left_sat[-5000:], right_sat[:5000], tool="degap", certified_span=True)
+        self.assertFalse(res_cert["reject"])
+        self.assertEqual(res_cert.get("bypass"), "certified_multi_read_span")
+
+        # 4. Short 45 bp fill in unique DNA -> ACCEPTED
+        rng = random.Random(20261211)
+        u_l = "".join(rng.choices("ACGT", k=5000))
+        u_r = "".join(rng.choices("ACGT", k=5000))
+        u_fill = "".join(rng.choices("ACGT", k=45))
+        res_uniq = assess_tandem_repeat_collapse(u_fill, u_l, u_r, tool="lrgapcloser")
+        self.assertFalse(res_uniq["reject"])
+
+        # 5. Short 45 bp fill between two identical non-tandem 3 kb dispersed sequences (e.g. LTR copies) -> ACCEPTED
+        ltr = "".join(rng.choices("ACGT", k=3000))
+        res_disp = assess_tandem_repeat_collapse(ltr[100:145], ltr, ltr, tool="lrgapcloser")
+        self.assertFalse(res_disp["reject"], msg=f"Non-tandem dispersed repeat falsely rejected: {res_disp}")
 
 
 if __name__ == "__main__":

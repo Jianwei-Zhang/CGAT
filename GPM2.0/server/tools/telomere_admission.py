@@ -2,6 +2,10 @@
 
 from lgz_step3 import terminal_signal, END_SEARCH_WINDOW as W
 
+ADMISSION_POLICY_VERSION = "cgat.telomere-admission.v2"
+MIN_ANCHOR_MAPQ = 20
+MAX_PROXIMAL_CLIP_BP = 500
+
 
 def score(window, side, rules):
     return terminal_signal(window.decode(), "5prime" if side == "L" else "3prime", rules)
@@ -100,6 +104,10 @@ def admit(parent, native, evidence, targets, rules):
                 row["reason"] = "unverified_read_support"
             elif c["support_tier"] == "multi_molecule" and molecule_count(c["bindings"]) < 2:
                 row["reason"] = "unverified_multi_molecule_support"
+            elif c.get("mapping_quality") is not None and int(c["mapping_quality"]) < MIN_ANCHOR_MAPQ:
+                row["reason"] = "unanchored_low_mapq"
+            elif c.get("proximal_clip_bp") is not None and int(c["proximal_clip_bp"]) > MAX_PROXIMAL_CLIP_BP:
+                row["reason"] = "unanchored_proximal_clip"
             else:
                 accepted[k] = add
                 row.update(
