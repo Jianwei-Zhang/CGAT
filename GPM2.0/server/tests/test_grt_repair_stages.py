@@ -126,6 +126,76 @@ class GrtRepairStagesTests(unittest.TestCase):
 
         self.assertEqual(step1["events"][0]["status"], "accepted")
 
+    def test_reconcile_keeps_adjacent_step1_gap_rows_surviving_in_q2(self):
+        step1, step2 = self.reconciliation_fixture()
+        step1["events"][0]["q_after"]["end"] = 300
+        step1["q_rows"] = [
+            {
+                "chr": "Chr01", "q_version": "q1",
+                "q_start": 101, "q_end": 200, "segment_kind": "gap",
+                "evidence_ids_json": "[]",
+            },
+            {
+                "chr": "Chr01", "q_version": "q1",
+                "q_start": 201, "q_end": 300, "segment_kind": "gap",
+                "evidence_ids_json": "[]",
+            },
+        ]
+        step2["events"].append(
+            {
+                "event_id": "step2-unresolved", "chr": "Chr01",
+                "action": "correct_boundary", "status": "unresolved",
+                "q_before": {
+                    "version": "q1", "start": 101, "end": 300,
+                    "sha256": "q1-hash",
+                },
+                "q_after": {
+                    "version": "q2", "start": 221, "end": 320,
+                    "sha256": "q2-hash",
+                },
+                "q_after_projection": "surviving_origin_gap",
+            }
+        )
+        step2["q_rows"].extend(
+            [
+                {
+                    "chr": "Chr01", "q_version": "q2",
+                    "q_start": 121, "q_end": 220, "segment_kind": "gap",
+                    "evidence_ids_json": "[]",
+                },
+                {
+                    "chr": "Chr01", "q_version": "q2",
+                    "q_start": 221, "q_end": 320, "segment_kind": "gap",
+                    "evidence_ids_json": "[]",
+                },
+            ]
+        )
+
+        reconcile_step1_events_with_step2(step1, step2)
+        self.assertEqual(step1["events"][0]["status"], "accepted")
+
+        # Non-contiguous gap rows (hole in q1 span) must still fail closed.
+        step1_hole, step2_hole = self.reconciliation_fixture()
+        step1_hole["events"][0]["q_after"]["end"] = 300
+        step1_hole["q_rows"] = [
+            {
+                "chr": "Chr01", "q_version": "q1",
+                "q_start": 101, "q_end": 190, "segment_kind": "gap",
+                "evidence_ids_json": "[]",
+            },
+            {
+                "chr": "Chr01", "q_version": "q1",
+                "q_start": 201, "q_end": 300, "segment_kind": "gap",
+                "evidence_ids_json": "[]",
+            },
+        ]
+        step2_hole["events"] = list(step2["events"])
+        step2_hole["q_rows"] = list(step2["q_rows"])
+        with self.assertRaisesRegex(
+            SystemExit, "accepted Step1 path segment disappeared in q2"
+        ):
+            reconcile_step1_events_with_step2(step1_hole, step2_hole)
+
     def test_reconcile_still_supersedes_gap_with_accepted_step2_replacement(self):
         step1, step2 = self.reconciliation_fixture()
         replacement = {

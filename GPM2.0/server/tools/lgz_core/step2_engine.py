@@ -1973,6 +1973,42 @@ def run_step2(
 
 
 
+def _contiguous_gap_span(
+    rows: list[dict[str, object]],
+    version: object,
+    start: int,
+    end: int,
+    *,
+    require_empty_evidence: bool,
+) -> bool:
+    """Return true iff `rows` contiguously cover `[start, end]` with gap segments."""
+    if start > end:
+        return False
+    gap_rows = sorted(
+        (
+            (int(row["q_start"]), int(row["q_end"]))
+            for row in rows
+            if row.get("segment_kind") == "gap"
+            and row.get("q_version") == version
+            and int(row["q_start"]) >= start
+            and int(row["q_end"]) <= end
+            and (
+                not require_empty_evidence
+                or not json.loads(str(row["evidence_ids_json"]))
+            )
+        ),
+        key=lambda pair: (pair[0], pair[1]),
+    )
+    if not gap_rows:
+        return False
+    cursor = start
+    for row_start, row_end in gap_rows:
+        if row_start != cursor or row_end < cursor:
+            return False
+        cursor = row_end + 1
+    return cursor == end + 1
+
+
 def step1_gap_survives_step2(
     event: dict[str, object],
     q1_rows: list[dict[str, object]],
@@ -1991,13 +2027,12 @@ def step1_gap_survives_step2(
         or after.get("sha256") != step2.get("q_input_sha256")
     ):
         return False
-    if not any(
-        row.get("segment_kind") == "gap"
-        and row.get("q_version") == after.get("version")
-        and int(row["q_start"]) == after_start
-        and int(row["q_end"]) == after_end
-        and not json.loads(str(row["evidence_ids_json"]))
-        for row in q1_rows
+    if not _contiguous_gap_span(
+        q1_rows,
+        after.get("version"),
+        after_start,
+        after_end,
+        require_empty_evidence=True,
     ):
         return False
 
@@ -2023,12 +2058,12 @@ def step1_gap_survives_step2(
             or q_after.get("sha256") != step2.get("q_output_sha256")
         ):
             continue
-        if any(
-            row.get("segment_kind") == "gap"
-            and row.get("q_version") == q_after.get("version")
-            and int(row["q_start"]) == int(q_after["start"])
-            and int(row["q_end"]) == int(q_after["end"])
-            for row in q2_rows
+        if _contiguous_gap_span(
+            q2_rows,
+            q_after.get("version"),
+            int(q_after["start"]),
+            int(q_after["end"]),
+            require_empty_evidence=False,
         ):
             return True
     return False
