@@ -51,7 +51,7 @@ test("Main uses one-based target origins, not cumulative chimeric lengths or raw
   const { assembly } = stateFor(rows);
   const ctgs = model(assembly);
   assert.deepEqual(ctgs.map((c) => [c.assemblyCtgId, c.startBp, c.endBp, c.laneIndex]),
-    [[3, 100, 50_099, 0], [1, 20_000, 20_049, 1], [2, 20_100, 60_099, 1]]);
+    [[3, 100, 50_099, 0], [1, 20_000, 20_049, 0], [2, 20_100, 60_099, 0]]);
   assert.equal(ctgs[0].isSelected, true);
   assert.equal(ctgs[0].orient, "-");
   assert.deepEqual(ctgs[0].hits, rows[2].hits);
@@ -85,13 +85,15 @@ test("manual, ordinary, fragmented, invalid or unsupported rows keep packed orde
 });
 
 for (const support of [false, true]) {
-  test(`Main ${support ? "support" : "primary"} SVG follows the actual reference separator and keeps real endpoint differences`, () => {
+  test(`Main ${support ? "support" : "primary"} SVG keeps reference overlaps on one row without shifting anchors`, () => {
     const state = stateFor(example(), support);
     const html = render(state);
     const [small, next, late] = [1, 2, 3].map((id) => bars(html, id)[0]);
     assert.ok(late.x < small.x && small.x < next.x);
-    assert.notEqual(late.y, next.y);
-    assert.notEqual(small.y, next.y);
+    assert.equal(late.y, next.y);
+    assert.equal(small.y, next.y);
+    // Draw the short card last so it remains clickable inside the long one.
+    assert.ok(html.indexOf('data-track-contig-id="1"') > html.indexOf('data-track-contig-id="3"'));
     const points = html.match(/<polygon [^>]*data-band-contig-id="2"[^>]*points="([^"]+)"/)[1];
     const [a, b, c, d] = points.split(" ").map((pt) => Number(pt.split(",")[0]));
     assert.ok(Math.abs(a - d) <= 0.01);
@@ -129,6 +131,7 @@ test("mirror creation and rendering share support geometry and isolate dataset-s
   });
   await controller.toggleSupportTrackCtgMirror(null, { getState: () => stateFor(rows, true) },
     { datasetId: 11, assemblyCtgId: 2, shouldMirror: true });
+  assert.equal(mirror.laneIndex, 0);
   assert.equal(mirror.startBp, 20_100);
   assert.equal(mirror.referenceAnchorBp, 20_101);
   const html = render(stateFor(rows, true, { supportMirroredCtgs: [mirror],
@@ -136,4 +139,14 @@ test("mirror creation and rendering share support geometry and isolate dataset-s
   const [support, copy] = bars(html, 2);
   assert.equal(support.x, copy.x);
   assert.equal(copy.getAttribute("data-track-reference-anchor-bp"), "20101");
+});
+
+test("saved reference mirrors ignore obsolete overlap lanes when the source dataset is inactive", () => {
+  const mirrors = example().map((ctg, i) => ({ ...ctg, chrName: "A", datasetId: 33,
+    startBp: ctg.anchorStart - 1, endBp: ctg.anchorStart + ctg.totalLength - 2,
+    lengthBp: ctg.totalLength, referenceAnchorBp: ctg.anchorStart, laneIndex: i,
+  }));
+  const html = render(stateFor([], false, { supportMirroredCtgs: mirrors }));
+  const ys = mirrors.map((item) => bars(html, item.assemblyCtgId)[0].y);
+  assert.equal(new Set(ys).size, 1);
 });

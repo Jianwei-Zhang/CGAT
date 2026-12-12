@@ -22,7 +22,7 @@ import {
   readHitIdentityPct, alignmentBandSvgAttrs, alignmentBandTooltipMetrics,
   sortAlignmentBands, renderAlignmentIdentityLegend,
 } from "./alignment-band-style.js";
-import { buildDualTrackModel, placeIntoLanes } from "./track-layout.js";
+import { buildDualTrackModel } from "./track-layout.js";
 import { splitReferenceBandHit } from "./reference-band-segments.js";
 import {
   ALIGNMENT_LENGTH_OPTIONS,
@@ -1453,14 +1453,8 @@ function renderAssemblyTracks(args) {
         && normalizeSupportDatasetId(row.datasetId) === normalizedSupportDatasetId,
     })),
   );
-  // A short card still has a 3px hit target. Separate those targets vertically
-  // rather than pushing every downstream anchor to the right at overview scale.
   for (const row of trackRows) {
-    if (row.role === "phased" || !row.trackModel.ctgs.some((ctg) => ctg.referenceAnchorBp)) continue;
-    row.referenceLayout = true;
-    const ctgs = placeIntoLanes(row.trackModel.ctgs, 0, Math.ceil(4 * visualDomainSpanBp / innerWidth));
-    const laneCount = Math.max(...ctgs.map((ctg) => ctg.laneIndex)) + 1;
-    row.trackModel = { ...row.trackModel, ctgs, laneCount };
+    row.referenceLayout = row.role !== "phased" && row.trackModel.ctgs.some((ctg) => ctg.referenceAnchorBp);
   }
   const hasNavigableTrackContent = trackRows.some(
     (row) => Array.isArray(row.trackModel?.ctgs) && row.trackModel.ctgs.length > 0,
@@ -2787,7 +2781,8 @@ function buildSupportMirrorTrackRows(supportMirroredCtgs, i18n) {
         })
         .map((ctg) => ({
           ...ctg,
-          laneIndex: Math.max(0, normalizeNonNegativeInt(ctg.laneIndex) ?? 0),
+          // Saved mirrors can still carry an automatically assigned overlap lane.
+          laneIndex: ctg.referenceAnchorBp ? 0 : Math.max(0, normalizeNonNegativeInt(ctg.laneIndex) ?? 0),
           lengthBp: Math.max(1, normalizePositiveInt(ctg.lengthBp ?? ctg.totalLength) ?? 1),
           startBp: Math.max(0, normalizeNonNegativeInt(ctg.startBp) ?? 0),
           endBp: Math.max(

@@ -35,7 +35,7 @@ export function normalizeCtgs(ctgs, { preserveInputOrder = false } = {}) {
   });
 }
 
-export function placeIntoLanes(ctgs, laneGapBp = 1, minWidthBp = 0) {
+export function placeIntoLanes(ctgs, laneGapBp = 1) {
   if (!Array.isArray(ctgs) || ctgs.length === 0) {
     return [];
   }
@@ -47,7 +47,7 @@ export function placeIntoLanes(ctgs, laneGapBp = 1, minWidthBp = 0) {
     while (laneIndex < laneEnds.length && ctg.startBp <= laneEnds[laneIndex] + normalizedGap) {
       laneIndex += 1;
     }
-    laneEnds[laneIndex] = Math.max(ctg.endBp, ctg.startBp + minWidthBp - 1);
+    laneEnds[laneIndex] = ctg.endBp;
     return {
       ...ctg,
       laneIndex,
@@ -65,7 +65,7 @@ function buildNormalizedTrackModel(normalizedCtgs, {
   windowStart = null,
   windowEnd = null,
   innerWidth = null,
-  minGapPx = MIN_ADJACENT_GAP_PX,
+  referenceLayout = false,
 }) {
   const trackPrefs = resolveTrackPrefs(prefs);
   const viewSpanBp = resolveViewSpanBp(trackPrefs.viewSpanKb);
@@ -89,19 +89,20 @@ function buildNormalizedTrackModel(normalizedCtgs, {
     innerWidth !== null && innerWidth !== undefined
       ? Math.max(BASE_VIEWPORT_PX, Math.trunc(innerWidth))
       : clamp(desiredWidth, BASE_VIEWPORT_PX, MAX_TRACK_WIDTH_PX);
-  const laneGapBp = 0;
-  const laneCtgs = placeIntoLanes(normalizedCtgs, laneGapBp);
+  // Reference overlaps share a baseline. The renderer paints short cards on top.
+  const laneCtgs = referenceLayout ? normalizedCtgs : placeIntoLanes(normalizedCtgs, 0);
   const renderedCtgs = applyVisualLaneGap(laneCtgs.map((ctg) => {
     const x = roundToTwo(((ctg.startBp - resolvedWindowStart) / domainSpanBp) * resolvedInnerWidth);
     const width = roundToTwo(Math.max(3, (ctg.lengthBp / domainSpanBp) * resolvedInnerWidth));
     return {
       ...ctg,
+      laneIndex: referenceLayout ? 0 : ctg.laneIndex,
       isSelected: Number(ctg.assemblyCtgId) === Number(selectedCtgId),
       x,
       width,
       labelX: roundToTwo(x + 4),
     };
-  }), minGapPx);
+  }), referenceLayout ? 0 : MIN_ADJACENT_GAP_PX);
   const focusCtg = renderedCtgs.find((ctg) => ctg.isSelected) || renderedCtgs[0] || null;
   const ticks = buildTicks({
     windowStart: resolvedWindowStart,
@@ -159,7 +160,7 @@ export function buildDualTrackModel({
   );
 
   const primary = buildNormalizedTrackModel(primaryLayout, {
-    minGapPx: primaryLayout === primaryBase ? MIN_ADJACENT_GAP_PX : 0,
+    referenceLayout: primaryLayout !== primaryBase,
     selectedCtgId: selectedPrimaryCtgId,
     prefs,
     windowStart: sharedWindowStart,
@@ -167,7 +168,7 @@ export function buildDualTrackModel({
     innerWidth: sharedInnerWidth,
   });
   const companion = buildNormalizedTrackModel(companionLayout, {
-    minGapPx: companionLayout === companionBase ? MIN_ADJACENT_GAP_PX : 0,
+    referenceLayout: companionLayout !== companionBase,
     selectedCtgId: selectedCompanionCtgId,
     prefs,
     windowStart: sharedWindowStart,
