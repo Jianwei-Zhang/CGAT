@@ -22,7 +22,7 @@ import {
   readHitIdentityPct, alignmentBandSvgAttrs, alignmentBandTooltipMetrics,
   sortAlignmentBands, renderAlignmentIdentityLegend,
 } from "./alignment-band-style.js";
-import { buildDualTrackModel } from "./track-layout.js";
+import { buildDualTrackModel, placeIntoLanes } from "./track-layout.js";
 import { splitReferenceBandHit } from "./reference-band-segments.js";
 import {
   ALIGNMENT_LENGTH_OPTIONS,
@@ -661,6 +661,7 @@ function createRenderTracksRenderer(deps = {}) {
     selectedCompanionCtgId: assembly.selectedCtgId,
     prefs: trackPrefs,
     preserveInputOrder: true,
+    mainView: assembly,
   });
   const supportMirroredCtgs = buildSupportMirroredCtgsForRender({
     supportMirroredCtgs: assembly.supportMirroredCtgs,
@@ -784,6 +785,7 @@ function createRenderTracksRenderer(deps = {}) {
       selectedCompanionCtgId: assembly.selectedCtgId,
       prefs: trackPrefs,
       preserveInputOrder: true,
+      mainView: assembly,
     });
     const supportMirroredCtgs = buildSupportMirroredCtgsForRender({
       supportMirroredCtgs: assembly.supportMirroredCtgs,
@@ -1451,6 +1453,15 @@ function renderAssemblyTracks(args) {
         && normalizeSupportDatasetId(row.datasetId) === normalizedSupportDatasetId,
     })),
   );
+  // A short card still has a 3px hit target. Separate those targets vertically
+  // rather than pushing every downstream anchor to the right at overview scale.
+  for (const row of trackRows) {
+    if (row.role === "phased" || !row.trackModel.ctgs.some((ctg) => ctg.referenceAnchorBp)) continue;
+    row.referenceLayout = true;
+    const ctgs = placeIntoLanes(row.trackModel.ctgs, 0, Math.ceil(4 * visualDomainSpanBp / innerWidth));
+    const laneCount = Math.max(...ctgs.map((ctg) => ctg.laneIndex)) + 1;
+    row.trackModel = { ...row.trackModel, ctgs, laneCount };
+  }
   const hasNavigableTrackContent = trackRows.some(
     (row) => Array.isArray(row.trackModel?.ctgs) && row.trackModel.ctgs.length > 0,
   );
@@ -1552,7 +1563,8 @@ function renderAssemblyTracks(args) {
           innerWidth: resolvedInnerWidth,
           // Fit-mode visual gaps must shrink with the reference scale too;
           // fixed pixel gaps would prevent dense tracks from fitting at all.
-          minGapPx: TRACK_MIN_ADJACENT_GAP_PX * (trackPrefs?.fullRange === true
+          minGapPx: layout.referenceLayout ? 0
+            : TRACK_MIN_ADJACENT_GAP_PX * (trackPrefs?.fullRange === true
             ? Math.min(1, resolvedInnerWidth / getMeasuredTrackViewportPx("primary")) : 1),
           preserveWidths: true,
         }),
@@ -1583,16 +1595,17 @@ function renderAssemblyTracks(args) {
     );
   };
   const primaryLayout = rowLayouts.find((layout) => layout.role === "primary") || null;
-  const primaryRectByCtgId = buildBaseRectByCtgId(primaryLayout);
   const trackDragOffsetMap = new Map(
     normalizeTrackDragOffsets(dragOffsets).map((item) => [
       buildTrackDragOffsetKey(item.trackRole, item.assemblyCtgId, item),
       item,
     ]),
   );
-  const resolveTrackCtgHorizontalOffset = (layoutRole, assemblyCtgId, scope = {}) => {
-    const item = trackDragOffsetMap.get(buildTrackDragOffsetKey(layoutRole, assemblyCtgId, scope))
+  const resolveDragItem = (layoutRole, assemblyCtgId, scope) =>
+    trackDragOffsetMap.get(buildTrackDragOffsetKey(layoutRole, assemblyCtgId, scope))
       || trackDragOffsetMap.get(buildTrackDragOffsetKey(layoutRole, assemblyCtgId));
+  const resolveTrackCtgHorizontalOffset = (layoutRole, assemblyCtgId, scope = {}) => {
+    const item = resolveDragItem(layoutRole, assemblyCtgId, scope);
     if (!item) {
       return 0;
     }
@@ -1672,6 +1685,27 @@ function renderAssemblyTracks(args) {
     minGapPx: 15,
     preserveWidths: true,
   });
+  // A reference segment may have been shifted by its visual separator. Move
+  // the whole card by that same amount once, never its individual hits.
+  for (const layout of rowLayouts) {
+    if (layout.role === "phased" || (!layout.referenceLayout && !trackDragOffsetMap.size)) continue;
+    const rects = trackRectsByLayoutId.get(layout.id);
+    layout.trackModel.ctgs.forEach((ctg, index) => {
+      // A reference-relative drag survives deletion of the extra card even
+      // when the rest of the track has reverted to packed coordinates.
+      const saved = resolveDragItem(layout.role, ctg.assemblyCtgId, layout);
+      const anchor = saved ? saved.referenceAnchorBp : ctg.referenceAnchorBp;
+      if (!anchor) return;
+      const segment = refMemberLayoutCtgs.findIndex((member) =>
+        member.segmentStartBp <= anchor && anchor <= member.segmentEndBp);
+      const segmentX = refMemberRects[segment]?.x ?? 0;
+      const origin = refMemberLayoutCtgs[segment]?.startBp ?? visualWindowStart;
+      const x = segmentX + (anchor - 1 - origin) * innerWidth / visualDomainSpanBp;
+      const { width } = rects[index];
+      rects[index] = { x, width, centerX: x + width / 2, referenceAnchorBp: anchor };
+    });
+  }
+  const primaryRectByCtgId = buildBaseRectByCtgId(primaryLayout);
   const refMemberRectByCtgId = new Map(
     refMemberLayoutCtgs.map((member, index) => [member.assemblyCtgId, refMemberRects[index]]),
   );
@@ -2219,7 +2253,9 @@ function renderAssemblyTracks(args) {
             ? " is-history-highlighted"
             : "";
           const groupClass = `track-ctg-group${activeClass}${slotClass}${multiSelectedClass}${hiddenClass}${mirrorClass}${rowBgClass}${historyHighlightClass}`;
-          const rectMetricsAttrs = `data-track-rect-x="${rect.x.toFixed(2)}" data-track-rect-y="${y.toFixed(2)}" data-track-rect-width="${rect.width.toFixed(2)}" data-track-rect-height="${TRACK_BAR_HEIGHT}"`;
+          const originAttr = rect.referenceAnchorBp && layout.role !== "phased"
+            ? ` data-track-reference-anchor-bp="${rect.referenceAnchorBp}"` : "";
+          const rectMetricsAttrs = `data-track-rect-x="${rect.x.toFixed(2)}" data-track-rect-y="${y.toFixed(2)}" data-track-rect-width="${rect.width.toFixed(2)}" data-track-rect-height="${TRACK_BAR_HEIGHT}"${originAttr}`;
           const phasedTrackId = normalizeSupportDatasetId(layout.phasedTrackId);
           const phasedTrackItemId = normalizeSupportDatasetId(ctg.phasedTrackItemId);
           const phasedHaplotypeKey = String(layout.phasedHaplotypeKey || ctg.phasedHaplotypeKey || "").trim();
@@ -2626,6 +2662,7 @@ function buildSupportMirroredCtgsForRender({
           normalizePositiveInt(liveCtg?.totalLength ?? liveCtg?.lengthBp ?? entry.totalLength) ?? entry.totalLength,
         ),
         anchorStart: normalizeNonNegativeInt(liveCtg?.anchorStart ?? entry.anchorStart),
+        referenceAnchorBp: liveCtg.referenceAnchorBp,
         lengthBp: liveLength,
         startBp: liveStart,
         endBp: Math.max(

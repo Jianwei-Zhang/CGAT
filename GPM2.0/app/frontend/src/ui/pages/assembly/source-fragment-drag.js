@@ -43,6 +43,7 @@ export function collectContigDragTargets(host, node, {
     assemblyCtgId: positive(entry, "data-track-contig-id"),
     ...Object.fromEntries([
       ["datasetId", "data-track-dataset-id"],
+      ["referenceAnchorBp", "data-track-reference-anchor-bp"],
       ["phasedTrackId", "data-track-phased-track-id"],
       ["phasedTrackItemId", "data-track-phased-track-item-id"],
     ].map(([key, name]) => [key, positive(entry, name)]).filter(([, value]) => value)),

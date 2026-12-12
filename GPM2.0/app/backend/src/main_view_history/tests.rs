@@ -68,7 +68,7 @@ fn layout_drags_share_the_database_timeline_and_reset_atomically() -> Result<()>
     drop(conn);
 
     for (track_role, ctg_id, offset_bp, extra) in [
-        ("primary", 301, 120.0, json!({})),
+        ("primary", 301, 120.0, json!({ "referenceAnchorBp": 3010 })),
         ("support", 305, -40.5, json!({ "datasetId": 2 })),
         (
             "phased",
@@ -126,7 +126,15 @@ fn layout_drags_share_the_database_timeline_and_reset_atomically() -> Result<()>
     assert!(load_track_offsets(&db_path)?.is_empty());
     assert_eq!(load_ctg_name(&db_path, 301)?, "Ctg1");
     undo_main_view_history(&db_path, &target("Chr01"))?;
-    assert_eq!(load_track_offsets(&db_path)?.len(), 3);
+    let restored = load_track_offsets(&db_path)?;
+    assert_eq!(restored.len(), 3);
+    for entry in restored {
+        if entry["trackRole"] == "primary" {
+            assert_eq!(entry["referenceAnchorBp"], 3010);
+        } else {
+            assert!(entry.get("referenceAnchorBp").is_none());
+        }
+    }
     assert_eq!(load_ctg_name(&db_path, 301)?, "mixed-name");
     Ok(())
 }

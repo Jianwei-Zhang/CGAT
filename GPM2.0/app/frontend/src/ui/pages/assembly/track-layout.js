@@ -1,3 +1,4 @@
+import { layoutMainTrack } from "./main-reference-layout.js";
 import { sourceGapBetween, sourceTerminalGap } from "./source-fragment-layout.js";
 import { resolveTrackPrefs } from "./track-prefs.js";
 
@@ -34,7 +35,7 @@ export function normalizeCtgs(ctgs, { preserveInputOrder = false } = {}) {
   });
 }
 
-export function placeIntoLanes(ctgs, laneGapBp = 1) {
+export function placeIntoLanes(ctgs, laneGapBp = 1, minWidthBp = 0) {
   if (!Array.isArray(ctgs) || ctgs.length === 0) {
     return [];
   }
@@ -46,7 +47,7 @@ export function placeIntoLanes(ctgs, laneGapBp = 1) {
     while (laneIndex < laneEnds.length && ctg.startBp <= laneEnds[laneIndex] + normalizedGap) {
       laneIndex += 1;
     }
-    laneEnds[laneIndex] = ctg.endBp;
+    laneEnds[laneIndex] = Math.max(ctg.endBp, ctg.startBp + minWidthBp - 1);
     return {
       ...ctg,
       laneIndex,
@@ -54,20 +55,22 @@ export function placeIntoLanes(ctgs, laneGapBp = 1) {
   });
 }
 
-export function buildSingleTrackModel({
-  ctgs,
+export function buildSingleTrackModel({ ctgs, preserveInputOrder = false, ...options }) {
+  return buildNormalizedTrackModel(normalizeCtgs(ctgs, { preserveInputOrder }), options);
+}
+
+function buildNormalizedTrackModel(normalizedCtgs, {
   selectedCtgId = null,
   prefs,
   windowStart = null,
   windowEnd = null,
   innerWidth = null,
-  preserveInputOrder = false,
+  minGapPx = MIN_ADJACENT_GAP_PX,
 }) {
   const trackPrefs = resolveTrackPrefs(prefs);
   const viewSpanBp = resolveViewSpanBp(trackPrefs.viewSpanKb);
   const tickBp = trackPrefs.tickBp;
   const alignmentLength = trackPrefs.alignmentLength;
-  const normalizedCtgs = normalizeCtgs(ctgs, { preserveInputOrder });
   const dataStart = normalizedCtgs.length ? normalizedCtgs[0].startBp : 0;
   const dataEnd = normalizedCtgs.length
     ? Math.max(...normalizedCtgs.map((ctg) => ctg.endBp))
@@ -98,7 +101,7 @@ export function buildSingleTrackModel({
       width,
       labelX: roundToTwo(x + 4),
     };
-  }), MIN_ADJACENT_GAP_PX);
+  }), minGapPx);
   const focusCtg = renderedCtgs.find((ctg) => ctg.isSelected) || renderedCtgs[0] || null;
   const ticks = buildTicks({
     windowStart: resolvedWindowStart,
@@ -131,14 +134,16 @@ export function buildDualTrackModel({
   selectedCompanionCtgId = null,
   prefs,
   preserveInputOrder = false,
+  mainView = null,
 }) {
   const trackPrefs = resolveTrackPrefs(prefs);
   const viewSpanBp = resolveViewSpanBp(trackPrefs.viewSpanKb);
   const alignmentLength = trackPrefs.alignmentLength;
-  const allCtgs = [
-    ...normalizeCtgs(primaryCtgs, { preserveInputOrder }),
-    ...normalizeCtgs(companionCtgs, { preserveInputOrder }),
-  ];
+  const primaryBase = normalizeCtgs(primaryCtgs, { preserveInputOrder });
+  const companionBase = normalizeCtgs(companionCtgs, { preserveInputOrder });
+  const primaryLayout = layoutMainTrack(primaryBase, mainView, "primary");
+  const companionLayout = layoutMainTrack(companionBase, mainView, "support");
+  const allCtgs = [...primaryLayout, ...companionLayout];
   const sharedDataStart = allCtgs.length ? Math.min(...allCtgs.map((ctg) => ctg.startBp)) : 0;
   const sharedWindowStart = allCtgs.length ? alignDown(sharedDataStart, alignmentLength) : 0;
   const sharedDataEnd = allCtgs.length ? Math.max(...allCtgs.map((ctg) => ctg.endBp)) : viewSpanBp - 1;
@@ -153,23 +158,21 @@ export function buildDualTrackModel({
     MAX_TRACK_WIDTH_PX,
   );
 
-  const primary = buildSingleTrackModel({
-    ctgs: primaryCtgs,
+  const primary = buildNormalizedTrackModel(primaryLayout, {
+    minGapPx: primaryLayout === primaryBase ? MIN_ADJACENT_GAP_PX : 0,
     selectedCtgId: selectedPrimaryCtgId,
     prefs,
     windowStart: sharedWindowStart,
     windowEnd: sharedWindowEnd,
     innerWidth: sharedInnerWidth,
-    preserveInputOrder,
   });
-  const companion = buildSingleTrackModel({
-    ctgs: companionCtgs,
+  const companion = buildNormalizedTrackModel(companionLayout, {
+    minGapPx: companionLayout === companionBase ? MIN_ADJACENT_GAP_PX : 0,
     selectedCtgId: selectedCompanionCtgId,
     prefs,
     windowStart: sharedWindowStart,
     windowEnd: sharedWindowEnd,
     innerWidth: sharedInnerWidth,
-    preserveInputOrder,
   });
 
   return {

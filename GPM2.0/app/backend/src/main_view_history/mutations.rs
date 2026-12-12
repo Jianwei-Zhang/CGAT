@@ -153,6 +153,9 @@ fn prepare_drag_ctg(
                 "phasedTrackId": key.phased_track_id,
                 "phasedTrackItemId": key.phased_track_item_id,
                 "offsetBp": round_layout_metric(offset_bp),
+                // Main track display origin only. Older drags are relative to
+                // the packed row, including its visual gaps.
+                "referenceAnchorBp": optional_positive_i64(target, "referenceAnchorBp")?,
             });
             offset
                 .as_object_mut()

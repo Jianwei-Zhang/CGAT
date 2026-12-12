@@ -15,7 +15,7 @@ export function rebaseTrackDragOffsetsForStableCtgPositions({
   const previousBaseStartBpById = buildBaseStartBpByAssemblyCtgId(previousCtgs);
   const nextBaseStartBpById = buildBaseStartBpByAssemblyCtgId(nextCtgs);
   const rebased = normalizeTrackDragOffsets(trackDragOffsets).map((item) => {
-    if (item.trackRole !== normalizedTrackRole || !Number.isFinite(Number(item.offsetBp))) {
+    if (item.referenceAnchorBp || item.trackRole !== normalizedTrackRole || !Number.isFinite(Number(item.offsetBp))) {
       return item;
     }
     const assemblyCtgId = normalizeSupportDatasetId(item.assemblyCtgId);

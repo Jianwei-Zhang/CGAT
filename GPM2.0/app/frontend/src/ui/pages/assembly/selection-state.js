@@ -80,6 +80,13 @@ export function buildSupportMirrorKey(datasetId, assemblyCtgId) {
   return `${normalizedDatasetId}:${normalizedAssemblyCtgId}`;
 }
 
+// Only new Main View drags/mirrors carry a one-based reference origin.
+// Omit the field entirely for existing packed-row offsets and history.
+function referenceOrigin(item) {
+  const bp = item?.referenceAnchorBp;
+  return Number.isSafeInteger(bp) && bp > 0 ? { referenceAnchorBp: bp } : {};
+}
+
 export function normalizeSupportMirrorEntry(entry) {
   const datasetId = normalizeSupportDatasetId(entry?.datasetId);
   const assemblyCtgId = normalizeSupportDatasetId(entry?.assemblyCtgId);
@@ -115,6 +122,7 @@ export function normalizeSupportMirrorEntry(entry) {
     ...(entry?.sourceFragment ? { sourceFragment: { ...entry.sourceFragment } } : {}),
     totalLength,
     anchorStart: normalizeNonNegativeInt(entry?.anchorStart),
+    ...referenceOrigin(entry),
     lengthBp,
     startBp,
     endBp: resolvedEndBp,
@@ -194,6 +202,7 @@ export function normalizeTrackDragOffsets(values) {
         assemblyCtgId,
         ...(phasedTrackId ? { phasedTrackId } : {}),
         ...(phasedTrackItemId ? { phasedTrackItemId } : {}),
+        ...referenceOrigin(item),
         offsetBp: roundedOffsetBp,
       });
       return;
@@ -299,6 +308,7 @@ export function setTrackDragOffset(offsets, nextOffset) {
       assemblyCtgId,
       ...(phasedTrackId ? { phasedTrackId } : {}),
       ...(phasedTrackItemId ? { phasedTrackItemId } : {}),
+      ...referenceOrigin(nextOffset),
       ...(hasOffsetBp ? { offsetBp: roundedOffset } : { offsetPx: roundedOffset }),
     });
   }
@@ -354,6 +364,7 @@ export function areTrackDragOffsetsEqual(left, right) {
       leftItem.trackRole === rightItem.trackRole &&
       (leftItem.datasetId || null) === (rightItem.datasetId || null) &&
       leftItem.assemblyCtgId === rightItem.assemblyCtgId &&
+      leftItem.referenceAnchorBp === rightItem.referenceAnchorBp &&
       (leftItem.phasedTrackId || null) === (rightItem.phasedTrackId || null) &&
       (leftItem.phasedTrackItemId || null) === (rightItem.phasedTrackItemId || null) &&
       (isFiniteTrackMetric(leftItem.offsetBp) ? leftItem.offsetBp : null)

@@ -290,6 +290,7 @@ export function createMainTrackStateController({
       {
         rules: supportDsCtgLenRules,
         defaultSupportDsCtgLen: supportDsCtgLenBp,
+        chrLength: chrLengthsByName[selectedChrName],
       },
     );
     const model = buildDualTrackModel({
@@ -298,6 +299,8 @@ export function createMainTrackStateController({
       selectedPrimaryCtgId: state.assembly.selectedCtgId,
       selectedCompanionCtgId: state.assembly.selectedCtgId,
       prefs: trackPrefs,
+      preserveInputOrder: true,
+      mainView: state.assembly,
     });
     const liveCtg = (Array.isArray(model?.companion?.ctgs) ? model.companion.ctgs : []).find(
       (ctg) => normalizeSupportDatasetId(ctg?.assemblyCtgId) === normalizedAssemblyCtgId,
@@ -322,6 +325,7 @@ export function createMainTrackStateController({
         normalizePositiveInt(liveCtg?.totalLength ?? liveCtg?.lengthBp) ?? 1,
       ),
       anchorStart: normalizeNonNegativeInt(liveCtg?.anchorStart),
+      referenceAnchorBp: liveCtg.referenceAnchorBp,
       lengthBp: Math.max(
         1,
         normalizePositiveInt(liveCtg?.lengthBp ?? liveCtg?.totalLength) ?? 1,
