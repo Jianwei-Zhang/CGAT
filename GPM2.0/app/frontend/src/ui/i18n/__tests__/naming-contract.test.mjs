@@ -40,7 +40,7 @@ test("titles and menus use Title Case while minor field labels retain sentence c
   const assembly = getMessages("en", "assembly"), workspace = getMessages("en", "workspace");
   assert.equal(assembly.chrTitle, "Chromosome", "normal titles retain the full word");
   assert.equal(assembly.page.primaryAlignmentViewTitle, "Main View");
-  assert.equal(assembly.page.phasedTrackGrtNoticeTitle, "LGZ Results Are Temporarily Unavailable");
+  assert.equal(assembly.page.phasedTrackGrtNoticeTitle, "CGAT Auto Results Are Temporarily Unavailable");
   assert.equal(assembly.page.membersCardTitle, "Primary Dataset Members");
   assert.equal(assembly.trackControls.supportDatasetLengthRulesTitle, "Auxiliary Contig Length Rules");
   assert.equal(assembly.trackControls.supportDatasetLengthBp, "Auxiliary length (bp)");

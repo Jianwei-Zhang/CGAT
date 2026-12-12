@@ -731,6 +731,7 @@ pub fn load_grt_project_view(project_db_path: &Path) -> Result<GrtProjectView> {
         auto_refinement_effects: load_auto_effects(project_db_path, None)?,
         recipe: load_grt_locked_recipe(project_db_path)?,
         final_path_by_chr: load_grt_final_path_by_chr(project_db_path)?,
+        auto_final_path_by_chr: BTreeMap::new(),
         source_cards: load_grt_source_card_statuses(project_db_path)?,
         verification: load_persisted_grt_final_path_verification(project_db_path)?,
     })
@@ -740,11 +741,24 @@ pub fn load_grt_project_view_for_project(
     project_db_path: &Path,
     project_id: i64,
 ) -> Result<GrtProjectView> {
+    let mut conn = open_workspace_db(project_db_path)?;
+    let tx = conn.transaction()?;
+    let final_path_by_chr = load_grt_final_path_for_project_with_connection(&tx, project_id)?;
+    let mut auto_final_path_by_chr =
+        crate::refinement_election::project_auto_paths(&tx, project_id, &final_path_by_chr)?;
+    auto_patch::project_legacy_gaps(
+        &tx,
+        project_id,
+        &final_path_by_chr,
+        &mut auto_final_path_by_chr,
+    )?;
+    tx.commit()?;
     Ok(GrtProjectView {
         backbone: backbone_entry::load(project_db_path)?,
         auto_refinement_effects: load_auto_effects(project_db_path, Some(project_id))?,
         recipe: load_grt_locked_recipe(project_db_path)?,
-        final_path_by_chr: load_grt_final_path_by_chr_for_project(project_db_path, project_id)?,
+        final_path_by_chr,
+        auto_final_path_by_chr,
         source_cards: load_grt_source_card_statuses(project_db_path)?,
         verification: load_persisted_grt_final_path_verification(project_db_path)?,
     })

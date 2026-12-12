@@ -2,6 +2,7 @@ import { __testRenderAssemblyMainMembersPanel as renderLegacyMembers } from "../
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { normalizeFinalPathByChr } from "../final-path-state.js";
 import { renderAssemblyPage } from "../../assembly-page.js";
 
 function createState() {
@@ -202,7 +203,7 @@ test("does not render persistent trace controls from LGZ metadata", () => {
   assert.doesNotMatch(html, /object-attempt/);
 });
 
-test("schema 2 renders independent LGZ result switches and exact main-track overlays", () => {
+function createMappedState() {
   const state = createState();
   const baseline = state.assembly.grtProjectView.baselineFinalPathByChr.Chr01;
   state.assembly.grtProjectView.recipe.finalPathSchemaVersion = "2";
@@ -227,6 +228,38 @@ test("schema 2 renders independent LGZ result switches and exact main-track over
     },
   };
 
+  return state;
+}
+
+test("Main, Local and the reset button agree on Auto before and after a manual edit", () => {
+  const state = createMappedState();
+  const { assembly } = state;
+  const parent = assembly.grtProjectView.baselineFinalPathByChr.Chr01;
+  const auto = { ...parent, autoRefined: true, segments: [
+    { ...parent.segments[0], type: "ctg", overallLen: 800, start: 1, end: 800, serverBaseline: true },
+    { type: "ctg", segmentId: "extension", autoAddition: "tel", datasetName: "@cgat.auto:tel",
+      source: { dataset: "@cgat.auto:tel", contig: "tail", orientation: "+", start: 1, end: 50 },
+      ctgName: "tail", overallLen: 50, start: 1, end: 50, refinement: { tool: "degap", operation: "append_tel" } },
+  ] };
+  assembly.grtProjectView.autoFinalPathByChr = { Chr01: auto };
+  assembly.finalPathByChr = normalizeFinalPathByChr({ Chr01: auto });
+  assembly.grtResultDisplayByChr.Chr01.subview = true;
+  const html = renderAssemblyPage(state);
+  assert.match(html, /data-grt-result-toggle="main" checked/);
+  assert.match(html, /data-grt-result-toggle="subview" checked/);
+  assert.match(html, /data-grt-result-overlay-key="support:202:0">[\s\S]*?data-grt-auto-addition="tel"/);
+  assert.match(html, /data-grt-result-overlay-key="top">[\s\S]*?data-grt-auto-addition="tel"/);
+  assert.match(html, /data-final-path-restore-grt-baseline="Chr01"[^>]+Already using the CGAT Auto path[^>]+disabled/);
+  assembly.finalPathByChr.Chr01.segments[1].end = 20;
+  const edited = renderAssemblyPage(state);
+  assert.doesNotMatch(edited, /data-grt-result-toggle=|data-grt-auto-addition=/);
+  assert.match(edited, /data-final-path-restore-grt-baseline="Chr01"[^>]+Restore the CGAT Auto path/);
+  assembly.grtProjectView.autoFinalPathByChr.Chr01 = null;
+  assert.doesNotMatch(renderAssemblyPage(state), /data-final-path-restore-grt-baseline=/);
+});
+
+test("schema 2 renders independent LGZ result switches and exact main-track overlays", () => {
+  const state = createMappedState();
   const html = renderAssemblyPage(state);
 
   for (const [, svg] of html.matchAll(/<svg class="assembly-track-svg[^>]*>([\s\S]*?)<\/svg>/g)) {
@@ -240,7 +273,7 @@ test("schema 2 renders independent LGZ result switches and exact main-track over
   }
   assert.match(html, /data-grt-result-toggle="main" checked/);
   assert.match(html, /data-grt-result-toggle="subview"/);
-  assert.match(html, /aria-label="Show the path and alignment evidence precomputed by the Linking Inter-assembly Units for Genome Zipping algorithm"/);
+  assert.match(html, /aria-label="Show the CGAT Auto path, including automatic gap closures and telomere extensions, and retained alignment evidence"/);
   assert.match(html, />Precomputed Result<\/span>/);
   assert.match(html, /data-grt-result-layer="resultPath" data-grt-result-layer-scope="main" checked/);
   assert.match(html, /data-grt-result-layer="alignmentEvidence" data-grt-result-layer-scope="subview" checked/);
@@ -320,7 +353,9 @@ test("LGZ evidence and result hover proxies use the same styled alignment toolti
   const html = renderAssemblyPage(state);
   const proxies = [...html.matchAll(/<(?:polygon|rect|path|line) class="(?:grt-result-hover-proxy|grt-display-evidence-band)[^>]*>/g)];
   assert.ok(proxies.length > 0);
-  for (const [proxy] of proxies) assert.match(proxy, /data-subview-band-tooltip="Linking Inter-assembly Units for Genome Zipping/);
+  for (const [proxy] of proxies) assert.match(proxy, proxy.includes("grt-display-evidence-band")
+    ? /data-subview-band-tooltip="Linking Inter-assembly Units for Genome Zipping/
+    : /data-subview-band-tooltip="CGAT Auto/);
   assert.doesNotMatch(html, /class="(?:grt-result-hover-proxy|grt-display-evidence-band)[^>]*><title>/);
 });
 

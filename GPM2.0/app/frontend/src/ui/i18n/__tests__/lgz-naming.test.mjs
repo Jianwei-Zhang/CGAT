@@ -19,15 +19,16 @@ for (const locale of ["en", "zh"]) {
     }
   });
 
-  test(`${locale} algorithm tooltips use the full name while compact source labels use LGZ`, () => {
+  test(`${locale} Auto path and LGZ source labels identify different results`, () => {
     const copy = getMessages(locale, "assembly");
     const hints = [copy.page.finalPathRestoreGrtBaselineHint, copy.page.finalPathRestoreGrtBaselineCurrent,
-      copy.grtResult.showResultHint, copy.subview.tools.anchorManager.grtReadOnly];
+      copy.grtResult.showResultHint, copy.runtime.finalPathGrtBaselineConfirm];
     for (const text of hints) {
       assert.equal(typeof text, "string");
-      assert.ok(text.includes(LGZ_FULL_NAME), text);
+      assert.match(text, /CGAT Auto/);
       assert.doesNotMatch(text, /\bLGZ\b/);
     }
+    assert.ok(copy.subview.tools.anchorManager.grtReadOnly.includes(LGZ_FULL_NAME));
     assert.equal(copy.subview.tools.anchorManager.sourceGrt, LGZ_NAME);
   });
 }

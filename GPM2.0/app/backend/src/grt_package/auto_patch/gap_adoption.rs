@@ -7,6 +7,10 @@ use crate::degap_jobs::{
 use serde_json::json;
 
 pub(super) type Review = BTreeMap<(String, String, String), (String, &'static str)>;
+fn adoption_evidence(c: &Candidate) -> Value {
+    json!({"chr":c.chr,"gap":[c.gap_start,c.gap_end],"removed":[c.start,c.end],"replacement":c.replacement})
+}
+
 fn note(review: &mut Review, c: &Candidate, reason: &'static str) {
     review.insert(
         (c.tool.clone(), c.manifest.clone(), c.gap.clone()),
@@ -331,7 +335,7 @@ pub(in crate::grt_package) fn adopt(
                     bail!("conflicting automatic source binding");
                 }
             }
-            let evidence = json!({"chr":chr,"gap":[c.gap_start,c.gap_end],"removed":[c.start,c.end],"replacement":c.replacement});
+            let evidence = adoption_evidence(&c);
             conn.execute("INSERT INTO project_auto_gap_adoption(project_id,gap_id,tool,light_manifest,edit_id,evidence_json) VALUES(?1,?2,?3,?4,?5,?6)",params![project,c.gap,c.tool,c.manifest,c.edit,evidence.to_string()])?;
             done += 1;
         }
@@ -363,4 +367,98 @@ pub(in crate::grt_package) fn adopt(
     }
     save_review(conn, project, review)?;
     Ok(done)
+}
+
+// Pre-unified projects recorded adopted edits separately from reviewed candidates.
+// Reuse their admission and geometry checks without executing the write path.
+pub(in crate::grt_package) fn project_legacy_gaps(
+    conn: &Connection,
+    project: i64,
+    parent: &BTreeMap<String, Value>,
+    result: &mut BTreeMap<String, Option<Value>>,
+) -> Result<()> {
+    let mut q = conn.prepare(
+        "SELECT r.chr,r.tool,r.light_manifest,r.gap_id,a.edit_id,a.evidence_json
+         FROM project_auto_gap_review r LEFT JOIN project_auto_gap_adoption a
+         USING(project_id,tool,light_manifest,gap_id)
+         WHERE r.project_id=?1 AND r.disposition='adopted'
+         UNION ALL
+         SELECT CASE WHEN json_valid(a.evidence_json) THEN json_extract(a.evidence_json,'$.chr') END,
+                a.tool,a.light_manifest,a.gap_id,NULL,NULL
+         FROM project_auto_gap_adoption a LEFT JOIN project_auto_gap_review r
+         USING(project_id,tool,light_manifest,gap_id)
+         WHERE a.project_id=?1 AND r.disposition IS NOT 'adopted'",
+    )?;
+    let mut rows = q.query([project])?;
+    let mut cache = HashMap::new();
+    let mut by_chr = BTreeMap::<String, Vec<Candidate>>::new();
+    while let Some(row) = rows.next()? {
+        let Some(chr) = row
+            .get::<_, Option<String>>(0)?
+            .filter(|c| parent.contains_key(c))
+        else {
+            result.extend(parent.keys().map(|chr| (chr.clone(), None)));
+            return Ok(());
+        };
+        let tool: String = row.get(1)?;
+        let key: String = row.get(2)?;
+        let gid: String = row.get(3)?;
+        let edit: Option<String> = row.get(4)?;
+        let evidence: Option<String> = row.get(5)?;
+        let candidates = cache.entry((tool.clone(), key.clone())).or_insert_with(|| {
+            working_version::admitted(conn, project, &tool, &key)
+                .and_then(|(v, _)| {
+                    gap_candidates::collect(conn, project, &tool, &v, &mut Review::new())
+                })
+                .unwrap_or_default()
+        });
+        let candidate = candidates
+            .iter()
+            .find(|c| c.chr == chr && c.gap == gid && Some(&c.edit) == edit.as_ref());
+        if let Some(c) = candidate
+            && evidence.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                == Some(adoption_evidence(c))
+            && c.native_source.as_ref().is_none_or(|(ds, name, sha, len)| {
+                gap_sources::lookup_auto_source(conn, project, &gap_sources::alias(ds, sha), name)
+                    .ok()
+                    .flatten()
+                    == Some((ds.clone(), sha.clone(), *len))
+            })
+        {
+            by_chr.entry(chr).or_default().push(c.clone());
+        } else {
+            result.insert(chr, None);
+        }
+    }
+    for (chr, mut edits) in by_chr {
+        // Do not guess composition order across two different ledgers.
+        if result.insert(chr.clone(), None).is_some() {
+            continue;
+        }
+        let Some(raw) = parent.get(&chr) else {
+            continue;
+        };
+        let entry = canonicalize_entry(&chr, raw.clone())?;
+        let Some(base) = entry["segments"].as_array().and_then(|s| Geometry::new(s)) else {
+            continue;
+        };
+        edits.sort_by_key(|c| c.start);
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        let valid = edits.iter().all(|c| {
+            if c.start < cursor
+                || bounds(c, &base, &base, &HashSet::new()) != Some((c.start, c.end))
+                || retain(&mut out, &base, cursor, c.start).is_err()
+            {
+                return false;
+            }
+            out.extend(c.replacement.clone());
+            cursor = c.end;
+            true
+        });
+        if valid && retain(&mut out, &base, cursor, *base.offsets.last().unwrap()).is_ok() {
+            result.insert(chr, Some(json!({"segments":out})));
+        }
+    }
+    Ok(())
 }

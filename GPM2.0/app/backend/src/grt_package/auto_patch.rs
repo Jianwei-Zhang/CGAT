@@ -895,6 +895,7 @@ mod gap_sources;
 pub(crate) use gap_sources::{load_auto_records_for_project, lookup_auto_source};
 
 mod gap_adoption;
+pub(super) use gap_adoption::project_legacy_gaps;
 mod gap_candidates;
 pub(super) fn apply_package_gaps(tx: &Transaction<'_>, project: i64) -> Result<()> {
     let mut stmt =

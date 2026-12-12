@@ -1,3 +1,4 @@
+import { isPrecomputedPathCurrent, resolvePrecomputedPath } from "./grt-result-state.js";
 import { collectFinalPathSourceCtgs } from "./final-path-presentation.js";
 import { normalizeSupportDatasetId } from "./selection-state.js";
 import { renderFinalPathCard } from "./final-path-card.js";
@@ -9,7 +10,6 @@ import {
 } from "./manual-refinement-card.js";
 import {
   FINAL_PATH_ALL_KEY,
-  areFinalPathEntriesSemanticallyEqual,
   buildFinalPathEntry,
   getCurrentChrFinalPath,
   resolveCurrentFinalPathChrName,
@@ -249,13 +249,13 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
     });
   }
   const grtBaselineEntry = !assembly.isChrPhased && finalPathEntriesWithLog.length === 1
-    ? assembly.grtProjectView?.baselineFinalPathByChr?.[currentFinalPathChrName] || null
+    ? resolvePrecomputedPath(assembly, currentFinalPathChrName)
     : null;
   const grtBaselineRestore = grtBaselineEntry
     ? {
       available: true,
       targetChrName: currentFinalPathChrName,
-      current: areFinalPathEntriesSemanticallyEqual(currentFinalPath, grtBaselineEntry),
+      current: isPrecomputedPathCurrent(currentFinalPath, grtBaselineEntry),
     }
     : { available: false };
   const finalPathHistory = resolveFinalPathHistoryStatus(assembly, {

@@ -1,5 +1,6 @@
 import {
   buildGrtResultPlan,
+  resolvePrecomputedPath,
   projectGrtSourcePositionToCtg,
 } from "./grt-result-state.js";
 import { normalizeSubviewManualAnchors } from "./subview-anchor-state.js";
@@ -183,7 +184,7 @@ function rawEndpoint(source) {
 
 export function buildSubviewGrtAnchorReferences(assembly, sceneEntries = []) {
   const chrName = String(assembly?.selectedChrName || "").trim();
-  const baselineEntry = assembly?.grtProjectView?.baselineFinalPathByChr?.[chrName] || null;
+  const baselineEntry = resolvePrecomputedPath(assembly, chrName);
   const plan = buildGrtResultPlan(baselineEntry);
   const baselineKey = buildSubviewGrtBaselineKey(chrName, plan);
   const sceneById = new Map((Array.isArray(sceneEntries) ? sceneEntries : [])

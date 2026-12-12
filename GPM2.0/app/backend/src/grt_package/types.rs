@@ -187,6 +187,9 @@ pub struct GrtProjectView {
     pub auto_refinement_effects: Vec<AutoRefinementEffect>,
     pub recipe: GrtLockedRecipe,
     pub final_path_by_chr: BTreeMap<String, Value>,
+    /// Sparse project-scoped overrides: absent = unchanged parent, null = unsafe to replay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auto_final_path_by_chr: BTreeMap<String, Option<Value>>,
     pub source_cards: Vec<GrtSourceCardStatus>,
     pub verification: GrtFinalPathVerification,
 }

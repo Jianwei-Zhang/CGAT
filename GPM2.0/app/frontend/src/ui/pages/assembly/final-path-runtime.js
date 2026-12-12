@@ -28,7 +28,7 @@ import {
   buildFinalPathTrackViewportKey,
   normalizeViewportScrollState,
 } from "./scroll-position-state.js";
-import { resolveGrtResultContext } from "./grt-result-state.js";
+import { isPrecomputedPathCurrent, resolveGrtResultContext, resolvePrecomputedPath } from "./grt-result-state.js";
 
 function normalizeTrackContigId(value) {
   const numeric = Number(value);
@@ -520,18 +520,6 @@ function normalizeBaselineSourceContig(segment) {
     .toLowerCase();
 }
 
-function findRawBaselineEntry(baselineFinalPathByChr, chrName) {
-  if (!baselineFinalPathByChr || typeof baselineFinalPathByChr !== "object" || Array.isArray(baselineFinalPathByChr)) {
-    return null;
-  }
-  if (baselineFinalPathByChr[chrName]) {
-    return baselineFinalPathByChr[chrName];
-  }
-  return Object.values(baselineFinalPathByChr).find(
-    (entry) => normalizeString(entry?.chrName || entry?.chr) === chrName,
-  ) || null;
-}
-
 function findRawBaselineSegment(rawBaselineEntry, segment, index) {
   const rawSegments = Array.isArray(rawBaselineEntry?.segments) ? rawBaselineEntry.segments : [];
   const targetSegmentId = normalizeString(segment?.segmentId);
@@ -621,6 +609,9 @@ function materializeGrtBaselineEntry(state, currentEntry, baselineEntry, chrName
     if (!isFinalPathCtgSegment(segment)) {
       return segment;
     }
+    // The replay already contains validated source locators. Never bind a
+    // project patch to an editable contig or a similarly named Main track.
+    if (rawBaselineEntry?.autoRefined) return segment;
     const rawBaselineSegment = findRawBaselineSegment(rawBaselineEntry, segment, index);
     const assemblyCtgId = resolveBaselineAssemblyCtgId(
       state,
@@ -648,7 +639,7 @@ function materializeGrtBaselineEntry(state, currentEntry, baselineEntry, chrName
     segments,
     updatedAt: String(Math.floor(Date.now() / 1000)),
     hiddenPrimaryCtgIds: preservedHiddenPrimaryCtgIds,
-    serverBaseline: true,
+    serverBaseline: !rawBaselineEntry?.autoRefined,
   });
 }
 
@@ -658,9 +649,8 @@ export async function restoreFinalPathFromGrtBaseline(host, store, payload = {},
     return null;
   }
   const { state, chrName, finalPathByChr, currentEntry } = context;
-  const rawBaselineFinalPathByChr = state.assembly?.grtProjectView?.baselineFinalPathByChr;
-  const rawBaselineEntry = findRawBaselineEntry(rawBaselineFinalPathByChr, chrName);
-  const baselineEntry = normalizeFinalPathByChr(rawBaselineFinalPathByChr)[chrName];
+  const rawBaselineEntry = resolvePrecomputedPath(state.assembly, chrName);
+  const baselineEntry = normalizeFinalPathByChr({ [chrName]: rawBaselineEntry })[chrName];
   if (!baselineEntry) {
     setRuntimeError(
       host,
@@ -670,7 +660,7 @@ export async function restoreFinalPathFromGrtBaseline(host, store, payload = {},
     );
     return null;
   }
-  if (areFinalPathEntriesSemanticallyEqual(currentEntry, baselineEntry)) {
+  if (isPrecomputedPathCurrent(currentEntry, rawBaselineEntry)) {
     return currentEntry;
   }
   const confirm = typeof deps.confirm === "function" ? deps.confirm : () => true;
@@ -681,6 +671,11 @@ export async function restoreFinalPathFromGrtBaseline(host, store, payload = {},
   if (!confirmed) {
     return null;
   }
+  const latest = store.getState();
+  if (latest.session?.workspacePath !== state.session.workspacePath
+    || latest.session?.projectId !== state.session.projectId
+    || latest.assembly?.finalPathByChr !== state.assembly.finalPathByChr
+    || resolvePrecomputedPath(latest.assembly, chrName) !== rawBaselineEntry) return null;
   const restoredEntry = materializeGrtBaselineEntry(
     state,
     currentEntry,

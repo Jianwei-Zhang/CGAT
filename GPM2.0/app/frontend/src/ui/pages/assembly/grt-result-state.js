@@ -230,9 +230,35 @@ export function setGrtResultLayerEnabled(value, chrName, scope, layerKey, enable
   };
 }
 
+export function resolvePrecomputedPath(assembly, chrName) {
+  const view = assembly?.grtProjectView;
+  const parent = view?.baselineFinalPathByChr?.[chrName];
+  if (!parent || assembly?.isChrPhased === true) return null;
+  // Explicit null means the adoption cannot be verified. Never offer the
+  // pre-refinement parent as a destructive fallback in that case.
+  if (Object.hasOwn(view.autoFinalPathByChr || {}, chrName)) return view.autoFinalPathByChr[chrName];
+  // An older backend may expose the working aliases but no adoption proof.
+  // They can veto an unsafe fallback, never establish a baseline themselves.
+  const saved = assembly.finalPathByChr?.[chrName];
+  if (saved?.segments?.some((s) => String(s.source?.dataset || "").startsWith("@cgat.auto:"))) return null;
+  return parent;
+}
+
+export function isPrecomputedPathCurrent(current, baseline) {
+  if (!areFinalPathEntriesSemanticallyEqual(current, baseline)) return false;
+  if (!baseline?.autoRefined) return true;
+  // Source aliases identify project-bound patch objects independently of
+  // the display dataset name. A manual lookalike is not that adoption.
+  return current.segments.length === baseline.segments.length && baseline.segments.every((segment, i) => {
+    const row = current.segments[i];
+    return row.segmentId === segment.segmentId && row.source?.dataset === segment.source?.dataset
+      && row.refinement?.mode !== "manual";
+  });
+}
+
 export function resolveGrtResultContext(assembly) {
   const chrName = normalizeString(assembly?.selectedChrName);
-  const baselineEntry = assembly?.grtProjectView?.baselineFinalPathByChr?.[chrName] || null;
+  const baselineEntry = resolvePrecomputedPath(assembly, chrName);
   const currentEntry = assembly?.finalPathByChr?.[chrName] || null;
   const displayState = normalizeGrtResultDisplayByChr(assembly?.grtResultDisplayByChr)[chrName]
     || {
@@ -248,7 +274,7 @@ export function resolveGrtResultContext(assembly) {
     )
     && baselineEntry?.grtDisplayAvailable === true
     && assembly?.isChrPhased !== true
-    && areFinalPathEntriesSemanticallyEqual(currentEntry, baselineEntry),
+    && isPrecomputedPathCurrent(currentEntry, baselineEntry),
   );
   return {
     chrName,
@@ -266,6 +292,7 @@ export function buildGrtResultPlan(entry) {
   const segments = Array.isArray(entry?.segments) ? entry.segments : [];
   const intervals = [];
   const junctions = [];
+  const additions = [];
   let previous = null;
   let pendingGapSizeBp = 0;
   segments.forEach((segment, pathOrder) => {
@@ -273,8 +300,16 @@ export function buildGrtResultPlan(entry) {
       pendingGapSizeBp += normalizePositiveInteger(segment.gapSizeBp ?? segment.length) || 0;
       return;
     }
-    const interval = buildSourceInterval(segment, pathOrder);
+    const interval = segment?.autoAddition ? null : buildSourceInterval(segment, pathOrder);
     if (!interval) {
+      if (segment?.autoAddition) {
+        additions.push({ pathOrder, kind: segment.autoAddition, tool: segment.refinement.tool,
+          length: Math.abs(segment.end - segment.start) + 1 });
+      }
+      // No direct source-to-source link across an inserted patch or an
+      // unprojectable interval. Neither makes a valid Local anchor.
+      previous = null;
+      pendingGapSizeBp = 0;
       return;
     }
     intervals.push(interval);
@@ -299,6 +334,7 @@ export function buildGrtResultPlan(entry) {
   return {
     intervals,
     visualIntervals,
+    additions,
     junctions: junctions.filter((junction) => junction.kind !== "continuous"),
     displayEvidence: Array.isArray(entry?.displayEvidence) ? entry.displayEvidence : [],
   };

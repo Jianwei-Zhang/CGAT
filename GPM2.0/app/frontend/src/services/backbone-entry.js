@@ -155,25 +155,19 @@ export function assemblyBackboneLabels(base, backbone, locale) {
   };
   if (r.direct) {
     const restore = en
-      ? "Restore the delivered Final Path, including accepted refinement."
-      : "恢复交付的 Final Path，保留已接纳的精修。";
+      ? "Restore the CGAT Auto path for the input backbone, including automatic gap closures and telomere extensions."
+      : "恢复输入骨架的 CGAT Auto 路径，包括自动采用的补洞和端粒延伸。";
     labels.page = {
       ...base.page,
       finalPathRestoreGrtBaseline: r.baseline,
       finalPathRestoreGrtBaselineHint: restore,
       finalPathRestoreGrtBaselineCurrent: en
-        ? "Already using the delivered path."
-        : "当前已是交付路径。",
+        ? "Already using the CGAT Auto path for the input backbone."
+        : "当前已是输入骨架的 CGAT Auto 路径。",
       phasedTrackGrtNoticeTitle: r.baseline,
       phasedTrackGrtNoticeMessage: en
         ? "The delivered path is unavailable on phased tracks."
         : "分型轨道不显示交付路径。",
-    };
-    labels.runtime = {
-      ...base.runtime,
-      finalPathGrtBaselineConfirm: en
-        ? "Replace Final Path edits for {chrName} with the delivered path?"
-        : "用交付路径覆盖 {chrName} 的 Final Path 编辑？",
     };
     labels.grt = {
       ...base.grt,
@@ -185,7 +179,7 @@ export function assemblyBackboneLabels(base, backbone, locale) {
       ...base.grtResult,
       resultName: r.working,
       showResult: r.baseline,
-      showResultHint: r.baseline,
+      showResultHint: base.grtResult.showResultHint,
       resultPath: r.working,
       gapLabel: en ? "Structural gap" : "结构缺口",
       noMainIntervals: en

@@ -1,3 +1,4 @@
+import { buildFinalPathEntry } from "./final-path-state.js";
 import { normalizeRefinementTrace } from "./refinement-trace-state.js";
 function normalizeString(value) {
   return String(value ?? "").trim();
@@ -256,20 +257,83 @@ export function normalizeGrtFinalPathByChr(value) {
   return result;
 }
 
+// The project read model replays adopted edits on the immutable parent. Runtime
+// placements and alignment evidence belong only to surviving parent slices.
+function normalizeAutoEntry(chrName, raw, parent) {
+  if (!parent || !Array.isArray(raw?.segments) || !raw.segments.length) return null;
+  const entry = buildFinalPathEntry({ chrName, segments: raw.segments });
+  if (!entry || entry.segments.length !== raw.segments.length) return null;
+  const parents = new Map(parent.segments.map((segment) => [segment.segmentId, segment]));
+  const retained = new Set();
+  const seen = new Set();
+  let placed = false;
+  for (const [index, segment] of entry.segments.entries()) {
+    const original = parents.get(segment.segmentId);
+    if (seen.has(segment.segmentId)) return null;
+    seen.add(segment.segmentId);
+    if (segment.type === "gap") {
+      if (original?.type !== "gap" || original.gapSizeBp !== segment.gapSizeBp) return null;
+      continue;
+    }
+    const source = segment.source;
+    if (!source?.dataset || !source.contig || source.start !== Math.min(segment.start, segment.end)
+      || source.end !== Math.max(segment.start, segment.end) || !["+", "-"].includes(source.orientation)) return null;
+    if (!original) {
+      const trace = raw.segments[index].refinement;
+      const unified = trace?.candidateId && trace.generation && ["gap", "tel"].includes(trace.family)
+        && source.dataset.startsWith("@cgat.auto:") && segment.datasetName === source.dataset;
+      const legacy = trace?.mode === "automatic" && trace.editId && trace.batchSha256;
+      if (!trace?.tool || trace.mode === "manual" || !(unified || legacy)) return null;
+      // A patch has its own source locator, never an assembly placement, even
+      // when its native contig name happens to match a displayed contig.
+      segment.assemblyCtgId = null;
+      segment.autoAddition = trace.family === "tel" ? "tel" : "gap";
+      continue;
+    }
+    if (!segment.serverBaseline || original.type !== "ctg" || original.source.dataset !== source.dataset
+      || original.source.contig !== source.contig || original.source.orientation !== source.orientation
+      || original.source.start > source.start || original.source.end < source.end
+      || original.overallLen !== segment.overallLen) return null;
+    if (source.start === original.source.start && source.end === original.source.end) {
+      retained.add(segment.segmentId);
+      const origin = raw.segments[index].origin_segment_id;
+      if (origin) retained.add(origin);
+    }
+    segment.assemblyCtgId = original.assemblyCtgId;
+    segment.assemblySourceStart = original.assemblySourceStart;
+    segment.assemblySourceEnd = original.assemblySourceEnd;
+    if (parent.grtDisplayAvailable && (!original.assemblyCtgId || !original.assemblySourceStart
+      || !original.assemblySourceEnd || original.assemblySourceStart > source.start
+      || original.assemblySourceEnd < source.end)) return null;
+    placed ||= Boolean(original.assemblyCtgId);
+  }
+  return {
+    ...entry,
+    autoRefined: true,
+    grtDisplayAvailable: placed && parent.grtDisplayAvailable,
+    displayEvidence: parent.displayEvidence.filter((item) => retained.has(item.finalPathSegmentId)),
+  };
+}
+
 export function normalizeGrtProjectView(value) {
   const source = value && typeof value === "object" && !Array.isArray(value) ? value : {};
   const sourceCards = (Array.isArray(firstDefined(source, "sourceCards", "source_cards"))
     ? firstDefined(source, "sourceCards", "source_cards")
     : []).map(normalizeSourceCard);
+  const baselineFinalPathByChr = normalizeGrtFinalPathByChr(
+    firstDefined(source, "finalPathByChr", "final_path_by_chr"),
+  );
+  const overrides = firstDefined(source, "autoFinalPathByChr", "auto_final_path_by_chr") || {};
+  const autoFinalPathByChr = Object.fromEntries(Object.entries(overrides).map(([chr, entry]) =>
+    [chr, normalizeAutoEntry(chr, entry, baselineFinalPathByChr[chr])]));
   const verificationSource = firstDefined(source, "verification") || {};
   return {
     ...(source.backbone ? { backbone: source.backbone } : {}),
     autoRefinementEffects: Array.isArray(source.autoRefinementEffects ?? source.auto_refinement_effects)
       ? (source.autoRefinementEffects ?? source.auto_refinement_effects) : [],
     recipe: normalizeGrtRecipe(source.recipe),
-    baselineFinalPathByChr: normalizeGrtFinalPathByChr(
-      firstDefined(source, "finalPathByChr", "final_path_by_chr"),
-    ),
+    baselineFinalPathByChr,
+    autoFinalPathByChr,
     sourceCards,
     verification: {
       chromosomeCount: Number(

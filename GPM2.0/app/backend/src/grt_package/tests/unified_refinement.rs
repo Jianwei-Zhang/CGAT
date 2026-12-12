@@ -385,6 +385,28 @@ fn unified_auto_v2_election_pin_undo_cas_and_fasta_reconstruction() -> Result<()
     assert_eq!(imported["applied"], 2);
     assert_eq!(imported["duplicate"], false);
 
+    let view = load_grt_project_view_for_project(db, project_id)?;
+    let projected = view.auto_final_path_by_chr[&chr]
+        .as_ref()
+        .expect("verified telomeres");
+    let segs = projected["segments"].as_array().unwrap();
+    assert_eq!(
+        segs.first().unwrap()["refinement"]["operation"],
+        "prepend_tel"
+    );
+    assert_eq!(
+        segs.last().unwrap()["refinement"]["operation"],
+        "append_tel"
+    );
+    assert_eq!(
+        segs.len(),
+        view.final_path_by_chr[&chr]["segments"]
+            .as_array()
+            .unwrap()
+            .len()
+            + 2
+    );
+
     // Re-importing identical v2 patch is idempotent.
     let dup = import_auto_patch_if_recognized(&root, project_id, &patch_zip)?.unwrap();
     assert_eq!(dup["duplicate"], true);
@@ -498,6 +520,10 @@ fn unified_auto_v2_election_pin_undo_cas_and_fasta_reconstruction() -> Result<()
         },
     )?;
 
+    assert!(
+        load_grt_project_view_for_project(db, project_id)?.auto_final_path_by_chr[&chr].is_none(),
+        "a pinned alternative is not CGAT Auto"
+    );
     // 4. Unchecking pinned tel:teloclip without clear_pin MUST report blocking conflict.
     let mut disable_tc = BTreeMap::new();
     disable_tc.insert("tel:degap".into(), true);
@@ -1721,6 +1747,13 @@ fn light_v2_legacy_omitted_sequences_remain_backward_compatible_and_hydrate_via_
     let db = &imp.project_db_path;
     let project_id = initialize_grt_project(db, "light-legacy")?.project_id;
 
+    assert!(
+        load_grt_project_view_for_project(db, project_id)?
+            .auto_final_path_by_chr
+            .values()
+            .any(Option::is_some),
+        "Light can display an adopted path without sequence hydration"
+    );
     // 1. Before .auto.patch.zip, legacy Light reports missing sequence objects and fails sequence reads closed.
     let scopes_before = list_project_refinement_scopes(&bundle, project_id)?;
     assert_eq!(scopes_before["hydration"]["patchBytesAvailable"], false);
@@ -1989,5 +2022,80 @@ fn project_delivery_omitted_sequences_validation_rejects_partial_duplicate_and_f
             "{label}: {err:#}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn auto_projection_replays_adopted_gap_but_not_current_edits_or_broken_evidence() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path().join("workspace");
+    copy_tree(&fixture_root(), &root);
+    let (out, _) = crate::importer::import_from_extracted_bundle(&root)?;
+    let db = &out.project_db_path;
+    let project = initialize_grt_project_with_options(db, "auto-gap", true)?.project_id;
+    let load = || load_grt_project_view_for_project(db, project);
+    assert!(load()?.auto_final_path_by_chr.is_empty());
+    let mut conn = crate::db::open_workspace_db(db)?;
+    let tx = conn.transaction()?;
+    // Two four-base sources, separated by a two-base gap in this test project.
+    let mut chr = load_grt_final_path_by_chr_for_project(db, project)?
+        .remove("Chr01")
+        .unwrap();
+    chr["segments"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!({"segment_id":"g","kind":"gap","length":2}));
+    chr["q4_length"] = json!(10);
+    tx.execute(
+        "UPDATE grt_final_path_chr SET chromosome_json=?1 WHERE chr='Chr01'",
+        [chr.to_string()],
+    )?;
+    let descriptor = json!({"active_versions":{"gap:degap":{"family":"gap","tool":"degap"}}});
+    let generation = "a".repeat(64);
+    let source = "b".repeat(64);
+    let proof = json!({"gap_id":"g","chr":"Chr01","start":4,"end":6,"gap_start":4,"gap_end":6,
+        "eligible":true,"edit_id":"bridge","replacement":{"dataset":"d","contig":"bridge","start":1,"end":3,"orientation":"+","length":3}});
+    tx.execute("INSERT INTO ref_generation(generation,kind,policy,descriptor_json,origin_json) VALUES(?1,'auto',?2,?3,'{}')",
+        rusqlite::params![generation,DEFAULT_POLICY_ID,descriptor.to_string()])?;
+    tx.execute("INSERT INTO ref_candidate VALUES(?1,?2,'gap','degap','v','g','Chr01','replace','closed',?3,?4)",
+        rusqlite::params![generation,"c".repeat(64),proof.to_string(),source])?;
+    let (_, applied) = crate::refinement_election::bind_and_elect_project_auto_v2(
+        &tx,
+        project,
+        &generation,
+        &descriptor,
+        &[],
+        true,
+    )?;
+    assert_eq!(applied, 1);
+    tx.commit()?;
+    let view = load()?;
+    assert_eq!(
+        view.final_path_by_chr["Chr01"]["segments"][1]["kind"],
+        "gap"
+    );
+    let auto = view.auto_final_path_by_chr["Chr01"].as_ref().unwrap();
+    let mut saved = crate::degap_jobs::load_project_paths(&conn, project)?;
+    assert_eq!(auto["segments"], saved["Chr01"]["segments"]);
+    assert_eq!(auto["segments"][1]["refinement"]["family"], "gap");
+    saved.get_mut("Chr01").unwrap()["segments"][0]["start"] = json!(2);
+    crate::degap_jobs::write_project_paths(&conn, project, &saved)?;
+    assert_eq!(load()?.auto_final_path_by_chr, view.auto_final_path_by_chr);
+    assert_eq!(
+        crate::degap_jobs::load_project_paths(&conn, project)?,
+        saved
+    );
+    crate::phased_assembly::create_phased_chr_track(db, project, "Chr01")?;
+    assert_eq!(load()?.auto_final_path_by_chr, view.auto_final_path_by_chr);
+    conn.execute(
+        "DELETE FROM project_auto_source WHERE project_id=?1",
+        [project],
+    )?;
+    assert!(load()?.auto_final_path_by_chr["Chr01"].is_none());
+    conn.execute(
+        "DELETE FROM project_ref_slot WHERE project_id=?1",
+        [project],
+    )?;
+    assert!(load()?.auto_final_path_by_chr["Chr01"].is_none());
     Ok(())
 }

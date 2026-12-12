@@ -151,6 +151,28 @@ function renderDisplayEvidence(evidence, entries, escapeHtml, resultName) {
   return `<polygon class="${classNames}" points="${points}" pointer-events="visibleFill" data-grt-display-evidence="${escapeHtml(evidence.evidenceId || "")}" data-grt-display-evidence-source-entry-key="${escapeHtml(sourceEntryKey)}" data-grt-display-evidence-target-entry-key="${escapeHtml(targetEntryKey)}" data-subview-band-tooltip="${escapeFallback(title)}"></polygon>`;
 }
 
+// Mark a patch at its real flanking source boundaries. Its sequence is not
+// a Main/Local contig, so it has neither a projected width nor a copyable link.
+function appendAdditionMarkers(plan, entries, overlaysByKey) {
+  if (!plan?.additions?.length) return;
+  const byOrder = new Map(plan.intervals.map((interval) => [interval.pathOrder, interval]));
+  for (const { pathOrder, kind, tool, length } of plan.additions) {
+    const title = escapeFallback(`CGAT Auto · ${tool} · +${length} bp`);
+    for (const direction of [-1, 1]) {
+      const interval = byOrder.get(pathOrder + direction);
+      if (!interval) continue;
+      const position = direction < 0 ? interval.exitSourcePosition : interval.entrySourcePosition;
+      const point = buildEndpoint(interval, position, entries);
+      if (!point) continue;
+      const { key, y, height } = point.entry;
+      const marker = `<circle data-grt-auto-addition="${kind}" cx="${point.x.toFixed(2)}" cy="${(y + height / 2).toFixed(2)}" r="4"
+        fill="var(--grt-result-stroke, #047857)" stroke="var(--surface-panel, white)" stroke-width="1.5"
+        pointer-events="all" data-subview-band-tooltip="${title}" />`;
+      overlaysByKey.set(key, overlaysByKey.get(key) + marker);
+    }
+  }
+}
+
 export function buildGrtResultScene({
   plan,
   entries = [],
@@ -166,9 +188,10 @@ export function buildGrtResultScene({
   const visibleEntries = allEntries.filter(
     (entry) => intervalsForEntry(plan, entry).length > 0,
   );
+  const evidenceName = resultName === "CGAT Auto" ? LGZ_FULL_NAME : resultName;
   const evidenceMarkup = alignmentEvidenceVisible
     ? (Array.isArray(plan?.displayEvidence) ? plan.displayEvidence : [])
-      .map((evidence) => renderDisplayEvidence(evidence, allEntries, escapeHtml, resultName))
+      .map((evidence) => renderDisplayEvidence(evidence, allEntries, escapeHtml, evidenceName))
       .join("")
     : "";
   if ((!resultPathVisible || !visibleEntries.length) && !evidenceMarkup) {
@@ -191,13 +214,13 @@ export function buildGrtResultScene({
         .join("");
       overlaysByKey.set(entry.key, `${maskMarkup}${intervalsMarkup}`);
     });
+    appendAdditionMarkers(plan, visibleEntries, overlaysByKey);
   }
-  const pathJunctionMarkup = resultPathVisible
+  const junctionMarkup = resultPathVisible
     ? (Array.isArray(plan?.junctions) ? plan.junctions : [])
       .map((junction) => renderJunction(junction, visibleEntries, escapeHtml, gapLabel, resultName))
       .join("")
     : "";
-  const junctionMarkup = pathJunctionMarkup;
   return {
     hasVisibleResult: true,
     hasVisibleJunction: Boolean(junctionMarkup),

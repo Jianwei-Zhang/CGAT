@@ -25,6 +25,9 @@ use crate::refinement_policy::{
     is_known_policy, policy_order,
 };
 
+mod auto_baseline;
+pub(crate) use auto_baseline::project_auto_paths;
+
 pub const CONFLICT_STALE_PREVIEW: &str = "CONFLICT_STALE_PREVIEW";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -710,6 +713,17 @@ fn plan_selection_in_conn(
     project_id: i64,
     req: &SelectionPreviewRequest,
 ) -> Result<PlanOutcome> {
+    plan_selection(conn, project_id, req, None)
+}
+
+// A read-only replay starts on the projected LGZ parent. It must never inherit
+// edits, pins, or other managed overlays from the working Final Path.
+fn plan_selection(
+    conn: &Connection,
+    project_id: i64,
+    req: &SelectionPreviewRequest,
+    replay: Option<&BTreeMap<String, Value>>,
+) -> Result<PlanOutcome> {
     let expected_revision = read_revision(conn, project_id)?;
     let (generation, policy_id, _descriptor) =
         resolve_scope_generation(conn, project_id, &req.scope_id, req.generation.as_deref())?;
@@ -725,7 +739,11 @@ fn plan_selection_in_conn(
         .map(|((f, t), &v)| (format!("{f}:{t}"), v))
         .collect();
 
-    let existing_slots = load_existing_slots(conn, project_id)?;
+    let existing_slots = if replay.is_some() {
+        BTreeMap::new()
+    } else {
+        load_existing_slots(conn, project_id)?
+    };
     let all_candidates = load_candidates(conn, &generation)?;
     let cand_by_id: HashMap<&str, &CandidateRecord> = all_candidates
         .iter()
@@ -738,9 +756,16 @@ fn plan_selection_in_conn(
         overrides_by_slot.insert(ov.slot.clone(), ov.action.clone());
     }
 
-    let original_paths = load_project_paths(conn, project_id)?;
+    let original_paths = if replay.is_some() {
+        Map::new()
+    } else {
+        load_project_paths(conn, project_id)?
+    };
     let current_paths_sha256 = paths_digest(&original_paths)?;
-    let mut baselines = load_grt_final_path_for_project_with_connection(conn, project_id)?;
+    let mut baselines = match replay {
+        Some(parent) => parent.clone(),
+        None => load_grt_final_path_for_project_with_connection(conn, project_id)?,
+    };
     let phased =
         crate::phased_assembly::list_project_phased_chr_tracks_with_connection(conn, project_id)?
             .into_iter()
@@ -749,7 +774,7 @@ fn plan_selection_in_conn(
 
     // Also protect legacy manual adoptions recorded in v16 table.
     let mut legacy_manual_gaps = HashSet::new();
-    {
+    if replay.is_none() {
         let mut q = conn.prepare(
             "SELECT json_extract(state_json, '$.locus.target')
              FROM project_refinement_adoption
@@ -797,7 +822,10 @@ fn plan_selection_in_conn(
     let tel_order = policy_order("tel", &policy_id)?;
 
     for chr in chrs {
-        if phased.contains(&chr) {
+        // The cached read model describes the unphased parent even while a
+        // track is open. Actual selection/commit still excludes phased paths;
+        // the UI also gates both overlays and restore until all tracks close.
+        if replay.is_none() && phased.contains(&chr) {
             continue;
         }
         let Some(base_raw) = baselines.remove(&chr) else {
