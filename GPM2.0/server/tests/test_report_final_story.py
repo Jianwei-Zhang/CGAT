@@ -4,8 +4,11 @@ from tempfile import TemporaryDirectory
 import copy
 import json
 import unittest
+from unittest.mock import patch
 
 from report_final_story import project_path, supplied_version, final_versions
+from report_q0_tracks import SELECTION, SELECTION_SCHEMA, project_final_bands
+from run_orchestration import sha256_file
 from render_final_story import final_card
 from refinement_commit import inventory
 from workspace_layout import initialize_workspace
@@ -23,6 +26,95 @@ class FinalStoryTests(unittest.TestCase):
         layout=self.layout;folder=layout.path('05_final/01_degap');folder.mkdir(parents=True,exist_ok=True)
         (folder/'assembly.fa').write_bytes(b'>chr1\n'+b''.join(z for p in final['chromosomes'][0]['segments'] for z in rp.segment_blocks(p,self.f.catalog))+b'\n');(folder/'final_path.json').write_text(json.dumps(final))
         (folder/'sources.tsv').write_text('dataset\tcontig\tlength\nold\tright\t6\nold\tleft\t4\ndegap\tjoint\t3\n');return inventory(folder)['files']
+
+    def selection(self, construction, hashes=None):
+        path = self.layout.path(SELECTION)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(schema=SELECTION_SCHEMA, construction=construction, artifact_hashes=hashes)))
+        return sha256_file(path)
+
+    def test_final_projection_arms_cigar_inversions_and_seals(self):
+        rel = 'runs/A_vs_ref/result.paf'
+        paf = self.layout.path(rel)
+        paf.parent.mkdir(parents=True, exist_ok=True)
+        row = b'ctg\t100\t0\t100\t-\tchr1\t500\t100\t210\t100\t110\t60\tcg:Z:20M10D80M\n'
+        paf.write_bytes(row + b'ctg\t100\t63\t80\t+\tchr1\t500\t5\t21\t16\t17\t255\tzw:Z:gpm_window_1\n')
+        arms = [dict(target='chr1', strand='-', lo=0, hi=70, rows=[[0, 100, 0]]),
+                dict(target='chr1', strand='+', lo=70, hi=100, rows=[[0, 100, 0], [63, 80, len(row)]]),
+                dict(target='other', strand='+', lo=0, hi=100, rows=[[0, 100, -1]]),
+                dict(target='chr1', strand='+', lo=0, hi=60, rows=[[0, 100, -1]])]
+        missing = 'runs/B_vs_ref/result.paf'
+        unused = 'runs/C_vs_ref/result.paf'
+        evidence = {ds: dict(artifact=path) for ds, path in zip('ABC', [rel, missing, unused])}
+        index = {ds: {'ctg': {'arms': arms}} for ds in evidence}
+        construction = dict(schema='lgz_q0_dataset_backbone_v2', evidence=evidence, reference_row_index=index)
+        sha = self.selection(construction, {rel: sha256_file(paf), unused: 'bad'})
+        def part(ds, start, strand, edit=None):
+            return dict(start=start, source=dict(dataset=ds, name='ctg', span=[60, 90], strand=strand), edit=edit)
+        tracks = [dict(chr='chr1', parts=[part('A', 7, '-'), part('A', 37, '+'), part('B', 67, '+'),
+                                          part('C', 97, '+', 'edit'), part('A', 127, '-', 'edit')]),
+                  dict(chr='unknown', parts=[part('A', 0, '+')])]
+        refs = {'chr1': {'length_bp': 500}}
+        import report_q0_tracks
+        with patch.object(report_q0_tracks, '_indexed_row', wraps=report_q0_tracks._indexed_row) as read:
+            self.assertIs(project_final_bands(self.layout, tracks, refs, q0_selection_sha=sha), tracks)
+            self.assertEqual(read.call_count, 4)
+        self.assertEqual(tracks[1]['bands'], [])
+        self.assertEqual(tracks[0]['bands'], [
+            dict(q=17, ref=5, bp=17, q_bp=17, ref_bp=16, via='reference', inverted=True),
+            dict(q=40, ref=5, bp=17, q_bp=17, ref_bp=16, via='reference'),
+            dict(q=7, ref=110, bp=30, q_bp=30, ref_bp=40, via='reference'),
+            dict(q=37, ref=110, bp=30, q_bp=30, ref_bp=40, via='reference', inverted=True),
+        ])
+        original = report_q0_tracks.file_signature
+        with patch.object(report_q0_tracks, 'file_signature', side_effect=[original(paf)] * 3 + [None]):
+            with self.assertRaisesRegex(ValueError, 'artifact changed'):
+                project_final_bands(self.layout, tracks, refs)
+        paf.write_bytes(row)
+        with self.assertRaisesRegex(ValueError, 'alignment artifact no longer'):
+            project_final_bands(self.layout, tracks, refs, q0_selection_sha=sha)
+
+    def test_final_projection_flat_rows_filter_targets_and_validate_offsets(self):
+        rel = 'runs/A_vs_ref/result.paf'
+        paf = self.layout.path(rel)
+        paf.parent.mkdir(parents=True, exist_ok=True)
+        lines = [f'ctg\t100\t0\t100\t-\t{target}\t{length}\t10\t210\t100\t200\t{mq}\n'.encode()
+                 for target, length, mq in [('chr1', 500, 10), ('chr2', 500, 60), ('chr1', 501, 60), ('chr1', 500, 255)]]
+        paf.write_bytes(b''.join(lines))
+        rows = [[0, 100, len(b''.join(lines[:i]))] for i in range(3)]
+        construction = dict(schema='lgz_q0_dataset_backbone_v1', evidence={'A': {'artifact': rel}},
+                            reference_row_index={'A': {'ctg': rows}})
+        tracks = [dict(chr='chr1', parts=[dict(start=4, source=dict(dataset='A', name='ctg', span=[10, 40], strand='+'))])]
+        refs = {'chr1': {'length_bp': 500}}
+        for doc in (None, dict(construction, primary_fallback=True), dict(construction, reference_row_index=None)):
+            if doc:
+                self.selection(doc)
+            project_final_bands(self.layout, tracks, refs)
+            self.assertNotIn('bands', tracks[0])
+        self.selection(construction)
+        project_final_bands(self.layout, tracks, refs)
+        self.assertEqual(tracks[0]['bands'], [dict(q=4, ref=130, bp=30, q_bp=30, ref_bp=60, via='reference', inverted=True)])
+        for invalid in ([0, 100, len(b''.join(lines[:3]))], [1, 100, 0], [0, 100, -1]):
+            rows[:] = [invalid]
+            self.selection(construction)
+            with self.assertRaisesRegex(ValueError, 'PAF'):
+                project_final_bands(self.layout, tracks, refs)
+
+    def test_final_projection_legacy_clips_deduplicates_and_ignores_edits(self):
+        def placement(name, strand):
+            block = dict(source=dict(start=1, end=4), reference=dict(start=8, end=11))
+            return dict(chromosome='chr1', source=dict(dataset='A', contig=name),
+                        orientation=strand, reference_blocks=[block, block])
+        self.selection(dict(schema='lgz_q0_construction_v1', placements=[placement('x', '-'), placement('y', '+')]))
+        parts = [dict(start=0, source=dict(dataset='A', name='x', strand='+', span=[2, 6])),
+                 dict(start=4, source=dict(dataset='A', name='y', strand='-', span=[0, 6])),
+                 dict(start=10, source=dict(dataset='A', name='x', strand='-', span=[2, 6]), edit='E')]
+        tracks = [dict(chr='chr1', parts=parts)]
+        project_final_bands(self.layout, tracks, {'chr1': {'length_bp': 20}})
+        self.assertEqual(tracks[0]['bands'], [
+            dict(q=0, ref=8, bp=2, q_bp=2, ref_bp=2, via='reference', inverted=True),
+            dict(q=6, ref=8, bp=3, q_bp=3, ref_bp=3, via='reference', inverted=True),
+        ])
 
     def test_reverse_slice_direct_join_and_copy_only_the_server_path(self):
         files=self.publication(self.edited);v=supplied_version(self.layout,'degap',{'server_final_directory':'/original/server-job/05_final'},files,self.edited,quick={},transaction='a',edits=1)
@@ -72,7 +164,6 @@ class FinalStoryTests(unittest.TestCase):
         self.assertIn('class="preview-part-txt"',html)
 
     def test_no_remaining_gaps_batch_falls_back_to_committed_lgz_baseline(self):
-        from run_orchestration import sha256_file
         layout = self.layout
         folder = layout.path('05_final/00_lgz')
         folder.mkdir(parents=True, exist_ok=True)
@@ -119,3 +210,20 @@ class FinalStoryTests(unittest.TestCase):
         self.assertNotIn('LGZ + lgz', html)
         self.assertIn('LGZ 基线（0 Gap）', html)
         self.assertIn('00_lgz/assembly.fa', html)
+        self.assertNotIn('final-synteny', html)
+        src = vers[0]['tracks'][0]['parts'][0]['source']
+        placement = dict(chromosome='chr1', source=dict(dataset=src['dataset'], contig=src['name']),
+                         orientation=src['strand'], reference_blocks=[dict(source=dict(start=0, end=4), reference=dict(start=2, end=6))])
+        lgz['reference_tracks'] = vm['lgz_summary']['reference_tracks']
+        lgz['q0_selection_sha256'] = self.selection(dict(schema='lgz_q0_construction_v1', placements=[placement]))
+        vm['final_versions'] = final_versions(layout, lgz, ref, batch, [], 'full_pipeline')
+        self.assertIn('data-stage-target="final-synteny"', final_card(vm))
+        # Mode B/C user-backbone selection skips Mode A band projection without error, while still verifying SHA.
+        ub_path = layout.path(SELECTION)
+        ub_path.write_text(json.dumps({'schema': 'lgz_q0_user_backbone_v1', 'producer': 'user_fasta_v1', 'target_order': ['chr1']}))
+        lgz['q0_selection_sha256'] = sha256_file(ub_path)
+        ub_vers = final_versions(layout, lgz, ref, batch, [], 'full_pipeline')
+        self.assertNotIn('bands', ub_vers[0]['tracks'][0])
+        ub_path.write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'selection no longer'):
+            final_versions(layout, lgz, ref, batch, [], 'full_pipeline')

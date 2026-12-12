@@ -16,6 +16,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 from render_overview_report import render_overview
+from render_final_story import final_card, _ribbons
 from render_server_report import SCHEMA, render as render_lgz_report
 from render_telomere_report import render_telomere_comparison_report, render_tool_telomere_report
 from report_scenarios_fixture import workspace
@@ -190,6 +191,21 @@ def _extract_stage_json(html_text: str) -> dict:
     return json.loads(m.group(1))
 
 
+def _final_synteny_fixture(root):
+    vm = workspace(root, 'success')
+    vm['lgz_summary']['reference_tracks'] = {'chr1': dict(length_bp=200, gaps=[[80, 90]])}
+    src = dict(dataset='A', name='ctg', length=80, strand='+', span=[0, 80])
+    patch = dict(dataset='cgat_refinement_degap', name='patch', length=10, strand='+', span=[0, 10])
+    parts = [dict(start=0, end=80, kind='source', source=src, edit=None, gaps=[]),
+             dict(start=80, end=90, kind='source', source=patch, edit='E', gaps=['gap-chr1-0']),
+             dict(start=90, end=100, kind='gap', source=None, edit=None, gaps=[])]
+    bands = [dict(q=0, ref=40, bp=60, ref_bp=55, q_bp=60, via='reference'),
+             dict(q=60, ref=100, bp=20, inverted=True, via='reference')]
+    for v in vm['final_versions']:
+        v['tracks'] = [dict(chr='chr1', length=100, parts=parts, bands=bands)]
+    return vm
+
+
 class ReportOverviewUXTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -213,6 +229,68 @@ class ReportOverviewUXTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, f"Script #{idx} syntax check failed:\n{res.stderr}")
             finally:
                 tmp_js.unlink(missing_ok=True)
+
+    def test_final_synteny_tabs_offset_inversion_inspector_and_fallbacks(self):
+        vm = _final_synteny_fixture(self.parent / 'synteny')
+        page = render_overview(vm)
+        self._assert_js_valid(page)
+        card = final_card(vm)
+        self.assertIn('data-stage-btn="0" data-stage-target="final-synteny"', page)
+        self.assertIn('data-stage-btn="1" data-stage-target="final-tracks"', page)
+        syn, source = card.split('class="final-view-panel is-hidden" data-stage-panel="final-tracks"')
+        for text in ('Ref 共线视图', 'Ref Synteny', 'Source Tracks', 'Collinear projection', 'Inverted projection',
+                     '+1 closed', 'Refined patch', 'class="preview-part ref-gap"', 'class="preview-part final-syn-gap"',
+                     'data-story-open="auto-gap-inspector" data-gap-chr="0" data-gap-index="0" data-tool-index="0"',
+                     'class="final-syn-frame" data-zoom-frame="1"', 'Ref Synteny Enlarged',
+                     '<polygon points="20,0 47.5,0 50,1 20,1">', '<polygon class="is-inv" points="50,0 60,0 50,1 60,1">',
+                     'Ref 101–120 → Final 61–80', 'left:60%;width:5%;'):
+            self.assertIn(text, syn)
+        self.assertIn('<details class="final-preview-row">', source)
+        self.assertIn('class="final-frame" data-zoom-frame="1"', source)
+        for mode in ('B', 'C'):
+            other = final_card(dict(vm, entry_overview={'entry_mode': mode}))
+            self.assertNotIn('final-synteny', other)
+            self.assertIn('<details class="final-preview-row">', other)
+        for tool in vm['refinement_summary']['tools']:
+            tool['gap_decisions']['gap-chr1-0']['state'] = 'partial'
+        syn = final_card(vm).split('data-stage-panel="final-tracks"')[0]
+        self.assertNotIn('Refined patch', syn)
+        self.assertNotIn('data-story-open="auto-gap-inspector"', syn)
+        self.assertEqual(syn.count('class="preview-part final-syn-gap"'), 2)
+        vm['lgz_summary']['reference_tracks']['other'] = vm['lgz_summary']['reference_tracks'].pop('chr1')
+        self.assertNotIn('final-synteny', final_card(vm))
+        for v in vm['final_versions']:
+            v['tracks'][0].pop('bands')
+        vm['lgz_summary']['reference_tracks']['chr1'] = vm['lgz_summary']['reference_tracks'].pop('other')
+        self.assertNotIn('final-synteny', final_card(vm))
+
+    def test_final_ribbons_coalesce_only_dense_collinear_runs_without_changing_snapshot(self):
+        bands = [dict(q=i*10, ref=i*10, bp=10) for i in range(250)]
+        self.assertEqual(len(list(_ribbons(bands, 100_000, 0))), 250)
+        bands.extend([dict(q=4000, ref=2500, bp=10, inverted=True),
+                      dict(q=3985, ref=2515, bp=10, inverted=True),
+                      dict(q=3975, ref=8000, bp=10, inverted=True),
+                      dict(q=10000, ref=8010, bp=10, inverted=True)])
+        original = deepcopy(bands)
+        ribbons = list(_ribbons(bands, 100_000, 0))
+        self.assertEqual(len(ribbons), 4)
+        self.assertIn('Ref 1–2,500 → Final 1–2,500 · 250 blocks', ribbons[0])
+        self.assertIn('Ref 2,501–2,525 → Final 3,986–4,010 · 2 blocks', ribbons[1])
+        self.assertEqual(bands, original)
+
+    def test_selection_identity_from_lgz_summary_only_for_bound_selection(self):
+        from report_lgz_data import collect
+        from report_q0_tracks import SELECTION
+        from workspace_layout import WorkspaceLayout
+        root = self.parent / 'selection'
+        workspace(root, 'success')
+        layout = WorkspaceLayout.detect(root)
+        path = layout.path('report/final_summary.json')
+        summary = json.loads(path.read_text())
+        for source, sha, expected in [(SELECTION, 'a'*64, 'a'*64), (SELECTION, 'bad', None), ('other', 'b'*64, None)]:
+            summary['q0_construction'].update(source=source, source_sha256=sha)
+            path.write_text(json.dumps(summary))
+            self.assertEqual(collect(layout).get('q0_selection_sha256'), expected)
 
     def test_publication_grade_titles_for_refined_and_lgz_only_runs(self):
         vm_ref = workspace(self.parent / "rice_full", "success")

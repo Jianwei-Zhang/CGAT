@@ -4,7 +4,7 @@ from pathlib import PurePosixPath
 
 from report_gap_story import checked_json, source
 from report_inventory import SHA, obj, physical
-from report_q0_tracks import label
+from report_q0_tracks import label, project_final_bands
 from run_orchestration import file_signature, sha256_file
 from workspace_layout import TOOL_DIRECTORIES
 
@@ -138,6 +138,16 @@ def _seal_matches_final_path(layout, seal, original, expected_sha):
 
 
 def final_versions(layout, lgz, ref, batch, pickup, mode, verify_content=False, recover_gap_positions=False):
+    versions = _published_versions(layout, lgz, ref, batch, pickup, mode, verify_content, recover_gap_positions)
+    refs = lgz.get('reference_tracks')
+    if versions and isinstance(refs, dict) and refs:
+        # Share the selection and sealed PAF handles across tools; each track owns its bands.
+        tracks = [c for version in versions for c in version['tracks'] or ()]
+        project_final_bands(layout, tracks, refs, q0_selection_sha=lgz.get('q0_selection_sha256'))
+    return versions
+
+
+def _published_versions(layout, lgz, ref, batch, pickup, mode, verify_content, recover_gap_positions):
     gap_args = (lgz.get('gap_inventory', {}), recover_gap_positions)
     if mode in ('lgz_failed','manual_only') or (batch or {}).get('status')=='invalidated': return []
     quick={r['label_key']:r for r in pickup if r['category']=='fasta'}

@@ -9,7 +9,8 @@ from report_repair_story import capture_step1_anchors, capture_step1_evidence, o
 from report_structural_story import capture_step2_evidence, structural_stage
 from report_terminal_story import terminal_scene
 from report_q0_tracks import GAP_KINDS, bound_tracks, overlay_gaps, references, snapshot_tracks
-from report_inventory import file_href, obj, physical
+from report_inventory import SHA, file_href, obj, physical
+from lgz_core.q0_publication import SELECTION
 from server_report_io import SCHEMA, timing_summary
 from render_server_report import REPORT_PREVIEW_ROWS
 
@@ -726,6 +727,9 @@ def _collect_report_dir(layout, base, *, recover_gap_positions=False):
     except failures:
         errors.append("final_summary.json: missing_or_invalid")
     try:
+        selection_sha = q0.get("source_sha256")
+        if q0.get("source") == SELECTION and isinstance(selection_sha, str) and SHA.fullmatch(selection_sha):
+            out["q0_selection_sha256"] = selection_sha
         out["q0"] = counts(q0.get("summary"))
         sources = defaultdict(int)
         tab = q0.get("tables", {}).get("q0_source_composition", {})
@@ -848,6 +852,7 @@ def _merge_recovered_lgz(out, hist):
         "q0",
         "q0_scene",
         "q0_scene_sha256",
+        "q0_selection_sha256",
         "step1_scene",
         "step2_scene",
         "terminal_scene",

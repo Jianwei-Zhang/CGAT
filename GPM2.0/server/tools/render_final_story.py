@@ -3,11 +3,11 @@ from collections import defaultdict
 import heapq
 
 try:
-    from render_path_story import resolve_entry_overview, section, zoom_button
+    from render_path_story import _q0_visual_offset, resolve_entry_overview, section, zoom_button
     from render_refinement_report import bi, esc, copy_btn, fmt_bp_short
     from report_gap_story import NAMES, tool_order
 except ModuleNotFoundError:
-    from .render_path_story import resolve_entry_overview, section, zoom_button
+    from .render_path_story import _q0_visual_offset, resolve_entry_overview, section, zoom_button
     from .render_refinement_report import bi, esc, copy_btn, fmt_bp_short
     from .report_gap_story import NAMES, tool_order
 
@@ -46,6 +46,15 @@ def _select_version(versions, tools, auto):
     )
 
 
+def _partial(part, suppressed):
+    return bool(part['edit'] and part.get('gaps') and any(g in suppressed for g in part['gaps']))
+
+
+def _inspector_attrs(gid, idx):
+    ci, gi, ti = idx[gid]
+    return f'data-story-open="auto-gap-inspector" data-gap-chr="{ci}" data-gap-index="{gi}" data-tool-index="{ti}"'
+
+
 def _row(c, domain, ref, idx, colors, tool_label=None, suppressed_gids=None):
     title = c['chr']
     n = c['length']
@@ -58,8 +67,7 @@ def _row(c, domain, ref, idx, colors, tool_label=None, suppressed_gids=None):
         a, b = p['start'], p['end']
         src = p['source']
         edit = p['edit']
-        is_partial_edit = bool(edit and p.get('gaps') and any(g in suppressed for g in p['gaps']))
-        if is_partial_edit:
+        if _partial(p, suppressed):
             desc = f'{title} [{a:,}, {b:,}) · {b-a:,} bp · gap (unclosed)'
             upper.append(_part(a, b, domain, 'path-gap', desc))
             continue
@@ -77,8 +85,7 @@ def _row(c, domain, ref, idx, colors, tool_label=None, suppressed_gids=None):
         else:
             desc += ' · ' + k
         if edit and p['gaps'] and p['gaps'][0] in idx:
-            ci, gi, ti = idx[p['gaps'][0]]
-            attr = f'data-story-open="auto-gap-inspector" data-gap-chr="{ci}" data-gap-index="{gi}" data-tool-index="{ti}"'
+            attr = _inspector_attrs(p['gaps'][0], idx)
         color = 'var(--gen-unfilled)' if k == 'gap' else ('var(--gen-closed)' if edit else f'var(--ds-{colors[key]})')
         shade = '' if k == 'gap' else f'background:{color};'
         upper_lbl = src['name'] if src and k != 'gap' and not edit else ''
@@ -151,6 +158,118 @@ def _row(c, domain, ref, idx, colors, tool_label=None, suppressed_gids=None):
     )
 
 
+def _final_visual_offset(c, bands, domain):
+    return _q0_visual_offset({'length_bp': c['length'], 'bands': bands}, domain)
+
+
+def _visual_bands(bands, domain):
+    """Group dense ribbons for SVG only. The view model retains every alignment."""
+    limit = max(5000, int(domain * .0005))
+    drift = max(20000, int(domain * .001))
+    count = 0
+    for b in bands:
+        r, q = b['ref'], b['q']
+        re, qe = r + b.get('ref_bp', b['bp']), q + b.get('q_bp', b['bp'])
+        inv = bool(b.get('inverted'))
+        if count:
+            # Reference order is ascending; an inverted run advances toward lower q.
+            dr, dq = r - r1, (q0 - qe if inv else q - q1)
+            if (len(bands) > 250 and inv == reverse and max(dr, dq) <= limit
+                    and abs(dr - dq) <= drift and re >= r1 and (q <= q0 if inv else qe >= q1)):
+                r1, q0, q1 = re, min(q0, q), max(q1, qe)
+                count += 1
+                continue
+            yield r0, r1, q0, q1, reverse, count
+        r0, r1, q0, q1, reverse, count = r, re, q, qe, inv, 1
+    if count:
+        yield r0, r1, q0, q1, reverse, count
+
+
+def _ribbons(bands, domain, off):
+    def pct(value):
+        return f'{100 * value / domain:.9g}'
+
+    for r, re, q, qe, inv, count in _visual_bands(bands, domain):
+        left, right = (q, qe) if inv else (qe, q)
+        points = f'{pct(r)},0 {pct(re)},0 {pct(left + off)},1 {pct(right + off)},1'
+        css = ' class="is-inv"' if inv else ''
+        title = f'Ref {r+1:,}–{re:,} → Final {q+1:,}–{qe:,}'
+        if count > 1:
+            title += f' · {count:,} blocks'
+        yield f'<polygon{css} points="{points}"><title>{title}</title></polygon>'
+
+
+def _synteny_row(c, domain, ref, idx, colors, suppressed, closed):
+    chrom = c['chr']
+    bands = (c.get('bands') or []) if ref else []
+    off = _final_visual_offset(c, bands, domain)
+    top = ''
+    if ref:
+        top = _part(0, ref['length_bp'], domain, 'ref', f'Ref · {chrom} · {ref["length_bp"]:,} bp')
+        top += ''.join(_part(a, b, domain, 'ref-gap', f'Ref Gap · {a+1:,}–{b:,}') for a, b in ref.get('gaps') or ())
+    parts = []
+    gaps = 0
+    edits = set()
+    for p in c['parts']:
+        a, b = p['start'], p['end']
+        tip = f'Final · {chrom} · {a+1:,}–{b:,}'
+        attrs = shade = ''
+        if p['kind'] == 'gap' or _partial(p, suppressed):
+            css = 'final-syn-gap'
+            tip += ' · Gap'
+            gaps += 1
+        elif p['edit']:
+            css = 'final-syn-patch'
+            tip += ' · ' + p['edit']
+            edits.add(p['edit'])
+            gid = next((g for g in p['gaps'] if g in idx), None)
+            if gid is not None:
+                attrs = _inspector_attrs(gid, idx)
+        else:
+            src = p['source']
+            css = 'final-syn-source'
+            shade = f'background:var(--ds-{colors[src["dataset"]]});'
+            tip += f' · {src["dataset"]} / {src["name"]} ({src["strand"]})'
+        parts.append(_part(a + off, b + off, domain, css, tip, attrs=attrs, shade=shade))
+
+    if gaps:
+        pills = '<span class="final-syn-pill">' + bi(f'{gaps} Gap', f'{gaps} gap' + ('s' if gaps != 1 else '')) + '</span>'
+    else:
+        pills = '<span class="final-syn-pill is-clean">' + bi('无 Gap', '0 gaps') + '</span>'
+    if closed is None:
+        closed = len(edits)
+    if closed:
+        pills += '<span class="final-syn-pill is-clean">' + bi(f'+{closed} 闭合', f'+{closed} closed') + '</span>'
+    lengths = f'Ref {fmt_bp_short(ref["length_bp"] if ref else None)} · Final {fmt_bp_short(c["length"])}'
+    return (
+        '<div class="final-syn-row"><div class="final-syn-meta">'
+        f'<b>{esc(chrom)}</b>{pills}<small>{lengths}</small></div>'
+        '<div class="final-syn-roles"><span>Ref</span><span>Final</span></div>'
+        f'<div class="final-syn-rails"><div class="final-syn-rail">{top}</div>'
+        '<svg class="final-syn-bands" viewBox="0 0 100 1" preserveAspectRatio="none">'
+        + ''.join(_ribbons(bands, domain, off)) + '</svg>'
+        + f'<div class="final-syn-rail">{"".join(parts)}</div></div></div>'
+    )
+
+
+def _synteny_view(num, tracks, refs, domain, colors, idx, suppressed, closed, dataset_keys, meta):
+    legend = ['<span class="legend-item"><i class="swatch final-syn-ref"></i>Ref</span>', *dataset_keys]
+    legend.append('<span class="legend-item"><i class="swatch final-syn-key"></i>' + bi('正向共线投影', 'Collinear projection') + '</span>')
+    if any(b.get('inverted') for c in tracks if c['chr'] in refs for b in c.get('bands') or ()):
+        legend.append('<span class="legend-item"><i class="swatch final-syn-key is-inv"></i>' + bi('反向倒位投影', 'Inverted projection') + '</span>')
+    if any(p['edit'] and p['kind'] != 'gap' and not _partial(p, suppressed) for c in tracks for p in c['parts']):
+        legend.append('<span class="legend-item"><i class="swatch final-syn-patch"></i>' + bi('精修补入', 'Refined patch') + '</span>')
+    legend.append('<span class="legend-item"><i class="swatch final-syn-gap"></i>Gap</span>')
+    ticks = ''.join(f'<span>{fmt_bp_short(round(domain * i / 4))}</span>' for i in range(5))
+    rows = ''.join(_synteny_row(c, domain, refs.get(c['chr']), idx, colors, suppressed, closed.get(c['chr'])) for c in tracks)
+    return (
+        f'<div class="story-toolbar"><div class="final-meta">{meta}</div><div class="legend-row" style="margin:0">{"".join(legend)}</div></div>'
+        '<div class="final-syn-frame" data-zoom-frame="1"><div class="final-syn-axis">'
+        f'<span>{bi("染色体", "Chromosome")}</span><span>{bi("轨道", "Track")}</span><span class="story-ruler">{ticks}</span></div>'
+        + rows + zoom_button(f'{num} 最终路径 · Ref 共线放大视图', f'{num} Final Path · Ref Synteny Enlarged') + '</div>'
+    )
+
+
 def final_card(vm):
     if vm['meta']['mode'] in ('manual_only', 'lgz_failed'):
         return ''
@@ -187,12 +306,13 @@ def final_card(vm):
     domain = max([1, *[r['length_bp'] for r in refs.values()], *[c['length'] for c in v_tracks]])
     colors = {k: i % 6 for i, k in enumerate(dict.fromkeys([r['name'] for r in vm['lgz_summary']['inputs']['assemblies']] + [p['source']['dataset'] for c in v_tracks for p in c['parts'] if p['source'] and not p['edit']]))}
 
-    legend_bits = [
+    dataset_keys = [
         f'<span class="legend-item"><i class="swatch" style="background:var(--ds-{c})"></i>'
         + (bi('自备骨架', 'User Backbone') if eo['is_user_backbone'] and ds in eo['internal_names'] else esc(ds))
         + '</span>'
         for ds, c in colors.items()
     ]
+    legend_bits = list(dataset_keys)
     if is_refined_tool:
         legend_bits.append('<span class="legend-item"><i class="swatch" style="background:var(--gen-closed)"></i>' + bi('精修补入', 'Refined patch') + '</span>')
     legend_bits.append('<span class="legend-item"><i class="swatch is-orig-gap"></i>Gap</span>')
@@ -241,7 +361,7 @@ def final_card(vm):
     tot_bp = sum(c['length'] for c in v_tracks)
     tot_gaps = sum(
         1 for c in v_tracks for p in c['parts']
-        if p['kind'] == 'gap' or (p['edit'] and p.get('gaps') and any(g in suppressed_gids for g in p['gaps']))
+        if p['kind'] == 'gap' or _partial(p, suppressed_gids)
     )
     meta_bits = []
     if chr_count:
@@ -278,9 +398,57 @@ def final_card(vm):
     else:
         sub_zh = f"LGZ + {tool_disp}" if is_refined_tool else ("LGZ 基线（0 Gap）" if auto else "LGZ 自动构建")
         sub_en = f"LGZ + {tool_disp}" if is_refined_tool else ("LGZ baseline (0 gaps)" if auto else "LGZ-only")
-    body = STYLE + '<div class="final-version">' + unchanged + toolbar + tracks + '</div>' + SCRIPT
+    views = toolbar + tracks
+    if not eo['is_user_backbone'] and any(c.get('bands') and refs.get(c['chr']) for c in v_tracks):
+        decisions = (tool_rec or {}).get('gap_decisions') or {}
+        closed = {chrom: sum(decisions.get(g, {}).get('state') == 'closed' for g in gids)
+                  for chrom, gids in ids.items()} if decisions else {}
+        synteny = _synteny_view(num, v_tracks, refs, domain, colors, idx, suppressed_gids, closed,
+                                dataset_keys, chr_lbl)
+        views = (
+            SYNTENY_STYLE + '<div data-evo-root="1"><div class="stage-tabs">'
+            '<button type="button" class="stage-tab is-active" data-stage-btn="0" data-stage-target="final-synteny">'
+            + bi('Ref 共线视图', 'Ref Synteny') + '</button>'
+            '<button type="button" class="stage-tab" data-stage-btn="1" data-stage-target="final-tracks">'
+            + bi('来源轨道详情', 'Source Tracks') + '</button></div>'
+            f'<div class="final-view-panel" data-stage-panel="final-synteny" data-version-panel="final-synteny">{synteny}</div>'
+            f'<div class="final-view-panel is-hidden" data-stage-panel="final-tracks" data-version-panel="final-tracks">{views}</div></div>'
+        )
+    body = STYLE + '<div class="final-version">' + unchanged + views + '</div>' + SCRIPT
     return section('final-path', num, '最终路径', 'Final Path', body,
                    sub_zh=sub_zh, sub_en=sub_en, right=head_path)
+
+
+SYNTENY_STYLE = '''<style>
+.final-syn-frame{position:relative;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-panel);overflow:hidden;padding-bottom:2.3rem}
+.final-syn-axis,.final-syn-row{display:grid;grid-template-columns:190px 38px minmax(0,1fr);align-items:center;gap:.65rem;padding:.68rem .85rem;border-bottom:1px solid var(--border-subtle)}
+.final-syn-axis{padding-block:.5rem;background:var(--surface-subtle);color:var(--text-secondary);font-size:.76rem;font-weight:600}
+.final-syn-row:hover{background:var(--surface-subtle)}
+.final-syn-meta{display:flex;align-items:center;flex-wrap:wrap;gap:.25rem .4rem;font-size:.85rem;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.final-syn-meta small{flex-basis:100%;color:var(--text-muted);font-size:.72rem}
+.final-syn-pill{padding:.12rem .38rem;border-radius:1rem;font-size:.7rem;line-height:1.3;font-weight:600;color:var(--gen-gap);background:var(--surface-subtle);border:1px solid var(--border-subtle)}
+.final-syn-pill.is-clean{color:var(--tone-ok-ink);background:var(--tone-ok-bg);border-color:var(--tone-ok-line)}
+.final-syn-roles{display:flex;flex-direction:column;justify-content:space-between;height:56px;text-align:right;color:var(--text-muted);font:600 .7rem/14px var(--font-mono)}
+.final-syn-rails{overflow:hidden;background-image:linear-gradient(to right,var(--border-subtle) 1px,transparent 1px);background-size:25% 100%}
+.final-syn-rail{position:relative;height:14px}
+.final-syn-rails .final-syn-rail .preview-part{height:100%;top:0;min-width:1px}
+.final-syn-rail .ref,.final-syn-ref{background:var(--ctg-ref-fill);box-shadow:inset 0 0 0 1px var(--ctg-ref-stroke)}
+.final-syn-rails .final-syn-rail .ref-gap{min-width:4px;background:repeating-linear-gradient(135deg,var(--border-strong) 0 1.5px,var(--surface-panel) 1.5px 3.5px)}
+.final-syn-source{box-shadow:inset 0 0 0 .6px var(--surface-panel)}
+.final-syn-patch{background:var(--gen-closed)}
+.final-syn-gap{background:repeating-linear-gradient(135deg,var(--gen-gap) 0 1.5px,var(--gen-unfilled) 1.5px 4px);box-shadow:inset 0 0 0 1px var(--gen-gap)}
+.final-syn-rails .final-syn-rail :is(.final-syn-gap,.final-syn-patch){min-width:5px;z-index:2}
+.final-syn-rail button:is(:hover,:focus-visible){filter:brightness(1.15);outline:2px solid var(--brand);outline-offset:-2px;z-index:3}
+.final-syn-bands{display:block;width:100%;height:28px;fill:var(--brand);fill-opacity:.22}
+.final-syn-bands .is-inv{fill:var(--gen-gap);fill-opacity:.58}
+.final-syn-bands polygon:hover{fill-opacity:.84}
+.final-syn-key{background:var(--brand);opacity:.55;transform:skewX(-18deg)}
+.final-syn-key.is-inv{background:var(--gen-gap);opacity:1;transform:skewX(18deg)}
+.story-zoom-stage .final-syn-frame{border:0;border-radius:0;overflow:visible;padding-bottom:0;width:calc(100% * var(--chart-scale, 1))}
+.story-zoom-stage .final-syn-axis{position:sticky;top:0;z-index:6}
+.story-zoom-stage .final-syn-meta,.story-zoom-stage .final-syn-axis>:first-child{position:sticky;left:0;z-index:5;background:var(--surface-panel);padding:.4rem}
+@media(max-width:760px){.final-syn-axis,.final-syn-row{grid-template-columns:108px 34px minmax(0,1fr);gap:.4rem;padding-inline:.55rem}}
+</style>'''
 
 
 STYLE = '''<style>
