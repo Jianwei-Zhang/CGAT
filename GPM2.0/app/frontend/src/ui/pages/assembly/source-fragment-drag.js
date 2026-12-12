@@ -44,6 +44,7 @@ export function collectContigDragTargets(host, node, {
     ...Object.fromEntries([
       ["datasetId", "data-track-dataset-id"],
       ["referenceAnchorBp", "data-track-reference-anchor-bp"],
+      ["autoShiftBp", "data-track-auto-shift-bp"],
       ["phasedTrackId", "data-track-phased-track-id"],
       ["phasedTrackItemId", "data-track-phased-track-item-id"],
     ].map(([key, name]) => [key, positive(entry, name)]).filter(([, value]) => value)),
@@ -84,9 +85,11 @@ export function collectContigDragTargets(host, node, {
 
 // Keep each member's pre-gesture offset, including older independent drags.
 export function buildSourceFragmentDragPayload(targets, baseOffsets, deltaBp, round, explicitSelection = false) {
-  const moved = targets.map((target, index) => ({ ...target,
+  // Capture spacing once on the first drag. Only the resulting reference-
+  // relative offset is persisted; the pixel layout is not part of the project.
+  const moved = targets.map(({ autoShiftBp = 0, ...target }, index) => ({ ...target,
     ...(target.compositionEntityKey ? { dragDeltaBp: round(deltaBp) }
-      : { offsetBp: round(baseOffsets[index] + deltaBp) }),
+      : { offsetBp: round(baseOffsets[index] + autoShiftBp + deltaBp) }),
   }));
   return { ...moved[0], ...(moved.length > 1 ? { targets: moved, ...(explicitSelection ? { dragSelection: true } : {}) } : {}) };
 }

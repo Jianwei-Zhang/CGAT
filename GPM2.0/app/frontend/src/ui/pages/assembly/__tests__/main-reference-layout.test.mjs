@@ -42,8 +42,16 @@ function model(assembly, visible = assembly.chrCtgs) {
 function bars(html, id) {
   return Array.from(html.matchAll(new RegExp(`<g [^>]*data-track-contig-id="${id}"[^>]*>`, "g")), ([tag]) => {
     const getAttribute = (key) => tag.match(new RegExp(`${key}="([^"]*)"`))?.[1];
-    return { getAttribute, x: Number(getAttribute("data-track-rect-x")), y: Number(getAttribute("data-track-rect-y")) };
+    return { getAttribute, width: Number(getAttribute("data-track-rect-width")),
+      x: Number(getAttribute("data-track-rect-x")), y: Number(getAttribute("data-track-rect-y")) };
   });
+}
+
+function assertGaps(items, gap) {
+  for (let i = 1; i < items.length; i++) {
+    const actual = items[i].x - items[i - 1].x - items[i - 1].width;
+    assert.ok(Math.abs(actual - gap) < 0.021, `expected gap ${gap}, got ${actual}`);
+  }
 }
 
 test("Main uses one-based target origins, not cumulative chimeric lengths or raw reverse query coordinates", () => {
@@ -52,6 +60,7 @@ test("Main uses one-based target origins, not cumulative chimeric lengths or raw
   const ctgs = model(assembly);
   assert.deepEqual(ctgs.map((c) => [c.assemblyCtgId, c.startBp, c.endBp, c.laneIndex]),
     [[3, 100, 50_099, 0], [1, 20_000, 20_049, 0], [2, 20_100, 60_099, 0]]);
+  assertGaps(ctgs, 20);
   assert.equal(ctgs[0].isSelected, true);
   assert.equal(ctgs[0].orient, "-");
   assert.deepEqual(ctgs[0].hits, rows[2].hits);
@@ -85,19 +94,22 @@ test("manual, ordinary, fragmented, invalid or unsupported rows keep packed orde
 });
 
 for (const support of [false, true]) {
-  test(`Main ${support ? "support" : "primary"} SVG keeps reference overlaps on one row without shifting anchors`, () => {
+  test(`Main ${support ? "support" : "primary"} SVG keeps widths and separates colliding anchors on one row`, () => {
     const state = stateFor(example(), support);
     const html = render(state);
     const [small, next, late] = [1, 2, 3].map((id) => bars(html, id)[0]);
     assert.ok(late.x < small.x && small.x < next.x);
     assert.equal(late.y, next.y);
     assert.equal(small.y, next.y);
-    // Draw the short card last so it remains clickable inside the long one.
-    assert.ok(html.indexOf('data-track-contig-id="1"') > html.indexOf('data-track-contig-id="3"'));
+    assertGaps([late, small, next], 20);
+    assert.equal(small.width, 3);
+    assert.equal(next.getAttribute("data-track-reference-anchor-bp"), "20101");
     const points = html.match(/<polygon [^>]*data-band-contig-id="2"[^>]*points="([^"]+)"/)[1];
     const [a, b, c, d] = points.split(" ").map((pt) => Number(pt.split(",")[0]));
-    assert.ok(Math.abs(a - d) <= 0.01);
-    assert.ok(Math.abs(b - c) > 1);
+    // The contig end of the band follows the shifted bar; Ref stays put.
+    assert.ok(Math.abs(Math.max(a, d) - next.x) < 0.02);
+    assert.ok(Math.abs(a - d) > 20);
+    assert.ok(Math.abs(Math.max(b, c) - next.x - next.width) < 0.02);
     const targets = collectContigDragTargets({}, late);
     assert.equal(targets[0].referenceAnchorBp, 101);
     const payload = buildSourceFragmentDragPayload(targets, [0], 1000, Math.round);
@@ -110,6 +122,41 @@ for (const support of [false, true]) {
     assert.equal(bars(moved, 2)[0].x, next.x);
     assert.deepEqual(rebaseTrackDragOffsetsForStableCtgPositions({ trackRole: saved[0].trackRole,
       previousCtgs: example(), nextCtgs: example().slice(1), trackDragOffsets: saved }), saved);
+  });
+
+  test(`Main ${support ? "support" : "primary"} returns to a free anchor after a dense group`, () => {
+    const rows = example();
+    const free = { ...rows[0], assemblyCtgId: 4, name: "free", anchorStart: 98_001, totalLength: 900 };
+    const at = (items) => bars(render(stateFor(items, support)), 4)[0].x;
+    assert.equal(at([...rows, free]), at([rows[2], free]));
+  });
+
+  test(`Main ${support ? "support" : "primary"} dragging a spaced card starts at its visible position`, () => {
+    const html = render(stateFor(example(), support));
+    const before = bars(html, 2)[0];
+    const targets = collectContigDragTargets({}, before);
+    const payload = buildSourceFragmentDragPayload(targets, [0], 1000, Math.round);
+    const saved = setTrackDragGroupOffsets([], payload);
+    const moved = render(stateFor(example(), support, { trackDragOffsets: saved }));
+    const pxPerBp = Number(html.match(/data-track-inner-width="([^"]+)"/)[1]) / 100_000;
+    assert.ok(Math.abs(bars(moved, 2)[0].x - before.x - pxPerBp * 1000) < 0.03);
+    assert.equal(bars(moved, 2)[0].getAttribute("data-track-reference-anchor-bp"), "20101");
+    assert.ok(payload.offsetBp > 1000);
+    assert.equal(payload.autoShiftBp, undefined);
+  });
+
+  test(`Main ${support ? "support" : "primary"} scales spacing in full range without another lane`, () => {
+    const rows = example();
+    rows[1].totalLength = 90_000;
+    const state = stateFor(rows, support);
+    state.assembly.trackView.fullRange = true;
+    const html = render(state);
+    const width = Number(html.match(/data-track-inner-width="([^"]+)"/)[1]);
+    const items = [3, 1, 2].map((id) => bars(html, id)[0]);
+    assert.equal(new Set(items.map((b) => b.y)).size, 1);
+    assert.ok(width < 1200 && width > 0);
+    assertGaps(items, 20 * width / 1200);
+    assert.ok(items[2].x + items[2].width <= 1201);
   });
 }
 
@@ -147,6 +194,7 @@ test("saved reference mirrors ignore obsolete overlap lanes when the source data
     lengthBp: ctg.totalLength, referenceAnchorBp: ctg.anchorStart, laneIndex: i,
   }));
   const html = render(stateFor([], false, { supportMirroredCtgs: mirrors }));
-  const ys = mirrors.map((item) => bars(html, item.assemblyCtgId)[0].y);
-  assert.equal(new Set(ys).size, 1);
+  const cards = [3, 1, 2].map((id) => bars(html, id)[0]);
+  assert.equal(new Set(cards.map((item) => item.y)).size, 1);
+  assertGaps(cards, 20);
 });

@@ -2,9 +2,20 @@ import { layoutMainTrack } from "./main-reference-layout.js";
 import { sourceGapBetween, sourceTerminalGap } from "./source-fragment-layout.js";
 import { resolveTrackPrefs } from "./track-prefs.js";
 
-const MIN_ADJACENT_GAP_PX = 20;
+export const MIN_ADJACENT_GAP_PX = 20;
 const BASE_VIEWPORT_PX = 1200;
 const MAX_TRACK_WIDTH_PX = 16000;
+
+// Consume a single row in anchor order. Only the previous right edge constrains
+// the next card: free space absorbs earlier collisions without shrinking bars.
+export function createReferenceRowPlacer(gapPx) {
+  let nextLeft = -Infinity;
+  return (anchorX, width) => {
+    const x = Math.max(anchorX, nextLeft);
+    nextLeft = x + width + gapPx;
+    return x;
+  };
+}
 
 export function normalizeCtgs(ctgs, { preserveInputOrder = false } = {}) {
   if (!Array.isArray(ctgs) || ctgs.length === 0) {
@@ -89,11 +100,12 @@ function buildNormalizedTrackModel(normalizedCtgs, {
     innerWidth !== null && innerWidth !== undefined
       ? Math.max(BASE_VIEWPORT_PX, Math.trunc(innerWidth))
       : clamp(desiredWidth, BASE_VIEWPORT_PX, MAX_TRACK_WIDTH_PX);
-  // Reference overlaps share a baseline. The renderer paints short cards on top.
+  const place = referenceLayout ? createReferenceRowPlacer(MIN_ADJACENT_GAP_PX) : null;
   const laneCtgs = referenceLayout ? normalizedCtgs : placeIntoLanes(normalizedCtgs, 0);
-  const renderedCtgs = applyVisualLaneGap(laneCtgs.map((ctg) => {
-    const x = roundToTwo(((ctg.startBp - resolvedWindowStart) / domainSpanBp) * resolvedInnerWidth);
+  const cards = laneCtgs.map((ctg) => {
+    const anchorX = roundToTwo(((ctg.startBp - resolvedWindowStart) / domainSpanBp) * resolvedInnerWidth);
     const width = roundToTwo(Math.max(3, (ctg.lengthBp / domainSpanBp) * resolvedInnerWidth));
+    const x = place ? roundToTwo(place(anchorX, width)) : anchorX;
     return {
       ...ctg,
       laneIndex: referenceLayout ? 0 : ctg.laneIndex,
@@ -102,7 +114,8 @@ function buildNormalizedTrackModel(normalizedCtgs, {
       width,
       labelX: roundToTwo(x + 4),
     };
-  }), referenceLayout ? 0 : MIN_ADJACENT_GAP_PX);
+  });
+  const renderedCtgs = referenceLayout ? cards : applyVisualLaneGap(cards, MIN_ADJACENT_GAP_PX);
   const focusCtg = renderedCtgs.find((ctg) => ctg.isSelected) || renderedCtgs[0] || null;
   const ticks = buildTicks({
     windowStart: resolvedWindowStart,

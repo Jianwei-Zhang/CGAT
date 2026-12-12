@@ -22,7 +22,7 @@ import {
   readHitIdentityPct, alignmentBandSvgAttrs, alignmentBandTooltipMetrics,
   sortAlignmentBands, renderAlignmentIdentityLegend,
 } from "./alignment-band-style.js";
-import { buildDualTrackModel } from "./track-layout.js";
+import { buildDualTrackModel, createReferenceRowPlacer, MIN_ADJACENT_GAP_PX } from "./track-layout.js";
 import { splitReferenceBandHit } from "./reference-band-segments.js";
 import {
   ALIGNMENT_LENGTH_OPTIONS,
@@ -1315,7 +1315,6 @@ function renderAssemblyTracks(args) {
   const TRACK_LABEL_OFFSET_Y = 2 * TRACK_HEIGHT_SCALE;
   const TRACK_EDGE_LABEL_PADDING = 8 * TRACK_HEIGHT_SCALE;
   const TRACK_TEXT_OFFSET_Y = 11 * graphTextScale;
-  const TRACK_MIN_ADJACENT_GAP_PX = 20;
   const TRACK_LABEL_ROW_HEIGHT = 18 * graphTextScale;
   const TRACK_LABEL_ALIGN_OFFSET = Math.max(
     0,
@@ -1547,25 +1546,17 @@ function renderAssemblyTracks(args) {
   cursorY += tailPadding;
 
   const contentBottom = cursorY;
-  const buildTrackRectsByLayoutId = (resolvedInnerWidth) =>
-    new Map(
-      rowLayouts.map((layout) => [
-        layout.id,
-        buildTrackRectsWithMinGap(layout.trackModel.ctgs, {
-          windowStart: visualWindowStart,
-          domainSpanBp: visualDomainSpanBp,
-          innerWidth: resolvedInnerWidth,
-          // Fit-mode visual gaps must shrink with the reference scale too;
-          // fixed pixel gaps would prevent dense tracks from fitting at all.
-          minGapPx: layout.referenceLayout ? 0
-            : TRACK_MIN_ADJACENT_GAP_PX * (trackPrefs?.fullRange === true
-            ? Math.min(1, resolvedInnerWidth / getMeasuredTrackViewportPx("primary")) : 1),
-          preserveWidths: true,
-        }),
-      ]),
-    );
-
-  const trackRectsByLayoutId = buildTrackRectsByLayoutId(innerWidth);
+  // Fit mode scales separators with the ruler. An anchored row must be spaced
+  // after projecting onto the displayed Ref segments, not before that projection.
+  const minGapPx = MIN_ADJACENT_GAP_PX * (trackPrefs?.fullRange === true
+    ? Math.min(1, innerWidth / getMeasuredTrackViewportPx("primary")) : 1);
+  const geometry = { windowStart: visualWindowStart, domainSpanBp: visualDomainSpanBp, innerWidth };
+  const trackRectsByLayoutId = new Map(rowLayouts.map((layout) => [
+    layout.id,
+    layout.referenceLayout
+      ? layout.trackModel.ctgs.map((ctg) => buildTrackRect(ctg, geometry))
+      : buildTrackRectsWithMinGap(layout.trackModel.ctgs, { ...geometry, minGapPx, preserveWidths: true }),
+  ]));
   const buildBaseRectByCtgId = (layout) => {
     if (!layout) {
       return new Map();
@@ -1684,6 +1675,7 @@ function renderAssemblyTracks(args) {
   for (const layout of rowLayouts) {
     if (layout.role === "phased" || (!layout.referenceLayout && !trackDragOffsetMap.size)) continue;
     const rects = trackRectsByLayoutId.get(layout.id);
+    const place = layout.referenceLayout ? createReferenceRowPlacer(minGapPx) : null;
     layout.trackModel.ctgs.forEach((ctg, index) => {
       // A reference-relative drag survives deletion of the extra card even
       // when the rest of the track has reverted to packed coordinates.
@@ -1694,9 +1686,14 @@ function renderAssemblyTracks(args) {
         member.segmentStartBp <= anchor && anchor <= member.segmentEndBp);
       const segmentX = refMemberRects[segment]?.x ?? 0;
       const origin = refMemberLayoutCtgs[segment]?.startBp ?? visualWindowStart;
-      const x = segmentX + (anchor - 1 - origin) * innerWidth / visualDomainSpanBp;
+      const anchorX = segmentX + (anchor - 1 - origin) * innerWidth / visualDomainSpanBp;
       const { width } = rects[index];
-      rects[index] = { x, width, centerX: x + width / 2, referenceAnchorBp: anchor };
+      const autoX = place ? place(anchorX, width) : anchorX;
+      // User offsets are relative to the original anchor. Reserve the normal
+      // slot but never add a second visual shift to a saved drag.
+      const x = saved ? anchorX : autoX;
+      const autoShiftBp = (x - anchorX) * visualDomainSpanBp / innerWidth;
+      rects[index] = { x, width, centerX: x + width / 2, referenceAnchorBp: anchor, autoShiftBp };
     });
   }
   const primaryRectByCtgId = buildBaseRectByCtgId(primaryLayout);
@@ -2249,7 +2246,9 @@ function renderAssemblyTracks(args) {
           const groupClass = `track-ctg-group${activeClass}${slotClass}${multiSelectedClass}${hiddenClass}${mirrorClass}${rowBgClass}${historyHighlightClass}`;
           const originAttr = rect.referenceAnchorBp && layout.role !== "phased"
             ? ` data-track-reference-anchor-bp="${rect.referenceAnchorBp}"` : "";
-          const rectMetricsAttrs = `data-track-rect-x="${rect.x.toFixed(2)}" data-track-rect-y="${y.toFixed(2)}" data-track-rect-width="${rect.width.toFixed(2)}" data-track-rect-height="${TRACK_BAR_HEIGHT}"${originAttr}`;
+          const shiftAttr = rect.autoShiftBp > 0 && layout.role !== "phased"
+            ? ` data-track-auto-shift-bp="${rect.autoShiftBp}"` : "";
+          const rectMetricsAttrs = `data-track-rect-x="${rect.x.toFixed(2)}" data-track-rect-y="${y.toFixed(2)}" data-track-rect-width="${rect.width.toFixed(2)}" data-track-rect-height="${TRACK_BAR_HEIGHT}"${originAttr}${shiftAttr}`;
           const phasedTrackId = normalizeSupportDatasetId(layout.phasedTrackId);
           const phasedTrackItemId = normalizeSupportDatasetId(ctg.phasedTrackItemId);
           const phasedHaplotypeKey = String(layout.phasedHaplotypeKey || ctg.phasedHaplotypeKey || "").trim();
