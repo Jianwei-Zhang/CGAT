@@ -25,10 +25,13 @@ class Comparison(unittest.TestCase):
             meta = root / "metadata"
             meta.mkdir(parents=True)
             (meta / "prepare_options.tsv").write_text("key\tvalue\nthreads\t24\n", encoding="utf-8")
-            with patch("backbone_comparison.os.sched_getaffinity", return_value=set(range(12)), create=True):
-                self.assertEqual(_default_threads(root), 12)
+            with patch("backbone_comparison.os.sched_getaffinity", return_value=set(range(4)), create=True):
+                self.assertEqual(_default_threads(root), 4)
             with patch("backbone_comparison.os.sched_getaffinity", return_value=set(range(32)), create=True):
-                self.assertEqual(_default_threads(root), 24)
+                self.assertEqual(_default_threads(root), 6)
+            (meta / "prepare_options.tsv").write_text("key\tvalue\nthreads\t3\n", encoding="utf-8")
+            with patch("backbone_comparison.os.sched_getaffinity", return_value=set(range(32)), create=True):
+                self.assertEqual(_default_threads(root), 3)
             (meta / "prepare_options.tsv").unlink()
             with patch("backbone_comparison.os.sched_getaffinity", return_value=set(range(32)), create=True):
-                self.assertEqual(_default_threads(root), 16)
+                self.assertEqual(_default_threads(root), 6)

@@ -94,10 +94,10 @@ def _default_threads(root) -> int:
             for line in opts.read_text(encoding="utf-8", errors="replace").splitlines():
                 parts = line.rstrip("\r\n").split("\t")
                 if len(parts) >= 2 and parts[0] == "threads":
-                    return max(1, min(avail, int(parts[1])))
+                    return max(1, min(avail, int(parts[1]), 6))
     except Exception:
         pass
-    return max(1, min(avail, 16))
+    return max(1, min(avail, 6))
 
 
 def measure(root, query=None, version="baseline", *, output=None, threads=None):
