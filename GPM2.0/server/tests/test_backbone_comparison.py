@@ -1,8 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from backbone_comparison import overview
+from backbone_comparison import _default_threads, overview
 
 
 class Comparison(unittest.TestCase):
@@ -17,3 +18,17 @@ class Comparison(unittest.TestCase):
             self.assertEqual(z, overview(p, {"q": 500}, {"t": 1000}))
             with self.assertRaises(ValueError):
                 overview(p, {"t": 500}, {"q": 1000})
+
+    def test_default_threads_respects_prepare_options_and_affinity_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meta = root / "metadata"
+            meta.mkdir(parents=True)
+            (meta / "prepare_options.tsv").write_text("key\tvalue\nthreads\t24\n", encoding="utf-8")
+            with patch("backbone_comparison.os.sched_getaffinity", return_value=set(range(12)), create=True):
+                self.assertEqual(_default_threads(root), 12)
+            with patch("backbone_comparison.os.sched_getaffinity", return_value=set(range(32)), create=True):
+                self.assertEqual(_default_threads(root), 24)
+            (meta / "prepare_options.tsv").unlink()
+            with patch("backbone_comparison.os.sched_getaffinity", return_value=set(range(32)), create=True):
+                self.assertEqual(_default_threads(root), 16)

@@ -80,8 +80,29 @@ def overview(paf, queries, targets, limit=LIMIT):
     )
 
 
-def measure(root, query=None, version="baseline", *, output=None, threads=1):
+def _default_threads(root) -> int:
+    """Resolve workspace thread budget bounded by live scheduler CPU affinity."""
+    avail = (
+        len(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else (os.cpu_count() or 1)
+    )
+    avail = max(1, int(avail))
+    try:
+        opts = workspace_join(root, "metadata/prepare_options.tsv")
+        if opts.is_file():
+            for line in opts.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.rstrip("\r\n").split("\t")
+                if len(parts) >= 2 and parts[0] == "threads":
+                    return max(1, min(avail, int(parts[1])))
+    except Exception:
+        pass
+    return max(1, min(avail, 16))
+
+
+def measure(root, query=None, version="baseline", *, output=None, threads=None):
     verify(root)
+    eff_threads = _default_threads(root) if threads is None else max(1, int(threads))
     cfg = entry(root)
     home = workspace_join(root, PRIVATE)
     target = home / (
@@ -137,7 +158,7 @@ def measure(root, query=None, version="baseline", *, output=None, threads=1):
                     [
                         "minimap2",
                         "-t",
-                        str(threads),
+                        str(eff_threads),
                         "-x",
                         "asm10",
                         str(target),
