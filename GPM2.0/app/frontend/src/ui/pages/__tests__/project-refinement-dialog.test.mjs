@@ -43,6 +43,7 @@ function fixture(effects, scopes = [], extra = {}, locale = "zh") {
       click({ target: { closest: selector => selector === "[data-refinement-result]" ? button : null } });
     },
     nav(refNav) { events.click({ target: { closest: () => ({ dataset: { refNav } }) } }); },
+    jump(refJump) { events.click({ target: { closest: () => ({ dataset: { refJump } }) } }); },
     body: () => nodes[".ref-result-body"].innerHTML,
     content: () => nodes["[data-ref-version]"]?.innerHTML || "",
   };
@@ -162,4 +163,60 @@ test("English Gap explanations and version decisions use the selected locale", a
   assert.match(f.body(), /Adoption counts include past selections/);
   assert.match(f.content(), /Chromosome statistics[\s\S]*Another closure had priority: 2[\s\S]*Version information/);
   assert.doesNotMatch(f.content(), /[一-龥]|lower_priority/);
+});
+
+test("only the applied end links to Assembly Final Path, not another tool on the same chromosome", () => {
+  const f = fixture([], [scope]);
+  f.open();
+  assert.match(f.body(), /data-ref-jump="chr3"[\s\S]*装配页[\s\S]*Final Path/);
+  f.nav("next");
+  assert.doesNotMatch(f.body(), /data-ref-jump/);
+  f.jump("chr3");
+  assert.equal(f.dialog.open, true);
+  f.nav("previous");
+  f.jump("chr3");
+  assert.equal(f.dialog.open, false);
+  const { activeRoute, assembly } = f.store.getState();
+  assert.equal(activeRoute, "assembly");
+  assert.equal(assembly.activeTab, "assembly");
+  assert.equal(assembly.previewRequestedChrName, "chr3");
+  assert.equal(assembly.projectExportScrollToBottom, true);
+});
+
+test("Gap version links match the live manifest, not adoption history or all output chromosomes", async () => {
+  const v = version("degap", "a", 2);
+  const auto = { kind: "auto", loci: ["chr1", "chr2"].map((chr, i) => ({ family: "gap", chr,
+    candidates: [{ tool: "degap", status: "closed", applied: true, appliedVersionSha: i ? "b".repeat(64) : v.version_id }],
+  })) };
+  const f = fixture([v], [auto], { finalPathByChr: { chr3: { segments: [{ refinement: {
+    mode: "automatic", tool: "degap", batchSha256: v.version_id,
+  } }] } } }, "en");
+  f.open();
+  const load = f.loads[0];
+  load.resolve({ ...load, chromosomes: ["chr1", "chr2", "chr3", "chr4"].map(chr => ({ chr })), decisions: { adopted: 4 } });
+  await Promise.resolve();
+  assert.match(f.content(), /data-ref-jump="chr1"[\s\S]*Assembly → Final Path/);
+  assert.match(f.content(), /data-ref-jump="chr3"/);
+  assert.doesNotMatch(f.content(), /data-ref-jump="chr[24]"/);
+  f.jump("chr2");
+  assert.equal(f.dialog.open, true);
+  f.jump("chr1");
+  assert.equal(f.store.getState().assembly.previewRequestedChrName, "chr1");
+});
+
+test("manual jump requires active adoption of this tool and result, and resolves a phased label", () => {
+  const resultSha256 = "a".repeat(64);
+  const locus = { kind: "gap", chr: "Chr1.B", candidates: [{ tool: "degap", status: "closed" }],
+    appliedTool: "degap", activeTool: "degap", adoptionState: "active", activeResultSha256: resultSha256 };
+  const f = fixture([], [], {
+    manualRefinementResults: [{ resultSha256, loci: [locus, { ...locus, adoptionState: "undone" },
+      { ...locus, activeTool: "quartet" }, { ...locus, activeResultSha256: "b".repeat(64) }] }],
+    phasedChrTracksByChr: { Chr1: [{ label: "Chr1.B", haplotypeKey: "B" }] },
+  });
+  f.open();
+  assert.equal(f.body().match(/data-ref-jump=/g)?.length, 1);
+  f.jump("Chr1.B");
+  const { assembly } = f.store.getState();
+  assert.equal(assembly.previewRequestedChrName, "Chr1");
+  assert.equal(assembly.activeFinalPathKeyByChr.Chr1, "B");
 });

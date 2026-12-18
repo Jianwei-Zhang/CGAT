@@ -31,7 +31,7 @@ import {
 } from "./assembly/final-path-state.js";
 import { normalizeGrtProjectView } from "./assembly/grt-state.js";
 import { flushAssemblyProjectState } from "./assembly-page.js";
-import { reloadProjectOverviewData } from "./project-export-page.js";
+import { jumpToAssemblyChr, reloadProjectOverviewData } from "./project-export-page.js";
 import { isOverviewSectionExpanded, toggleOverviewSection } from "./project-overview-sections.js";
 
 const PROJECT_REFINEMENT_BOUND = Symbol("projectRefinementBound");
@@ -308,6 +308,30 @@ function resolveRefinementScopes(state) {
     return scoped.refinementScopes;
   }
   return null;
+}
+
+function currentVersionChromosomes(state, version) {
+  const active = new Set();
+  const scopes = resolveRefinementScopes(state)?.scopes;
+  const auto = Array.isArray(scopes) && scopes.find(s => s?.scopeId === "auto" || s?.kind === "auto");
+  for (const locus of Array.isArray(auto?.loci) ? auto.loci : []) {
+    if (locus.family !== "gap" || !Array.isArray(locus.candidates)) continue;
+    if (locus.candidates.some(c => c.applied === true && c.status === "closed" && c.tool === version.tool
+      && c.appliedVersionSha === version.id && (!locus.activeCandidateId || c.candidateId === locus.activeCandidateId))) {
+      active.add(locus.chr);
+    }
+  }
+  // Earlier projects identify the admitted manifest on an actual path segment.
+  // Neither aggregate adoption counts nor the original tool output prove current use.
+  const saved = resolveScopedProjectExport(state)?.finalPathByChr || {};
+  const live = state.assembly?.finalPathByChr || {};
+  for (const [chr, path] of Object.entries({ ...saved, ...live })) {
+    if (Array.isArray(path?.segments) && path.segments.some(segment => {
+      const trace = segment?.refinement;
+      return trace?.mode === "automatic" && trace.tool === version.tool && trace.batchSha256 === version.id;
+    })) active.add(chr);
+  }
+  return active;
 }
 
 function formatToolLabel(tool, kindOrFamily = "gap") {
@@ -1789,9 +1813,15 @@ export function bindProjectRefinementCard(host, store, rerender, deps = {}) {
       if (!buildProjectSessionKey(identity)) return;
       const copy = COPY[state.locale === "en" ? "en" : "zh"];
       const { entries, refinementScopes } = refinementOverview(state, copy);
+      const project = resolveScopedProjectExport(state);
       openRefinementDialog({
         trigger, store, entries, identity, copy, locale: state.locale, escape: escapeAttr,
-        isCurrent: next => isSameProjectSession(next, identity) && resolveRefinementScopes(next) === refinementScopes,
+        isCurrent: next => isSameProjectSession(next, identity) && resolveRefinementScopes(next) === refinementScopes
+          && resolveScopedProjectExport(next)?.manualRefinementResults === project?.manualRefinementResults
+          && resolveScopedProjectExport(next)?.finalPathByChr === project?.finalPathByChr
+          && next.assembly?.finalPathByChr === state.assembly?.finalPathByChr,
+        versionChromosomes: version => currentVersionChromosomes(store.getState(), version),
+        jump: chr => jumpToAssemblyChr(store, chr),
         loadVersion: deps.previewProjectRefinementVersion || previewProjectRefinementVersion,
       });
       return;

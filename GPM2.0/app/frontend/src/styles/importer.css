@@ -1413,6 +1413,20 @@
 .ref-result-table tbody tr { border-top: 1px solid var(--theme-line, #e2e8f0); }
 .ref-result-table tbody tr:hover { background: var(--surface-subtle, #f8fafc); }
 .ref-result-table tbody th { font-weight: 500; }
+.ref-result-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--theme-blue-ink, #1d4ed8);
+  font: inherit;
+  cursor: pointer;
+}
+.ref-result-jump svg { width: 14px; height: 14px; }
+.ref-result-jump:is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 3px; }
 .ref-result-body details { margin-top: 12px; border-top: 1px solid var(--border-subtle, #dbe3ec); }
 .ref-result-body summary { padding-top: 12px; color: var(--text-secondary, #475569); font-weight: 500; cursor: pointer; }
 .ref-result-body details[open] summary { margin-bottom: 10px; }

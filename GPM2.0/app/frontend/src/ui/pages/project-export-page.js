@@ -1493,7 +1493,7 @@ export function renderProjectExportPage(state, { includeExportMenu = true } = {}
   </section>`;
 }
 
-function jumpToAssemblyChr(store, target) {
+export function jumpToAssemblyChr(store, target) {
   const {
     selectedChrName,
     activePhasedTrackKey,

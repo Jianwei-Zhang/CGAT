@@ -2657,6 +2657,34 @@ test("editor action adapter factory forwards shared runtime deps consistently", 
   assert.deepEqual(calls[5].options, { suppressFeedback: true });
 });
 
+test("a warm Final Path jump reserves the scroll until the target chromosome is bound", () => {
+  const store = createStore({ ...createState({ assembly: {
+    previewRequestedChrName: "Chr02", projectExportScrollToBottom: true,
+  } }), activeRoute: "assembly" });
+  const frames = [], scrolled = [];
+  const target = { scrollIntoView: options => scrolled.push([store.getState().assembly.selectedChrName, options.block]) };
+  const host = { querySelector: selector => selector === ".final-path-card" ? target : null,
+    querySelectorAll: () => [], addEventListener() {} };
+  const originalWindow = globalThis.window, originalFrame = globalThis.requestAnimationFrame;
+  globalThis.window = { addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout };
+  globalThis.requestAnimationFrame = callback => frames.push(callback);
+  try {
+    bindAssemblyPage(host, store);
+    assert.equal(store.getState().assembly.selectedChrName, "Chr01");
+    assert.equal(store.getState().assembly.projectExportScrollToBottom, true);
+    // Simulate the post-load render without exercising a native workspace.
+    store.setState({ assembly: { ...store.getState().assembly, selectedChrName: "Chr02", loading: false } });
+    bindAssemblyPage(host, store);
+    assert.equal(store.getState().assembly.projectExportScrollToBottom, false);
+    while (frames.length) frames.shift()();
+    assert.deepEqual(scrolled, [["Chr02", "end"]]);
+  } finally {
+    store.setState({ session: {}, activeRoute: "importer" });
+    globalThis.window = originalWindow;
+    globalThis.requestAnimationFrame = originalFrame;
+  }
+});
+
 test("assembly page public binder wires host-level listeners once for the same host", () => {
   const listenerTypes = [];
   const host = {

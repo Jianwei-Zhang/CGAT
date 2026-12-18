@@ -4,6 +4,7 @@ import { renderBackboneComparison } from "./backbone-comparison-view.js";
 const labels = {
   zh: {
     previous: "上一个工具", next: "下一个工具", close: "关闭", version: "版本信息", decisions: "采用情况",
+    jump: "在装配页查看当前应用结果所在的 Final Path",
     mismatch: "版本身份不匹配", projection: "染色体统计", chromosomes: "涉及染色体",
     versionHint: "下表列出该工具版本的全部染色体，不代表项目当前组装。采用数按项目历史记录统计。",
     gapHint: "仅列出已闭合的 Gap。“当前采用”表示项目正在使用该结果。",
@@ -18,6 +19,7 @@ const labels = {
   },
   en: {
     previous: "Previous tool", next: "Next tool", close: "Close", version: "Version information", decisions: "Adoption details",
+    jump: "View this applied result in Assembly → Final Path",
     mismatch: "Version identity mismatch", projection: "Chromosome statistics", chromosomes: "Affected chromosomes",
     versionHint: "This table shows the tool’s output, not the current assembly. Adoption counts include past selections.",
     gapHint: "Only closed gaps are listed. “In use” marks results in the current assembly.",
@@ -32,14 +34,22 @@ const labels = {
   },
 };
 
-function resultTable(title, headers, rows, escape) {
+function resultTable(title, headers, rows, { text, escape, jumpTargets }, canJump) {
+  const chromosome = (chr, index) => {
+    if (!chr || !canJump(chr, index)) return escape(chr || "—");
+    jumpTargets.add(chr);
+    return `<button type="button" class="ref-result-jump" data-ref-jump="${escape(chr)}"
+      data-app-tooltip="${text.jump}" aria-label="${escape(chr)} · ${text.jump}">${escape(chr)}${projectIcon("arrow")}</button>`;
+  };
   return `<section><div class="project-section-divider"><h3>${escape(title)}</h3></div><div class="ref-result-table"><table aria-label="${escape(title)}">
     <thead><tr>${headers.map(h => `<th scope="col">${escape(h)}</th>`).join("")}</tr></thead>
-    <tbody>${rows.map(([first, ...rest]) => `<tr><th scope="row">${escape(first || "—")}</th>${rest.map(value => `<td>${escape(value ?? "—")}</td>`).join("")}</tr>`).join("")}</tbody>
+    <tbody>${rows.map(([first, ...rest], index) => `<tr><th scope="row">${chromosome(first, index)}</th>${rest.map(value => `<td>${escape(value ?? "—")}</td>`).join("")}</tr>`).join("")}</tbody>
   </table></div></section>`;
 }
 
-function candidateTable(family, records, manual, title, { text, copy, number, escape }) {
+function candidateTable(family, records, batch, title, ctx) {
+  const { text, copy, number, escape } = ctx;
+  const manual = Boolean(batch);
   const tel = family === "tel";
   const headers = [copy.recordHeaders[0], ...(tel ? [text.end, text.extension, text.support] : [text.locus, text.patch]), manual ? text.imported : text.active];
   const originals = new Map();
@@ -67,16 +77,22 @@ function candidateTable(family, records, manual, title, { text, copy, number, es
     rows.forEach(row => row.splice(i, 1));
   }
   const notes = originals.size ? `<details><summary>${text.raw}</summary><ol>${[...originals.keys()].map(value => `<li>${escape(value)}</li>`).join("")}</ol></details>` : "";
-  return resultTable(title, headers, rows, escape) + notes;
+  return resultTable(title, headers, rows, ctx, (_, index) => {
+    const { locus, candidate } = records[index];
+    if (manual) return locus.adoptionState === "active" && locus.activeTool === candidate.tool
+      && batch.resultSha256 && locus.activeResultSha256 === batch.resultSha256;
+    return candidate.applied === true && (!locus.activeCandidateId || locus.activeCandidateId === candidate.candidateId);
+  }) + notes;
 }
 
-function renderVersion(data, { locale, text, copy, number, escape }) {
+function renderVersion(data, active, ctx) {
+  const { locale, text, copy, number, escape } = ctx;
   const chromosomes = data.chromosomes.map(c => [c.chr, number(c.bp), number(c.segments), number(c.gapSegments)]);
   const decisions = Object.entries(data.decisions || {}).map(([key, count]) => {
     const label = Object.hasOwn(copy.selectionReasons, key) ? copy.selectionReasons[key] : `${text.other} (${key})`;
     return `<li>${escape(label)}: ${number(count)}</li>`;
   }).join("");
-  return `${resultTable(text.projection, copy.recordHeaders, chromosomes, escape)}
+  return `${resultTable(text.projection, copy.recordHeaders, chromosomes, ctx, chr => active.has(chr))}
     ${decisions ? `<details><summary>${text.decisions}</summary><ul>${decisions}</ul></details>` : ""}
     ${renderBackboneComparison(data.backbone, locale, escape)}
     <details><summary>${text.version}</summary><code>${escape(data.versionId)}</code>
@@ -97,19 +113,20 @@ function renderRow(row, group, ctx) {
   </dl>
   <p class="ref-result-hint">${hint}</p>
   ${row.version ? `<div data-ref-version><p role="status">${copy.loadingVersion}</p></div>`
-    : candidateTable(row.family, row.records, manual, title, ctx)}`;
+    : candidateTable(row.family, row.records, group.batch, title, ctx)}`;
 }
 
 // Keep the modal out of the page render cycle: neither loading nor switching a
 // result should rebuild Home, scroll the table, or modify project state.
-export function openRefinementDialog({ trigger, store, entries, identity, copy, locale, escape, isCurrent, loadVersion }) {
+export function openRefinementDialog({ trigger, store, entries, identity, copy, locale, escape, isCurrent, loadVersion, versionChromosomes, jump }) {
   const doc = trigger.ownerDocument;
   let index = entries.findIndex(entry => entry.key === trigger.dataset.refinementResult);
   if (index < 0 || !doc || doc.querySelector("dialog.ref-result-dialog[open]")) return;
   const text = labels[locale === "en" ? "en" : "zh"];
   const counts = new Intl.NumberFormat(locale === "en" ? "en-US" : "zh-CN");
   const number = value => Number.isFinite(value) ? counts.format(value) : "—";
-  const ctx = { copy, locale, text, number, escape };
+  const jumpTargets = new Set();
+  const ctx = { copy, locale, text, number, escape, jumpTargets };
   const dialog = doc.createElement("dialog");
   dialog.className = "project-catalog-dialog ref-result-dialog";
   dialog.setAttribute("aria-labelledby", "ref-result-title");
@@ -122,6 +139,7 @@ export function openRefinementDialog({ trigger, store, entries, identity, copy, 
   let request = 0;
   async function show() {
     const token = ++request;
+    jumpTargets.clear();
     const { group, row } = entries[index];
     const { version, tool, family } = row;
     dialog.querySelector("h3").textContent = tool;
@@ -140,7 +158,7 @@ export function openRefinementDialog({ trigger, store, entries, identity, copy, 
       const data = await loadVersion({ ...identity, versionId: version.id, tool: version.tool, stateOrLocale: locale });
       if (!current()) return;
       if (data?.versionId !== version.id || data.tool !== version.tool || !Array.isArray(data.chromosomes)) throw new Error(text.mismatch);
-      output.innerHTML = renderVersion(data, ctx);
+      output.innerHTML = renderVersion(data, versionChromosomes(version), ctx);
     } catch (error) {
       if (!current()) return;
       const message = error?.message || String(error);
@@ -160,6 +178,13 @@ export function openRefinementDialog({ trigger, store, entries, identity, copy, 
   dialog.addEventListener("cancel", event => { event.preventDefault(); close(); });
   dialog.addEventListener("close", close);
   dialog.addEventListener("click", event => {
+    const chr = event.target.closest("[data-ref-jump]")?.dataset.refJump;
+    if (chr) {
+      if (!dialog.open || !jumpTargets.has(chr) || !isCurrent(store.getState())) return;
+      close();
+      jump(chr);
+      return;
+    }
     const action = event.target.closest("[data-ref-nav]")?.dataset.refNav;
     if (action === "close") return close();
     if (event.target === dialog) {

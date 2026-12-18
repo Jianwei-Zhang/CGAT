@@ -154,7 +154,6 @@ struct CandidateRecord {
     candidate_id: String,
     family: String,
     tool: String,
-    #[allow(dead_code)]
     version_sha: String,
     locus_key: String,
     chr: String,
@@ -2508,19 +2507,25 @@ pub fn list_project_refinement_scopes(workspace: &Path, project_id: i64) -> Resu
                 let slot_state = slots.get(&physical_slot);
                 let applied = slot_state.and_then(|s| s.candidate_id.as_deref())
                     == Some(c.candidate_id.as_str());
+                let mut candidate = json!({
+                    "candidateId": c.candidate_id,
+                    "tool": c.tool,
+                    "status": c.status,
+                    "op": c.op,
+                    "hydrated": is_hydrated,
+                    "applied": applied,
+                    "sourceSha": c.source_sha,
+                    "proof": c.proof,
+                });
+                // The same tool can have several historical Gap manifests. Only
+                // the elected candidate links its chromosome to a live version.
+                if applied && c.family == "gap" {
+                    candidate["appliedVersionSha"] = json!(c.version_sha);
+                }
                 loci_map
                     .entry((c.chr.clone(), c.family.clone(), physical_slot))
                     .or_default()
-                    .push(json!({
-                        "candidateId": c.candidate_id,
-                        "tool": c.tool,
-                        "status": c.status,
-                        "op": c.op,
-                        "hydrated": is_hydrated,
-                        "applied": applied,
-                        "sourceSha": c.source_sha,
-                        "proof": c.proof,
-                    }));
+                    .push(candidate);
             }
             let gap_ord = policy_order("gap", &policy).unwrap_or(&[]);
             let tel_ord = policy_order("tel", &policy).unwrap_or(&[]);

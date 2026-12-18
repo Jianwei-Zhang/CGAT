@@ -2069,6 +2069,10 @@ fn auto_projection_replays_adopted_gap_but_not_current_edits_or_broken_evidence(
     )?;
     assert_eq!(applied, 1);
     tx.commit()?;
+    let scopes = list_project_refinement_scopes(&root, project)?;
+    let gap = &scopes["scopes"][0]["loci"][0];
+    assert_eq!(gap["chr"], "Chr01");
+    assert_eq!(gap["candidates"][0]["appliedVersionSha"], "v");
     let view = load()?;
     assert_eq!(
         view.final_path_by_chr["Chr01"]["segments"][1]["kind"],
@@ -2096,6 +2100,12 @@ fn auto_projection_replays_adopted_gap_but_not_current_edits_or_broken_evidence(
         "DELETE FROM project_ref_slot WHERE project_id=?1",
         [project],
     )?;
+    let scopes = list_project_refinement_scopes(&root, project)?;
+    assert!(
+        scopes["scopes"][0]["loci"][0]["candidates"][0]
+            .get("appliedVersionSha")
+            .is_none()
+    );
     assert!(load()?.auto_final_path_by_chr["Chr01"].is_none());
     Ok(())
 }

@@ -935,6 +935,9 @@ export function bindAssemblyPage(host, store, options = {}) {
   const workspace = !store.localViewRootStore && host.querySelector?.("[data-subview-workspace]");
   const marker = workspace?.ownerDocument?.createComment?.("local-view-workspace");
   if (marker) workspace.replaceWith(marker);
+  // The binder consumes the request before a warm chromosome switch waits for
+  // pending edits. Don't spend its scroll request on the previous chromosome.
+  const requestedChr = store.getState().assembly?.previewRequestedChrName;
   let result;
   try { result = bindAssemblyPageImpl(
     host,
@@ -943,7 +946,9 @@ export function bindAssemblyPage(host, store, options = {}) {
     { scope: options.scope, deferViewportSync: options.deferViewportSync },
   ); } finally { if (marker) marker.replaceWith(workspace); }
   if (!options.scope) {
-    scrollAssemblyToBottomIfRequested(host, store);
+    if (!requestedChr || requestedChr === store.getState().assembly?.selectedChrName) {
+      scrollAssemblyToBottomIfRequested(host, store);
+    }
     queueMicrotask(() => { void resumeAssemblyReadyStages(host, store, assemblyDataRuntimeDeps); });
   }
   if (!store.localViewRootStore) {
@@ -1038,6 +1043,9 @@ function scrollAssemblyToBottomIfRequested(host, store) {
     doc?.body,
   ].filter(Boolean);
   const applyScroll = () => {
+    const current = store.getState();
+    if (current.activeRoute !== "assembly" || current.assembly?.selectedChrName !== state.assembly.selectedChrName
+      || current.session?.projectId !== state.session?.projectId || current.session?.workspacePath !== state.session?.workspacePath) return;
     scrollTarget?.scrollIntoView?.({ block: "end" });
     scrollContainers.forEach((node) => {
       node.scrollTop = node.scrollHeight;
