@@ -653,13 +653,18 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
             f"<tr><td>{k}</td><td>{v}</td><td>{g}</td><td>{r}</td></tr>"
             for k, v, g, r in rows_qc
         )
+        ov_bp_txt = f'{ov_bp:,} bp' if isinstance(ov_bp, int) else "—"
+        id_txt = f'{hit["identity"]:.2%}' if isinstance(hit.get("identity"), (int, float)) else "—"
         return (
-            '<div class="tel-qc-card">'
-            f'<div class="tel-qc-head"><strong>{bi("采纳命中质控过门证据", "Accepted hit QC gate verification")}</strong>'
-            f'<span>q2 <code>{_coord(hit["q2"])}</code> · {bi("切点后", "cut after")} <code>{sel["cut"]:,}</code></span></div>'
+            '<details class="story-more tel-qc-details">'
+            f'<summary><span>{bi("采纳命中质控过门证据", "Accepted hit QC gate verification")}</span>'
+            f'<span class="story-more-sum">{ov_bp_txt} · {id_txt} · +{net_ext:,} bp</span></summary>'
+            '<div class="story-more-body">'
+            '<div class="tel-qc-card" style="margin:0;padding:0;border:0;background:transparent">'
+            f'<div class="tel-qc-head"><span>q2 <code>{_coord(hit["q2"])}</code> · {bi("切点后", "cut after")} <code>{sel["cut"]:,}</code></span></div>'
             '<div class="tel-qc-table-wrap"><table class="tel-qc-table"><thead><tr>'
             f'<th>{bi("质控项", "Metric")}</th><th>{bi("实测值", "Actual")}</th><th>{bi("记录门槛", "Gate")}</th><th>{bi("判定", "Result")}</th>'
-            f'</tr></thead><tbody>{tr_html}</tbody></table></div></div>'
+            f'</tr></thead><tbody>{tr_html}</tbody></table></div></div></div></details>'
         )
 
     def one(c, is_primary=False):
@@ -729,21 +734,26 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
 
     prof = t.get("motif_profile") if isinstance(t.get("motif_profile"), dict) else None
     scatter_hits = (sum(prof.get("forward") or []) + sum(prof.get("reverse") or [])) if prof else 0
+    def _tip(zh_t, en_t):
+        return f'<span class="story-tip" tabindex="0" role="button" aria-label="Details">?<span class="story-tip-pop">{bi(zh_t, en_t)}</span></span>'
+
     if state == "already_present":
         msg.append(
             '<div class="tel-verdict is-ok">'
-            + bi(
-                "判定结论：q2 末端 2,000 bp 检测区内已存在连续串联达标的端粒重复阵列，无需外部供体替换，原样保留至 q3。",
-                "Decision: q2 already carries a qualifying tandem telomere repeat array inside the 2,000 bp terminal scan zone; retained unchanged in q3.",
+            + bi("原有端粒达标，原样保留至 q3", "Existing telomere array verified; retained in q3")
+            + _tip(
+                "q2 末端 2,000 bp 检测区内已存在连续串联达标的端粒重复阵列，无需外部供体替换。",
+                "q2 already carries a qualifying tandem telomere repeat array inside the 2,000 bp terminal scan zone.",
             )
             + "</div>"
         )
     elif state == "recovered":
         msg.append(
             '<div class="tel-verdict is-ok">'
-            + bi(
-                "判定结论：候选供体与 q2 末端形成高置信度同向重叠，且外端携带达标串联端粒阵列；已按切点延伸补齐并写入 q3。",
-                "Decision: Candidate donor forms a verified high-stringency overlap with q2 and carries a terminal telomere repeat array; admitted into q3.",
+            + bi("供体延伸达标，已写入 q3", "Donor extension verified and admitted into q3")
+            + _tip(
+                "候选供体与 q2 末端形成高置信度同向重叠，且外端携带达标串联端粒阵列。",
+                "Candidate donor forms a high-stringency overlap with q2 and carries a terminal telomere repeat array.",
             )
             + "</div>"
         )
@@ -751,9 +761,10 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
         if scatter_hits > 0 and not cs:
             msg.append(
                 '<div class="tel-verdict is-warn">'
-                + bi(
-                    f"判定结论：末端 5,000 bp 统计窗内虽检出 {scatter_hits:,} 次零散基序匹配，但在 2,000 bp 末端判定区内未形成达到连续重复阈值的串联端粒阵列，且无可用延伸供体，故严格判为未检出端粒并保留 q2 原末端。",
-                    f"Decision: Although {scatter_hits:,} scattered motif hits appear in the 5,000 bp window, they do not form a qualifying tandem telomere array inside the 2,000 bp scan zone and no candidate donor is available; original q2 end retained.",
+                + bi(f"未检出连续端粒（5 kb 窗内 {scatter_hits:,} 次零散基序匹配），保留原末端", f"No tandem telomere ({scatter_hits:,} scattered hits in 5 kb); q2 end retained")
+                + _tip(
+                    "末端 5,000 bp 窗内虽有零散基序匹配，但在 2,000 bp 判定区内未形成连续串联阵列且无可用供体。",
+                    "Scattered motif hits in 5,000 bp do not form a qualifying tandem array in the 2,000 bp scan zone and no donor is available.",
                 )
                 + "</div>"
             )
@@ -761,18 +772,19 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
             msg.append(
                 '<div class="tel-verdict">'
                 + (
-                    bi("末端检测窗口内未检出端粒基序，且无可用候选供体，保留 q2 原末端。", "No telomere motif detected in the terminal window and no candidate donor found; original q2 end retained.")
+                    bi("未检出端粒且无候选供体，保留原末端", "No telomere motif or candidate donor; q2 end retained")
                     if count == 0
-                    else bi(f"记录到 {count} 条候选，但缺少位点明细；保留 q2 原末端。", f"{count} candidate(s) recorded without locus details; original q2 end retained.")
+                    else bi(f"{count} 条候选缺少明细，保留原末端", f"{count} candidate(s) without details; q2 end retained")
                 )
                 + "</div>"
             )
         else:
             msg.append(
                 '<div class="tel-verdict is-warn">'
-                + bi(
-                    "判定结论：q2 原末端未检出达标串联端粒，且候选延伸供体均未通过末端重叠/外端重复质控门槛，保留 q2 原末端。",
-                    "Decision: Native q2 end lacks a qualifying telomere array and all candidate donors failed overlap/outer-repeat QC gates; original q2 end retained.",
+                + bi("候选未通过质控门槛，保留原末端", "Candidates failed QC gates; q2 end retained")
+                + _tip(
+                    "q2 原末端未检出达标串联端粒，且候选延伸供体均未通过末端重叠/外端重复质控门槛。",
+                    "Native q2 end lacks a qualifying telomere array and all candidate donors failed overlap/outer-repeat QC gates.",
                 )
                 + "</div>"
             )

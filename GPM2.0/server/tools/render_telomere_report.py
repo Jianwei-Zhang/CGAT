@@ -173,6 +173,18 @@ TELOMERE_REPORT_STYLE = """<style>
 .tel-search{height:30px;min-width:210px;padding:0 10px;border:1px solid var(--border-default);border-radius:var(--radius-sm);background:var(--surface-panel);color:var(--text-primary);font:inherit;font-size:var(--text-sm)}
 .tel-table-wrap{border:1px solid var(--border-subtle);border-radius:var(--radius);overflow-x:auto;background:var(--surface-panel)}
 .tel-table{width:100%;border-collapse:collapse;font-size:.82rem;text-align:left}
+.story-tip{position:relative;display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:999px;border:1px solid var(--border-default);background:var(--surface-subtle);color:var(--text-muted);font:700 10px/1 var(--font-sans);cursor:help;vertical-align:middle;margin-left:.32rem;flex-shrink:0;user-select:none}
+.story-tip:hover,.story-tip:focus-visible{border-color:var(--brand);color:var(--brand);background:var(--brand-soft);outline:none}
+.story-tip-pop{display:none;position:absolute;left:50%;top:calc(100% + 6px);transform:translateX(-50%);z-index:40;width:max-content;max-width:min(340px,78vw);padding:.5rem .68rem;border-radius:var(--radius-sm);border:1px solid var(--border-default);background:var(--surface-panel);color:var(--text-primary);font-size:.75rem;font-weight:400;line-height:1.45;text-align:left;white-space:normal;box-shadow:0 8px 24px rgba(15,23,42,.16)}
+.story-tip:hover .story-tip-pop,.story-tip:focus-visible .story-tip-pop,.story-tip:focus-within .story-tip-pop{display:block}
+.story-more{margin:.45rem 0 0;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
+.story-more>summary{list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.34rem .62rem;font-size:.76rem;font-weight:600;color:var(--text-secondary);user-select:none}
+.story-more>summary::-webkit-details-marker{display:none}
+.story-more>summary::before{content:"▸";display:inline-block;margin-right:.35rem;font-size:.75em;color:var(--text-muted);transition:transform .12s}
+.story-more[open]>summary::before{transform:rotate(90deg)}
+.story-more-body{padding:.45rem .62rem .55rem;border-top:1px solid var(--border-subtle);background:var(--surface-panel);border-radius:0 0 var(--radius-sm) var(--radius-sm)}
+.tel-sum-strip{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .85rem;margin:.45rem 0 0;padding:.45rem .68rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle);font-size:.81rem;color:var(--text-secondary)}
+.tel-sum-strip b{color:var(--text-primary);font-weight:600}
 .tel-table th,.tel-table td{padding:7px 10px;border-bottom:1px solid var(--border-subtle);vertical-align:middle}
 .tel-table thead th{background:var(--surface-subtle);color:var(--text-secondary);font-size:.76rem;font-weight:600;white-space:nowrap}
 .tel-table tbody tr{cursor:pointer;transition:background .1s}
@@ -395,22 +407,31 @@ TELOMERE_INSPECTOR_JS = r"""<script data-cgat-ui="1">
       svgBox.appendChild(buildTerminalSvg(rec));
       detailPane.appendChild(svgBox);
 
+      const sumStrip=document.createElement('div');sumStrip.className='tel-sum-strip';
+      const stTxt=rec.bucket==='admitted'?(zh?'已采纳延伸':'Admitted'):(rec.bucket==='retained'?(zh?'原有端粒保留':'Existing retained'):(rec.bucket==='rejected'?(zh?'质控拦截':'Rejected'):(zh?'未延伸':'Unresolved')));
+      const s1=document.createElement('span');s1.innerHTML=`<b>${stTxt}</b> · ${fmtSigned(rec.accepted_delta_bp)}`;
+      const s2=document.createElement('span');s2.textContent=`${zh?'基序':'Motif'}: ${rec.before_rule_ids||'∅'} → ${rec.after_rule_ids||'∅'}`;
+      sumStrip.append(s1,s2);
+      if(rec.distinct_molecules!=null){const s3=document.createElement('span');s3.textContent=`${zh?'支持分子':'Molecules'}: ${rec.distinct_molecules}`;sumStrip.append(s3);}
+      const tip=document.createElement('span');tip.className='story-tip';tip.tabIndex=0;tip.setAttribute('role','button');tip.textContent='?';
+      const pop=document.createElement('span');pop.className='story-tip-pop';pop.textContent=(zh?rec.reason_zh:rec.reason_en)+(rec.reason?` (${rec.reason})`:'');
+      tip.appendChild(pop);sumStrip.appendChild(tip);
+      detailPane.appendChild(sumStrip);
+
+      const det=document.createElement('details');det.className='story-more';
+      const sm=document.createElement('summary');sm.textContent=zh?'质控与规则明细':'QC & rule details';
+      const bd=document.createElement('div');bd.className='story-more-body';
       const kv=document.createElement('div');kv.className='tel-kv-grid';
       addKv(kv,'精修前状态','Pre-Refinement Status',`${zh?rec.q3_zh:rec.q3_en} (${rec.q3_status||'—'})`);
       addKv(kv,'父本端粒存在 / 待补目标','Parent motif / Target',`${rec.parent_present?(zh?'父本阳性':'Parent +'):(zh?'父本缺失':'Parent −')} · ${rec.target?(zh?'待修补目标':'Target end'):(zh?'非目标端':'Non-target')}`);
-      addKv(kv,'规则匹配 (before → after)','Matched rules (before → after)',`${rec.before_rule_ids||'∅'} → ${rec.after_rule_ids||'∅'}`);
-      addKv(kv,'原生延伸 vs 准入延伸','Native vs Admitted Δ bp',`${fmtSigned(rec.native_delta_bp)}  /  ${fmtSigned(rec.accepted_delta_bp)}`);
-      addKv(kv,'准入结论 (decision)','Admission decision',`${rec.decision||'—'} (final: ${rec.final_present===true?'+':(rec.final_present===false?'−':'—')})`);
-      addKv(kv,'佐证分级 (support_tier)','Support tier',rec.tier_zh?(zh?`${rec.tier_zh} (${rec.support_tier})`:`${rec.tier_en} (${rec.support_tier})`):(rec.support_tier||'—'));
-      addKv(kv,'独立佐证分子数 (distinct_molecules)','Distinct corroborating molecules',rec.distinct_molecules!=null?String(rec.distinct_molecules):'—');
-      addKv(kv,'判定原因代码 (reason)','Reason code',rec.reason||'—');
-      detailPane.appendChild(kv);
-
-      const verdict=document.createElement('div');
-      const tone=rec.bucket==='admitted'?' is-ok':(rec.bucket==='rejected'?' is-err':(rec.bucket==='unresolved'?' is-warn':''));
-      verdict.className='tel-verdict'+tone;
-      verdict.textContent=(zh?'判定说明：':'Explanation: ')+(zh?rec.reason_zh:rec.reason_en);
-      detailPane.appendChild(verdict);
+      addKv(kv,'规则匹配','Matched rules',`${rec.before_rule_ids||'∅'} → ${rec.after_rule_ids||'∅'}`);
+      addKv(kv,'原生 / 准入延伸','Native / Admitted Δ bp',`${fmtSigned(rec.native_delta_bp)}  /  ${fmtSigned(rec.accepted_delta_bp)}`);
+      addKv(kv,'准入结论','Admission decision',`${rec.decision||'—'} (final: ${rec.final_present===true?'+':(rec.final_present===false?'−':'—')})`);
+      addKv(kv,'佐证分级','Support tier',rec.tier_zh?(zh?`${rec.tier_zh} (${rec.support_tier})`:`${rec.tier_en} (${rec.support_tier})`):(rec.support_tier||'—'));
+      addKv(kv,'支持分子数','Corroborating molecules',rec.distinct_molecules!=null?String(rec.distinct_molecules):'—');
+      addKv(kv,'原因代码','Reason code',rec.reason||'—');
+      bd.appendChild(kv);det.append(sm,bd);
+      detailPane.appendChild(det);
     }
 
     if(records.length>1){

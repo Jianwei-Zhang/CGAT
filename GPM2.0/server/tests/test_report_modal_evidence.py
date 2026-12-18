@@ -644,6 +644,59 @@ class ReportModalEvidenceTests(unittest.TestCase):
         na_html = _inspection({**end, "candidates": [na_mq]}, "5prime", 621015)
         self.assertIn("255 (PAF 不可用)", na_html)
 
+    def test_local_modals_use_progressive_disclosure_tooltip_and_collapsed_details(self):
+        from render_gap_story import SCRIPT as GAP_SCRIPT
+        from render_repair_story import structural_detail
+        from render_telomere_report import TELOMERE_INSPECTOR_JS, TELOMERE_REPORT_STYLE
+
+        # 1. LGZ structural repair: secondary reason in ? tooltip, scorecard folded in closed <details class="story-more">
+        detail = {
+            "kind": "gap",
+            "action": "replace",
+            "reason": "corrected_then_refilled",
+            "before": [109584, 126075],
+            "bp": 100,
+            "guide": {"dataset": "DS2_nextdenovo", "name": "ctg000220"},
+            "anchors": [
+                {"side": "L", "q": [85986, 109584], "source": [2861412, 2884884], "strand": "-", "identity": 0.998, "aligned_length": 23598},
+                {"side": "R", "q": [126075, 175648], "source": [2805662, 2861303], "strand": "-", "identity": 0.999, "aligned_length": 49573},
+            ],
+            "decision": {"candidates_evaluated": 3, "candidates_validated": 2},
+        }
+        s_html = structural_detail(detail, 1, 2)
+        self.assertIn('class="story-tip"', s_html)
+        self.assertIn('class="story-tip-pop"', s_html)
+        self.assertIn('<details class="story-more', s_html)
+        self.assertNotIn('<details class="story-more" open', s_html)
+        self.assertNotIn('repair-junction-box', s_html)
+
+        # 2. Terminal story: accepted QC gate table folded in collapsed <details class="story-more"> + ? tooltip on verdict
+        end = {
+            "state": "already_present",
+            "reason": "telomere_already_present",
+            "q2_length": 100000,
+            "window": [0, 2000],
+            "selected": None,
+            "count": 0,
+            "candidates": [],
+            "matched_motifs": [],
+            "q2_signals": [[0, 1400]],
+            "q3_signals": [[0, 1400]],
+        }
+        t_html = _inspection(end, "5prime", 100000)
+        self.assertIn('class="story-tip"', t_html)
+        self.assertIn('class="story-tip-pop"', t_html)
+
+        # 3. 07a gap story JS folds coordinate/verification grid in <details class="story-more"> and uses ? tooltip
+        self.assertIn("node('details','story-more')", GAP_SCRIPT)
+        self.assertIn("story-tip-pop", GAP_SCRIPT)
+
+        # 4. 04_telomere detail modal uses concise summary strip + ? tooltip + collapsed <details class="story-more">
+        self.assertIn(".story-tip-pop", TELOMERE_REPORT_STYLE)
+        self.assertIn("tel-sum-strip", TELOMERE_INSPECTOR_JS)
+        self.assertIn("story-tip", TELOMERE_INSPECTOR_JS)
+        self.assertIn("det.className='story-more'", TELOMERE_INSPECTOR_JS)
+
 
 if __name__ == "__main__":
     unittest.main()

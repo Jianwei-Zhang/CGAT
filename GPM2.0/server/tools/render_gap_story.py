@@ -1163,11 +1163,9 @@ function inspector(panel,ci,gi,initial,ctx=info){
         const ovTrim=e.overlap_trim_bp||0;
         if(ovTrim>0)addChip('is-info',`重叠去重 -${fmt(ovTrim)} bp`,`Overlap trim -${fmt(ovTrim)} bp`);
         else if(lTrim>0||rTrim>0)addChip('is-warn',`侧翼修剪 L -${fmt(lTrim)} / R -${fmt(rTrim)} bp`,`Flank trim L -${fmt(lTrim)} / R -${fmt(rTrim)} bp`);
-        else addChip('','侧翼修剪 0 bp','Flank trim 0 bp');
-        // 5. Residual N
+        // 5. Residual N (only flag when non-zero; closed implies 0 N)
         const rN=e.residual_n_bp!=null?e.residual_n_bp:0;
-        if(rN===0)addChip('is-ok','残余 N 0 bp ✓','Residual N 0 bp ✓');
-        else addChip('is-warn',`残余 N ${fmt(rN)} bp ✗`,`Residual N ${fmt(rN)} bp ✗`);
+        if(rN>0)addChip('is-warn',`残余 N ${fmt(rN)} bp ✗`,`Residual N ${fmt(rN)} bp ✗`);
         // 6. Net Δbp
         const befBp=e.before[1]-e.before[0], insBp=e.after[1]-e.after[0], dBp=insBp-befBp;
         if(insBp===0)addChip('is-ok',`0 bp 无缝接合 (Δ ${fmt(dBp)} bp)`,`0 bp seamless (Δ ${fmt(dBp)} bp)`);
@@ -1178,17 +1176,13 @@ function inspector(panel,ci,gi,initial,ctx=info){
         if(typeof e.candidate_count==='number'&&e.candidate_count>1)addChip('',`候选 ${fmt(e.candidate_count)} 条`,`${fmt(e.candidate_count)} candidates`);
       }else{
         const candN=(c&&c.residual_n_bp!=null)?c.residual_n_bp:n;
-        if(candN!=null&&candN>0)addChip('is-err',`候选残余 N ${fmt(candN)} bp ✗`,`Residual N ${fmt(candN)} bp ✗`);
-        else addChip('is-warn',`残余 N ${fmt(b-a)} bp ✗`,`Residual N ${fmt(b-a)} bp ✗`);
-        addChip('','净变化 0 bp','Net 0 bp');
+        if(candN!=null&&candN>0)addChip('is-err',`残余 N ${fmt(candN)} bp ✗`,`Residual N ${fmt(candN)} bp ✗`);
         if(c&&c.reason&&reasonShort[c.reason])addChip(c.reason==='suspect_tandem_repeat_collapse'?'is-err':'is-warn',`阻断：${reasonShort[c.reason][0]}`,`Gate: ${reasonShort[c.reason][1]}`);
         else if(c&&c.reason)addChip('is-warn',`阻断：${c.reason}`,`Gate: ${c.reason}`);
         if(c&&typeof c.identity==='number')addChip('',`一致率 ${(c.identity*100).toFixed(2)}%`,`Identity ${(c.identity*100).toFixed(2)}%`);
         if(c&&typeof c.support==='number')addChip('',`支持度 ${fmt(c.support)}`,`Support ${fmt(c.support)}`);
-        if(cands.length>1)addChip('',`未采纳候选 ${fmt(cands.length)} 条`,`${fmt(cands.length)} withheld`);
+        if(cands.length>1)addChip('',`未采纳 ${fmt(cands.length)} 条`,`${fmt(cands.length)} withheld`);
       }
-      // 7. Cross-tool
-      if(tools.length>1)addChip(closed>0?'is-ok':'',`跨工具 ${closed}/${verified} 闭合`,`Cross-tool ${closed}/${verified} closed`);
       card.append(chips);
       return card;
     }
@@ -1237,6 +1231,8 @@ function inspector(panel,ci,gi,initial,ctx=info){
           proofNode.append(document.createTextNode(` · ${e.gap_ids.length} gaps`));
         }
         addKv(kv,'准入核验依据','Admission verification',proofNode);
+        const rN=e.residual_n_bp!=null?e.residual_n_bp:0;
+        addKv(kv,'残余 N 检查','Residual N check',rN===0?bi('残余 N 0 bp ✓','Residual N 0 bp ✓'):bi(`残余 N ${fmt(rN)} bp ✗`,`Residual N ${fmt(rN)} bp ✗`));
       }else{
         const gapBp=b-a;
         const retNode=node('span');
@@ -1257,26 +1253,47 @@ function inspector(panel,ci,gi,initial,ctx=info){
           addKv(kv,'候选残余缺口','Residual N in candidate',`${fmt(n)} bp N`);
         }
       }
-      group.append(kv);body.append(group);
+      // Fold secondary multi-column coordinate/verification grid into collapsible drawer
+      if(kv.childElementCount){
+        const det=node('details','story-more'), sum=node('summary'), sumL=node('span'), sumBody=node('div','story-more-body');
+        sumL.append(bi('坐标与核验明细','Coordinates & verification details'));
+        sum.append(sumL);
+        sumBody.append(kv);
+        det.append(sum,sumBody);
+        group.append(det);
+      }
+      body.append(group);
     }
     if(edits.length)edits.forEach(e=>add(e,null));else if(cands.length)cands.forEach(c=>add(null,c));else add(null,null);
+    const makeTip=(zhT,enT)=>{
+      const t=node('span','story-tip');t.tabIndex=0;t.setAttribute('role','button');t.setAttribute('aria-label','Details');
+      t.append(document.createTextNode('?'));
+      const pop=node('span','story-tip-pop');pop.append(bi(zhT,enT));t.append(pop);return t;
+    };
     const msg=node('div','story-verdict'+(s==='closed'?' is-ok':(cands.length||inc?' is-warn':'')));
     if(inc){
-      msg.append(bi('判定结论：候选未完整闭合该位点，按严格准入规则不予采纳，保留 LGZ 原 Gap。','Decision: Candidate did not fully close the gap and was withheld; original LGZ gap retained.'));
-      if(n!=null)msg.append(bi(`（候选残余 ${fmt(n)} bp N）`,` (${fmt(n)} bp N remained)`));
+      msg.append(bi('未完整闭合，保留原 Gap','Incomplete closure; original gap retained'));
+      if(n!=null)msg.append(bi(`（残余 ${fmt(n)} bp N）`,` (${fmt(n)} bp N left)`));
+      msg.append(makeTip('候选仍含未知碱基 N，按严格准入规则不予采纳。','Candidate still contains residual Ns and was withheld by admission rules.'));
     }else if(s==='closed'){
-      msg.append(edits.length?bi('判定结论：双侧侧翼锚点与原路径精确吻合且桥接区间不含残余 N，已完整闭合并写入此工具交付结果。','Decision: Both flank anchors match the LGZ baseline with zero residual Ns; closure admitted into this tool’s delivery.'):bi('已闭合（旧快照未保存逐笔编辑坐标）。','Closed (per-edit coordinates unavailable in snapshot).'));
+      if(edits.length){
+        msg.append(bi('已完整闭合并写入交付结果','Closed and admitted into delivery'),
+          makeTip('双侧侧翼锚点与原路径吻合且桥接区间不含残余 N。','Both flank anchors match the LGZ baseline with zero residual Ns.'));
+      }else{
+        msg.append(bi('已闭合（旧快照无逐笔坐标）','Closed (per-edit coords unavailable)'));
+      }
     }else if(cands.length){
       const firstWhy=cands.find(c=>c.reason&&reasons[c.reason]);
       const isCollapse=cands.some(c=>c.reason==='suspect_tandem_repeat_collapse'||c.collapse);
       if(isCollapse){
-        msg.append(bi('判定结论：CGAT 门禁判定为未证实的串联重复/卫星滑移坍塌（假阳性风险），已拦截并保留 LGZ 原 Gap。','Decision: CGAT admission gate flagged an unverified tandem/satellite repeat slippage collapse (false-positive risk); intercepted and original LGZ gap retained.'));
+        msg.append(bi('拦截：疑似串联重复滑移坍塌，保留原 Gap','Blocked: suspect tandem repeat collapse; gap retained'),
+          makeTip('未获可靠唯一锚定或跨接支持，拦截以防串联重复假阳性坍塌。','Flagged as unverified tandem/satellite repeat slippage collapse (false-positive risk).'));
       }else{
-        msg.append(bi('判定结论：原生候选未通过侧翼/接缝准入校验，保留 LGZ 原 Gap。','Decision: Native candidate failed flank/junction admission checks; original LGZ gap retained.'));
-        if(firstWhy){msg.append(document.createTextNode(' '),bi(...reasons[firstWhy.reason]));}
+        msg.append(bi('未通过侧翼/接缝校验，保留原 Gap','Failed flank/junction checks; gap retained'));
+        if(firstWhy)msg.append(makeTip(...reasons[firstWhy.reason]));
       }
     }else{
-      msg.append(bi('判定结论：该工具在此位点未找到可靠跨洞桥接序列，保留 LGZ 原 Gap。','Decision: No verified bridging sequence produced by this tool at this locus; original LGZ gap retained.'));
+      msg.append(bi('未检出可靠跨洞序列，保留原 Gap','No verified bridging sequence; gap retained'));
     }
     body.append(msg);
   }

@@ -128,6 +128,16 @@ def _human_error_type(code):
     return f'<code>{esc(code)}</code>'
 
 
+def _story_tip(body_html: str) -> str:
+    """Compact '?' hover/focus popover keeping secondary explanations & internal codes out of primary text."""
+    if not body_html:
+        return ""
+    return (
+        '<span class="story-tip" tabindex="0" role="button" aria-label="Details / 说明">'
+        '?<span class="story-tip-pop">' + body_html + '</span></span>'
+    )
+
+
 DIALOG = """<dialog id="path-event-dialog" tabindex="-1" aria-labelledby="path-event-title"><header class="story-dlg-head"><div class="story-dlg-title-wrap"><b id="path-event-title"></b></div><button type="button" class="story-dlg-close" data-story-close aria-label="Close / 关闭">×</button></header><div class="story-dlg-body" data-story-content></div></dialog>
 <style>
 html:has(#path-event-dialog){scrollbar-gutter:stable}
@@ -137,21 +147,37 @@ html:has(#path-event-dialog[open]){overflow:hidden}
 #path-event-dialog.is-wide{width:min(1480px,96vw);max-height:92vh}
 #path-event-dialog:focus{outline:none}
 #path-event-dialog::backdrop{background:rgba(15,23,42,.44);backdrop-filter:blur(1.5px)}
-.story-dlg-head{position:sticky;top:0;z-index:5;display:flex;justify-content:space-between;align-items:center;gap:.75rem;padding:.85rem 1.15rem;background:var(--surface-panel);border-bottom:1px solid var(--border-subtle)}
+.story-dlg-head{position:sticky;top:0;z-index:5;display:flex;justify-content:space-between;align-items:center;gap:.75rem;padding:.72rem 1.05rem;background:var(--surface-panel);border-bottom:1px solid var(--border-subtle)}
 .story-dlg-title-wrap{min-width:0;display:flex;align-items:baseline;gap:.55rem;flex-wrap:wrap}
-#path-event-title{font-size:1.05rem;font-weight:700;letter-spacing:-.01em;line-height:1.35}
+#path-event-title{font-size:1.02rem;font-weight:700;letter-spacing:-.01em;line-height:1.35}
 #path-event-title>span:not(.t-zh):not(.t-en){font-size:.85rem;font-weight:500;color:var(--text-muted)}
 .story-dlg-close{flex-shrink:0;display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle);color:var(--text-secondary);font:600 18px/1 sans-serif;cursor:pointer;transition:background .12s,border-color .12s,color .12s}
 .story-dlg-close:hover{background:var(--surface-hover);border-color:var(--border-default);color:var(--text-primary)}
-.story-dlg-body{padding:1rem 1.15rem 1.15rem;font-size:.86rem;line-height:1.55}
-.story-plot-frame{margin:.6rem 0;padding:.7rem .85rem;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle)}
-.story-plot-key{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.4rem .9rem;margin-top:.45rem;padding-top:.4rem;border-top:1px solid var(--border-subtle);font-size:.76rem;color:var(--text-muted)}
-.story-plot-key-items{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.35rem .85rem}
-.story-meta-strip{display:flex;flex-wrap:wrap;gap:.35rem .9rem;align-items:center;font-size:.82rem;color:var(--text-secondary);margin:.35rem 0}
+.story-dlg-body{padding:.8rem 1.05rem 1rem;font-size:.85rem;line-height:1.5}
+.story-plot-frame{margin:.45rem 0;padding:.58rem .75rem;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle)}
+.story-plot-key{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.35rem .85rem;margin-top:.38rem;padding-top:.35rem;border-top:1px solid var(--border-subtle);font-size:.74rem;color:var(--text-muted)}
+.story-plot-key-items{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.3rem .8rem}
+.story-meta-strip{display:flex;flex-wrap:wrap;gap:.3rem .85rem;align-items:center;font-size:.81rem;color:var(--text-secondary);margin:.25rem 0}
 .story-meta-strip code{font-size:.82em}
-.story-verdict{margin:.65rem 0 0;padding:.5rem .75rem;border-left:3px solid var(--brand);border-radius:0 var(--radius-sm) var(--radius-sm) 0;background:var(--surface-subtle);color:var(--text-primary);font-size:.84rem}
+.story-verdict{margin:.45rem 0 0;padding:.42rem .68rem;border-left:3px solid var(--brand);border-radius:0 var(--radius-sm) var(--radius-sm) 0;background:var(--surface-subtle);color:var(--text-primary);font-size:.82rem;display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}
 .story-verdict.is-ok{border-left-color:var(--gen-closed);background:var(--tone-ok-bg)}
 .story-verdict.is-warn{border-left-color:var(--gen-patch);background:var(--tone-warn-bg)}
+.story-tip{position:relative;display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:999px;border:1px solid var(--border-default);background:var(--surface-subtle);color:var(--text-muted);font:700 10px/1 var(--font-sans);cursor:help;vertical-align:middle;margin-left:.32rem;flex-shrink:0;user-select:none}
+.story-tip:hover,.story-tip:focus-visible{border-color:var(--brand);color:var(--brand);background:var(--brand-soft);outline:none}
+.story-tip-pop{display:none;position:absolute;left:50%;top:calc(100% + 6px);transform:translateX(-50%);z-index:40;width:max-content;max-width:min(340px,78vw);padding:.5rem .68rem;border-radius:var(--radius-sm);border:1px solid var(--border-default);background:var(--surface-panel);color:var(--text-primary);font-size:.75rem;font-weight:400;line-height:1.45;text-align:left;white-space:normal;box-shadow:0 8px 24px rgba(15,23,42,.16)}
+.story-tip-pop code{font-size:.9em}
+.story-tip:hover .story-tip-pop,.story-tip:focus-visible .story-tip-pop,.story-tip:focus-within .story-tip-pop{display:block}
+.story-more{margin:.4rem 0 0;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
+.story-more>summary{list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.34rem .62rem;font-size:.76rem;font-weight:600;color:var(--text-secondary);user-select:none}
+.story-more>summary::-webkit-details-marker{display:none}
+.story-more>summary::before{content:"▸";display:inline-block;margin-right:.35rem;font-size:.75em;color:var(--text-muted);transition:transform .12s}
+.story-more[open]>summary::before{transform:rotate(90deg)}
+.story-more>summary:hover{color:var(--text-primary)}
+.story-more-sum{display:inline-flex;align-items:center;gap:.45rem;flex-wrap:wrap;font-weight:500;color:var(--text-muted);font-variant-numeric:tabular-nums}
+.story-more-body{padding:.42rem .62rem .55rem;border-top:1px solid var(--border-subtle);background:var(--surface-panel);border-radius:0 0 var(--radius-sm) var(--radius-sm)}
+.repair-kv-inline{display:flex;flex-wrap:wrap;align-items:center;gap:.28rem .9rem;margin:.38rem 0 0;padding:.38rem .65rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle);font-size:.79rem;color:var(--text-secondary);font-variant-numeric:tabular-nums}
+.repair-kv-inline b{color:var(--text-primary);font-weight:600}
+.repair-kv-inline code{font-size:.9em}
 .repair-zoom{display:block;width:100%;height:auto}
 .chart-zoom-btn{position:absolute;right:10px;bottom:8px;z-index:4;display:inline-flex;align-items:center;gap:.32rem;height:26px;padding:0 8px;border:1px solid var(--border-default);border-radius:var(--radius-sm);background:var(--surface-panel);color:var(--text-secondary);font-family:var(--font-sans);font-size:var(--text-xs);font-weight:500;line-height:1;cursor:pointer;box-shadow:0 1px 3px rgba(15,23,42,.07);transition:border-color .12s,background .12s,color .12s}
 .chart-zoom-btn:hover{border-color:var(--brand);background:var(--brand-soft);color:var(--brand)}
@@ -612,7 +638,27 @@ def _evidence_scorecard(anchors, *, decision=None, detail=None, is_guide=False, 
     if is_guide:
         note_html = '<p class="repair-ev-note">' + bi("说明：引导比对仅用于定位边界切点与冲突判定，不向结果序列写入引导碱基。", "Note: Guide alignment supports boundary & conflict decisions only; no guide bases are inserted.") + "</p>"
     chips_html = f'<div class="repair-ev-chips">{"".join(chips)}</div>' if chips else ""
-    return f'<div class="repair-ev-card">{chips_html}{table_html}{note_html}</div>'
+    # Build concise 1-line summary for collapsed drawer
+    sum_bits = []
+    if anchors:
+        idents = [a["identity"] for a in anchors if "identity" in a]
+        if idents:
+            lo_id, hi_id = min(idents), max(idents)
+            id_txt = f"{lo_id:.2%}" if abs(hi_id - lo_id) < 1e-4 else f"{lo_id:.2%}–{hi_id:.2%}"
+            sum_bits.append(bi(f"{len(anchors)} 锚点 · {id_txt}", f"{len(anchors)} anchors · {id_txt}"))
+        else:
+            sum_bits.append(bi(f"{len(anchors)} 锚点", f"{len(anchors)} anchors"))
+    if "candidates_evaluated" in decision and decision["candidates_evaluated"] > 0:
+        ev_n = decision["candidates_evaluated"]
+        sum_bits.append(bi(f"1/{ev_n:,} 候选", f"1/{ev_n:,} cand."))
+    sum_tail = f'<span class="story-more-sum">{" · ".join(sum_bits)}</span>' if sum_bits else ""
+    sum_lbl = bi("比对与判定明细", "Alignment & QC details") if anchors else bi("判定明细", "Decision details")
+    return (
+        '<details class="story-more repair-ev-details">'
+        f'<summary><span>{sum_lbl}</span>{sum_tail}</summary>'
+        f'<div class="story-more-body"><div class="repair-ev-card" style="margin:0;padding:0;border:0;background:transparent">{chips_html}{table_html}{note_html}</div></div>'
+        '</details>'
+    )
 
 
 def _guide_display_strand(anchors, guide_geom=None):
@@ -1124,39 +1170,34 @@ def _extract_flanks_and_comp(span, in_parts, detail=None, colors=None):
     return left_ctg, right_ctg, l_col, r_col, comp_zh, comp_en
 
 
-def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=None, show_junction_box=True):
+def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=None, show_junction_box=True, flanks_shown_above=False):
     kind = d["kind"]
     step_tag = f'<span class="repair-step-badge">{step_idx}/{total_steps}</span>' if step_idx and total_steps > 1 else ""
-    sup_tag = (
-        '<span class="repair-step-sup">' + bi("中间步骤", "Intermediate step") + "</span>"
-        if d.get("status") == "superseded" and total_steps > 1
-        else ""
-    )
     reason_html = _human_reason(d["reason"])
     a0, b0 = d.get("before", [0, 0])
     before_bp = max(0, b0 - a0)
     left_ctg, right_ctg, l_col, r_col, comp_zh, comp_en = _extract_flanks_and_comp([a0, b0], in_parts, d, colors)
 
-    def _build_step_kvs(after_bp_val):
-        kvs = [
-            (bi("步骤区间变化", "Step span change"), f"{before_bp:,} bp → {after_bp_val:,} bp (Δ {after_bp_val - before_bp:+,} bp)"),
-        ]
-        if left_ctg or right_ctg:
-            kvs.append((bi("两侧邻接来源", "Flanking contigs"), esc(f'{left_ctg or "—"}  ↔  {right_ctg or "—"}')))
-        if comp_zh:
-            kvs.append((
-                bi("原区间构成", "Input span breakdown"),
-                f'<span class="t-zh">{" + ".join(comp_zh)}</span><span class="t-en">{" + ".join(comp_en)}</span>',
-            ))
-        if d.get("left_trim") is not None or d.get("right_trim") is not None:
-            lt, rt = d.get("left_trim", 0), d.get("right_trim", 0)
-            if lt or rt:
-                kvs.append((bi("边界裁剪量", "Boundary trims"), bi(f"左端 {lt:,} bp · 右端 {rt:,} bp", f"Left {lt:,} bp · Right {rt:,} bp")))
+    tip_parts = []
+    if d.get("reason"):
+        tip_parts.append(reason_html)
+    if d.get("error_type"):
+        tip_parts.append(bi("分类：", "Type: ") + _human_error_type(d["error_type"]))
+    if comp_zh:
+        tip_parts.append(bi("原区间：", "Input: ") + f'<span class="t-zh">{" + ".join(comp_zh)}</span><span class="t-en">{" + ".join(comp_en)}</span>')
+    if d.get("left_trim") or d.get("right_trim"):
+        lt, rt = d.get("left_trim", 0), d.get("right_trim", 0)
+        tip_parts.append(bi(f"裁剪：左 {lt:,} bp / 右 {rt:,} bp", f"Trim: L {lt:,} bp / R {rt:,} bp"))
+
+    head_right = ""
+
+    def _build_inline_kv(after_bp_val):
+        bits = [f'<span>{bi("区间：", "Span: ")}<b>{before_bp:,} → {after_bp_val:,} bp</b> (Δ {after_bp_val - before_bp:+,} bp)</span>']
+        if (left_ctg or right_ctg) and not flanks_shown_above:
+            bits.append(f'<span>{bi("侧翼：", "Flanks: ")}<b>{esc(left_ctg or "—")} ↔ {esc(right_ctg or "—")}</b></span>')
         if d.get("error_type"):
-            kvs.append((bi("结构分类", "Classification"), _human_error_type(d["error_type"])))
-        return '<div class="repair-kv-grid">' + "".join(
-            f'<div class="repair-kv-item"><small>{k}</small><span>{v}</span></div>' for k, v in kvs
-        ) + '</div>'
+            bits.append(f'<span>{_human_error_type(d["error_type"])}</span>')
+        return '<div class="repair-kv-inline">' + "".join(bits) + '</div>'
 
     if kind == "refill":
         src = d["source"]
@@ -1164,32 +1205,25 @@ def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=No
         local_edit = d.get("edit_before") or local_gap
         gap_bp = max(0, local_gap[1] - local_gap[0])
         replaced_bp = max(0, local_edit[1] - local_edit[0])
-        title = bi("再填补：采用供体片段", "Refill: donor slice admitted")
+        title = bi("供体片段回填", "Donor slice refill")
         if d.get("round"):
-            rnd = d["round"]
-            rnd_lbl = bi(f"第 {rnd} 轮 · 中间序列坐标", f"Round {rnd} · intermediate coordinates")
-            title += f' · <small class="muted">{rnd_lbl}</small>'
+            tip_parts.insert(0, bi(f"第 {d['round']} 轮 · 中间序列坐标", f"Round {d['round']} · intermediate coordinates"))
         slice_bp = src["end"] - src["start"]
+        head_right = f'<b>{esc(src["dataset"])} / {esc(src["name"])} ({esc(src["strand"])})</b> · <code>{_coord([src["start"], src["end"]])}</code> ({slice_bp:,} bp)'
         if d["anchors"]:
             msg = _zoom({"source": src, "before": local_edit, "anchors": d["anchors"]}, top_label="q1*", bottom_label=src["name"])
         else:
             msg = _donor_bridge_schematic(
                 local_edit, src, top_label="q1*", left_ctg=left_ctg, right_ctg=right_ctg, left_color=l_col, right_color=r_col
             )
-        refill_kvs = [
-            (bi("采用供体", "Admitted donor"), f'{esc(src["dataset"])} / {esc(src["name"])} ({esc(src["strand"])})'),
-            (bi("供体切取区间", "Donor slice"), f'<code>{_coord([src["start"], src["end"]])}</code> ({slice_bp:,} bp)'),
-            (
-                bi("工作区间替换", "Working span replaced"),
-                f'{replaced_bp:,} bp → {slice_bp:,} bp (Δ {slice_bp - replaced_bp:+,} bp)'
-                + (f' · <small class="muted">Gap {gap_bp:,} bp</small>' if local_edit != local_gap else ""),
-            ),
+        refill_bits = [
+            f'<span>{bi("工作区间替换：", "Replaced: ")}<b>{replaced_bp:,} bp → {slice_bp:,} bp</b> (Δ {slice_bp - replaced_bp:+,} bp)'
+            + (f' · <small class="muted">Gap {gap_bp:,} bp</small>' if local_edit != local_gap else "")
+            + '</span>',
         ]
-        if left_ctg or right_ctg:
-            refill_kvs.append((bi("桥接两侧片段", "Bridged contigs"), esc(f'{left_ctg or "—"}  ↔  {right_ctg or "—"}')))
-        msg += '<div class="repair-kv-grid">' + "".join(
-            f'<div class="repair-kv-item"><small>{k}</small><span>{v}</span></div>' for k, v in refill_kvs
-        ) + '</div>'
+        if (left_ctg or right_ctg) and not flanks_shown_above:
+            refill_bits.append(f'<span>{bi("侧翼：", "Flanks: ")}<b>{esc(left_ctg or "—")}  ↔  {esc(right_ctg or "—")}</b></span>')
+        msg += '<div class="repair-kv-inline">' + "".join(refill_bits) + '</div>'
         ev_card = _evidence_scorecard(
             d["anchors"],
             decision=d.get("decision"),
@@ -1214,14 +1248,15 @@ def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=No
             f'<div class="repair-base"><span class="repair-part" style="left:{100*ab[0]/scale:.6g}%;width:{max(0.6, 100*(ab[1]-ab[0])/scale):.6g}%;background:var({color})"></span></div></div>'
             for ab, text, color in ranges
         )
-        msg = '<p class="muted">' + bi("筛选输入坐标（中间序列）", "Filter-input coordinates (intermediate sequence)") + '</p>' + rows_html
+        msg = rows_html
     elif kind == "overlap":
-        title = bi("侧翼直接去重接合（无 Gap）", "Direct overlap closure (gapless)")
+        title = bi("侧翼重叠去重（无 Gap）", "Direct overlap join (gapless)")
         n = d["bp"]
         a_side, b_side = map(esc, d["sides"])
-        diagram = ""
-        if show_junction_box:
-            diagram = (
+        head_right = bi(f"精确重叠 {n:,} bp", f"Exact overlap {n:,} bp")
+        tip_parts.append(bi("定向来源片段首尾精确重叠，移除重复前缀，未插入引导序列。", "Oriented source ends overlap exactly; one copy retained, no guide bases inserted."))
+        if show_junction_box and not (d.get("guide") and d["anchors"]):
+            msg = (
                 '<div class="repair-junction-box">'
                 '<svg class="repair-zoom" viewBox="0 0 800 84" role="img" aria-label="Direct overlap deduplication / 重叠去重接合">'
                 '<text x="8" y="27" font-size="11" font-weight="600" fill="var(--text-secondary)">q1</text>'
@@ -1235,20 +1270,19 @@ def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=No
                 '<text x="8" y="66" font-size="11" font-weight="600" fill="var(--text-primary)">q2</text>'
                 f'<rect x="88" y="56" width="300" height="10" rx="2" fill="{l_col}"/>'
                 f'<rect x="388" y="56" width="250" height="10" rx="2" fill="{r_col}"/>'
-                '</svg>'
-                f'<div class="story-meta-strip"><span><b>{a_side}</b> ↔ <b>{b_side}</b></span><span>{bi("精确末端重叠：", "Exact terminal overlap: ")}<b>{n:,} bp</b></span></div>'
-                '</div>'
+                '</svg></div>'
+                + _build_inline_kv(0)
             )
         else:
-            diagram = f'<div class="story-meta-strip"><span><b>{a_side}</b> ↔ <b>{b_side}</b></span><span>{bi("精确末端重叠：", "Exact terminal overlap: ")}<b>{n:,} bp</b></span></div>'
-        msg = diagram + (_build_step_kvs(0) if show_junction_box else "") + '<p class="muted">' + bi("两条定向来源片段首尾精确重叠，移除间隔 N 与重复前缀后只保留一份，未插入引导序列。", "Oriented source ends overlap exactly; one copy is retained and no guide sequence was inserted.") + '</p>'
+            msg = ""
     elif kind == "gap":
-        title = bi("修正边界切点，保留占位 Gap", "Boundary refined; placeholder gap retained")
-        l_short = esc((left_ctg if len(left_ctg) <= 24 else "…" + left_ctg[-23:]) if left_ctg else "Left contig")
-        r_short = esc((right_ctg if len(right_ctg) <= 24 else "…" + right_ctg[-23:]) if right_ctg else "Right contig")
-        diagram = ""
-        if show_junction_box:
-            diagram = (
+        title = bi("边界裁剪（保留占位 Gap）", "Flank trim (placeholder gap)")
+        head_right = f'{before_bp:,} bp → {d["bp"]:,} N'
+        tip_parts.append(bi("引导比对仅定位裁剪切点，不向 q2 写入引导序列；保留占位 N 供后续步骤回填。", "Guide alignment locates trim points only; no guide bases inserted, placeholder N retained."))
+        if show_junction_box and not (d.get("guide") and d["anchors"]):
+            l_short = esc((left_ctg if len(left_ctg) <= 24 else "…" + left_ctg[-23:]) if left_ctg else "Left contig")
+            r_short = esc((right_ctg if len(right_ctg) <= 24 else "…" + right_ctg[-23:]) if right_ctg else "Right contig")
+            msg = (
                 '<div class="repair-junction-box">'
                 '<svg class="repair-zoom" viewBox="0 0 800 58" role="img" aria-label="Placeholder gap retained / 保留占位 Gap">'
                 '<text x="8" y="38" font-size="11" font-weight="600" fill="var(--text-primary)">q1*</text>'
@@ -1259,15 +1293,16 @@ def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=No
                 f'<text x="580" y="16" text-anchor="middle" font-size="9.5" fill="var(--text-secondary)">{r_short}</text>'
                 f'<rect x="447" y="24" width="265" height="12" rx="2" fill="{r_col}"/>'
                 '</svg></div>'
+                + _build_inline_kv(d["bp"])
             )
         else:
-            diagram = f'<div class="story-meta-strip"><span>{bi("保留标准占位：", "Normalized placeholder: ")}<b>{d["bp"]:,} N</b></span></div>'
-        msg = diagram + (_build_step_kvs(d["bp"]) if show_junction_box else "") + '<p class="muted">' + bi("两侧比对在引导序列上定位切点，但来源序列本身不直接重叠；此处保留序列占位 N，引导序列不写入 q2。", "Guide alignments locate the trim points, not an inserted sequence; placeholder Ns remain in q2.") + '</p>'
+            msg = ""
     elif kind == "remove":
-        title = bi("移除冗余被覆盖片段", "Remove redundant component")
-        msg = (_build_step_kvs(0) if show_junction_box else "") + '<p class="muted">' + bi("原区间被相邻可靠片段覆盖而移除，没有新增供体序列。", "The redundant interval was removed without inserting donor sequence.") + '</p>'
+        title = bi("移除冗余片段", "Remove redundant span")
+        tip_parts.append(bi("原区间被相邻可靠片段覆盖而移除，未新增供体序列。", "Redundant span covered by flanking contigs; removed without donor insertion."))
+        msg = _build_inline_kv(0) if show_junction_box else ""
     else:
-        title = bi("记录的结构修正", "Recorded correction")
+        title = bi("结构修正", "Recorded correction")
         msg = f'<p><code>{esc(d["action"])}</code></p>'
 
     if d.get("guide") and d["anchors"]:
@@ -1277,11 +1312,8 @@ def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=No
         hi = max(ab[1] for ab in spans)
         guide_geom = _analyze_guide_geometry(d["anchors"])
         g_strand = _guide_display_strand(d["anchors"], guide_geom)
-        msg += (
-            '<div class="story-meta-strip">'
-            f'<span>{bi("引导参照（未写入 q2）：", "Guide alignment (not inserted): ")}<b>{esc(g["dataset"])} / {esc(g["name"])} ({esc(g_strand)})</b></span>'
-            '</div>'
-        )
+        guide_lbl = f'{bi("引导：", "Guide: ")}<b>{esc(g["dataset"])} / {esc(g["name"])} ({esc(g_strand)})</b>'
+        head_right = f'{guide_lbl} · {head_right}' if head_right else guide_lbl
         msg += _zoom({"before": d["before"], "anchors": d["anchors"], "source": {"start": lo, "end": hi, "strand": g_strand}},
                      top_label="q1", bottom_label=g["name"], is_guide=True)
         msg += _evidence_scorecard(
@@ -1297,9 +1329,11 @@ def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=No
         ev_card = _evidence_scorecard([], decision=d.get("decision"), detail=d, is_guide=False)
         if ev_card:
             msg += ev_card
+    tip_html = _story_tip("<br>".join(tip_parts))
+    right_html = f'<small class="muted">{head_right}</small>' if head_right else ""
     return (
         f'<div class="repair-decision">'
-        f'<div class="repair-decision-head"><strong>{step_tag}{title}{sup_tag}</strong><small class="muted">{reason_html}</small></div>'
+        f'<div class="repair-decision-head"><strong>{step_tag}{title}{tip_html}</strong>{right_html}</div>'
         f'{msg}</div>'
     )
 
@@ -1410,12 +1444,17 @@ def repair_card(lgz, structural=False):
                 after_bp = _effective_after_bp(e)
                 delta_bp = after_bp - before_bp
                 delta_badge = f'<span class="repair-delta-pill">Δ {delta_bp:+,} bp</span>' if delta_bp != 0 else ""
+                reason_tip = (
+                    _story_tip(_human_reason(e["reason"]))
+                    if e.get("reason") and not (not src and e.get("guide") and e["anchors"])
+                    else ""
+                )
                 msg = [
                     '<div class="story-meta-strip">'
                     f'<span><b>{esc(prior)}</b> <code>{span}</code> ({before_bp:,} bp)</span>'
                     f'<span>→</span>'
                     f'<span><b>{esc(after)}</b> <code>{_coord(e["after"])}</code> ({after_bp:,} bp)</span>'
-                    f'{delta_badge}'
+                    f'{delta_badge}{reason_tip}'
                     '</div>',
                 ]
                 if src:
@@ -1448,15 +1487,9 @@ def repair_card(lgz, structural=False):
                     )
                     if ev_card:
                         msg.append(ev_card)
-                    if len(e["anchors"]) == 2:
-                        msg.append('<div class="story-verdict is-ok">' + bi("q0 两侧均匹配同一供体；上图高亮的供体切取区间已写入 q1。", "Both q0 flanks match this donor; the highlighted donor slice is admitted into q1.") + '</div>')
-                    else:
-                        msg.append('<div class="story-verdict">' + bi("已记录供体切取区间（当前快照未附带逐行侧翼比对锚点）；采用依据：", "Donor slice recorded (per-line flank alignments unavailable in snapshot); decision: ") + _human_reason(e["reason"]) + '</div>')
+                    if len(e["anchors"]) != 2:
+                        msg.append('<div class="story-meta-strip"><span>' + bi("已记录供体区间", "Donor slice recorded") + _story_tip(_human_reason(e["reason"])) + '</span></div>')
                 else:
-                    msg.append(
-                        f'<div class="repair-subhead"><span>{bi("发生了什么 · 局部序列变化", "What changed · Local sequence transition")}</span>'
-                        f'<small>{esc(prior)} → {esc(after)}</small></div>'
-                    )
                     msg.append(
                         _local_transition_view(
                             e,
@@ -1477,8 +1510,8 @@ def repair_card(lgz, structural=False):
                         guide_geom = _analyze_guide_geometry(e["anchors"])
                         g_strand = _guide_display_strand(e["anchors"], guide_geom)
                         msg.append(
-                            f'<div class="repair-subhead"><span>{bi("为什么采纳 · 局部引导比对证据", "Why accepted · Local guide alignment evidence")}</span>'
-                            f'<small>{bi("引导参照（未写入 q1）：", "Guide (not inserted): ")}{esc(g["dataset"])} / {esc(g["name"])} ({esc(g_strand)})</small></div>'
+                            f'<div class="repair-subhead"><span>{bi("引导比对", "Guide alignment")}{_story_tip(_human_reason(e["reason"]))}</span>'
+                            f'<small>{bi("引导：", "Guide: ")}{esc(g["dataset"])} / {esc(g["name"])} ({esc(g_strand)})</small></div>'
                         )
                         msg.append(
                             _zoom(
@@ -1502,23 +1535,23 @@ def repair_card(lgz, structural=False):
                     else:
                         ev_card = _evidence_scorecard([], decision=e.get("decision"), detail=ev_detail, is_guide=False)
                         if ev_card:
-                            msg.append(
-                                f'<div class="repair-subhead"><span>{bi("为什么采纳 · 判定依据", "Why accepted · Decision evidence")}</span></div>'
-                                + ev_card
-                            )
-                    verdict_cls = "story-verdict is-ok" if after_bp == 0 else "story-verdict"
-                    msg.append(f'<div class="{verdict_cls}">' + bi("采用依据：", "Recorded decision: ") + _human_reason(e["reason"]) + '</div>')
+                            msg.append(ev_card)
             else:
                 before_bp = e["before"][1] - e["before"][0]
                 after_bp = _effective_after_bp(e)
                 delta_bp = after_bp - before_bp
                 delta_badge = f'<span class="repair-delta-pill">Δ {delta_bp:+,} bp</span>' if delta_bp != 0 else ""
+                fl_l, fl_r, _, _, _, _ = _extract_flanks_and_comp(e["before"], in_parts, ev_detail, colors)
+                flank_chip = (
+                    f'<span>{bi("侧翼：", "Flanks: ")}<code>{esc(fl_l or "—")}  ↔  {esc(fl_r or "—")}</code></span>'
+                    if (fl_l or fl_r) else ""
+                )
                 msg = [
                     '<div class="story-meta-strip">'
                     f'<span><b>{esc(prior)}</b> <code>{span}</code> ({before_bp:,} bp)</span>'
                     f'<span>→</span>'
                     f'<span><b>{esc(after)}</b> <code>{_coord(e["after"])}</code> ({after_bp:,} bp)</span>'
-                    f'{delta_badge}'
+                    f'{delta_badge}{flank_chip}'
                     '</div>'
                 ]
                 hist = e["history"]
@@ -1529,10 +1562,6 @@ def repair_card(lgz, structural=False):
                     and bool(in_parts or out_parts)
                 )
                 if has_local_view:
-                    msg.append(
-                        f'<div class="repair-subhead"><span>{bi("发生了什么 · 局部序列变化", "What changed · Local sequence transition")}</span>'
-                        f'<small>{esc(prior)} → {esc(after)}</small></div>'
-                    )
                     e_with_detail = {**e, "detail": {**(ev_detail or {}), **hist[0]}}
                     msg.append(
                         _local_transition_view(
@@ -1546,9 +1575,6 @@ def repair_card(lgz, structural=False):
                             colors=colors,
                         )
                     )
-                    msg.append(
-                        f'<div class="repair-subhead"><span>{bi("为什么采纳 · 结构判定与引导证据", "Why accepted · Structural & guide evidence")}</span></div>'
-                    )
                 msg.extend(
                     structural_detail(
                         d,
@@ -1557,6 +1583,7 @@ def repair_card(lgz, structural=False):
                         in_parts=in_parts,
                         colors=colors,
                         show_junction_box=not has_local_view,
+                        flanks_shown_above=bool(fl_l or fl_r),
                     )
                     for idx, d in enumerate(hist, 1)
                 )
