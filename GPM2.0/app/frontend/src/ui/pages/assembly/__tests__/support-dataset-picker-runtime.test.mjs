@@ -57,6 +57,18 @@ test("dataset choices reuse the select change contract, update the caption, and 
   assert.equal(h.changes.length, 1);
 });
 
+test("track arrow keeps its glyph and hint while its accessible name follows the selection", () => {
+  const h = setup();
+  h.combo.classList.toggle("is-track-picker", true);
+  h.toggle.textContent = "▾";
+  h.toggle.setAttribute("data-app-tooltip", "切换上轨数据集");
+  h.toggle.emit("click"); h.options[1].emit("click");
+  assert.equal(h.toggle.textContent, "▾");
+  assert.equal(h.toggle.attributes["data-app-tooltip"], "切换上轨数据集");
+  assert.equal(h.toggle.attributes["aria-label"], "辅助数据集: ds-33");
+  assert.equal(h.changes.length, 1);
+});
+
 test("dataset keyboard navigation and Escape never change the value before selection", () => {
   const h = setup(); h.toggle.emit("keydown", { key: "ArrowDown" });
   h.options[0].emit("keydown", { key: "ArrowDown" });

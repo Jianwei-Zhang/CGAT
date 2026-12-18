@@ -1,7 +1,7 @@
 // Presentation-only groups; parameter fields retain their existing owners and IDs.
 const COPY = {
   zh: {
-    display: ["显示", "选择辅助组装，以及显示的结果和标记"],
+    display: ["显示", "选择主视图中显示的结果和标记"],
     localDisplay: ["显示", "选择局部视图中显示的预计算结果图层"],
     filter: ["筛选", "按 Contig 长度、比对长度和一致性筛选显示内容"],
     localFilter: ["筛选", "按比对长度和一致性筛选局部视图的显示内容"],
@@ -9,7 +9,7 @@ const COPY = {
     localEdit: ["编辑", "撤销、重做或重置当前局部视图的操作"],
   },
   en: {
-    display: ["Display", "Choose the auxiliary assembly, result layers and markers to display"],
+    display: ["Display", "Choose the result layers and markers shown in Main View"],
     localDisplay: ["Display", "Choose the precomputed result layers shown in this Local View"],
     filter: ["Filter", "Filter displayed content by contig length, alignment length and identity"],
     localFilter: ["Filter", "Filter Local View alignments by length and identity"],
@@ -18,6 +18,12 @@ const COPY = {
   },
 };
 const escape = value => String(value).replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+
+// Associate only the caption with the numeric input; menu and settings buttons
+// are independent actions, not additional controls inside an implicit label.
+export function renderFilterField(id, label, hint, control) {
+  return `<div class="assembly-track-inline-field"><label for="${escape(id)}" data-app-tooltip="${escape(hint)}">${escape(label)}</label>${control}</div>`;
+}
 
 export function renderToolbarGroup(kind, content, i18n, { local = false } = {}) {
   const fields = (Array.isArray(content) ? content : [content]).map(field => field.trim()).filter(Boolean);

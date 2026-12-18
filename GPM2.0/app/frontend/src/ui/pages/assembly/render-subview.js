@@ -1,6 +1,6 @@
 import { markerCheckboxes, markerVisibilityAttrs } from "./end-marker-projection.js";
 import { renderEndMarkers } from "./end-markers.js";
-import { renderToolbarGroup } from "./toolbar-groups.js";
+import { renderFilterField, renderToolbarGroup } from "./toolbar-groups.js";
 import { renderTrackIdentity } from "./track-identity.js";
 import { resolveReferenceHitDisplayReversed as resolveTrackHitDisplayReversed, resolveSubviewSegmentPairReversed } from "./subview-band-orientation.js";
 import { renderBlankSubviewLanes, renderSubviewEmptyGuide, renderSubviewWindowChrome } from "./render-subview-workspace.js";
@@ -925,10 +925,10 @@ function renderSubviewHistoryControls(history, i18n) {
     : i18n.subview.historyRestoreRollbackUnavailableLabel;
   return `
     <div class="subview-history-controls" role="group" aria-label="${escapeAttr(i18n.subview.historyControlsAria)}">
-      <button type="button" class="button ghost tiny subview-history-arrow" data-subview-action="history-rollback" aria-label="${escapeAttr(rollbackLabel)}" data-app-tooltip="${escapeAttr(rollbackLabel)}" ${resolvedHistory.canRollback ? "" : "disabled"}><svg class="subview-history-icon subview-history-arrow-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true" focusable="false"><path d="M7.7 5.2 3 10l4.7 4.8"></path><path d="M3.4 10h7.6a5.6 5.6 0 0 1 5.6 5.6"></path></svg></button>
-      <button type="button" class="button ghost tiny subview-history-arrow" data-subview-action="history-restore-rollback" aria-label="${escapeAttr(restoreRollbackLabel)}" data-app-tooltip="${escapeAttr(restoreRollbackLabel)}" ${resolvedHistory.canRestoreRollback ? "" : "disabled"}><svg class="subview-history-icon subview-history-arrow-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true" focusable="false"><path d="m12.3 5.2 4.7 4.8-4.7 4.8"></path><path d="M16.6 10H9a5.6 5.6 0 0 0-5.6 5.6"></path></svg></button>
+      <button type="button" class="subview-history-arrow" data-subview-action="history-rollback" aria-label="${escapeAttr(rollbackLabel)}" data-app-tooltip="${escapeAttr(rollbackLabel)}" ${resolvedHistory.canRollback ? "" : "disabled"}><svg class="subview-history-icon subview-history-arrow-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true" focusable="false"><path d="M7.7 5.2 3 10l4.7 4.8"></path><path d="M3.4 10h7.6a5.6 5.6 0 0 1 5.6 5.6"></path></svg></button>
+      <button type="button" class="subview-history-arrow" data-subview-action="history-restore-rollback" aria-label="${escapeAttr(restoreRollbackLabel)}" data-app-tooltip="${escapeAttr(restoreRollbackLabel)}" ${resolvedHistory.canRestoreRollback ? "" : "disabled"}><svg class="subview-history-icon subview-history-arrow-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true" focusable="false"><path d="m12.3 5.2 4.7 4.8-4.7 4.8"></path><path d="M16.6 10H9a5.6 5.6 0 0 0-5.6 5.6"></path></svg></button>
       <span class="subview-history-separator" aria-hidden="true"></span>
-      <button type="button" class="button ghost tiny subview-history-reset" data-subview-action="history-reset" aria-label="${escapeAttr(i18n.subview.historyResetAria)}" data-app-tooltip="${escapeAttr(i18n.subview.historyResetAria)}" ${resolvedHistory.canReset ? "" : "disabled"}><svg class="subview-history-icon subview-history-reset-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true" focusable="false"><path d="M3.5 10a6.5 6.5 0 1 0 1.9-4.6L3.5 7.3"></path><path d="M3.5 3.5v3.8h3.8"></path></svg></button>
+      <button type="button" class="subview-history-reset" data-subview-action="history-reset" aria-label="${escapeAttr(i18n.subview.historyResetAria)}" data-app-tooltip="${escapeAttr(i18n.subview.historyResetAria)}" ${resolvedHistory.canReset ? "" : "disabled"}><svg class="subview-history-icon subview-history-reset-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true" focusable="false"><path d="M3.5 10a6.5 6.5 0 1 0 1.9-4.6L3.5 7.3"></path><path d="M3.5 3.5v3.8h3.8"></path></svg></button>
     </div>
   `;
 }
@@ -941,9 +941,10 @@ function renderSubviewTrackInlineControls(trackPrefs, i18n, grtResultContext = n
     escapeHtml,
     escapeAttr,
   });
+  const prefix = `${windowId ? `${windowId}-` : ""}subview-track`;
   const alignmentInput = renderTrackNumberInput({
     field: "alignmentLength",
-    id: `${windowId ? `${windowId}-` : ""}subview-track-alignment-length`,
+    id: `${prefix}-alignment-length`,
     label: i18n.trackControls.alignmentLengthBp,
     openOptionLabel: i18n.trackControls.openOptionCandidates.replace("{label}", i18n.trackControls.alignmentLengthBp),
     value: trackPrefs?.alignmentLength,
@@ -951,22 +952,18 @@ function renderSubviewTrackInlineControls(trackPrefs, i18n, grtResultContext = n
   });
   const identityInput = renderTrackNumberInput({
     field: "minIdentityPct",
-    id: `${windowId ? `${windowId}-` : ""}subview-track-identity-pct`,
+    id: `${prefix}-identity-pct`,
     label: i18n.trackControls.identityPct,
     openOptionLabel: i18n.trackControls.openOptionCandidates.replace("{label}", i18n.trackControls.identityPct),
     value: trackPrefs?.minIdentityPct,
     options: IDENTITY_PCT_OPTIONS,
     allowZero: true,
   });
-  const filters = [renderViewTickControl(trackPrefs, i18n, "subviewTrackView"), `
-      <label class="assembly-track-inline-field">
-        <span data-app-tooltip="${escapeAttr(i18n.trackControls.alignmentLengthHint)}">${escapeHtml(i18n.trackControls.alignmentLengthBp)}</span>
-        ${alignmentInput}
-      </label>`, `
-      <label class="assembly-track-inline-field">
-        <span data-app-tooltip="${escapeAttr(i18n.trackControls.identityHint)}">${escapeHtml(i18n.trackControls.identityPct)}</span>
-        ${identityInput}
-      </label>`];
+  const filters = [
+    renderViewTickControl(trackPrefs, i18n, "subviewTrackView"),
+    renderFilterField(`${prefix}-alignment-length`, i18n.trackControls.alignmentLengthBp, i18n.trackControls.alignmentLengthHint, alignmentInput),
+    renderFilterField(`${prefix}-identity-pct`, i18n.trackControls.identityPct, i18n.trackControls.identityHint, identityInput),
+  ];
   return renderToolbarGroup("display", grtResultControls, i18n, { local: true })
     + renderToolbarGroup("filter", filters, i18n, { local: true })
     + renderToolbarGroup("edit", renderSubviewHistoryControls(history, i18n), i18n, { local: true });

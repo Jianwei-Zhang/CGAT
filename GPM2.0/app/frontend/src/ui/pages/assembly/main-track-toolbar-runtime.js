@@ -3,7 +3,7 @@ import { MAIN_TRACK_TITLE_LAYOUT_EVENT } from "./main-track-title-layout-runtime
 import { placeAnchoredPanel, clearAnchoredPanelPlacement } from "./anchored-panel-placement.js";
 
 const BOUND = Symbol("mainTrackToolbarPopupsBound");
-export const ALIGNMENT_TOOLBAR_SELECTOR = ":is([data-main-track-toolbar], [data-subview-toolbar])";
+export const ALIGNMENT_TOOLBAR_SELECTOR = ":is([data-main-track-toolbar], [data-subview-toolbar], [data-main-track-labels])";
 const TOOLBAR = ALIGNMENT_TOOLBAR_SELECTOR;
 
 // Only parameter/layer popup placement follows resize/scroll. Toolbar groups

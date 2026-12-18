@@ -145,8 +145,7 @@ test("assembly tab renders english labels when locale is en", () => {
   assert.doesNotMatch(html, />Main View</);
   assert.match(html, /data-main-view-header[^>]*aria-label="Main View"/);
   assert.match(html, /aria-label="Main View controls"/);
-  assert.match(html, />Top dataset</);
-  assert.match(html, />Bottom dataset</);
+  assert.doesNotMatch(html, />Top dataset<|>Bottom dataset</);
   assert.match(html, />Top length \(bp\)</);
   assert.match(html, />Bottom length \(bp\)</);
   assert.doesNotMatch(html, />Tick interval \(kb\)</);

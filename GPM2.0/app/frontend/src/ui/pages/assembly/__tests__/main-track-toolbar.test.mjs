@@ -32,6 +32,11 @@ for (const locale of ["zh", "en"]) test(`main toolbar contains parameters only a
   assert.equal(header.children[0].name, "div");
   const toolbar = header.children[0];
   assert.equal(header.children.length, 1);
+  assert.doesNotMatch(JSON.stringify(header), /data-support-dataset-option|assembly-(?:support|primary)-dataset-id/);
+  const labels = html.split("data-main-track-labels")[1].split('class="assembly-track-scroll"')[0];
+  assert.equal((labels.match(/data-support-dataset-label=/g) || []).length, 2);
+  assert.ok(labels.includes(locale === "zh" ? 'data-support-dataset-label="上轨数据集"' : 'data-support-dataset-label="Top dataset"'));
+  assert.ok(labels.includes(locale === "zh" ? 'data-support-dataset-label="下轨数据集"' : 'data-support-dataset-label="Bottom dataset"'));
   assert.ok(Object.hasOwn(toolbar.attrs, "data-main-track-toolbar"));
   assert.deepEqual(toolbar.children.map(node => node.attrs["data-toolbar-group"]), ["display", "filter", "edit"]);
   const contents = toolbar.children.map(group => group.children.find(node => Object.hasOwn(node.attrs, "data-toolbar-group-content")));
@@ -129,7 +134,7 @@ test("upward popovers measure the reflowed narrow grid before choosing their top
 });
 
 test("both parameter bars share fixed popup placement and local-only hosts can bind", () => {
-  assert.equal(ALIGNMENT_TOOLBAR_SELECTOR, ":is([data-main-track-toolbar], [data-subview-toolbar])");
+  assert.equal(ALIGNMENT_TOOLBAR_SELECTOR, ":is([data-main-track-toolbar], [data-subview-toolbar], [data-main-track-labels])");
   const f = popupFixture();
   f.host.querySelector = selector => {
     assert.equal(selector, ALIGNMENT_TOOLBAR_SELECTOR);
@@ -142,7 +147,7 @@ test("both parameter bars share fixed popup placement and local-only hosts can b
   f.setOpen(true);
   f.events.get("scroll")();
   assert.equal(f.panel.style.position, "fixed");
-  assert.ok(queried.every(selector => selector === "[data-toolbar-group]" || selector.startsWith(`${ALIGNMENT_TOOLBAR_SELECTOR} `)));
+  assert.ok(queried.every(selector => selector === ":is([data-main-track-toolbar], [data-subview-toolbar]) [data-track-combo-field]" || selector.startsWith(`${ALIGNMENT_TOOLBAR_SELECTOR} `)));
   const bindings = readFileSync(new URL("../bindings.js", import.meta.url), "utf8");
   assert.equal(bindings.match(/comboNode\.closest\?\.\(ALIGNMENT_TOOLBAR_SELECTOR\)/g)?.length, 2);
 });

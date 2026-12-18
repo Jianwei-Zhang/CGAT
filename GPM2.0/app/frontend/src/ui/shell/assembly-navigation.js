@@ -69,6 +69,19 @@ const PICKER_MIN_CH = [7, 14, 7];
 const PICKER_FALLBACK_WIDTHS = [70, 160, 70];
 const PICKER_WEIGHTS = [1, 1.6, 0.8];
 
+// WebKit can give an auto-sized flex button less room than its caption even
+// without a max-width cap. Measure the glyphs, not the previously sized box.
+function naturalPickerWidth(wrap) {
+  const caption = wrap.querySelector?.("[data-shell-select-caption]");
+  const toggle = wrap.querySelector?.("[data-shell-select-toggle]");
+  const range = caption?.ownerDocument?.createRange?.();
+  range?.selectNodeContents(caption);
+  const textWidth = range?.getBoundingClientRect?.().width || caption?.scrollWidth || 0;
+  if (!textWidth) return 0;
+  const chrome = toggle?.offsetWidth - caption?.clientWidth;
+  return Math.ceil(textWidth + (chrome >= 20 && chrome <= 60 ? chrome : 30)) + 2;
+}
+
 export function assemblyNavigationShouldStack({ width, routesWidth, toolsWidth, labelWidths = [], pickerMinWidths = PICKER_FALLBACK_WIDTHS }) {
   // Minimum trigger widths come from the rendered font, not selected-name lengths.
   return width < routesWidth + toolsWidth + [...labelWidths, ...pickerMinWidths].reduce((sum, value) => sum + value, 0) + 66;
@@ -273,16 +286,7 @@ export function bindAssemblyNavigation(root, store, { flush, switchWorkspace, se
 
     const selectWraps = [...navigation.querySelectorAll("[data-shell-select]")];
     if (selectWraps.length !== 3) return;
-    const naturalWidths = selectWraps.map(wrap => {
-      const caption = wrap.querySelector?.("[data-shell-select-caption]");
-      const toggle = wrap.querySelector?.("[data-shell-select-toggle]");
-      const captionWidth = Math.ceil(Math.max(caption?.scrollWidth || 0, caption?.getBoundingClientRect?.().width || 0));
-      if (!captionWidth) return 0;
-      const measuredChrome = toggle?.offsetWidth > 0 && caption?.clientWidth > 0
-        ? toggle.offsetWidth - caption.clientWidth : 30;
-      const chrome = measuredChrome >= 20 && measuredChrome <= 60 ? measuredChrome : 30;
-      return captionWidth + chrome + 2;
-    });
+    const naturalWidths = selectWraps.map(naturalPickerWidth);
     if (naturalWidths.every(value => value > 0)) {
       const labelSum = labelWidths.reduce((sum, value) => sum + value, 0);
       const pillAvailable = stacked ? width : Math.max(0, width - routesWidth - toolsWidth - 24);
@@ -294,11 +298,15 @@ export function bindAssemblyNavigation(root, store, { flush, switchWorkspace, se
         weights: PICKER_WEIGHTS,
       });
       selectWraps.forEach((wrap, index) => {
+        wrap.style?.setProperty?.("--assembly-picker-width", `${naturalWidths[index]}px`);
         if (caps[index] != null) wrap.style?.setProperty?.("--assembly-picker-cap", `${caps[index]}px`);
         else wrap.style?.removeProperty?.("--assembly-picker-cap");
       });
     } else {
-      selectWraps.forEach(wrap => wrap.style?.removeProperty?.("--assembly-picker-cap"));
+      selectWraps.forEach(wrap => {
+        wrap.style?.removeProperty?.("--assembly-picker-width");
+        wrap.style?.removeProperty?.("--assembly-picker-cap");
+      });
     }
   };
   let observer;
@@ -307,6 +315,8 @@ export function bindAssemblyNavigation(root, store, { flush, switchWorkspace, se
     observer.observe(nav);
     const routeNav = nav.querySelector?.(".route-nav");
     if (routeNav) observer.observe(routeNav);
+    const tools = nav.querySelector?.(".nav-session-controls");
+    if (tools) observer.observe(tools);
   }
   on(view, "resize", layout);
   on(root.ownerDocument?.fonts, "loadingdone", layout);

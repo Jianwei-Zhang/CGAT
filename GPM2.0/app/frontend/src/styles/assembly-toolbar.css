@@ -81,10 +81,15 @@
 }
 .assembly-toolbar-group-label { line-height: 1; }
 .assembly-toolbar-group-start { align-items: center; gap: 6px; }
+/* On a compact Main toolbar, wrap whole filters in reading order instead of
+   pushing all four to a second line and Edit alone to a third. */
+@container (max-width: 1140px) {
+  [data-main-track-toolbar] > [data-toolbar-group="filter"] { display: contents; }
+}
 :is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group :is(
   .button, .grt-result-controls, .grt-result-switch, .grt-result-layer-menu, .grt-result-layer-trigger,
   .assembly-track-inline-field, .assembly-track-select-shell, .assembly-track-combo, .assembly-split-field,
-  .assembly-support-ds-len-settings-button, .main-view-history-controls, .subview-history-controls) {
+  .assembly-support-ds-len-settings-button) {
   box-sizing: border-box;
   height: var(--toolbar-control-size);
   min-height: var(--toolbar-control-size);
@@ -92,8 +97,7 @@
   font-weight: 400;
 }
 :is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group :is(
-  .button, .assembly-track-select-shell, .assembly-track-combo, .assembly-support-ds-len-settings-button,
-  .main-view-history-controls, .subview-history-controls) {
+  .button, .assembly-track-select-shell, .assembly-track-combo, .assembly-support-ds-len-settings-button) {
   border-color: var(--border-default, #cbd5e1);
   border-radius: var(--control-radius, 5px);
   background: var(--surface-panel, #fff);
@@ -116,25 +120,63 @@
   border-color: var(--focus-ring, #4f82b5);
   color: var(--text-primary, #1e293b);
 }
-:is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group .assembly-track-inline-field {
-  gap: 5px;
-  color: var(--text-secondary, #475569);
-}
-:is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group .assembly-track-inline-field > span {
-  font-weight: 500;
-}
-.assembly-split-field {
+/* Each filter is one field. Only the name/value boundary has a divider. */
+.assembly-toolbar-group[data-toolbar-group="filter"] .assembly-track-inline-field {
   display: inline-flex;
+  flex: none;
   align-items: center;
+  gap: 0;
+  border: 1px solid var(--border-default, #cbd5e1);
+  border-radius: var(--control-radius, 5px);
+  background: var(--surface-panel, #fff);
+  color: var(--text-secondary, #475569);
+  transition: border-color 120ms ease;
 }
-:is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group .assembly-split-field > .assembly-track-combo {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
+[data-toolbar-group="filter"] .assembly-track-inline-field:hover { border-color: var(--border-strong, #94a3b8); }
+[data-toolbar-group="filter"] .assembly-track-inline-field:focus-within { border-color: var(--focus-ring, #4f82b5); }
+[data-toolbar-group="filter"] .assembly-track-inline-field:has(.assembly-track-combo-input:focus-visible) {
+  outline: 1px solid var(--focus-ring, #4f82b5);
 }
-:is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group .assembly-split-field > .assembly-support-ds-len-settings-button {
-  border-inline-start: 0;
+[data-toolbar-group="filter"] .assembly-track-combo-input:focus-visible { outline: none; }
+[data-toolbar-group="filter"] .assembly-track-inline-field > label {
+  padding-inline: 8px;
+  border-inline-end: 1px solid var(--border-subtle, #dbe3ec);
+  font-weight: 500;
+  line-height: 1.15;
+  white-space: nowrap;
+  cursor: text;
+}
+.assembly-split-field { display: inline-flex; align-items: center; }
+[data-toolbar-group="filter"] .assembly-track-inline-field :is(.assembly-track-combo, .assembly-split-field, .assembly-support-ds-len-settings-button) {
+  height: calc(var(--toolbar-control-size) - 2px);
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+[data-toolbar-group="filter"] .assembly-track-inline-field .assembly-track-combo-input {
+  padding-inline: 6px 22px;
+  background: transparent;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  line-height: 1;
+}
+[data-toolbar-group="filter"] .assembly-track-combo-toggle .assembly-track-control-marker {
+  width: 20px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-muted, #64748b);
+}
+[data-toolbar-group="filter"] .assembly-track-inline-field .assembly-support-ds-len-settings-button {
+  border-inline-start: 1px solid var(--border-subtle, #dbe3ec);
   border-radius: 0 var(--control-radius, 5px) var(--control-radius, 5px) 0;
   color: var(--text-muted, #64748b);
+}
+[data-toolbar-group="filter"] .assembly-track-combo-toggle:hover .assembly-track-control-marker,
+[data-toolbar-group="filter"] .assembly-track-combo.is-open .assembly-track-control-marker {
+  background: var(--surface-muted, #eef2f6);
+  color: var(--text-primary, #1e293b);
 }
 .toolbar-settings-icon {
   display: block;
@@ -180,38 +222,64 @@
   height: calc(var(--toolbar-control-size) - 2px);
   min-height: 0;
 }
-:is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group :is(.main-view-history-controls, .subview-history-controls) button {
+/* One history strip across Main, Local and Final Path (graph, table and log). */
+.final-path-card-head { --toolbar-control-size: 26px; }
+.final-path-card-head :is(.final-path-restore-grt-baseline, .final-path-export-toggle),
+:is(.main-view-history-controls, .subview-history-controls, .final-path-history-controls) {
+  box-sizing: border-box;
+  height: var(--toolbar-control-size);
+  min-height: 0;
+}
+:is(.main-view-history-controls, .subview-history-controls, .final-path-history-controls) {
+  display: inline-flex;
+  flex: none;
+  align-items: stretch;
+  gap: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-default, #cbd5e1);
+  border-radius: var(--control-radius, 5px);
+  background: var(--surface-panel, #fff);
+}
+:is(.main-view-history-controls, .subview-history-controls, .final-path-history-controls) > button {
+  display: inline-grid;
+  place-items: center;
+  width: var(--toolbar-control-size);
   height: 100%;
   min-height: 0;
-  width: var(--toolbar-control-size);
-  min-width: var(--toolbar-control-size);
   padding: 0;
   border: 0;
   border-radius: 0;
-  background: var(--surface-panel, #fff);
   color: var(--text-secondary, #334155);
+  background: transparent;
+  cursor: pointer;
 }
-:is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group :is(.main-view-history-controls, .subview-history-controls) button:not(:disabled):hover {
+:is(.main-view-history-controls, .subview-history-controls, .final-path-history-controls) > button ~ button {
+  border-inline-start: 1px solid var(--border-subtle, #dbe3ec);
+}
+:is(.main-view-history-controls, .subview-history-controls, .final-path-history-controls) > button:not(:disabled):hover {
   background: var(--surface-muted, #eef2f6);
   color: var(--text-primary, #1e293b);
 }
-:is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group :is(.main-view-history-controls, .subview-history-controls) button:disabled {
-  background: var(--surface-panel, #fff);
+:is(.main-view-history-controls, .subview-history-controls, .final-path-history-controls) > button:focus-visible {
+  outline: 2px solid var(--focus-ring, #4f82b5);
+  outline-offset: -2px;
+}
+:is(.main-view-history-controls, .subview-history-controls, .final-path-history-controls) > button:disabled {
   color: var(--text-muted, #64748b);
+  cursor: default;
   opacity: 0.42;
 }
-:is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group :is(.main-view-history-controls, .subview-history-controls) svg {
+:is(.main-view-history-controls, .subview-history-controls, .final-path-history-controls) svg {
+  display: block;
   width: 15px;
   height: 15px;
+  fill: none;
+  stroke: currentColor;
   stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
-:is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group :is(.main-view-history-separator, .subview-history-separator) {
-  display: none;
-}
-:is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group :is(.main-view-history-controls, .subview-history-controls) button + button,
-:is([data-main-track-toolbar], [data-subview-toolbar]) .assembly-toolbar-group :is(.main-view-history-controls, .subview-history-controls) span + button {
-  border-inline-start: 1px solid var(--border-subtle, #dbe3ec);
-}
+:is(.main-view-history-separator, .subview-history-separator, .final-path-history-separator) { display: none; }
 .assembly-toolbar-group .assembly-support-ds-len-settings-button,
 .assembly-toolbar-group .grt-result-layer-trigger { width: var(--toolbar-control-size); min-width: var(--toolbar-control-size); }
 .assembly-toolbar-group .grt-result-switch { border-radius: var(--control-radius, 5px) 0 0 var(--control-radius, 5px); }

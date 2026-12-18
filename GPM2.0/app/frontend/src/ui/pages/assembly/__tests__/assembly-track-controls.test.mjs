@@ -49,8 +49,7 @@ test("assembly main view renders v1-style collapsible menus with selectable pres
   assert.ok(html.indexOf("下轨长度 ") < html.indexOf("比对长度 (bp)"));
   assert.match(html, /比对长度 \(bp\)/);
   assert.match(html, /一致性 \(%\)/);
-  assert.ok(html.indexOf("上轨数据集") < html.indexOf("下轨数据集"));
-  assert.ok(html.indexOf("下轨数据集") < html.indexOf("上轨长度 "));
+  assert.doesNotMatch(html.split('class="assembly-track-layout"')[0], /上轨数据集|下轨数据集/);
   assert.ok(html.indexOf("比对长度 (bp)") < html.indexOf("一致性 (%)"));
 
   assert.match(
@@ -154,14 +153,15 @@ test("main and local parameter explanations belong to label text, not input cont
       },
     } });
     const html = renderAssemblyPage({ ...state, locale });
-    for (const key of ["topTrackDatasetHint", "bottomTrackDatasetHint", "topTrackLengthHint", "bottomTrackLengthHint", "alignmentLengthHint", "identityHint"]) {
+    for (const key of ["topTrackLengthHint", "bottomTrackLengthHint", "alignmentLengthHint", "identityHint"]) {
       assert.ok(labels[key]?.length > 0, key);
-      const marker = key === "topTrackLengthHint" || key === "bottomTrackLengthHint"
-        ? `<span class="assembly-support-ds-len-label" data-app-tooltip="${labels[key]}">`
-        : `<span data-app-tooltip="${labels[key]}">`;
-      assert.equal(html.split(marker).length - 1, key === "alignmentLengthHint" || key === "identityHint" ? 2 : 1, key);
+      const marker = `data-app-tooltip="${labels[key]}"`;
+      const captions = [...html.matchAll(/<label for="([^"]+)" data-app-tooltip="[^"]+">/g)]
+        .filter(([tag]) => tag.includes(marker));
+      assert.equal(captions.length, key === "alignmentLengthHint" || key === "identityHint" ? 2 : 1, key);
+      for (const [, id] of captions) assert.ok(html.includes(`id="${id}"`));
     }
-    assert.doesNotMatch(html, /<label class="assembly-track-inline-field"[^>]*data-app-tooltip/);
+    assert.equal((html.match(/<div class="assembly-track-inline-field"><label for=/g) || []).length, 6);
     const inputs = [...html.matchAll(/<input\s+id="(?:assembly|subview)-track-(?:support-ds-ctg-len|primary-ds-ctg-len|alignment-length|identity-pct)"[^>]*>/g)];
     assert.equal(inputs.length, 6);
     for (const [input] of inputs) assert.doesNotMatch(input, /data-app-tooltip|\stitle=/);
@@ -413,11 +413,14 @@ test("subview history controls follow Identity as one icon group and disable una
   );
   assert.doesNotMatch(html, />重置<\/button>/);
   assert.doesNotMatch(html, />[←→↺]<\/button>/);
-  assert.match(css, /\.subview-history-controls\s*\{[^}]*box-sizing:\s*border-box;[^}]*height:\s*2\.1429rem;/);
-  assert.match(css, /\.subview-history-controls \.button\s*\{[^}]*height:\s*100%;[^}]*width:\s*30px;[^}]*min-width:\s*30px;/);
-  assert.match(css, /\.subview-history-icon\s*\{[^}]*width:\s*16px;[^}]*height:\s*16px;/);
-  assert.match(css, /\.subview-history-reset-icon\s*\{[^}]*stroke-width:\s*2;/);
-  assert.match(css, /\.subview-history-controls \.button:disabled\s*\{[^}]*color:\s*var\(--theme-muted-ink,\s*#a5abb2\);[^}]*cursor:\s*default;/);
+  const sharedHistory = ":is(.main-view-history-controls, .subview-history-controls, .final-path-history-controls)";
+  assert.ok(css.includes(`${sharedHistory} > button {`));
+  assert.ok(css.includes(`${sharedHistory} > button:disabled {`));
+  assert.ok(css.includes(`${sharedHistory} svg {`));
+  assert.match(css, /\.final-path-card-head \{ --toolbar-control-size: 26px;/);
+  assert.match(css, /\.final-path-history-controls\) \{[^}]*height: var\(--toolbar-control-size\)/);
+  assert.match(css, /\.final-path-history-controls\) > button \{[^}]*width: var\(--toolbar-control-size\);[^}]*height: 100%;/);
+  assert.match(css, /\.final-path-history-controls\) svg \{[^}]*width: 15px;[^}]*height: 15px;/);
 
   assembly = commitSubviewHistoryOperation(assembly, {
     nextSubview: {
@@ -1487,7 +1490,11 @@ test("four dataset Assembly renders all four project datasets on both top and bo
   assert.match(css, /\.assembly-track-select-shell\.is-support\s*\{[^}]*overflow:\s*visible;/);
   assert.match(css, /\.assembly-support-dataset-value\s*\{[^}]*display:\s*none;/);
   assert.match(menu, /data-support-dataset-option="22"[^>]*data-app-tooltip="nextdenovo_with_a_very_long_name"/);
-  assert.match(html, /id="assembly-support-dataset-id-toggle"[^>]*data-app-tooltip="nextdenovo_with_a_very_long_name"/);
+  assert.match(html, /id="assembly-support-dataset-id-toggle"[^>]*aria-label="上轨数据集: nextdenovo_with_a_very_long_name"/);
+  assert.equal((html.match(/is-track-picker/g) || []).length, 2);
+  assert.doesNotMatch(html.split('data-main-track-labels')[0], /data-support-dataset-option|data-support-dataset-label/);
+  assert.match(html, /data-track-label-role="support"[^>]*>\s*<span[^>]*>nextdenovo_with_a_very_long_name<\/span><span[^>]*>\[A\]<\/span>\s*<\/div>\s*<div[^>]*is-track-picker[^>]*data-track-combo-field="supportDatasetId"/);
+  assert.match(html, /data-track-label-role="primary"[^>]*>\s*<span[^>]*>ds-33<\/span><span[^>]*>\[P\]<\/span>\s*<\/div>\s*<div[^>]*is-track-picker[^>]*data-track-combo-field="primaryTrackDatasetId"/);
   const popupRule = css.match(/\.assembly-track-select-shell\.is-support \.assembly-track-combo-menu\s*\{([^}]*)\}/)?.[1];
   assert.match(popupRule, /grid-template-columns:\s*minmax\(0,\s*1fr\);/);
   assert.doesNotMatch(popupRule, /width:\s*max-content|right:\s*auto/);

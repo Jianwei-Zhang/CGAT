@@ -20,9 +20,11 @@ export function bindSupportDatasetPicker({ select, setOpen, closeOthers }) {
     const displayText = selected
       ? selected.textContent
       : (toggle.dataset.supportDatasetEmptyLabel || toggle.textContent || "");
-    toggle.textContent = displayText;
-    toggle.setAttribute("data-app-tooltip", displayText);
-    toggle.setAttribute("data-app-tooltip-overflow", "");
+    if (!combo.classList.contains("is-track-picker")) {
+      toggle.textContent = displayText;
+      toggle.setAttribute("data-app-tooltip", displayText);
+      toggle.setAttribute("data-app-tooltip-overflow", "");
+    }
     toggle.setAttribute("aria-label", `${toggle.dataset.supportDatasetLabel}: ${displayText}`);
     options.forEach(option => {
       const active = option === selected;

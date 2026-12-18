@@ -30,87 +30,6 @@
   justify-content: flex-end;
 }
 
-.final-path-history-controls {
-  display: inline-flex;
-  align-items: stretch;
-  flex: 0 0 auto;
-  gap: 0;
-  box-sizing: border-box;
-  height: 2.1429rem;
-  overflow: hidden;
-  border: 1px solid var(--theme-line, #aeb7c2);
-  border-radius: 4px;
-  background: var(--theme-surface-subtle, #f5f7f9);
-  box-shadow: 0 1px 1px rgba(26, 39, 52, 0.08);
-  white-space: nowrap;
-}
-
-.final-path-history-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  box-sizing: border-box;
-  width: 30px;
-  min-width: 30px;
-  height: 100%;
-  min-height: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: var(--surface-panel, #ffffff);
-  color: var(--theme-ink, #344354);
-  cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease, box-shadow 100ms ease;
-}
-
-.final-path-history-button:not(:disabled):hover {
-  background: var(--theme-surface-subtle, #e7edf3);
-  color: var(--theme-ink, #162b40);
-}
-
-.final-path-history-button:not(:disabled):active {
-  background: var(--theme-surface-subtle, #dbe4ed);
-  box-shadow: inset 0 1px 2px rgba(30, 48, 66, 0.18);
-}
-
-.final-path-history-button:focus-visible {
-  position: relative;
-  z-index: 1;
-  outline: 2px solid var(--theme-strong-line, #4f82b5);
-  outline-offset: -2px;
-}
-
-.final-path-history-button:disabled {
-  background: var(--theme-surface-subtle, #f3f4f5);
-  color: var(--theme-muted-ink, #a5abb2);
-  cursor: default;
-  opacity: 1;
-}
-
-.final-path-history-button svg {
-  display: block;
-  width: 15px;
-  height: 15px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.9;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.final-path-history-button.is-reset svg {
-  width: 14px;
-  height: 14px;
-  stroke-width: 2;
-}
-
-.final-path-history-separator {
-  align-self: stretch;
-  width: 1px;
-  margin: 4px 0;
-  background: var(--theme-surface-subtle, #b9c0c8);
-}
-
 .final-path-card-body {
   position: relative;
   padding-bottom: 6px;
@@ -635,8 +554,6 @@
 
 .assembly-final-path-label-spacer {
   align-self: stretch;
-  min-width: 0;
-  width: 136px;
   display: flex;
   align-items: center;
   justify-content: flex-end;

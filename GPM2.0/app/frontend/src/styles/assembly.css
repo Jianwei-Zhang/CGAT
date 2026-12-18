@@ -917,87 +917,6 @@
   flex-wrap: wrap;
 }
 
-.main-view-history-controls {
-  display: inline-flex;
-  align-items: stretch;
-  flex: 0 0 auto;
-  gap: 0;
-  box-sizing: border-box;
-  height: 2.1429rem;
-  overflow: hidden;
-  border: 1px solid var(--theme-line, #aeb7c2);
-  border-radius: 4px;
-  background: var(--theme-surface-subtle, #f5f7f9);
-  box-shadow: 0 1px 1px rgba(26, 39, 52, 0.08);
-  white-space: nowrap;
-}
-
-.main-view-history-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  box-sizing: border-box;
-  width: 30px;
-  min-width: 30px;
-  height: 100%;
-  min-height: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: var(--surface-panel, #ffffff);
-  color: var(--theme-ink, #344354);
-  cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease, box-shadow 100ms ease;
-}
-
-.main-view-history-button:not(:disabled):hover {
-  background: var(--theme-surface-subtle, #e7edf3);
-  color: var(--theme-ink, #162b40);
-}
-
-.main-view-history-button:not(:disabled):active {
-  background: var(--theme-surface-subtle, #dbe4ed);
-  box-shadow: inset 0 1px 2px rgba(30, 48, 66, 0.18);
-}
-
-.main-view-history-button:focus-visible {
-  position: relative;
-  z-index: 1;
-  outline: 2px solid var(--theme-strong-line, #4f82b5);
-  outline-offset: -2px;
-}
-
-.main-view-history-button:disabled {
-  background: var(--theme-surface-subtle, #f3f4f5);
-  color: var(--theme-muted-ink, #a5abb2);
-  cursor: default;
-  opacity: 1;
-}
-
-.main-view-history-button svg {
-  display: block;
-  width: 16px;
-  height: 16px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.9;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.main-view-history-button.is-reset svg {
-  width: 14px;
-  height: 14px;
-  stroke-width: 2;
-}
-
-.main-view-history-separator {
-  align-self: stretch;
-  width: 1px;
-  margin: 4px 0;
-  background: var(--theme-surface-subtle, #b9c0c8);
-}
-
 .assembly-track-inline-field {
   display: flex;
   align-items: center;
@@ -1255,13 +1174,14 @@
   min-width: 0;
   position: relative;
   display: grid;
-  grid-template-columns: 136px minmax(0, 1fr);
+  grid-template-columns: clamp(136px, 12vw, 164px) minmax(0, 1fr);
   gap: 0;
   align-items: start;
 }
 
 .assembly-track-label-column {
   box-sizing: border-box;
+  min-width: 100%;
   max-width: 100%;
   position: sticky;
   left: 0;
@@ -1270,6 +1190,31 @@
   border-right: 0;
   background: var(--surface-subtle, #f8fafc);
 }
+
+/* The name selects a comparison. Its sibling arrow changes only this dataset. */
+.assembly-track-label-row.has-dataset-picker { right: 24px; padding-right: 2px; }
+.assembly-track-label-column:has(.is-track-picker.is-open) { z-index: 35; }
+.assembly-track-combo.is-track-picker {
+  position: absolute; right: 2px; margin-top: -2px; width: 22px; min-width: 0;
+  border: 0; background: transparent;
+}
+.is-track-picker .assembly-support-dataset-toggle {
+  display: grid; place-items: center; width: 100%; height: 22px; min-height: 0; padding: 0;
+  border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); line-height: 1;
+}
+.is-track-picker .assembly-support-dataset-toggle:is(:hover, [aria-expanded="true"]) {
+  color: var(--theme-blue-ink, #234b72); background: var(--theme-blue-surface, #e1ecfa);
+}
+.assembly-track-select-shell.is-track-picker .assembly-track-combo-menu {
+  width: max-content; min-width: 10rem; max-width: min(28rem, calc(100vw - 16px)); right: auto;
+}
+.assembly-track-select-shell.is-track-picker .assembly-track-combo-option {
+  display: grid; grid-template-columns: 1em minmax(0, 1fr); gap: 6px; align-items: center;
+  overflow-wrap: anywhere; white-space: normal; font-size: var(--font-small);
+}
+.is-track-picker .assembly-track-combo-option::before { content: ""; }
+.is-track-picker .assembly-track-combo-option.is-active::before { content: "✓"; color: var(--theme-blue-ink, #234b72); }
+.is-track-picker .assembly-track-combo-option:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 
 .assembly-track-label-row {
   position: absolute;

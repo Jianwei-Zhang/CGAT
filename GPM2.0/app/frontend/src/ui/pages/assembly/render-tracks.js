@@ -2,7 +2,7 @@ import { subviewSourceAssembly } from "./subview-source-tracks.js";
 import { markerCheckboxes } from "./end-marker-projection.js";
 import { resolveDatasetColorRole } from "./contig-colors.js";
 import { renderEndMarkers } from "./end-markers.js";
-import { renderToolbarGroup } from "./toolbar-groups.js";
+import { renderFilterField, renderToolbarGroup } from "./toolbar-groups.js";
 import { renderTrackIdentity } from "./track-identity.js";
 import { hiddenSupportCtgIds } from "./support-visibility-state.js";
 import { renderSubviewWorkspace } from "./render-subview-workspace.js";
@@ -848,121 +848,20 @@ function createRenderTracksRenderer(deps = {}) {
     return renderSubviewSelectionPanel(assembly, supportContext, subviewTrackPrefs, i18n);
   }
 
-function renderAssemblyTrackControls({
-  trackPrefs,
-  supportDsCtgLenRules = [],
-  chrLength = null,
-  supportDatasetOptions,
-  supportDatasetId,
-  i18n,
-}) {
-  const supportDatasetSelect = supportDatasetOptions.length
-    ? renderSupportDatasetSelect({
-        options: supportDatasetOptions,
-        value: supportDatasetId,
-        label: i18n.trackControls.supportDataset,
-      })
-    : "";
-  const supportDsCtgLenInput = renderSupportDsCtgLenControl({
-    field: "supportDsCtgLen",
-    id: "assembly-track-support-ds-ctg-len",
-    label: i18n.trackControls.supportDatasetLengthBp,
-    openOptionLabel: i18n.trackControls.openOptionCandidates.replace("{label}", i18n.trackControls.supportDatasetLengthBp),
-    value: trackPrefs.supportDsCtgLen,
-    options: SUPPORT_DS_CTG_LEN_BP_OPTIONS,
-    supportDsCtgLenRules,
-    chrLength,
-    i18n,
-  });
-  const alignmentInput = renderTrackNumberInput({
-    field: "alignmentLength",
-    id: "assembly-track-alignment-length",
-    label: i18n.trackControls.alignmentLengthBp,
-    openOptionLabel: i18n.trackControls.openOptionCandidates.replace("{label}", i18n.trackControls.alignmentLengthBp),
-    value: trackPrefs.alignmentLength,
-    options: ALIGNMENT_LENGTH_OPTIONS,
-  });
-  const identityInput = renderTrackNumberInput({
-    field: "minIdentityPct",
-    id: "assembly-track-identity-pct",
-    label: i18n.trackControls.identityPct,
-    openOptionLabel: i18n.trackControls.openOptionCandidates.replace("{label}", i18n.trackControls.identityPct),
-    value: trackPrefs.minIdentityPct,
-    options: IDENTITY_PCT_OPTIONS,
-    allowZero: true,
-  });
-  return `
-    <div class="assembly-v1-control-grid">
-      <div class="assembly-v1-control-item assembly-v1-control-item-wide">
-        <label data-app-tooltip="${escapeAttr(i18n.trackControls.supportDatasetHint)}">${escapeHtml(i18n.trackControls.supportDataset)}</label>
-        ${
-          supportDatasetOptions.length
-            ? supportDatasetSelect
-            : `<div class="muted assembly-v1-control-note">${escapeHtml(i18n.trackControls.noSupportDatasetConfigured)}</div>`
-        }
-      </div>
-      <div class="assembly-v1-control-item">
-        <label>${renderSupportDsCtgLenLabel(i18n)}</label>
-        ${supportDsCtgLenInput}
-      </div>
-      ${renderViewTickControl(trackPrefs, i18n, "trackView")}
-      <div class="assembly-v1-control-item">
-        <label data-app-tooltip="${escapeAttr(i18n.trackControls.alignmentLengthHint)}">${escapeHtml(i18n.trackControls.alignmentLengthBp)}</label>
-        ${alignmentInput}
-      </div>
-      <div class="assembly-v1-control-item">
-        <label data-app-tooltip="${escapeAttr(i18n.trackControls.identityHint)}">${escapeHtml(i18n.trackControls.identityPct)}</label>
-        ${identityInput}
-      </div>
-    </div>
-  `;
-}
-
 function renderAssemblyTrackInlineControls({
   trackPrefs,
   supportDsCtgLenRules = [],
   chrLength = null,
-  mainTrackDatasetOptions = [],
-  supportDatasetOptions = [],
-  supportDatasetId,
-  primaryTrackDatasetId = null,
   selectedChrName,
   mainViewHistory,
   i18n,
   leadingControls = "",
   editingControls = "",
 }) {
-  const trackDatasetOptions = mainTrackDatasetOptions.length
-    ? mainTrackDatasetOptions
-    : supportDatasetOptions;
-  const topDatasetLabel = i18n.trackControls.topTrackDataset || i18n.trackControls.supportDataset;
-  const topDatasetHint = i18n.trackControls.topTrackDatasetHint || i18n.trackControls.supportDatasetHint;
-  const bottomDatasetLabel = i18n.trackControls.bottomTrackDataset || i18n.trackControls.primaryTrackLabel;
-  const bottomDatasetHint = i18n.trackControls.bottomTrackDatasetHint || topDatasetHint;
   const topLengthLabel = i18n.trackControls.topTrackLengthBp || i18n.trackControls.supportDatasetLengthBp;
   const topLengthHint = i18n.trackControls.topTrackLengthHint || i18n.trackControls.supportDatasetLengthHint;
   const bottomLengthLabel = i18n.trackControls.bottomTrackLengthBp || topLengthLabel;
   const bottomLengthHint = i18n.trackControls.bottomTrackLengthHint || topLengthHint;
-  const supportDatasetSelect = trackDatasetOptions.length
-    ? renderTrackDatasetSelect({
-        id: "assembly-support-dataset-id",
-        field: "supportDatasetId",
-        options: trackDatasetOptions,
-        value: supportDatasetId,
-        label: topDatasetLabel,
-        emptyLabel: i18n.trackControls.unselectedTrackOption || i18n.trackControls.unconfigured,
-      })
-    : "";
-  const primaryDatasetSelect = trackDatasetOptions.length
-    ? renderTrackDatasetSelect({
-        id: "assembly-primary-dataset-id",
-        field: "primaryTrackDatasetId",
-        options: trackDatasetOptions,
-        value: primaryTrackDatasetId,
-        label: bottomDatasetLabel,
-        emptyLabel: i18n.trackControls.unselectedTrackOption || i18n.trackControls.unconfigured,
-      })
-    : "";
   const supportDsCtgLenInput = renderSupportDsCtgLenControl({
     field: "supportDsCtgLen",
     id: "assembly-track-support-ds-ctg-len",
@@ -1008,40 +907,15 @@ function renderAssemblyTrackInlineControls({
   const displayControls = [leadingControls, `
       <span class="end-marker-controls" role="group" aria-label="${escapeAttr(i18n.trackControls.markerDisplay)}">
         ${markerCheckboxes(trackPrefs, i18n.trackControls, escapeHtml)}
-      </span>`, `
-      <label class="assembly-track-inline-field">
-        <span data-app-tooltip="${escapeAttr(topDatasetHint)}">${escapeHtml(topDatasetLabel)}</span>
-        ${
-          trackDatasetOptions.length
-            ? supportDatasetSelect
-            : `<span class="muted">${escapeHtml(i18n.trackControls.unconfigured)}</span>`
-        }
-      </label>`, `
-      <label class="assembly-track-inline-field">
-        <span data-app-tooltip="${escapeAttr(bottomDatasetHint)}">${escapeHtml(bottomDatasetLabel)}</span>
-        ${
-          trackDatasetOptions.length
-            ? primaryDatasetSelect
-            : `<span class="muted">${escapeHtml(i18n.trackControls.unconfigured)}</span>`
-        }
-      </label>`];
-  const filterControls = [`
-      <label class="assembly-track-inline-field">
-        <span class="assembly-support-ds-len-label" data-app-tooltip="${escapeAttr(topLengthHint)}">${escapeHtml(topLengthLabel)}</span>
-        <div class="assembly-split-field">${supportDsCtgLenInput}${renderSupportDsCtgLenSettingsButton(i18n)}</div>
-      </label>`, `
-      <label class="assembly-track-inline-field">
-        <span class="assembly-support-ds-len-label" data-app-tooltip="${escapeAttr(bottomLengthHint)}">${escapeHtml(bottomLengthLabel)}</span>
-        ${primaryDsCtgLenInput}
-      </label>`, renderViewTickControl(trackPrefs, i18n, "trackView"), `
-      <label class="assembly-track-inline-field">
-        <span data-app-tooltip="${escapeAttr(i18n.trackControls.alignmentLengthHint)}">${escapeHtml(i18n.trackControls.alignmentLengthBp)}</span>
-        ${alignmentInput}
-      </label>`, `
-      <label class="assembly-track-inline-field">
-        <span data-app-tooltip="${escapeAttr(i18n.trackControls.identityHint)}">${escapeHtml(i18n.trackControls.identityPct)}</span>
-        ${identityInput}
-      </label>`];
+      </span>`];
+  const filterControls = [
+    renderFilterField("assembly-track-support-ds-ctg-len", topLengthLabel, topLengthHint,
+      `<div class="assembly-split-field">${supportDsCtgLenInput}${renderSupportDsCtgLenSettingsButton(i18n)}</div>`),
+    renderFilterField("assembly-track-primary-ds-ctg-len", bottomLengthLabel, bottomLengthHint, primaryDsCtgLenInput),
+    renderViewTickControl(trackPrefs, i18n, "trackView"),
+    renderFilterField("assembly-track-alignment-length", i18n.trackControls.alignmentLengthBp, i18n.trackControls.alignmentLengthHint, alignmentInput),
+    renderFilterField("assembly-track-identity-pct", i18n.trackControls.identityPct, i18n.trackControls.identityHint, identityInput),
+  ];
   return renderMainTrackToolbar(
     renderToolbarGroup("display", displayControls, i18n)
       + renderToolbarGroup("filter", filterControls, i18n)
@@ -1130,15 +1004,15 @@ function renderCreatePhasedTrackButton({ phasedAssemblyEnabled, phasedTrackCount
   return `<button type="button" class="button ghost tiny" data-create-phased-track="1" ${disabled}>${escapeHtml(label)}</button>`;
 }
 
-function renderTrackDatasetSelect({
-  id = "assembly-support-dataset-id",
-  field = "supportDatasetId",
-  options,
-  value,
-  label,
-  emptyLabel = "",
-}) {
-  const normalizedValue = normalizeSupportDatasetId(value);
+function renderTrackDatasetSelect(layout, options, labelTop, labels) {
+  if (!options.length || !["support", "primary"].includes(layout.id)) return "";
+  const top = layout.id === "support";
+  const id = `assembly-${layout.id}-dataset-id`;
+  const field = top ? "supportDatasetId" : "primaryTrackDatasetId";
+  const label = top ? labels.topTrackDataset : labels.bottomTrackDataset;
+  const hint = top ? labels.topTrackDatasetHint : labels.bottomTrackDatasetHint;
+  const emptyLabel = labels.unselectedTrackOption || labels.unconfigured;
+  const normalizedValue = normalizeSupportDatasetId(layout.datasetId);
   const selected = normalizedValue !== null
     ? options.find((dataset) => dataset.datasetId === normalizedValue) || null
     : null;
@@ -1155,23 +1029,12 @@ function renderTrackDatasetSelect({
   }).join("");
   const emptyLabelAttr = emptyLabel ? ` data-support-dataset-empty-label="${escapeAttr(emptyLabel)}"` : "";
   return `
-    <div class="assembly-track-select-shell assembly-track-combo is-support" data-track-combo-field="${escapeAttr(field)}">
-      <button type="button" id="${id}-toggle" class="assembly-track-fixed-select assembly-support-dataset-toggle" data-track-combo-toggle data-support-dataset-label="${escapeAttr(label)}"${emptyLabelAttr} aria-label="${escapeAttr(`${label}: ${displayLabel}`)}" aria-haspopup="listbox" aria-expanded="false" aria-controls="${id}-menu" data-app-tooltip="${escapeAttr(displayLabel)}" data-app-tooltip-overflow>${escapeHtml(displayLabel)}</button>
+    <div class="assembly-track-select-shell assembly-track-combo is-support is-track-picker" data-track-combo-field="${field}" style="top:${labelTop}px">
+      <button type="button" id="${id}-toggle" class="assembly-support-dataset-toggle" data-track-combo-toggle data-support-dataset-label="${escapeAttr(label)}"${emptyLabelAttr} aria-label="${escapeAttr(`${label}: ${displayLabel}`)}" aria-haspopup="listbox" aria-expanded="false" aria-controls="${id}-menu" data-app-tooltip="${escapeAttr(hint)}">▾</button>
       <select id="${id}" class="assembly-support-dataset-value" hidden aria-hidden="true" tabindex="-1">${optionsHtml}</select>
-      <span class="assembly-track-control-marker" aria-hidden="true">▾</span>
       <div id="${id}-menu" class="assembly-track-combo-menu is-hidden" role="listbox" aria-label="${escapeAttr(label)}">${menuHtml}</div>
     </div>
   `;
-}
-
-function renderSupportDatasetSelect({ options, value, label }) {
-  return renderTrackDatasetSelect({
-    id: "assembly-support-dataset-id",
-    field: "supportDatasetId",
-    options,
-    value,
-    label,
-  });
 }
 
 function renderSupportDsCtgLenControl({
@@ -1214,11 +1077,6 @@ function renderSupportDsCtgLenControl({
 }
 
 const TOOLBAR_SETTINGS_ICON_SVG = `<svg class="toolbar-settings-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
-
-function renderSupportDsCtgLenLabel(i18n) {
-  const label = i18n.trackControls.supportDatasetLengthBp;
-  return `<span class="assembly-support-ds-len-label" data-app-tooltip="${escapeAttr(i18n.trackControls.supportDatasetLengthHint)}">${escapeHtml(label)}</span>`;
-}
 
 function renderSupportDsCtgLenSettingsButton(i18n) {
   const settingsLabel = i18n.trackControls.supportDatasetLengthRulesSettings || "Advanced rules";
@@ -2044,6 +1902,7 @@ function renderAssemblyTracks(args) {
       return selectionSource === labelSource;
     });
   };
+  const trackDatasetOptions = mainTrackDatasetOptions.length ? mainTrackDatasetOptions : supportDatasetOptions;
   const labelRows = [supportLayout, refRowLayout, ...rowLayouts.filter((layout) => layout.id !== "support")]
     .filter((layout) => Boolean(layout))
     .map((layout) => {
@@ -2066,9 +1925,11 @@ function renderAssemblyTracks(args) {
       const trackLabelAttrs = selectableTrackLabel
         ? ` data-track-label-role="${trackLabelRole}" data-track-label-selectable="1" data-track-label-source="${trackLabelSource}" data-track-label-is-mirror="${trackLabelIsMirror}" data-track-label-dataset-id="${trackLabelDatasetId || 0}"${phasedTrackAttrs}`
         : "";
-      return `<div class="assembly-track-label-row${roleClass}" style="top:${labelTop}px"${trackLabelAttrs} data-app-tooltip="${escapeAttr(layout.label)}" data-app-tooltip-overflow=".assembly-track-label-name" aria-label="${escapeAttr(layout.id === "ref" ? `${layout.label} [R]` : layout.label)}">
+      // Keep the picker outside the clickable comparison label and its context menu.
+      const picker = renderTrackDatasetSelect(layout, trackDatasetOptions, labelTop, i18n.trackControls);
+      return `<div class="assembly-track-label-row${roleClass}${picker ? " has-dataset-picker" : ""}" style="top:${labelTop}px"${trackLabelAttrs} data-app-tooltip="${escapeAttr(layout.label)}" data-app-tooltip-overflow=".assembly-track-label-name" aria-label="${escapeAttr(layout.id === "ref" ? `${layout.label} [R]` : layout.label)}">
         ${renderTrackIdentity(layout.displayLabel ?? layout.label, layout.id === "ref" ? "ref" : layout.role)}
-      </div>`;
+      </div>${picker}`;
     })
     .join("");
 
@@ -2371,10 +2232,6 @@ function renderAssemblyTracks(args) {
     trackPrefs,
     supportDsCtgLenRules,
     chrLength,
-    mainTrackDatasetOptions,
-    supportDatasetOptions,
-    supportDatasetId,
-    primaryTrackDatasetId,
     selectedChrName,
     mainViewHistory,
     i18n,
@@ -2400,7 +2257,7 @@ function renderAssemblyTracks(args) {
       ${grtResultToastMarkup}
       <div class="assembly-track-layout">
         ${renderAlignmentIdentityLegend(i18n.trackControls, escapeAttr)}
-        <div class="assembly-track-label-column" style="width:${LABEL_COLUMN_WIDTH_PX}px;height:${contentBottom}px">
+        <div class="assembly-track-label-column" data-main-track-labels style="width:${LABEL_COLUMN_WIDTH_PX}px;height:${contentBottom}px">
           ${labelRows}
         </div>
         <div

@@ -71,7 +71,8 @@ test("whole-group wrapping is independent of long names and allows full-width na
   assert.match(css, /\.assembly-navigation\[hidden\][^}]*display: none/);
   assert.match(css, /\.app-nav\.has-assembly-navigation > \.route-nav[^}]*justify-self: start/);
   assert.match(css, /\.assembly-navigation \.shell-select \{[^}]*max-width: var\(--assembly-picker-cap, none\)/);
-  assert.match(css, /\.assembly-navigation \.shell-select-toggle[^}]*width: auto;[^}]*min-width: 0;[^}]*max-width: 100%/);
+  assert.match(css, /\.assembly-navigation \.shell-select \{[^}]*width: var\(--assembly-picker-width, max-content\)/);
+  assert.match(css, /\.assembly-navigation \.shell-select-toggle[^}]*width: 100%;[^}]*min-width: 0;[^}]*max-width: 100%/);
   assert.match(css, /\.assembly-navigation \{[^}]*max-width: 100%;[^}]*width: max-content;[^}]*justify-self: start/);
   assert.doesNotMatch(css, /--assembly-picker-max:/);
   assert.doesNotMatch(css, /max-width: 940px|justify-self: center/);
@@ -173,6 +174,14 @@ test("layout clears picker caps when full names fit and applies caps only when s
     // Wide desktop header: all three full names fit without any cap.
     assert.equal(classes.has("is-assembly-nav-stacked"), false);
     assert.deepEqual(wraps.map(w => w.props.get("--assembly-picker-cap")), [undefined, undefined, undefined]);
+
+    // A clipped flex box must not become the intrinsic width on WebKit.
+    wraps[1].caption.ownerDocument = { createRange: () => ({ selectNodeContents() {},
+      getBoundingClientRect: () => ({ width: 418.25 }) }) };
+    events.get("resize")();
+    assert.equal(wraps[1].props.get("--assembly-picker-width"), "451px");
+    assert.equal(wraps[1].props.has("--assembly-picker-cap"), false);
+    delete wraps[1].caption.ownerDocument;
 
     // Narrower single-row header: short Project and Chr stay uncapped, only long Assembly compresses.
     nav.clientWidth = 920;

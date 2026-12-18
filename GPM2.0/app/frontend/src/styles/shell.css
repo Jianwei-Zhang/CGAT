@@ -156,8 +156,8 @@
 .assembly-navigation-field { display: flex; flex: 0 1 auto; align-items: center; gap: 4px; min-width: 0; font-size: var(--font-small); }
 .assembly-navigation-field + .assembly-navigation-field::before { content: "/"; color: var(--border-strong, #94a3b8); font-size: var(--font-caption); font-weight: 400; margin-inline-end: 2px; }
 .assembly-navigation-label { flex: 0 0 auto; white-space: nowrap; color: var(--text-muted, #64748b); font-size: var(--font-caption); font-weight: 500; }
-.assembly-navigation .shell-select { flex: 0 1 auto; width: auto; max-width: var(--assembly-picker-cap, none); }
-.assembly-navigation .shell-select-toggle { flex: 0 1 auto; width: auto; min-width: 0; max-width: 100%; height: 26px; min-height: 26px; padding: 2px 2px 2px 6px; gap: 4px; border-color: transparent; background: transparent; color: var(--text-primary, #1e293b); font-weight: 500; transition: background-color 120ms ease, border-color 120ms ease; }
+.assembly-navigation .shell-select { flex: 0 1 auto; width: var(--assembly-picker-width, max-content); max-width: var(--assembly-picker-cap, none); }
+.assembly-navigation .shell-select-toggle { appearance: none; flex: 1 1 auto; width: 100%; min-width: 0; max-width: 100%; height: 26px; min-height: 26px; padding: 2px 2px 2px 6px; gap: 4px; border-color: transparent; background: transparent; color: var(--text-primary, #1e293b); font-weight: 500; transition: background-color 120ms ease, border-color 120ms ease; }
 .assembly-navigation .shell-select-toggle:hover:not(:disabled),
 .assembly-navigation .shell-select-toggle[aria-expanded="true"] { background: var(--surface-panel, #fff); border-color: var(--border-default, #cbd5e1); }
 .assembly-navigation .shell-select-marker { flex: 0 0 16px; border-left: 0; background: transparent; color: var(--text-muted, #64748b); font-size: 11px; }
