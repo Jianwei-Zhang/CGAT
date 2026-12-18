@@ -168,12 +168,12 @@ html:has(#path-event-dialog[open]){overflow:hidden}
 .story-tip-pop code{font-size:.9em}
 .story-tip:hover .story-tip-pop,.story-tip:focus-visible .story-tip-pop,.story-tip:focus-within .story-tip-pop{display:block}
 .story-more{margin:.4rem 0 0;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
-.story-more>summary{list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.34rem .62rem;font-size:.76rem;font-weight:600;color:var(--text-secondary);user-select:none}
+.story-more>summary{list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:flex-start;gap:.45rem;padding:.34rem .62rem;font-size:.76rem;font-weight:600;color:var(--text-secondary);user-select:none}
 .story-more>summary::-webkit-details-marker{display:none}
-.story-more>summary::before{content:"▸";display:inline-block;margin-right:.35rem;font-size:.75em;color:var(--text-muted);transition:transform .12s}
+.story-more>summary::before{content:"▸";display:inline-block;font-size:.75em;color:var(--text-muted);transition:transform .12s;flex-shrink:0}
 .story-more[open]>summary::before{transform:rotate(90deg)}
 .story-more>summary:hover{color:var(--text-primary)}
-.story-more-sum{display:inline-flex;align-items:center;gap:.45rem;flex-wrap:wrap;font-weight:500;color:var(--text-muted);font-variant-numeric:tabular-nums}
+.story-more-sum{margin-left:auto;display:inline-flex;align-items:center;gap:.45rem;flex-wrap:wrap;font-weight:500;color:var(--text-muted);font-variant-numeric:tabular-nums}
 .story-more-body{padding:.42rem .62rem .55rem;border-top:1px solid var(--border-subtle);background:var(--surface-panel);border-radius:0 0 var(--radius-sm) var(--radius-sm)}
 .repair-kv-inline{display:flex;flex-wrap:wrap;align-items:center;gap:.28rem .9rem;margin:.38rem 0 0;padding:.38rem .65rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle);font-size:.79rem;color:var(--text-secondary);font-variant-numeric:tabular-nums}
 .repair-kv-inline b{color:var(--text-primary);font-weight:600}

@@ -178,9 +178,9 @@ TELOMERE_REPORT_STYLE = """<style>
 .story-tip-pop{display:none;position:absolute;left:50%;top:calc(100% + 6px);transform:translateX(-50%);z-index:40;width:max-content;max-width:min(340px,78vw);padding:.5rem .68rem;border-radius:var(--radius-sm);border:1px solid var(--border-default);background:var(--surface-panel);color:var(--text-primary);font-size:.75rem;font-weight:400;line-height:1.45;text-align:left;white-space:normal;box-shadow:0 8px 24px rgba(15,23,42,.16)}
 .story-tip:hover .story-tip-pop,.story-tip:focus-visible .story-tip-pop,.story-tip:focus-within .story-tip-pop{display:block}
 .story-more{margin:.45rem 0 0;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
-.story-more>summary{list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.34rem .62rem;font-size:.76rem;font-weight:600;color:var(--text-secondary);user-select:none}
+.story-more>summary{list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:flex-start;gap:.45rem;padding:.34rem .62rem;font-size:.76rem;font-weight:600;color:var(--text-secondary);user-select:none}
 .story-more>summary::-webkit-details-marker{display:none}
-.story-more>summary::before{content:"▸";display:inline-block;margin-right:.35rem;font-size:.75em;color:var(--text-muted);transition:transform .12s}
+.story-more>summary::before{content:"▸";display:inline-block;font-size:.75em;color:var(--text-muted);transition:transform .12s;flex-shrink:0}
 .story-more[open]>summary::before{transform:rotate(90deg)}
 .story-more-body{padding:.45rem .62rem .55rem;border-top:1px solid var(--border-subtle);background:var(--surface-panel);border-radius:0 0 var(--radius-sm) var(--radius-sm)}
 .tel-sum-strip{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .85rem;margin:.45rem 0 0;padding:.45rem .68rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle);font-size:.81rem;color:var(--text-secondary)}
