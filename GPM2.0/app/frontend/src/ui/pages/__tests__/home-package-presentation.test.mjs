@@ -496,7 +496,7 @@ test("Dataset catalog aligns reference role label to Initial backbone / 初始�
   }
 });
 
-test("Refinement adoption copy adapts to Gap-only, Tel-only, and Mixed/Unified rows in zh and en", () => {
+test("Refinement keeps Gap and Tel adoption counts separate in zh and en", () => {
   const buildState = (locale, effects, extra = {}) => ({
     locale,
     session: { projectId: 7, workspacePath: "/ws/ref-copy" },
@@ -542,7 +542,7 @@ test("Refinement adoption copy adapts to Gap-only, Tel-only, and Mixed/Unified r
   const enTelDegap = renderProjectRefinementCard(buildState("en", degapEffect, { packageSummary: telOnlySummary }));
   assert.match(enTelDegap, /4 telomeres adopted by project/);
 
-  // 3. Mixed / unified DEGAP row (both Gap + Tel active in refinementScopes)
+  // 3. One batch, two DEGAP tools with independent denominators.
   const unifiedScopes = {
     scopes: [{
       scopeId: "auto",
@@ -553,10 +553,13 @@ test("Refinement adoption copy adapts to Gap-only, Tel-only, and Mixed/Unified r
       },
     }],
   };
-  const zhMixed = renderProjectRefinementCard(buildState("zh", degapEffect, { refinementScopes: unifiedScopes }));
-  assert.match(zhMixed, /项目采用过 4 个位点/);
-  const enMixed = renderProjectRefinementCard(buildState("en", degapEffect, { refinementScopes: unifiedScopes }));
-  assert.match(enMixed, /4 loci adopted by project/);
+  for (const locale of ["zh", "en"]) {
+    const html = renderProjectRefinementCard(buildState(locale, degapEffect, { refinementScopes: unifiedScopes }));
+    assert.match(html, /data-refinement-kind="gap"[\s\S]*?DEGAP GapFiller[\s\S]*?4 \/ 4/);
+    assert.match(html, /data-refinement-kind="tel"[\s\S]*?DEGAP TelSeeker/);
+    assert.match(html, locale === "zh" ? /项目采用过 4 个 Gap/ : /4 gaps adopted by project/);
+    assert.doesNotMatch(html, /is-kind-mixed|Gap \+ (Tel|端粒)|4 个位点|4 loci/);
+  }
 });
 
 test("switchWorkspaceFromShell and closeProjectSession propagate and reset initializer.packageSummary", async () => {

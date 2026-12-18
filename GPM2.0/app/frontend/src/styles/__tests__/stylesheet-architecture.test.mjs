@@ -67,6 +67,7 @@ test("component stylesheet tree keeps unique animation owners", () => {
     "main-view-history-chip-pulse",
     "main-view-history-track-pulse",
     "pipeline-spin",
+    "ref-result-in",
     "subview-pairwise-spin",
   ]);
   assert.equal(new Set(keyframes).size, keyframes.length);

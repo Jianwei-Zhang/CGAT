@@ -349,8 +349,11 @@ test("one refinement table compares both automatic tools alongside a manual batc
   assert.match(table[0], /自动精修[\s\S]*?DEGAP GapFiller<\/th>[\s\S]*?0 \/ 4/);
   assert.match(table[0], /quarTeT<\/th>[\s\S]*?2 \/ 4/);
   assert.match(table[0], /手动精修[\s\S]*?#bbbbbb[\s\S]*?1 \/ 1[\s\S]*?<span class="project-refinement-chr-list">Chr01<\/span>/);
-  assert.match(table[0], /项目采用过 0 个 Gap/);
-  assert.match(table[0], /data-preview-version="d{64}"/);
+  assert.doesNotMatch(table[0], /项目采用过 0 个 Gap|data-preview-version|project-refinement-col-action/);
+  // The zero-closure version and the statistics-only tool have no preview;
+  // the imported manual batch has one successful candidate with real details.
+  assert.equal((table[0].match(/data-refinement-result=/g) || []).length, 1);
+  assert.match(table[0], /手动精修[\s\S]*?aria-label="查看结果详情: DEGAP GapFiller"/);
   // Home stays strictly statistical: per-locus version switching and undo live in Assembly -> Final Path.
   assert.doesNotMatch(html, /data-project-refinement-toggle-batch|data-project-refinement-undo|data-project-refinement-switch/);
   assert.doesNotMatch(table[0], /data-app-tooltip="Chr01"/);

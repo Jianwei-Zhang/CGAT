@@ -185,8 +185,8 @@ test("unified Project -> Refinement card renders Gap + Tel tool scopes, Light hy
   assert.match(html, /DEGAP GapFiller<\/th>/);
   assert.match(html, /TGS-GapCloser<\/th>/);
   assert.match(html, /quarTeT<\/th>/);
-  assert.match(html, /DEGAP TelSeeker<\/th>[\s\S]*?1 \/ 1[\s\S]*?1 telomeres adopted by project/);
-  assert.match(html, /Teloclip<\/th>[\s\S]*?1 \/ 1[\s\S]*?0 telomeres adopted by project/);
+  assert.match(html, /aria-label="View result details: DEGAP TelSeeker"[\s\S]*?1 \/ 1[\s\S]*?1 in use/);
+  assert.match(html, /aria-label="View result details: Teloclip"[\s\S]*?1 \/ 1[\s\S]*?Not in use/);
   assert.doesNotMatch(html, /data-ref-scope-tool-checkbox|data-ref-scope-toggle-loci|data-ref-selection-preview/);
 
   // Preview -> Commit flow with stale-request guard: slow first preview must not clobber newer preview.
