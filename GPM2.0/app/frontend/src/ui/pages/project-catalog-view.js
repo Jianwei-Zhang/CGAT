@@ -5,8 +5,6 @@ import { clearAssemblySessionCache } from "../shell/assembly-session-cache.js";
 import { isInternalRefinementPatchDataset } from "./assembly/support-dataset-options.js";
 import { isOverviewSectionExpanded, toggleOverviewSection } from "./project-overview-sections.js";
 
-const AUTO_COLLAPSE_DATASET_THRESHOLD = 4;
-
 const messages = {
   zh: {
     datasets: "数据集", name: "名称", role: "数据类型", count: "序列数", details: "数据详情", more: "更多信息", close: "关闭",
@@ -185,7 +183,7 @@ export function renderProjectCatalog(state) {
   );
   const rows = [...(catalog.data?.references || []), ...datasets];
   const selected = rows.find(row => objectKey(row) === catalog.editor?.key);
-  const defaultExpanded = !catalog.data || rows.length <= AUTO_COLLAPSE_DATASET_THRESHOLD;
+  const defaultExpanded = true;
   const expanded = isOverviewSectionExpanded(state, "datasets", {
     defaultExpanded,
     forceExpanded: Boolean(catalog.error || catalog.editor),

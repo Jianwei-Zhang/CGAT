@@ -34,8 +34,6 @@ import { flushAssemblyProjectState } from "./assembly-page.js";
 import { reloadProjectOverviewData } from "./project-export-page.js";
 import { isOverviewSectionExpanded, toggleOverviewSection } from "./project-overview-sections.js";
 
-const AUTO_COLLAPSE_REFINEMENT_THRESHOLD = 4;
-
 const PROJECT_REFINEMENT_BOUND = Symbol("projectRefinementBound");
 
 const COPY = {
@@ -1712,7 +1710,7 @@ export function renderProjectRefinementCard(state) {
   const rowCount = groups.reduce((sum, group) => sum + group.rows.length, 0);
   const formattedRowCount = rowCount.toLocaleString(state?.locale === "en" ? "en-US" : "zh-CN");
   const importLabel = inFlightForCurrentProject ? (ui.busyLabel || copy.importingAction) : copy.importAction;
-  const defaultExpanded = rowCount > 0 && rowCount <= AUTO_COLLAPSE_REFINEMENT_THRESHOLD;
+  const defaultExpanded = false;
   const expanded = isOverviewSectionExpanded(state, "refinement", {
     defaultExpanded,
     forceExpanded: Boolean(ui.error || ui.notice || ui.copyFeedback || ui.previewId),

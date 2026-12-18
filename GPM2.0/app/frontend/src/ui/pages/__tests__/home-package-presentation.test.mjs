@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import { renderWorkspacePage } from "../workspace-page.js";
 import { projectCatalogKey, renderProjectCatalog } from "../project-catalog-view.js";
-import { resetOverviewSectionsSession } from "../project-overview-sections.js";
+import { resetOverviewSectionsSession, toggleOverviewSection } from "../project-overview-sections.js";
 import { renderProjectRefinementCard } from "../project-refinement-view.js";
 import { closeProjectSession, switchWorkspaceFromShell } from "../../shell/session-switchers.js";
 
@@ -423,7 +423,12 @@ test("Home header badges fall back gracefully without packageSummary and react t
 });
 
 test("Dataset catalog aligns reference role label to Initial backbone / 初始骨架 for Mode B & C across table, collapsed summary, and details dialog", () => {
-  resetOverviewSectionsSession();
+  function renderCollapsedCatalog(options) {
+    resetOverviewSectionsSession();
+    const state = makeCatalogState({ ...options, count: 5 });
+    toggleOverviewSection(state, "datasets");
+    return renderProjectCatalog(state);
+  }
   const userBackboneCases = [
     {
       label: "Mode B via projectBackbone",
@@ -455,12 +460,11 @@ test("Dataset catalog aligns reference role label to Initial backbone / 初始�
         .map((match) => match[1]);
       assert.deepEqual(roleBadges, [expected, expected], `${item.label} (${locale}) table + dialog badges`);
 
-      const collapsedHtml = renderProjectCatalog(makeCatalogState({
+      const collapsedHtml = renderCollapsedCatalog({
         locale,
-        count: 5,
         backbone: item.backbone,
         packageSummary: item.packageSummary,
-      }));
+      });
       assert.match(
         collapsedHtml,
         new RegExp(`class="project-section-summary"[^>]*>${expected} 142\\.48 Mb`),
@@ -486,11 +490,7 @@ test("Dataset catalog aligns reference role label to Initial backbone / 初始�
         .map((match) => match[1]);
       assert.deepEqual(roleBadges, [expected, expected]);
 
-      const collapsedHtml = renderProjectCatalog(makeCatalogState({
-        locale,
-        count: 5,
-        packageSummary: summary,
-      }));
+      const collapsedHtml = renderCollapsedCatalog({ locale, packageSummary: summary });
       assert.match(collapsedHtml, new RegExp(`class="project-section-summary"[^>]*>${expected} 142\\.48 Mb`));
     }
   }

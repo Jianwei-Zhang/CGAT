@@ -66,7 +66,7 @@ test("overview sections remember per-project toggles and respect forceExpanded",
   assert.equal(isOverviewSectionExpanded(stateA, "datasets", { defaultExpanded: true }), true);
 });
 
-test("Datasets section auto-collapses when > 4 rows with inline summary and stays expanded for <= 4 rows", () => {
+test("Datasets start expanded regardless of size and show the summary on manual collapse", () => {
   resetOverviewSectionsSession();
   const small = catalogState(2, "en");
   const smallHtml = renderProjectCatalog(small);
@@ -78,15 +78,37 @@ test("Datasets section auto-collapses when > 4 rows with inline summary and stay
 
   const large = catalogState(5, "en");
   const largeHtml = renderProjectCatalog(large);
-  assert.match(largeHtml, /data-section-expanded="false"/);
-  assert.match(largeHtml, /aria-expanded="false"/);
-  assert.match(largeHtml, /id="project-data-catalog-body"[^>]*hidden/);
-  assert.match(largeHtml, /class="project-section-summary"[^>]*>Reference 142\.48 Mb · Primary 133\.23 Mb \(N50 25\.86 Mb\) · \+3 auxiliary<\/span>/);
+  assert.match(largeHtml, /data-overview-section-default="true" aria-expanded="true"/);
+  assert.doesNotMatch(largeHtml, /id="project-data-catalog-body"[^>]*hidden/);
 
-  toggleOverviewSection(large, "datasets", { defaultExpanded: false });
+  toggleOverviewSection(large, "datasets", { defaultExpanded: true });
+  const collapsed = renderProjectCatalog(large);
+  assert.match(collapsed, /aria-expanded="false"/);
+  assert.match(collapsed, /id="project-data-catalog-body"[^>]*hidden/);
+  assert.match(collapsed, /class="project-section-summary"[^>]*>Reference 142\.48 Mb · Primary 133\.23 Mb \(N50 25\.86 Mb\) · \+3 auxiliary<\/span>/);
+
+  toggleOverviewSection(large, "datasets", { defaultExpanded: true });
   const reopened = renderProjectCatalog(large);
   assert.match(reopened, /data-section-expanded="true"/);
   assert.doesNotMatch(reopened, /id="project-data-catalog-body"[^>]*hidden/);
+});
+
+test("Refinement starts collapsed even with records and remembers expansion as tools load", () => {
+  resetOverviewSectionsSession();
+  const state = catalogState(5, "zh");
+  const autoRefinementEffects = [{ tool: "quartet", closed: 1, original_gaps: 6 }];
+  state.projectExport = { ...state.session, grtProjectView: { recipe: { schemaVersion: "5" }, autoRefinementEffects } };
+  const initial = renderProjectRefinementCard(state);
+  assert.match(initial, /data-overview-section-default="false" aria-expanded="false"/);
+  assert.match(initial, /id="project-refinement-body"[^>]*hidden/);
+  assert.match(initial, /class="project-section-summary"[^>]*>quarTeT 1\/6<\/span>/);
+
+  toggleOverviewSection(state, "refinement", { defaultExpanded: false });
+  assert.match(renderProjectRefinementCard(state), /data-section-expanded="true"/);
+  autoRefinementEffects.push(...["degap", "lr_gapcloser", "tgs-gapcloser", "teloclip", "telocomp"].map(tool => ({ tool, closed: 0 })));
+  assert.doesNotMatch(renderProjectRefinementCard(state), /id="project-refinement-body"[^>]*hidden/);
+  resetOverviewSectionsSession(overviewSectionProjectKey(state));
+  assert.match(renderProjectRefinementCard(state), /data-section-expanded="false"/);
 });
 
 test("Refinement section auto-collapses when empty while keeping import button accessible and expands for active notices", () => {

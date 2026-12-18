@@ -1155,6 +1155,7 @@
 .project-refinement-divider::after { order: 1; }
 .project-refinement-divider .project-refinement-import-btn { order: 2; flex: 0 0 auto; }
 .project-refinement-table-scroll {
+  container-type: inline-size;
   overflow-x: auto;
   border: 1px solid var(--border-subtle, #dbe3ec);
   border-radius: var(--card-radius);
@@ -1162,18 +1163,18 @@
 }
 .project-refinement-table {
   width: 100%;
-  min-width: 740px;
+  min-width: 46rem;
   table-layout: fixed;
   border-collapse: collapse;
   font-size: var(--font-body);
   text-align: left;
 }
-.project-refinement-col-source { width: 176px; }
-.project-refinement-col-kind { width: 92px; }
-.project-refinement-col-tool { width: 170px; }
-.project-refinement-col-result { width: 212px; }
+.project-refinement-col-source { width: 13rem; }
+.project-refinement-col-kind { width: 8.5rem; }
+.project-refinement-col-tool { width: 12rem; }
+.project-refinement-col-result { width: 15rem; }
 .project-refinement-col-chr { width: auto; }
-.project-refinement-col-action { width: 112px; }
+.project-refinement-col-action { width: 9.5rem; }
 .project-refinement-table th,
 .project-refinement-table td {
   padding: 8px 12px;
@@ -1359,8 +1360,25 @@
 }
 .project-refinement-action-cell {
   text-align: right;
-  white-space: nowrap;
   background: var(--surface-panel, #fff);
+}
+.project-refinement-action-cell .button {
+  max-width: 100%;
+  min-height: 28px;
+  padding: 3px 8px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* The resizable project sidebar changes the available width independently of the window. */
+@container (max-width: 64rem) {
+  .project-refinement-col-source { width: 18%; }
+  .project-refinement-col-kind { width: 14%; }
+  .project-refinement-col-tool { width: 18%; }
+  .project-refinement-col-result { width: 23%; }
+  .project-refinement-col-action { width: 17%; }
+  .project-refinement-table :is(th, td) { padding-inline: 0.4rem; }
+  .project-refinement-kind-badge { padding-inline: 0.3rem; }
+  .project-refinement-adopted { white-space: normal; }
 }
 .project-refinement-detail-row > td {
   padding: 10px 12px;
