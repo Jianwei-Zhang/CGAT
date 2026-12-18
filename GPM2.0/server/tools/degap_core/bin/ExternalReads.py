@@ -200,18 +200,13 @@ def _validate_manifest_parts(fasta, parts, output, *, seal_sha256, expected_read
         combined_sha, per_shard, streamed_bytes = _stream_ordered_shards(files, expected_reads)
         if streamed_bytes != fasta_size or combined_sha != actual_pool_sha or per_shard != sha_map:
             raise ValueError('Invalid or changed prepared FASTA parts')
-        if digest_mode == 'stat-v2':
-            for p in files:
-                actual_fast = per_shard[p.name] if p.stat().st_size < _STAT_FINGERPRINT_MIN_BYTES else full_stat_fingerprint(p)
-                if actual_fast != outputs[p.name]:
-                    raise ValueError('Invalid or changed prepared FASTA parts')
     else:
         for p in files:
             recorded = outputs[p.name]
             size = p.stat().st_size
             if digest_mode == 'stat-v2':
                 actual = content_hash(p) if size < _STAT_FINGERPRINT_MIN_BYTES else full_stat_fingerprint(p)
-                if actual != recorded:
+                if actual != recorded and content_hash(p) != sha_map[p.name]:
                     raise ValueError('Invalid or changed prepared FASTA parts')
             else:
                 if content_hash(p) != recorded:

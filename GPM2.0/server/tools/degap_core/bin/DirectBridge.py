@@ -4566,11 +4566,53 @@ def choose_reads(rows):
     )
 
 
+def _paf_cigar_identity(fields):
+    """Exact base-level identity eq / (eq + X + I + D) from an --eqx PAF record."""
+    cigar = next((x[5:] for x in fields[12:] if x.startswith("cg:Z:")), "")
+    if not cigar:
+        alen = int(fields[10])
+        return (int(fields[9]) / alen) if alen > 0 else 0.0
+    eq = total = 0
+    for n_str, op in re.findall(r"(\d+)([=XID])", cigar):
+        n = int(n_str)
+        total += n
+        if op == "=":
+            eq += n
+    return (eq / total) if total > 0 else 0.0
+
+
+def _polish_read_passes_identity(fields, read_platform, seed_platform, is_external):
+    """Reject divergent paralogous reads before multi-read consensus polishing."""
+    ident = _paf_cigar_identity(fields)
+    if not is_external:
+        # Flank-anchored full-spanning reads already passed strict bilateral anchor checks.
+        return ident >= (0.95 if read_platform == "hifi" else 0.80)
+    if read_platform == "hifi":
+        return ident >= 0.98
+    return ident >= (0.92 if seed_platform == "hifi" else 0.88)
+
+
+def _polished_passes_guard(candidate, seed_seq, seed_platform):
+    """Prevent consensus polishing from drifting away from a trusted spanning seed."""
+    if not re.fullmatch("[ACGT]+", candidate):
+        return False
+    lo, hi = (0.90, 1.10) if seed_platform == "hifi" else (0.85, 1.15)
+    if not (lo * len(seed_seq) <= len(candidate) <= hi * len(seed_seq)):
+        return False
+    return (
+        _short_clip_similarity(candidate[:64], seed_seq[:64]) >= 0.80
+        and _short_clip_similarity(candidate[-64:], seed_seq[-64:]) >= 0.80
+    )
+
+
 def polish(seed, group, local, threads, work, rejected=()):
     """Polish the isolated insertion only. Independent fragments must map uniquely.
 
-    The seed vote breaks ties. Without racon use a reference-guided partial order
-    alignment: reference columns, deletion edges and alternative insertion paths.
+    When >=3 flank-anchored full-spanning HiFi molecules already support the winning
+    cluster, polish exclusively with those flank-verified reads so unanchored paralogous
+    library reads cannot dilute low-depth subtelomeric/repeat loci. When external local
+    reads are needed (1-2 spanning reads or ONT bridges), enforce platform-appropriate
+    base-level identity thresholds and guard both racon and anchored_poa against drift.
     """
     from collections import Counter
     import shutil
@@ -4579,18 +4621,25 @@ def polish(seed, group, local, threads, work, rejected=()):
     if seed["length"] <= 0:
         return seed["seq"], "overlap_not_polished"
     seq = seed["seq"]
+    seed_platform = seed.get("platform", "ont")
     participants = {c["id"] for c in group} | set(rejected)
     if others and all(s == seq for s in others.values()):
         return seq, "unanimous_full_span_consensus"
+    hifi_spanning = sum(1 for c in group if c.get("platform") == "hifi")
+    use_external_local = not (seed_platform == "hifi" and hifi_spanning >= 3)
     with TemporaryDirectory(dir=work) as tmp:
         d = Path(tmp)
         ref = d / "ref.fa"
         q = d / "queries.fa"
         paf = d / "reads.paf"
         ref.write_text(">bridge\n" + seq + "\n")
-        queries = list(others.values()) + [
-            s for (_, k), s in local.items() if k not in participants
-        ]
+        query_items = [(plat, s) for (plat, _), s in others.items()]
+        if use_external_local:
+            query_items.extend(
+                (plat, s) for (plat, k), s in local.items() if k not in participants
+            )
+        queries = [s for _, s in query_items]
+        query_platforms = [plat for plat, _ in query_items]
         if not queries:
             return seq, "no_independent_polishing_reads"
         if _top_kmer_fraction(seq) >= REPEAT_TOP_KMER_FRAC:
@@ -4600,8 +4649,9 @@ def polish(seed, group, local, threads, work, rejected=()):
                 out.write(f">m{i}\n{s}\n")
         # Pass 1: fast screen without base-level CIGAR DP to pick unique polishing reads.
         screen = d / "screen.paf"
+        align_preset = "map-hifi" if all(p == "hifi" for p in query_platforms) else "map-ont"
         _run_minimap2_wave(
-            [("directbridge.polish.screen", ref, q, screen, "map-ont", ())],
+            [("directbridge.polish.screen", ref, q, screen, align_preset, ())],
             threads,
             parallel=False,
         )
@@ -4617,7 +4667,12 @@ def polish(seed, group, local, threads, work, rejected=()):
                 pre[i].append(f)
         chosen = sorted(
             (i for i, v in pre.items() if len(v) == 1),
-            key=lambda i: (i >= len(others), -int(pre[i][0][10]), i),
+            key=lambda i: (
+                i >= len(others),
+                -(int(pre[i][0][9]) / max(1, int(pre[i][0][10]))),
+                -int(pre[i][0][10]),
+                i,
+            ),
         )[:60]
         if not chosen:
             return seq, "no_unique_polishing_alignments"
@@ -4626,7 +4681,7 @@ def polish(seed, group, local, threads, work, rejected=()):
             for i in chosen:
                 out.write(f">m{i}\n{queries[i]}\n")
         _run_minimap2_wave(
-            [("directbridge.polish.align", ref, q_sub, paf, "map-ont", ("-c", "--eqx"))],
+            [("directbridge.polish.align", ref, q_sub, paf, align_preset, ("-c", "--eqx"))],
             threads,
             parallel=False,
         )
@@ -4635,9 +4690,11 @@ def polish(seed, group, local, threads, work, rejected=()):
             f = line.split("\t")
             i = int(f[0][1:])
             a, b = map(int, f[7:9])
+            is_ext = i >= len(others)
             if (
                 20 <= int(f[11]) < 255
-                and (i >= len(others) or (b - a) >= 0.8 * len(seq))
+                and (is_ext or (b - a) >= 0.8 * len(seq))
+                and _polish_read_passes_identity(f, query_platforms[i], seed_platform, is_ext)
             ):
                 aligned[i].append(f)
         hits = [(i, v[0]) for i, v in aligned.items() if len(v) == 1]
@@ -4653,12 +4710,8 @@ def polish(seed, group, local, threads, work, rejected=()):
                     stdout=stream,
                 )
             polished = list(fasta(out)) if res.returncode == 0 else []
-            if (
-                len(polished) == 1
-                and re.fullmatch("[ACGT]+", polished[0][1])
-                and 0.85 * len(seq) <= len(polished[0][1]) <= 1.15 * len(seq)
-                and _short_clip_similarity(polished[0][1][:64], seq[:64]) >= 0.80
-                and _short_clip_similarity(polished[0][1][-64:], seq[-64:]) >= 0.80
+            if len(polished) == 1 and _polished_passes_guard(
+                polished[0][1], seq, seed_platform
             ):
                 return polished[0][1], "racon"
         # A target-anchored partial order graph. An insertion is ONE allele
@@ -4712,8 +4765,10 @@ def polish(seed, group, local, threads, work, rejected=()):
             path.append(node[2])
             node = prev[node]
         text = "".join(reversed(path))
+        if _polished_passes_guard(text, seq, seed_platform):
+            return text, "anchored_poa"
         return (
-            (text, "anchored_poa")
+            (seq, "consensus_drift_rejected")
             if re.fullmatch("[ACGT]+", text)
             else (seq, "invalid_consensus")
         )

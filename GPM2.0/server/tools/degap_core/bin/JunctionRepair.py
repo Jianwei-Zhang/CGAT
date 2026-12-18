@@ -6,6 +6,7 @@ proposed end edit separately from newly recovered gap sequence.
 """
 from dataclasses import replace
 import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
@@ -433,7 +434,7 @@ class BoundaryVerifier:
                 self.sources.append((platform, str(Path(path).resolve()), cache[path]))
 
     WINDOW_SCREEN_THRESHOLD_BYTES = 4 * 1024 * 1024
-    WINDOW_SCREEN_PAD_BP = 50000
+    WINDOW_SCREEN_PAD_BP = 2000
 
     def _verify_tandem_seam(self, root, draft, cut, probes):
         path = root / "tandem-seam.fa"
@@ -459,40 +460,92 @@ class BoundaryVerifier:
         threads = str(getattr(self.base, "thread", 1))
         screen_lo = max(0, int(window[0]) - self.WINDOW_SCREEN_PAD_BP)
         screen_hi = int(window[1]) + self.WINDOW_SCREEN_PAD_BP
-        screen_cmd = [self.tool, "-x", preset, "--secondary=no", "-t", threads, str(reference), str(queries)]
+        # Slice single-record references to [screen_lo, screen_hi] during coarse read
+        # screening so distant repeats (e.g. mammalian LINE/SINE elements 40 kb away)
+        # cannot generate millions of irrelevant alignments; exact alignment still runs
+        # on the full unmodified reference for identical coordinates and MAPQ.
+        ref_records = []
+        with Path(reference).open("r", encoding="utf-8") as fh:
+            hdr, buf = None, []
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    if hdr is not None:
+                        ref_records.append((hdr, "".join(buf)))
+                    hdr, buf = line[1:].split()[0], []
+                else:
+                    buf.append(line)
+            if hdr is not None:
+                ref_records.append((hdr, "".join(buf)))
+        use_slice = len(ref_records) == 1 and (min(screen_hi, len(ref_records[0][1])) - screen_lo) < len(ref_records[0][1])
+        screen_ref = root/(name+".screen_ref.fa.pending")
+        screen_target = screen_ref if use_slice else Path(reference)
+        # Every downstream consumer (read_support >= anchor+read_margin=700 bp,
+        # exact_seam_witnesses >= 1000 bp) requires a multi-hundred-bp alignment span.
+        # Filtering out short repeat hits (e.g. 592 bp mammalian SINEs) during coarse
+        # screening prevents extracting tens of GB of unrelated reads while remaining
+        # strictly lossless for every read that can pass downstream span checks.
+        min_screen_span = max(0, min(self.policy["anchor"] + self.policy["read_margin"], 700) - 50)
+        screen_cmd = [self.tool, "-x", preset, "--secondary=no", "-t", threads, str(screen_target), str(queries)]
         exact_flags = [self.tool, "-x", preset, "-c", "--cs=long", "--secondary=no", "-t", threads]
         from FamilyTools import stat_fingerprint
-        current_source = stat_fingerprint(queries)
+        current_source = stat_fingerprint(queries) if source_hash else digest(queries)
         if source_hash and current_source != source_hash:
             raise ValueError("Original reads changed during junction validation")
-        identity = fingerprint(["window-v1", screen_cmd, exact_flags, digest(reference), current_source,
-                                self.tool_hash, [screen_lo, screen_hi]])
+        identity = fingerprint(["window-v4", preset, digest(reference), current_source, self.tool_hash,
+                                [screen_lo, screen_hi], use_slice, min_screen_span])
         if receipt.exists():
             saved = read_json(receipt)
             if saved != {"identity": identity, "sha256": digest(path)}:
                 raise ValueError("Completed junction alignment changed")
             return path
+        # Content-addressed locus cache shared across all (L_i, R_j) pairs for the same gap:
+        # multiple version pairs often produce an identical protected.fa and support_window,
+        # avoiding O(R^2) redundant scans of the full read library.
+        cache_dir = self.directory / "_window_cache"
+        shared_paf = cache_dir / (identity + ".paf")
+        shared_receipt = cache_dir / (identity + ".json")
+        if shared_receipt.exists() and shared_paf.exists():
+            saved_shared = read_json(shared_receipt)
+            if saved_shared == {"identity": identity, "sha256": digest(shared_paf)}:
+                tmp_link = path.with_suffix(".paf.pending")
+                try:
+                    if tmp_link.exists():
+                        tmp_link.unlink()
+                    os.link(shared_paf, tmp_link)
+                except OSError:
+                    shutil.copy2(shared_paf, tmp_link)
+                tmp_link.replace(path)
+                atomic_json(receipt, saved_shared)
+                return path
         screen_err = root/(name+".screen.stderr.log")
         keep_ids = set()
-        with screen_err.open("wb") as errors, subprocess.Popen(
-            screen_cmd, stdout=subprocess.PIPE, stderr=errors, text=True
-        ) as proc:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                if not line.strip():
-                    continue
-                row = line.split("\t", 9)
-                if len(row) < 9:
-                    raise ValueError("Malformed junction screen PAF")
-                ts, te = int(row[7]), int(row[8])
-                if te >= screen_lo and ts <= screen_hi:
-                    keep_ids.add(row[0])
-            rc = proc.wait()
-        if rc != 0 or "[ERROR]" in screen_err.read_text(errors="replace"):
-            raise RuntimeError("minimap2 reported a junction alignment error")
         pending = path.with_suffix(".paf.pending")
         candidates = root/(name+".candidates.fa.pending")
         try:
+            if use_slice:
+                slice_seq = ref_records[0][1][screen_lo:min(screen_hi, len(ref_records[0][1]))]
+                screen_ref.write_text(f">{ref_records[0][0]}\n{slice_seq}\n")
+            with screen_err.open("wb") as errors, subprocess.Popen(
+                screen_cmd, stdout=subprocess.PIPE, stderr=errors, text=True
+            ) as proc:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if not line.strip():
+                        continue
+                    row = line.split("\t", 9)
+                    if len(row) < 9:
+                        raise ValueError("Malformed junction screen PAF")
+                    ts, te = int(row[7]), int(row[8])
+                    if (te - ts) < min_screen_span:
+                        continue
+                    if use_slice or (te >= screen_lo and ts <= screen_hi):
+                        keep_ids.add(row[0])
+                rc = proc.wait()
+            if rc != 0 or "[ERROR]" in screen_err.read_text(errors="replace"):
+                raise RuntimeError("minimap2 reported a junction alignment error")
             if not keep_ids:
                 pending.write_text("")
             else:
@@ -505,11 +558,23 @@ class BoundaryVerifier:
             for _ in paf_records(pending):
                 pass
             pending.replace(path)
-            atomic_json(receipt, {"identity": identity, "sha256": digest(path)})
+            paf_sha = digest(path)
+            receipt_data = {"identity": identity, "sha256": paf_sha}
+            atomic_json(receipt, receipt_data)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            shared_tmp = cache_dir / (identity + f".paf.{os.getpid()}.pending")
+            try:
+                os.link(path, shared_tmp)
+            except OSError:
+                shutil.copy2(path, shared_tmp)
+            shared_tmp.replace(shared_paf)
+            atomic_json(shared_receipt, receipt_data)
             return path
         finally:
             if candidates.exists():
                 candidates.unlink()
+            if screen_ref.exists():
+                screen_ref.unlink()
 
     def _align(self, root, name, reference, queries, preset, source_hash=None, *, include_cs=True):
         if not self.tool:
@@ -520,7 +585,7 @@ class BoundaryVerifier:
             command.append("--cs=long")
         command.extend(["--secondary=no", "-t", str(getattr(self.base, "thread", 1)), str(reference), str(queries)])
         from FamilyTools import stat_fingerprint
-        current_source = stat_fingerprint(queries)
+        current_source = stat_fingerprint(queries) if source_hash else digest(queries)
         if source_hash and current_source != source_hash:
             raise ValueError("Original reads changed during junction validation")
         identity = fingerprint([command, digest(reference), current_source, self.tool_hash])
@@ -637,7 +702,10 @@ class BoundaryVerifier:
                                "start": 0, "end": len(text)})
         requires_seam = bool((candidate.evidence or {}).get("requires_seam_read_support"))
         if left_cut > right_cut:
-            trim = target_boundary(anchors["R"], left_cut)
+            try:
+                trim = target_boundary(anchors["R"], left_cut)
+            except ValueError:
+                return None, "unresolved_original_overlap_cut"
             if not 0 < trim <= len(original["R"]):
                 return None, "unresolved_original_overlap_cut"
             if (candidate.evidence or {}).get("tandem_cuts"):
