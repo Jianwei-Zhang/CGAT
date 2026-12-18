@@ -615,6 +615,14 @@ def _evidence_scorecard(anchors, *, decision=None, detail=None, is_guide=False, 
     return f'<div class="repair-ev-card">{chips_html}{table_html}{note_html}</div>'
 
 
+def _guide_display_strand(anchors, guide_geom=None):
+    """Display a guide contig in reverse orientation when all anchors agree on '-', preventing artificial X-crossings."""
+    if guide_geom and guide_geom.get("ori_conflict"):
+        return "+"
+    strands = {h.get("strand") for h in anchors if h.get("strand") in ("+", "-")}
+    return "-" if strands == {"-"} else "+"
+
+
 def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
     donor = e["source"]
     a, b = e["before"]
@@ -710,7 +718,8 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
         return "var(--ds-1)"
 
     if donor:
-        rev = donor["strand"] == "-"
+        display_strand = _guide_display_strand(anchors, guide_geom) if is_guide else donor["strand"]
+        rev = display_strand == "-"
 
         def dx(x):
             xc = max(dmin, min(dmax, x))
@@ -1267,12 +1276,13 @@ def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=No
         lo = min(ab[0] for ab in spans)
         hi = max(ab[1] for ab in spans)
         guide_geom = _analyze_guide_geometry(d["anchors"])
+        g_strand = _guide_display_strand(d["anchors"], guide_geom)
         msg += (
             '<div class="story-meta-strip">'
-            f'<span>{bi("引导参照（未写入 q2）：", "Guide alignment (not inserted): ")}<b>{esc(g["dataset"])} / {esc(g["name"])}</b></span>'
+            f'<span>{bi("引导参照（未写入 q2）：", "Guide alignment (not inserted): ")}<b>{esc(g["dataset"])} / {esc(g["name"])} ({esc(g_strand)})</b></span>'
             '</div>'
         )
-        msg += _zoom({"before": d["before"], "anchors": d["anchors"], "source": {"start": lo, "end": hi, "strand": "+"}},
+        msg += _zoom({"before": d["before"], "anchors": d["anchors"], "source": {"start": lo, "end": hi, "strand": g_strand}},
                      top_label="q1", bottom_label=g["name"], is_guide=True)
         msg += _evidence_scorecard(
             d["anchors"],
@@ -1465,13 +1475,14 @@ def repair_card(lgz, structural=False):
                         g_lo = min(ab[0] for ab in spans)
                         g_hi = max(ab[1] for ab in spans)
                         guide_geom = _analyze_guide_geometry(e["anchors"])
+                        g_strand = _guide_display_strand(e["anchors"], guide_geom)
                         msg.append(
                             f'<div class="repair-subhead"><span>{bi("为什么采纳 · 局部引导比对证据", "Why accepted · Local guide alignment evidence")}</span>'
-                            f'<small>{bi("引导参照（未写入 q1）：", "Guide (not inserted): ")}{esc(g["dataset"])} / {esc(g["name"])}</small></div>'
+                            f'<small>{bi("引导参照（未写入 q1）：", "Guide (not inserted): ")}{esc(g["dataset"])} / {esc(g["name"])} ({esc(g_strand)})</small></div>'
                         )
                         msg.append(
                             _zoom(
-                                {"before": e["before"], "anchors": e["anchors"], "source": {"start": g_lo, "end": g_hi, "strand": "+"}},
+                                {"before": e["before"], "anchors": e["anchors"], "source": {"start": g_lo, "end": g_hi, "strand": g_strand}},
                                 top_label=prior,
                                 bottom_label=g["name"],
                                 is_guide=True,

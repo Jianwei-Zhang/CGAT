@@ -466,14 +466,30 @@ class ReportModalEvidenceTests(unittest.TestCase):
             is_guide=True,
         )
         self.assertIn("Guide span 7,226 bp", svg_gap)
+        # All-minus guide anchors must auto-orient the guide track to (rev) so L/R ribbons do not cross
+        self.assertIn("(rev)", svg_gap)
 
-        # 2. Opposite strands -> explicit orientation conflict, no inferred gap
+        # 2. Opposite strands -> explicit orientation conflict, stays forward '+' (no rev) and no inferred gap
         g_ori = _analyze_guide_geometry([
             {"side": "L", "q": [1000, 5000], "source": [1000, 5000], "strand": "+"},
             {"side": "R", "q": [6000, 10000], "source": [7000, 11000], "strand": "-"},
         ])
         self.assertTrue(g_ori["ori_conflict"])
         self.assertIsNone(g_ori["guide_gap"])
+        svg_ori = _zoom(
+            {
+                "before": [5000, 6000],
+                "source": {"start": 1000, "end": 11000, "strand": "+"},
+                "anchors": [
+                    {"side": "L", "q": [1000, 5000], "source": [1000, 5000], "strand": "+"},
+                    {"side": "R", "q": [6000, 10000], "source": [7000, 11000], "strand": "-"},
+                ],
+            },
+            top_label="q1",
+            bottom_label="contig-ori",
+            is_guide=True,
+        )
+        self.assertNotIn("(rev)", svg_ori)
 
         # 3. Legacy untyped anchors -> returns None (must never invent L/R conflict)
         self.assertIsNone(_analyze_guide_geometry([
