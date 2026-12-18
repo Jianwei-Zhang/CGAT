@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createStore } from "../../../../state/store.js";
 import { createState, __testBuildAssemblyContextMenuItems } from "./tabs-semantics-harness.mjs";
-import { installSubviewWorkspace, changeSubviewWindow, getSubviewWindowStore } from "../subview-workspace-state.js";
+import { installSubviewWorkspace, openBlankSubviewWindow, changeSubviewWindow, getSubviewWindowStore } from "../subview-workspace-state.js";
 import { createSubviewCompositionController } from "../subview-composition-controller.js";
 
 const member = (id, role = "primary") => ({ assemblyCtgId: id, source: { role, datasetId: 11 },
@@ -119,4 +119,19 @@ test("an old menu generation cannot create a view after scope ABA", async () => 
     assemblyCtgId: 2, trackRole: "primary",
   }, "top", { targetWindowId: null, workspaceGeneration: old }), false);
   assert.equal(f.writes(), 0);
+});
+
+test("first Main bar drop targets the chosen blank docked view, then the opposite lane accepts a second bar", async () => {
+  const { store, controller, writes } = fixture();
+  const other = openBlankSubviewWindow(store);
+  const id = openBlankSubviewWindow(store);
+  const drop = (assemblyCtgId, lane) => controller.addContextCtgToComposition(null, store,
+    { assemblyCtgId, trackRole: "primary" }, lane, { targetWindowId: id, draggedOnly: true,
+      workspaceGeneration: store.getState().assembly.subviewWorkspace.generation });
+  assert.equal(await drop(2, "bottom"), true);
+  assert.equal(members(store, id)[0].xBp, 0);
+  assert.equal(await drop(5, "top"), true);
+  assert.deepEqual(members(store, id).map(m => [m.assemblyCtgId, m.lane]), [[2, "bottom"], [5, "top"]]);
+  assert.deepEqual(members(store, other), []);
+  assert.equal(writes(), 2);
 });

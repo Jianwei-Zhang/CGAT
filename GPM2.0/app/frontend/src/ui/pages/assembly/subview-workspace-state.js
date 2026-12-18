@@ -1,5 +1,6 @@
 import { taskProjectKey, taskScopeKey, normalizeSubviewTasks, updateSubviewTasks, restoredSubviewWindows, taskText } from "./subview-task-state.js";
 import { reconcileLocalSubviewWithMain } from "./subview-fragment-reconcile.js";
+import { applySubviewComposition } from "./subview-composition-state.js";
 import { getAppSettings } from "../../../services/app-settings.js";
 // Runtime ownership stays separate from the durable task document. Geometry,
 // focus and evidence never enter project task storage.
@@ -27,6 +28,18 @@ export function startSubviewWindowDraft(assembly) {
   return { ...assembly, subviewWorkspace: { ...assembly.subviewWorkspace, activeId: null },
     subview: null, subviewTrackDragOffsets: [], subviewCompositionViewport: {},
     subviewTrackScrollState: { viewportKey: "", scrollLeft: 0 } };
+}
+
+export function openBlankSubviewWindow(store) {
+  const { assembly } = store.getState();
+  if (!assembly?.subviewWorkspace || !assembly.selectedChrName || assembly.loading || store.localViewRootStore) return null;
+  const draft = startSubviewWindowDraft(assembly);
+  // Let the same workspace logic as Ctrl/Cmd comparisons choose the docked or floating slot.
+  store.setState({ assembly: { ...draft, subview: applySubviewComposition({}, { members: [] }),
+    subviewTrackView: { ...draft.subviewTrackView, fullRange: true, allowSubViewportScale: true },
+    subviewHistoryByKey: {}, subviewAnchorStateByKey: {}, subviewRestoring: false,
+    subviewRestoringSummary: null, subviewRestoreError: "" } });
+  return store.getState().assembly.subviewWorkspace.activeId;
 }
 
 export function reconcileSubviewWorkspace(previous, next, { runtimeScopes } = {}) {

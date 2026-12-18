@@ -1,7 +1,7 @@
 import { createNativeSubviewWindows } from "./subview-native-windows.js";
 import { requestAppPrompt } from "../../shell/app-dialog.js";
 import { constrainLocalViewRect, resizeLocalViewRect, resolveLocalViewWindowGesture } from "./subview-window-geometry.js";
-import { changeSubviewWindow, getSubviewWindowStore, installSubviewWorkspace } from "./subview-workspace-state.js";
+import { changeSubviewWindow, getSubviewWindowStore, installSubviewWorkspace, openBlankSubviewWindow } from "./subview-workspace-state.js";
 import { renderSubviewTaskbar, renderSubviewTaskStatus, subviewTaskMenuItems, renderSubviewDockIcon, syncSubviewPinButton, subviewWindowDescription, subviewWindowAssembly } from "./render-subview-workspace.js";
 
 const runtimes = new WeakMap();
@@ -157,6 +157,18 @@ function createRuntime(root, store, deps) {
     if (action === "activate" && id === suppressTaskClickId && Date.now() < suppressTaskClickUntil) return;
     if (action === "retry-save") { void deps.retryPersistence?.().catch(() => {}).finally(syncChrome); return; }
     if (gesture && action !== "activate") finishGesture(false);
+    if (action === "new-blank") {
+      // Closing Tools returns focus to its owner. Do it before switching the docked slot.
+      deps.closeTools();
+      const created = openBlankSubviewWindow(store);
+      if (!created) return;
+      if (!queued) render();
+      queueMicrotask(() => {
+        if (!destroyed && store.getState().assembly?.subviewWorkspace?.activeId === created)
+          windowNode(created)?.querySelector("[data-local-view-title]")?.focus?.({ preventScroll: true });
+      });
+      return;
+    }
     if (action === "rename" || action === "note") { void editMetadata(id, action); return; }
     if (action === "activate") {
       activate(id);
@@ -169,7 +181,7 @@ function createRuntime(root, store, deps) {
       mountedIds.delete(id);
       windowNode(id)?.remove();
       if (!store.getState().assembly.subviewWorkspace.windows.length) {
-        render(); section()?.querySelector(".subview-guide-tools")?.focus?.({ preventScroll: true }); return;
+        render(); section()?.querySelector(".subview-new-blank")?.focus?.({ preventScroll: true }); return;
       }
     }
     syncChrome();

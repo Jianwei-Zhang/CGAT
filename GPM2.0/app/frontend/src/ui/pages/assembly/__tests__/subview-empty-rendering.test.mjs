@@ -9,7 +9,7 @@ function assertEmptyPanel(state) {
   else assert.doesNotMatch(html, /<h4 class="assembly-view-title">局部视图<\/h4>/);
   assert.doesNotMatch(html, /subview-panel-help|subview-panel-guide/);
   assert.match(html, /subview-empty-guide" data-app-tooltip="[^"]+"\s+data-app-tooltip-overflow>/);
-  assert.match(html, /data-subview-tools-toggle/);
+  assert.match(html, state.assembly.subview?.summary ? /data-subview-tools-toggle/ : /data-local-view-action="new-blank"/);
   assert.doesNotMatch(html, /subview-alignment-card|subview-track-layout|subview-track-svg|subview-track-min-tick-unit-kb/);
 }
 
@@ -54,11 +54,12 @@ test("track-pair renders a single populated lane but hides the graph once both l
 test("empty Subview guidance opts into overflow-only completion in both languages", () => {
   for (const locale of ["zh", "en"]) {
     const html = renderAssemblyPage({ ...createState(), locale });
-    const guide = getMessages(locale, "assembly").subview.guide;
+    const { compareGuide: guide, newBlankView } = getMessages(locale, "assembly").subview;
     const paragraph = html.match(/<p class="muted subview-empty-guide"[^]*?<\/p>/)[0];
     assert.ok(paragraph.includes(`data-app-tooltip="${guide}"`));
     assert.match(paragraph, /data-app-tooltip-overflow/);
     assert.equal(paragraph.replace(/<[^>]*>/g, ""), guide);
-    assert.match(paragraph, /class="subview-guide-tools"/);
+    assert.ok(html.includes(`aria-label="${newBlankView}"`));
+    assert.ok(html.includes(`${newBlankView}</button>`));
   }
 });

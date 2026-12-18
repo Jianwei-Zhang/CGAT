@@ -99,6 +99,12 @@ export function createFinalPathDragCopy(doc, target, options = {}) {
   try { box = region.getBBox(); } catch { return null; }
   if (!(box.width > 0 && box.height > 0)) return null;
   const svg = doc.createElementNS(SVG, "svg");
+  // The floating copy leaves its source panel (and can cross documents).
+  // Preserve the independent marker switches that normally cascade via CSS.
+  for (const attr of ["data-show-telomeres", "data-show-centromeres"]) {
+    const value = bar.closest?.(`[${attr}]`)?.getAttribute?.(attr);
+    if (value === "true" || value === "false") svg.setAttribute(attr, value);
+  }
   const copy = bar.cloneNode(true);
   stripIds(copy); copy.removeAttribute?.("transform");
   disablePointerEvents(copy);

@@ -974,9 +974,11 @@ export function bindAssemblyPage(host, store, options = {}) {
       refreshEvidence: (node, scoped) => refreshSubviewPairwiseEvidence(node, scoped, { rerenderLoading: false }),
       restoreEvidence(node, scoped) {
         const state = scoped.getState();
-        if (!state.assembly.subview?.summary || scoped.isLocalViewAlive?.() === false) return;
+        const summary = state.assembly.subview?.summary;
+        if (!summary || scoped.isLocalViewAlive?.() === false) return;
+        if (summary.mode === "composition" && !summary.members?.length) return;
         scoped.setState({ assembly: { ...state.assembly, subviewRestoring: true,
-          subviewRestoringSummary: state.assembly.subview.summary, subviewRestoreError: "" } });
+          subviewRestoringSummary: summary, subviewRestoreError: "" } });
         rerenderSubviewPanel(node, scoped);
         return restoreAssemblyLocalEvidence(node, scoped, assemblyDataRuntimeDeps, { afterPaint: true });
       },

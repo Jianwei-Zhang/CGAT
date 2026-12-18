@@ -5,7 +5,7 @@ import { bindSubviewWorkspace } from "../subview-workspace-runtime.js";
 import { installSubviewWorkspace, startSubviewWindowDraft, changeSubviewWindow } from "../subview-workspace-state.js";
 import { getAssemblyI18n } from "../i18n.js";
 
-function fixture() {
+function fixture(overrides = {}) {
   const emitter = () => ({ events: new Map(), addEventListener(type, fn) { this.events.set(type, fn); },
     removeEventListener(type) { this.events.delete(type); } });
   const store = createStore({ activeRoute: "assembly", locale: "en", assembly: { selectedChrName: "Chr01",
@@ -26,7 +26,7 @@ function fixture() {
     querySelector: selector => selector === "[data-subview-workspace]" ? section : null };
   let refreshes = 0;
   const runtime = bindSubviewWorkspace(root, store, { getLabels: state => getAssemblyI18n(state).subview,
-    bindWindow() {}, syncTools() {}, render() { throw new Error("unexpected render"); }, refresh() { refreshes++; } });
+    bindWindow() {}, syncTools() {}, render() { throw new Error("unexpected render"); }, refresh() { refreshes++; }, ...overrides });
   const target = edge => ({ closest(selector) {
     if (selector === "[data-local-view-window]") return node;
     if (selector === "[data-local-view-resize]" && edge) return { dataset: { localViewResize: edge } };
@@ -38,6 +38,24 @@ function fixture() {
   return { store, id, node, section, root, doc, win, values, runtime, down, move, event, refreshes: () => refreshes,
     item: () => store.getState().assembly.subviewWorkspace.windows.find(item => item.id === id) };
 }
+
+test("Tools restoring focus to the previous docked window cannot steal a new blank view", async () => {
+  const f = fixture({
+    closeTools() { f.root.events.get("focusin")({ target: { closest: () => f.node } }); },
+    render: () => "<section></section>",
+  });
+  try {
+    f.doc.createElement = () => ({ content: { firstElementChild: { querySelectorAll: () => [] } } });
+    f.section.replaceWith = () => {};
+    changeSubviewWindow(f.store, f.id, "open-docked");
+    const button = { dataset: { localViewAction: "new-blank" } };
+    f.root.events.get("click")(f.event({ target: { closest: () => button } }));
+    await Promise.resolve();
+    const { windows, activeId } = f.store.getState().assembly.subviewWorkspace;
+    assert.equal(activeId, windows[1].id);
+    assert.deepEqual(windows.map(w => [w.floating, w.opened]), [[false, false], [false, true]]);
+  } finally { f.runtime.destroy(); }
+});
 
 test("resize changes DOM geometry during preview and commits/refreshes its owner once", () => {
   const f = fixture(), before = f.store.getState().assembly.subview;

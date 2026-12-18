@@ -2,6 +2,14 @@
 export function resolveSubviewContigDropTarget(node, y, x) {
   const window = node?.closest?.("[data-local-view-window]");
   if (!window || window.hidden || window.inert || window.closest?.("[hidden]")) return null;
+  // A blank composition has no coordinate system yet. Its first member starts
+  // at the origin of the chosen lane, not at an offset from the Main viewport.
+  const empty = node.closest?.("[data-subview-empty-lane]");
+  const emptyLane = empty?.dataset?.subviewEmptyLane;
+  if (emptyLane === "top" || emptyLane === "bottom") {
+    return { kind: "local", surface: empty, window, id: window.dataset.localViewWindow,
+      lane: emptyLane, rect: empty.getBoundingClientRect() };
+  }
   const surface = node.closest?.(".subview-track-scroll");
   const svg = surface?.querySelector?.("svg[data-subview-drop-top-y]");
   if (!svg) return null;

@@ -3,7 +3,7 @@ import { renderEndMarkers } from "./end-markers.js";
 import { renderToolbarGroup } from "./toolbar-groups.js";
 import { renderTrackIdentity } from "./track-identity.js";
 import { resolveReferenceHitDisplayReversed as resolveTrackHitDisplayReversed, resolveSubviewSegmentPairReversed } from "./subview-band-orientation.js";
-import { renderSubviewEmptyGuide, renderSubviewWindowChrome } from "./render-subview-workspace.js";
+import { renderBlankSubviewLanes, renderSubviewEmptyGuide, renderSubviewWindowChrome } from "./render-subview-workspace.js";
 import { renderCompactSubviewAnchors } from "./subview-anchor-metadata.js";
 import { hasDeferredReferenceHits, readReferenceHits, iterateReferenceHitEntries } from "../../../services/workflow/reference-evidence.js";
 import { sourceIntervalProjectionAttrs } from "./source-interval-projection.js";
@@ -877,6 +877,8 @@ function renderSubviewSelectionPanel(assembly, supportContext, trackPrefs, i18n)
     i18n,
     { context: grtResultContext, plan: grtResultPlan, anchorPlan: grtAnchorPlan },
   );
+  const blankWindow = assembly.subviewWindowRendering && subview.summary.mode === "composition"
+    && !subview.summary.members?.length;
   const grtResultToast = assembly?.grtResultToast?.scope === "subview"
     && assembly?.grtResultToast?.chrName === grtResultContext.chrName
     ? `<div class="grt-result-toast" role="status">${escapeHtml(i18n.grtResult.noSubviewLinks)}</div>`
@@ -891,7 +893,7 @@ function renderSubviewSelectionPanel(assembly, supportContext, trackPrefs, i18n)
           ${alignmentCard ? `<button type="button" class="button ghost tiny subview-panel-help" aria-label="${escapeAttr(i18n.subview.helpLabel)}" data-app-tooltip="${escapeAttr(i18n.subview.guide)}">?</button>` : ""}
         </div>
         <div class="subview-panel-title-row assembly-track-inline-controls${alignmentCard ? " subview-track-inline-controls" : ""}" data-subview-toolbar data-grt-result-card="subview" role="group" aria-label="${escapeAttr(i18n.subview.trackControlsAria)}">
-          ${!alignmentCard ? `<p class="muted subview-empty-guide" data-app-tooltip="${escapeAttr(i18n.subview.guide)}" data-app-tooltip-overflow>${escapeHtml(i18n.subview.guide)}</p>` : ""}
+          ${!alignmentCard && !blankWindow ? `<p class="muted subview-empty-guide" data-app-tooltip="${escapeAttr(i18n.subview.guide)}" data-app-tooltip-overflow>${escapeHtml(i18n.subview.guide)}</p>` : ""}
           ${alignmentCard ? `<span class="end-marker-controls">${markerCheckboxes(assembly.trackView, i18n.trackControls, escapeHtml)}</span>` : ""}
           ${alignmentCard ? renderSubviewTrackInlineControls(trackPrefs, i18n, grtResultContext, history, assembly.subviewWindowRendering) : ""}
         </div>
@@ -900,7 +902,7 @@ function renderSubviewSelectionPanel(assembly, supportContext, trackPrefs, i18n)
       ${allBadges && !assembly.subviewWindowRendering ? `<div class="subview-candidate-row">${allBadges}</div>` : ""}
       ${grtResultToast}
       ${subview.error ? `<p class="error-text">${escapeHtml(subview.error)}</p>` : ""}
-      ${alignmentCard}
+      ${blankWindow ? renderBlankSubviewLanes(i18n.subview) : alignmentCard}
     </article>
   `;
 }

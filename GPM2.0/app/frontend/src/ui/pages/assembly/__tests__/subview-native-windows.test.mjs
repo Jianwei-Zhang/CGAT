@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createStore } from "../../../../state/store.js";
 import { createNativeSubviewWindows } from "../subview-native-windows.js";
-import { installSubviewWorkspace, changeSubviewWindow, startSubviewWindowDraft } from "../subview-workspace-state.js";
+import { installSubviewWorkspace, openBlankSubviewWindow, changeSubviewWindow, startSubviewWindowDraft } from "../subview-workspace-state.js";
 import { getAssemblyI18n } from "../i18n.js";
 function fixture({ failOpen = false, floating = true } = {}) {
   const store = createStore({ activeRoute: "assembly", locale: "en", session: { projectId: 1, workspacePath: "fixture" }, assembly: {
@@ -209,5 +209,22 @@ test("late native focus notifications cannot reactivate a hidden task", async ()
     peer.callbacks.onFocusChanged({ payload: true }); await settle();
     assert.equal(f.store.getState().assembly.subviewWorkspace.windows[0].minimized, true);
     assert.equal(peer.calls.at(-1), "hide");
+  } finally { f.manager.destroy(); }
+});
+
+test("blank view stays docked until explicitly floated", () => {
+  const f = fixture({ floating: false });
+  try {
+    const id = openBlankSubviewWindow(f.store);
+    f.manager.sync();
+    assert.equal(f.urls.length, 0);
+    const [previous, blank] = f.store.getState().assembly.subviewWorkspace.windows;
+    assert.equal(previous.opened, false);
+    assert.equal(blank.id, id);
+    assert.equal(blank.floating, false);
+    assert.equal(blank.opened, true);
+    changeSubviewWindow(f.store, id, "open-floating");
+    assert.equal(f.urls.length, 1);
+    assert.equal(f.urls[0].searchParams.get("view"), id);
   } finally { f.manager.destroy(); }
 });

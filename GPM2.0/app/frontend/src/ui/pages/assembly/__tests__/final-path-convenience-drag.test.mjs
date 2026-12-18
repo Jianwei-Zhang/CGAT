@@ -780,3 +780,19 @@ test("Local View to Final Path drop skips own ghost overlay hits and does not fl
   assert.deepEqual(appends[0].opts, { targetChrName: "Chr01", insertIndex: 2 });
   assert.equal(listChildren.length, 2);
 });
+
+test("detached bar copies carry independent live Tel/Cen flags from Main, Local and Final Path", () => {
+  const doc = { createElementNS: (_ns, tag) => createElementStub(tag) };
+  const rect = { getBBox: () => ({ x: 0, y: 0, width: 100, height: 14 }) };
+  for (const selector of ["[data-track-contig-id]", "[data-subview-track-pair-contig-id]", "[data-final-path-segment-id]"]) {
+    for (const tel of [true, false]) for (const cen of [true, false]) {
+      const attrs = { "data-show-telomeres": String(tel), "data-show-centromeres": String(cen) };
+      const panel = { getAttribute: attr => attrs[attr] };
+      const bar = { cloneNode: () => createElementStub("g"), querySelector: () => rect,
+        closest: key => key.includes(selector) ? bar : key.startsWith("[data-show-") ? panel : null };
+      const copy = createFinalPathDragCopy(doc, bar);
+      assert.equal(copy.getAttribute("data-show-telomeres"), String(tel));
+      assert.equal(copy.getAttribute("data-show-centromeres"), String(cen));
+    }
+  }
+});

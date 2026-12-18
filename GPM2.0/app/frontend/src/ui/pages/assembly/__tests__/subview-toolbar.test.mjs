@@ -60,11 +60,11 @@ for (const mode of ["2-contig", "track-pair", "composition"]) {
 }
 
 for (const locale of ["zh", "en"]) {
-  test(`empty ${locale} view keeps only guidance and its inline Tools entry`, () => {
+  test(`empty ${locale} view keeps only guidance and its blank window entry`, () => {
     const state = createState(); state.locale = locale;
     const html = localMarkup(state);
     assert.match(html, /subview-empty-guide/);
-    assert.match(html, /class="subview-guide-tools" data-subview-tools-toggle/);
+    assert.match(html, /class="subview-new-blank" data-local-view-action="new-blank"/);
     assert.doesNotMatch(html, /data-subview-toolbar|subview-panel-title-row|assembly-view-title/);
     assert.doesNotMatch(html, /subview-track-inline-controls|subview-track-alignment-length/);
   });

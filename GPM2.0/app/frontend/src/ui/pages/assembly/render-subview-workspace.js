@@ -1,5 +1,5 @@
 import { LOCAL_VIEW_RESIZE_EDGES } from "./subview-window-geometry.js";
-import { PictureInPicture2, PanelTopClose, Pin, PinOff, Minus, X } from "lucide";
+import { PictureInPicture2, PanelTopClose, Pin, PinOff, Minus, Plus, X } from "lucide";
 const escapeHtml = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 const escapeAttr = escapeHtml;
 const renderChromeSvg = (nodes, size = 15) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${nodes.map(([tag, attrs]) => `<${tag} ${Object.entries(attrs).map(([key, value]) => `${key}="${value}"`).join(" ")}></${tag}>`).join("")}</svg>`;
@@ -105,19 +105,30 @@ export function renderSubviewWindowChrome(assembly, labels, end = false) {
     <strong data-local-view-title tabindex="0" data-app-tooltip="${escapeAttr(tooltip)}">${escapeHtml(title)}</strong></div>`;
 }
 
+function newBlankButton(labels, compact = false) {
+  const label = escapeHtml(labels.newBlankView);
+  return `<button type="button" class="subview-new-blank" data-local-view-action="new-blank"
+    aria-label="${label}"${compact ? ` data-app-tooltip="${label}"` : ""}>${renderChromeSvg(Plus)}${compact ? "" : label}</button>`;
+}
+
 export function renderSubviewEmptyGuide(labels) {
-  const text = escapeHtml(labels.guide);
-  const tool = escapeHtml(labels.tools.toggle);
-  const entry = `<button type="button" class="subview-guide-tools" data-subview-tools-toggle="1"
-    aria-expanded="false">${tool}</button>`;
-  return `<p class="muted subview-empty-guide" data-app-tooltip="${escapeAttr(labels.guide)}"
-    data-app-tooltip-overflow>${text.replace(tool, entry)}</p>`;
+  const text = escapeHtml(labels.compareGuide);
+  return `<div class="subview-quick-start"><p class="muted subview-empty-guide" data-app-tooltip="${text}"
+    data-app-tooltip-overflow>${text}</p>${newBlankButton(labels)}</div>`;
+}
+
+export function renderBlankSubviewLanes(labels) {
+  const lanes = labels.tools.compositionManager.lanes;
+  return `<div class="subview-blank-lanes">${["top", "bottom"].map(lane =>
+    `<div class="subview-blank-lane" data-subview-empty-lane="${lane}"><strong>${escapeHtml(lanes[lane])}</strong>
+      <span>${escapeHtml(labels.dropContig)}</span></div>`).join("")}</div>`;
 }
 
 export function renderSubviewTaskbar(workspace, labels, assembly = {}) {
   if (!workspace?.windows.length) return "";
   const w = labels.window;
   return `<div class="subview-taskbar" data-local-view-generation="${workspace.generation}" role="toolbar" aria-label="${escapeAttr(w.taskbar)}">
+    ${newBlankButton(labels, true)}
     ${workspace.windows.map(item => `<div class="subview-task${workspace.activeId === item.id ? " is-active" : ""}${item.minimized ? " is-minimized" : ""}" data-subview-task="${item.id}" draggable="false">
       <button type="button" data-local-view-action="activate" data-local-view-id="${item.id}"
         aria-expanded="${!item.minimized && item.opened !== false}" ${assembly.subviewNativeWindows && item.floating ? "" : `aria-controls="${item.id}"`} class="subview-task-name"

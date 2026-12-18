@@ -35,3 +35,16 @@ test("drop lanes use scaled destination geometry and reject rulers and hidden wi
   assert.equal(resolveSubviewContigDropTarget(node, 730).lane, "bottom");
   window.hidden = true; assert.equal(resolveSubviewContigDropTarget(node, 420), null);
 });
+
+test("an empty Local View accepts either lane without inventing a genomic drop coordinate", () => {
+  const window = { dataset: { localViewWindow: "local-2" }, closest: () => null };
+  for (const lane of ["top", "bottom"]) {
+    const rect = { left: 10, width: 300, top: 50, bottom: 140 };
+    const surface = { dataset: { subviewEmptyLane: lane }, getBoundingClientRect: () => rect };
+    const node = { closest: selector => selector === "[data-local-view-window]" ? window : selector === "[data-subview-empty-lane]" ? surface : null };
+    assert.deepEqual(resolveSubviewContigDropTarget(node, 100, 200), { kind: "local", surface, window, id: "local-2", lane, rect });
+    window.inert = true;
+    assert.equal(resolveSubviewContigDropTarget(node, 100, 200), null);
+    window.inert = false;
+  }
+});

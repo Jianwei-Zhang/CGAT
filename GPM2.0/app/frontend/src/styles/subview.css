@@ -1124,11 +1124,24 @@
   .subview-render-status::before { animation: none; }
 }
 
-/* Local comparisons: the idle row is text-only; open views live in a taskbar. */
-.subview-guide-tools {
-  display: inline; padding: 0; border: 0; background: none; color: inherit;
-  font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
+/* Keep the create action reachable even if the comparison hint is truncated. */
+.subview-quick-start { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.subview-quick-start .subview-empty-guide { flex: 0 1 auto; }
+.subview-new-blank {
+  display: inline-flex; align-items: center; justify-content: center; flex: none; gap: 4px;
+  height: 26px; min-height: 0; padding: 0 8px; white-space: nowrap;
+  border: 1px solid var(--border-default); border-radius: 5px; background: var(--surface-panel);
+  color: var(--text-primary); font-size: var(--font-small); cursor: pointer;
 }
+.subview-new-blank:hover { background: var(--surface-hover, #8882); border-color: var(--border-strong); }
+.subview-taskbar .subview-new-blank { width: 26px; padding: 0; }
+.subview-blank-lanes { display: grid; gap: 10px; padding: 12px; }
+.subview-blank-lane {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 6px; min-height: 120px; border-radius: var(--card-radius); border: 1px dashed var(--border-strong);
+  background: var(--surface-subtle); color: var(--text-muted); font-size: var(--font-small);
+}
+.subview-blank-lane strong { color: var(--text-secondary); font-weight: 600; }
 [data-subview-workspace] { position: relative; isolation: isolate; z-index: 20; min-width: 0; }
 .subview-taskbar { position: relative; z-index: 0; width: fit-content; max-width: 100%; display: flex; gap: 4px; padding: 2px 0; overflow-x: auto; min-width: 0; }
 .subview-task { display: flex; flex: 0 0 auto; height: 26px; box-sizing: border-box; max-width: 220px; font-size: var(--font-small); border: 1px solid var(--border-default);
@@ -1191,7 +1204,7 @@
 .subview-window [data-subview-toolbar] .subview-history-controls .button { height: 100%; min-height: 0; }
 /* Keep the window buttons reachable; only parameter groups wrap on narrow views. */
 .subview-window:not(.is-floating) { position: relative; z-index: 0; }
-.subview-window button:focus-visible, .subview-task button:focus-visible, .subview-guide-tools:focus-visible {
+.subview-window button:focus-visible, .subview-task button:focus-visible, .subview-new-blank:focus-visible {
   outline: 2px solid var(--accent, #527ee9); outline-offset: -2px;
 }
 

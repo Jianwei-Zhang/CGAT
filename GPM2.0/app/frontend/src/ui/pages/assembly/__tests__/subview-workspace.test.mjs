@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createStore } from "../../../../state/store.js";
-import { installSubviewWorkspace, startSubviewWindowDraft, getSubviewWindowStore, changeSubviewWindow } from "../subview-workspace-state.js";
+import { installSubviewWorkspace, openBlankSubviewWindow, startSubviewWindowDraft, getSubviewWindowStore, changeSubviewWindow } from "../subview-workspace-state.js";
 import { subviewWindowDescription, subviewWindowAssembly, renderSubviewEmptyGuide } from "../render-subview-workspace.js";
 import { constrainLocalViewPosition } from "../subview-workspace-runtime.js";
 import { createSubviewPairwiseController } from "../subview-pairwise-controller.js";
@@ -25,13 +25,14 @@ function enter(store, value) {
   return store.getState().assembly.subviewWorkspace.activeId;
 }
 
-test("idle Local View is guidance only, with the inline Tools entry in both languages", () => {
+test("idle Local View offers a blank window alongside the comparison hint in both languages", () => {
   for (const locale of ["en", "zh"]) {
     const state = createState(); state.locale = locale;
     const html = renderAssemblyPage(state);
     const panel = html.match(/<article class="subview-selection-panel"[^]*?<\/article>/)[0];
     assert.doesNotMatch(panel, /assembly-view-title|subview-panel-head|subview-tools-toggle"/);
-    assert.match(panel, /class="subview-guide-tools" data-subview-tools-toggle="1"/);
+    assert.match(panel, /data-local-view-action="new-blank"/);
+    assert.doesNotMatch(panel, /data-subview-tools-toggle|通过「工具」|via Tools/);
     assert.match(panel, /data-app-tooltip-overflow/);
   }
 });
@@ -68,6 +69,10 @@ test("new Local Views honor localViewDefaultMode=floating and localViewDefaultPi
     assert.equal(win.floating, true);
     assert.equal(win.pinned, false);
     assert.equal(win.opened, true);
+    const blank = openBlankSubviewWindow(store);
+    const item = store.getState().assembly.subviewWorkspace.windows.find(item => item.id === blank);
+    assert.equal(item.floating, true);
+    assert.equal(item.pinned, false);
   } finally {
     setAppSettings(DEFAULT_APP_SETTINGS, { persist: false });
   }
@@ -196,8 +201,8 @@ test("window drag bounds keep controls reachable, including small viewports", ()
 });
 
 test("guide escapes text and window state is not added to persisted Local View fields", () => {
-  const html = renderSubviewEmptyGuide({ guide: "<Tools> & text", tools: { toggle: "Tools" } });
-  assert.match(html, /&lt;<button/); assert.match(html, /&amp; text/);
+  const html = renderSubviewEmptyGuide({ compareGuide: "<Tools> & text", newBlankView: 'New "view"' });
+  assert.match(html, /&lt;Tools&gt; &amp; text/); assert.match(html, /aria-label="New &quot;view&quot;"/);
   const store = fixture(); enter(store, summary(2, 5));
   assert.equal(store.getState().assembly.subview.subviewWorkspace, undefined);
 });
@@ -310,4 +315,29 @@ test("resized geometry survives minimize, activation and docking without enterin
   assert.equal(getSubviewWindowStore(store, id).getState().assembly.subview, before);
   assert.equal(item.snapshot.width, undefined);
   assert.match(renderAssemblyPage(store.getState()), /--local-width:820px;--local-height:510px/);
+});
+
+test("blank view docks by default, offers two drop lanes and keeps previous docked task and its history isolated", () => {
+  const store = fixture();
+  const docked = enter(store, summary(2, 5));
+  store.setState({ assembly: { ...store.getState().assembly, subviewHistoryByKey: { previous: {} },
+    subviewCompositionViewport: { bpPerPx: 100 }, subviewTrackDragOffsets: [{ offsetBp: 50 }] } });
+  const original = getSubviewWindowStore(store, docked).getState().assembly.subview;
+  const blank = openBlankSubviewWindow(store);
+  const { assembly } = store.getState();
+  const { windows, activeId } = assembly.subviewWorkspace;
+  assert.equal(activeId, blank);
+  assert.deepEqual(windows.map(w => [w.floating, w.opened]), [[false, false], [false, true]]);
+  assert.equal(windows[0].snapshot.subview, original);
+  assert.deepEqual(assembly.subview.summary.members, []);
+  assert.deepEqual(assembly.subviewHistoryByKey, {});
+  assert.deepEqual(assembly.subviewCompositionViewport, {});
+  assert.deepEqual(assembly.subviewTrackDragOffsets, []);
+  const markup = renderAssemblyPage(store.getState());
+  assert.match(markup, /data-local-view-action="new-blank"/);
+  assert.match(markup, /data-subview-empty-lane="top"[\s\S]*Drag a contig here[\s\S]*data-subview-empty-lane="bottom"/);
+  assert.notEqual(openBlankSubviewWindow(store), blank);
+  assert.equal(store.getState().assembly.subviewWorkspace.windows.length, 3);
+  store.setState({ assembly: { ...store.getState().assembly, loading: true } });
+  assert.equal(openBlankSubviewWindow(store), null);
 });
