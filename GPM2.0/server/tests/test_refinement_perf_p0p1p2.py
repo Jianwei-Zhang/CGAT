@@ -532,9 +532,19 @@ class CGATRound2ReviewFixTests(unittest.TestCase):
             out_dir.mkdir()
             degap_ext._validate_manifest_parts(big_fa, parts_dir, out_dir, seal_sha256=seal, expected_reads=1, strict=False)
 
-            # (a) Altering ONLY a digest value in parts.json fails closed in BOTH CGAT and DEGAP!
+            # (a) A stat-v2 fingerprint is not a content digest. CGAT rejects a shard-only
+            # stat change; the pinned DEGAP runtime rehashes the shard before reuse.
             manifest.chmod(0o644)
             bad_rec = dict(rec, outputs={chunk.name: "0" * 64})
+            manifest.write_text(json.dumps(bad_rec))
+            with self.assertRaises(ToolError):
+                ref_reads.prepare_degap_parts_for_pool(big_fa, 1, seal)
+            with patch.object(degap_ext, "content_hash", wraps=degap_ext.content_hash) as hashed:
+                degap_ext._validate_manifest_parts(big_fa, parts_dir, out_dir, seal_sha256=seal, expected_reads=1, strict=False)
+                hashed.assert_any_call(chunk)
+
+            # A failed content check must reject reuse, even when the file size is unchanged.
+            bad_rec["sha256_outputs"] = {chunk.name: "0" * 64}
             manifest.write_text(json.dumps(bad_rec))
             with self.assertRaises(ToolError):
                 ref_reads.prepare_degap_parts_for_pool(big_fa, 1, seal)
