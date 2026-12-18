@@ -96,7 +96,9 @@ export function createSubviewFragmentSyncRuntime(deps) {
           if (!isCurrent() || !sameIdentity(store.getState(), before)) return false;
           const latest = store.getState();
           if (latest.assembly.error) throw new Error(latest.assembly.error);
-          const composition = reconcileLocalCompositionWithMain(desired.composition, latest.assembly.chrCtgs, latest.assembly.deletedCtgs, { materializeSplits: true });
+          const mainDatasetId = latest.assembly.primaryTrackDatasetId ?? latest.assembly.trackView?.primaryTrackDatasetId;
+          const composition = reconcileLocalCompositionWithMain(desired.composition, latest.assembly.chrCtgs,
+            latest.assembly.deletedCtgs, { mainDatasetId, materializeSplits: true });
           const historyKey = installed.subview.historyKey;
           const record = installed.subviewHistoryByKey?.[historyKey];
           if (!record) throw new Error("Local View history snapshot is missing");
@@ -105,7 +107,7 @@ export function createSubviewFragmentSyncRuntime(deps) {
             .map((ctg) => Number(ctg.assemblyCtgId)).filter((id) => !oldDeletedIds.has(id)) : [];
           const rebind = (snapshot) => snapshot?.kind === "composition" ? { ...snapshot,
             composition: reconcileLocalCompositionWithMain(snapshot.composition, latest.assembly.chrCtgs,
-              latest.assembly.deletedCtgs, { recoverDeletedCtgIds }),
+              latest.assembly.deletedCtgs, { mainDatasetId, recoverDeletedCtgIds }),
           } : snapshot;
           // loadAssemblyView reads the pre-mutation persisted history. Never use
           // that older record as the source for this newly committed local edit.

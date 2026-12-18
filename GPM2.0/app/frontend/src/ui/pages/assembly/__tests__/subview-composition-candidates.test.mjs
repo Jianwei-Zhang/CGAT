@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   buildSubviewCompositionCandidates,
   filterSubviewCompositionCandidates,
+  resolveSubviewCompositionCandidate,
 } from "../subview-composition-candidates.js";
 
 test("candidate projection includes all datasets and distinguishes same names by stable identity", () => {
@@ -31,6 +32,10 @@ test("alternate phased and mirror presentations retain source identity but share
   assert.equal(candidates.length, 3);
   assert.equal(new Set(candidates.map((entry) => entry.entityKey)).size, 1);
   assert.equal(new Set(candidates.map((entry) => entry.sourceKey)).size, 3);
+  const bottom = { ...candidates[0], sourceKey: "primary:20:mother:0:0:",
+    source: { ...candidates[0].source, role: "primary" } };
+  assert.equal(resolveSubviewCompositionCandidate(candidates, bottom), candidates[0]);
+  assert.equal(resolveSubviewCompositionCandidate(candidates.slice(1), bottom), null);
 });
 
 test("reference segments use chromosome range identity instead of their backing assembly contig", () => {

@@ -2,7 +2,7 @@ import { changeSubviewWindow, getSubviewWindowStore, startSubviewWindowDraft, su
 import { collectSubviewAnchorScene, buildSubviewAnchorObjectId } from "./subview-anchor-objects.js";
 import { sliceLocalMember, memberSourceInterval } from "./subview-fragment-model.js";
 import { memberAnchorEndpointKey } from "./subview-fragment-model.js";
-import { buildSubviewCompositionCandidates } from "./subview-composition-candidates.js";
+import { buildSubviewCompositionCandidates, sameMotherDataset } from "./subview-composition-candidates.js";
 import {
   addSubviewCompositionMembers,
   applySubviewComposition,
@@ -651,6 +651,8 @@ export function createSubviewCompositionController({
     const generation = options.workspaceGeneration ?? initial.assembly.subviewWorkspace?.generation;
     const current = () => subviewWorkspaceScope(rootStore.getState()) === scope
       && rootStore.getState().assembly.subviewWorkspace?.generation === generation
+      && rootStore.getState().assembly.supportDatasetId === initial.assembly.supportDatasetId
+      && rootStore.getState().assembly.primaryTrackDatasetId === initial.assembly.primaryTrackDatasetId
       && store.isLocalViewAlive?.() !== false;
     if (explicitTarget && options.targetWindowId) {
       if (!initial.assembly.subviewWorkspace?.windows.some(item => item.id === options.targetWindowId)) return false;
@@ -671,6 +673,7 @@ export function createSubviewCompositionController({
     let latest = store.getState();
     const assemblyCtgId = normalizeSupportDatasetId(ctgContext?.assemblyCtgId);
     const role = String(ctgContext?.trackRole || "").trim();
+    const sourceTrack = { role, datasetId: ctgContext?.datasetId, isMirror: ctgContext?.isMirror };
     const candidates = latest.assembly?.subviewCompositionCandidates || [];
     const selectedIds = (Array.isArray(initial.assembly?.trackSelectedCtgIds)
       ? initial.assembly.trackSelectedCtgIds : [])
@@ -680,9 +683,10 @@ export function createSubviewCompositionController({
       ? Array.from(new Set(selectedIds))
       : [assemblyCtgId].filter(Boolean);
     let selectedCandidates = targetIds.map(targetId => candidates.find(entry => {
-      if (entry.assemblyCtgId !== targetId || (role && entry.source?.role !== role)) return false;
+      if (entry.assemblyCtgId !== targetId) return false;
       const source = entry.source || {};
       if (ctgContext.datasetId && Number(source.datasetId) !== Number(ctgContext.datasetId)) return false;
+      if (role && source.role !== role && !sameMotherDataset(source, sourceTrack)) return false;
       if (ctgContext.phasedTrackId && Number(source.phasedTrackId) !== Number(ctgContext.phasedTrackId)) return false;
       if (ctgContext.phasedTrackItemId && Number(source.phasedItemId) !== Number(ctgContext.phasedTrackItemId)) return false;
       if (ctgContext.phasedHaplotypeKey && source.hap !== ctgContext.phasedHaplotypeKey) return false;

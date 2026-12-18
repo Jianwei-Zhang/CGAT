@@ -1,3 +1,4 @@
+import { subviewSourceAssembly } from "./subview-source-tracks.js";
 import { LOCAL_VIEW_RESIZE_EDGES } from "./subview-window-geometry.js";
 import { PictureInPicture2, PanelTopClose, Pin, PinOff, Minus, Plus, X } from "lucide";
 const escapeHtml = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
@@ -12,6 +13,7 @@ export function subviewWindowAssembly(state) {
 
 // One identity/description contract for task buttons, window chrome and destinations.
 export function subviewWindowDescription(item, labels, assembly = {}) {
+  assembly = subviewSourceAssembly(assembly, item);
   const w = labels.window;
   const summary = item.snapshot?.subview?.summary;
   const number = item.number ?? String(item.id).split("-").at(-1);
@@ -23,7 +25,7 @@ export function subviewWindowDescription(item, labels, assembly = {}) {
   const dataset = entry => {
     const value = entry?.role || entry?.source?.role;
     const id = entry?.datasetId || entry?.source?.datasetId
-      || (value === "primary" || value === "phased" ? assembly.subviewWindowPrimaryDatasetId
+      || (value === "primary" || value === "phased" ? assembly.primaryTrackDatasetId ?? assembly.subviewWindowPrimaryDatasetId
         : value === "support" ? assembly.supportDatasetId : null);
     return entry?.source?.datasetName || assembly.subviewWindowDatasets?.find(ds => Number(ds.datasetId) === Number(id))?.name
       || assembly.subviewWindowDatasets?.find(ds => Number(ds.datasetId) === Number(id))?.label || "";

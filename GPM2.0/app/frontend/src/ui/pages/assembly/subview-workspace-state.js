@@ -1,6 +1,7 @@
 import { taskProjectKey, taskScopeKey, normalizeSubviewTasks, updateSubviewTasks, restoredSubviewWindows, taskText } from "./subview-task-state.js";
 import { reconcileLocalSubviewWithMain } from "./subview-fragment-reconcile.js";
 import { applySubviewComposition } from "./subview-composition-state.js";
+import { mainTrackDatasets, retainSubviewTracks } from "./subview-source-tracks.js";
 import { getAppSettings } from "../../../services/app-settings.js";
 // Runtime ownership stays separate from the durable task document. Geometry,
 // focus and evidence never enter project task storage.
@@ -16,7 +17,7 @@ const windowStores = new WeakMap();
 
 export function subviewWorkspaceScope(state) {
   return JSON.stringify([state.session?.workspacePath, state.session?.projectId,
-    state.assembly?.selectedChrName, state.assembly?.supportDatasetId]);
+    state.assembly?.selectedChrName]);
 }
 
 export function captureSubviewWindow(assembly) {
@@ -53,7 +54,7 @@ export function reconcileSubviewWorkspace(previous, next, { runtimeScopes } = {}
   if (!projectChanged && runtimeScopes && previousWorkspace && previousWorkspace.scope !== subviewWorkspaceScope(next)) {
     // Keep window placement/focus for in-session Chr round trips. Large derived
     // pairwise arrays are deliberately not retained; they reload behind fences.
-    runtimeScopes.set(previousWorkspace.scope, { ...previousWorkspace,
+    runtimeScopes.set(previousWorkspace.scope, { ...previousWorkspace, retainedTracks: undefined,
       windows: previousWorkspace.windows.map(item => ({ ...item, snapshot: { ...item.snapshot,
         subview: item.snapshot.subview ? { ...item.snapshot.subview, pairwiseEvidence: null } : null,
         subviewRestoring: false, subviewRestoringSummary: null, subviewRestoreError: "",
@@ -95,7 +96,17 @@ export function reconcileSubviewWorkspace(previous, next, { runtimeScopes } = {}
     workspace = { ...workspace, loadActiveId: null };
   }
   let windows = workspace.windows;
-  if (!assembly.loading && (previous.assembly?.chrCtgs !== assembly.chrCtgs
+  const sameScope = previousWorkspace?.generation === workspace.generation;
+  const switchedTracks = sameScope && (previous.assembly.supportDatasetId !== assembly.supportDatasetId
+    || previous.assembly.primaryTrackDatasetId !== assembly.primaryTrackDatasetId);
+  if (switchedTracks) {
+    // Legacy tasks did not record the lower slot. Keep the dataset they were
+    // actually displaying before the first switch instead of following Main.
+    const { primary } = mainTrackDatasets(previous.assembly);
+    if (primary) windows = windows.map(item => item.sourceDatasets?.primary || item.snapshot.subview?.summary?.mode === "composition"
+      ? item : { ...item, sourceDatasets: { ...item.sourceDatasets, primary } });
+  }
+  if (!assembly.loading && !switchedTracks && (previous.assembly?.chrCtgs !== assembly.chrCtgs
     || previous.assembly?.deletedCtgs !== assembly.deletedCtgs)) {
     windows = windows.map(item => {
       if (item.id === workspace.activeId) return item;
@@ -120,7 +131,7 @@ export function reconcileSubviewWorkspace(previous, next, { runtimeScopes } = {}
       if (!floating) {
         windows = windows.map(item => !item.floating ? { ...item, opened: false } : item);
       }
-      windows = [...windows, { id: activeId, number: windows.length + 1, snapshot, name: "", note: "", opened: true, floating, minimized: false, pinned,
+      windows = [...windows, { id: activeId, number: windows.length + 1, snapshot, sourceDatasets: mainTrackDatasets(assembly), name: "", note: "", opened: true, floating, minimized: false, pinned,
         x: 80 + windows.length % 6 * 24, y: 100 + windows.length % 6 * 24, z: Math.max(0, ...windows.map(item => item.z)) + 1 }];
     } else {
       windows = windows.map(item => item.id === activeId ? { ...item, snapshot } : item);
@@ -130,6 +141,9 @@ export function reconcileSubviewWorkspace(previous, next, { runtimeScopes } = {}
     activeId = null;
   }
   windows = windows.map((item, index) => item.number === index + 1 ? item : { ...item, number: index + 1 });
+  if (switchedTracks || (sameScope && windows.length < previousWorkspace.windows.length)) {
+    workspace = { ...workspace, retainedTracks: retainSubviewTracks(previous.assembly, assembly, windows) };
+  }
   assembly = { ...assembly, subviewWorkspace: { ...workspace, windows, activeId, nextId,
     pendingSelection: activeId ? null : assembly.subview } };
   document = updateSubviewTasks(document, assembly);

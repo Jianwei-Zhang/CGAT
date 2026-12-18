@@ -1,3 +1,4 @@
+import { subviewSourceAssembly } from "./subview-source-tracks.js";
 import { hasDeferredReferenceHits } from "../../../services/workflow/reference-evidence.js";
 import { normalizeSubviewTrackPairLayoutViewport } from "./subview-removal-viewport.js";
 import {
@@ -1050,6 +1051,7 @@ export function buildRefSubviewCtgPool(refTrackMembers, { datasetId = null } = {
 }
 
 export function buildSubviewTrackPairPoolsFromAssembly(assembly) {
+  assembly = subviewSourceAssembly(assembly);
   const deletedCtgs = Array.isArray(assembly?.deletedCtgs) ? assembly.deletedCtgs : [];
   const trackPrefs = resolveTrackPrefs(assembly?.trackView);
   const minSupportLengthBp = Math.max(0, normalizeNonNegativeInt(trackPrefs?.supportDsCtgLen) ?? 0);

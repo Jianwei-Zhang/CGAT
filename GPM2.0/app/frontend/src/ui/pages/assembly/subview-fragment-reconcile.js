@@ -21,7 +21,7 @@ function sourceOf(ctg) {
 // because it has the same source sequence. Missing source intervals are removed
 // from ordinary local snapshots. Explicit local history recovery (and legacy
 // undo-split objects) may retain archived backing, never a native Main entity.
-export function reconcileLocalCompositionWithMain(composition, mainCtgs, deletedCtgs = [], { recoverDeletedCtgIds = [], materializeSplits = false } = {}) {
+export function reconcileLocalCompositionWithMain(composition, mainCtgs, deletedCtgs = [], { recoverDeletedCtgIds = [], materializeSplits = false, mainDatasetId = null } = {}) {
   const deletedSources = (Array.isArray(deletedCtgs) ? deletedCtgs : []).filter((ctg) => ctg.sourceRange).map((ctg) => ({
     ...ctg, sourceFragment: { ...ctg.sourceRange, groupKey: ctg.sourceGroupKey || `assembly:${ctg.assemblyCtgId}` },
   }));
@@ -30,6 +30,9 @@ export function reconcileLocalCompositionWithMain(composition, mainCtgs, deleted
     && source.sourceStart > 0 && source.sourceEnd >= source.sourceStart);
   for (const member of current.members.slice()) {
     if (!["primary", "phased"].includes(member.source.role)) continue;
+    // A dataset switch is not a deletion. Only the loaded Main dataset can
+    // establish that a primary or phased source was split, flipped or deleted.
+    if (mainDatasetId && member.source.datasetId && Number(mainDatasetId) !== member.source.datasetId) continue;
     const range = memberSourceInterval(member);
     const originalIds = new Set(range.parts.map((part) => part.assemblyCtgId));
     // An N-delimited parent receives a manual group at its first real cut.
@@ -94,7 +97,7 @@ export function reconcileLocalCompositionWithMain(composition, mainCtgs, deleted
   }
   if (current.deletedFragments?.length) {
     current.deletedFragments = current.deletedFragments.flatMap((entry) => {
-      const rebound = reconcileLocalCompositionWithMain({ members: [entry.member] }, [...(mainCtgs || []), ...deletedSources]);
+      const rebound = reconcileLocalCompositionWithMain({ members: [entry.member] }, [...(mainCtgs || []), ...deletedSources], [], { mainDatasetId });
       return rebound.members.map((member) => ({ ...entry, member }));
     });
   }
@@ -104,10 +107,11 @@ export function reconcileLocalCompositionWithMain(composition, mainCtgs, deleted
 export function reconcileLocalSubviewWithMain(assembly) {
   if (!assembly || !Array.isArray(assembly.chrCtgs)) return assembly;
   const key = `composition:${encodeURIComponent(String(assembly.selectedChrName || ""))}`;
+  const mainDatasetId = assembly.primaryTrackDatasetId ?? assembly.trackView?.primaryTrackDatasetId;
   const transform = (snapshot, materializeSplits = false) => {
-    if (snapshot?.kind === "composition") return { ...snapshot, composition: reconcileLocalCompositionWithMain(snapshot.composition, assembly.chrCtgs, assembly.deletedCtgs, { materializeSplits }) };
+    if (snapshot?.kind === "composition") return { ...snapshot, composition: reconcileLocalCompositionWithMain(snapshot.composition, assembly.chrCtgs, assembly.deletedCtgs, { mainDatasetId, materializeSplits }) };
     if (snapshot?.kind !== "legacy" || !snapshot.sourceProjection) return snapshot;
-    const rebound = reconcileLocalCompositionWithMain(snapshot.sourceProjection, assembly.chrCtgs, assembly.deletedCtgs, { materializeSplits });
+    const rebound = reconcileLocalCompositionWithMain(snapshot.sourceProjection, assembly.chrCtgs, assembly.deletedCtgs, { mainDatasetId, materializeSplits });
     return JSON.stringify(rebound) === JSON.stringify(normalizeSubviewComposition(snapshot.sourceProjection)) ? snapshot
       : { kind: "composition", composition: rebound };
   };
@@ -120,7 +124,7 @@ export function reconcileLocalSubviewWithMain(assembly) {
   let subview = assembly.subview?.summary?.mode === "composition" ? applySubviewComposition(assembly.subview,
     reconcileLocalCompositionWithMain({ members: assembly.subview.summary.members, deletedFragments: assembly.subview.summary.deletedFragments,
       layoutGapBp: assembly.subview.summary.layoutGapBp, activeAnchors: assembly.subview.activeAnchors,
-      manualAnchors: assembly.subview.manualAnchors }, assembly.chrCtgs, assembly.deletedCtgs, { materializeSplits: true })) : assembly.subview;
+      manualAnchors: assembly.subview.manualAnchors }, assembly.chrCtgs, assembly.deletedCtgs, { mainDatasetId, materializeSplits: true })) : assembly.subview;
   if (assembly.subview?.historyKey === key && record?.current?.kind === "legacy"
     && subviewHistoryByKey[key]?.current?.kind === "composition") {
     subview = applySubviewComposition(subview, subviewHistoryByKey[key].current.composition);

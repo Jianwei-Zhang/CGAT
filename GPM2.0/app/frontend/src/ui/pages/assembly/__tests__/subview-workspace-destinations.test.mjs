@@ -135,3 +135,24 @@ test("first Main bar drop targets the chosen blank docked view, then the opposit
   assert.deepEqual(members(store, other), []);
   assert.equal(writes(), 2);
 });
+
+test("Main bottom and top slots can show non-primary and project-primary data without changing source identities", async () => {
+  const { store, controller, writes } = fixture(async () => ({ items: [
+    { assemblyCtgId: 76, datasetId: 3, name: "contig_76", totalLength: 1200 },
+    { assemblyCtgId: 44, datasetId: 4, name: "contig-0000444", totalLength: 1200 },
+  ] }));
+  store.setState({ assembly: { ...store.getState().assembly, primaryDatasetId: 4,
+    primaryTrackDatasetId: 3, supportDatasetId: 4 } });
+  const id = openBlankSubviewWindow(store);
+  const drop = (assemblyCtgId, datasetId, trackRole, lane, extra = {}) => controller.addContextCtgToComposition(null,
+    store, { assemblyCtgId, datasetId, trackRole, ...extra }, lane, { targetWindowId: id, draggedOnly: true });
+  assert.equal(await drop(76, 4, "primary", "top"), false, "different dataset");
+  assert.equal(await drop(76, null, "primary", "top"), false, "missing dataset for cross-role match");
+  assert.equal(await drop(44, 4, "support", "bottom", { isMirror: true }), false, "not a mirror");
+  assert.equal(await drop(76, 3, "primary", "top", { refOrient: "-" }), true);
+  assert.equal(await drop(44, 4, "support", "bottom"), true);
+  assert.deepEqual(members(store, id).map(m => [m.assemblyCtgId, m.source.datasetId, m.source.role, m.lane]),
+    [[76, 3, "support", "top"], [44, 4, "primary", "bottom"]]);
+  assert.equal(members(store, id)[0].baseOrientation, "-");
+  assert.equal(writes(), 2);
+});

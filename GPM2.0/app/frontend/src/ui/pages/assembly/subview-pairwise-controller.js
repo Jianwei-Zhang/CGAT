@@ -1,8 +1,10 @@
 import { getSubviewWindowStore } from "./subview-workspace-state.js";
+import { loadMissingSubviewTracks } from "./subview-source-tracks.js";
 import { ensureSubviewReferenceEvidence, missingSubviewReferenceEvidence } from "./reference-evidence-loading.js";
 import { currentAssemblyViewRequest } from "./assembly-view-request.js";
 import { memberBackingIds } from "./subview-fragment-model.js";
 import {
+  listChrViewCtgs as requestChrViewCtgs,
   listReferenceTrackMembers as requestReferenceTrackMembers,
   getJunctionInspection as requestJunctionInspection,
   getTrackPairwiseEvidence as requestTrackPairwiseEvidence,
@@ -35,6 +37,7 @@ export function createSubviewPairwiseController({
   getJunctionInspection = requestJunctionInspection,
   getTrackPairwiseEvidence = requestTrackPairwiseEvidence,
   listReferenceTrackMembers = requestReferenceTrackMembers,
+  listChrViewCtgs = requestChrViewCtgs,
 }) {
   const pendingRequests = new WeakMap();
 
@@ -325,6 +328,20 @@ export function createSubviewPairwiseController({
 
   async function refreshSubviewPairwiseEvidence(host, store, { rerenderLoading = true, rerenderLoaded = true } = {}) {
     store = getSubviewWindowStore(store);
+    const tracks = loadMissingSubviewTracks(store, listChrViewCtgs);
+    if (tracks) {
+      try {
+        if (!await tracks) return false;
+      } catch (error) {
+        const state = store.getState();
+        if (state.assembly.subviewRestoring) throw error; // restoreAssemblyLocalEvidence owns retry UI
+        store.setState({ assembly: { ...state.assembly, subviewRestoringSummary: state.assembly.subview.summary,
+          subviewRestoreError: mapAssemblyError({ error, stateOrLocale: state }).userMessage } });
+        rerenderSubviewPanel(host, store);
+        return false;
+      }
+      if (rerenderLoaded) rerenderSubviewPanel(host, store);
+    }
     if (missingSubviewReferenceEvidence(store.getState().assembly).length) {
       const ready = await ensureSubviewReferenceEvidence(host,store,{
         load:listReferenceTrackMembers,

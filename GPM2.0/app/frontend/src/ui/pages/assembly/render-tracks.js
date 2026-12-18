@@ -1,3 +1,4 @@
+import { subviewSourceAssembly } from "./subview-source-tracks.js";
 import { markerCheckboxes } from "./end-marker-projection.js";
 import { resolveDatasetColorRole } from "./contig-colors.js";
 import { renderEndMarkers } from "./end-markers.js";
@@ -733,7 +734,7 @@ function createRenderTracksRenderer(deps = {}) {
   }
 
   function renderSingleSubviewPanel(state) {
-    const assembly = state.assembly;
+    const assembly = subviewSourceAssembly(state.assembly);
     const i18n = getAssemblyI18n(state);
     const restoring = renderAssemblyLocalRestoreStatus(assembly, i18n);
     if (restoring) return restoring;

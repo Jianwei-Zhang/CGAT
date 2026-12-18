@@ -70,16 +70,37 @@ test("durable task round trip includes logical edits and notes but excludes evid
   assert.equal(restored.getState().assembly.subview.summary.bottom.contigId, 5);
 });
 
-test("different chromosome and support scopes restore their own runtime tasks; project changes cannot inherit them", () => {
+test("a Chr owns one task list across support datasets, isolated from other chromosomes and projects", () => {
   const store = fixture(), a = enter(store);
   const original = store.getState().assembly.selectedChrName;
   for (const selectedChrName of ["other", original]) store.setState({ assembly: { ...store.getState().assembly, selectedChrName } });
   assert.equal(windows(store)[0].id, a); assert.equal(windows(store)[0].opened, true);
   const support = store.getState().assembly.supportDatasetId;
-  for (const supportDatasetId of [987, support]) store.setState({ assembly: { ...store.getState().assembly, supportDatasetId } });
-  assert.equal(windows(store)[0].id, a);
+  const originalDocument = document(store);
+  for (const supportDatasetId of [987, support]) {
+    store.setState({ assembly: { ...store.getState().assembly, supportDatasetId } });
+    assert.equal(windows(store)[0].id, a);
+    assert.equal(document(store), originalDocument);
+  }
   store.setState({ session: { ...store.getState().session, projectId: 2 } });
   assert.equal(windows(store).length, 0);
+});
+
+test("v1 support scopes merge per chromosome without losing tasks, including colliding legacy IDs", () => {
+  const store = fixture(); enter(store);
+  const [task] = Object.values(document(store).scopes)[0];
+  const saved = { version: 1, scopes: {} };
+  for (const [chr, ds] of [["Chr01", 4], ["Chr01", 7], ["Chr02", 4]]) {
+    saved.scopes[JSON.stringify([chr, ds])] = [{ id: task.id, name: `DS${ds}`, snapshot: task.snapshot }];
+  }
+  const next = fixture(); hydrateSubviewTasks(next, saved, document(next));
+  assert.deepEqual(windows(next).map(w => [w.name, w.sourceDatasets.support]), [["DS4", 4], ["DS7", 7]]);
+  assert.notEqual(windows(next)[0].id, windows(next)[1].id);
+  assert.equal(Object.keys(document(next).scopes).length, 2);
+  assert.deepEqual(normalizeSubviewTasks(document(next)), document(next));
+  changeSubviewWindow(next, task.id, "close");
+  const reopened = fixture(); hydrateSubviewTasks(reopened, document(next), document(reopened));
+  assert.deepEqual(windows(reopened).map(w => w.name), ["DS7"]);
 });
 
 test("metadata is escaped, taskbar keeps only close, and maximize is unavailable in every state", () => {

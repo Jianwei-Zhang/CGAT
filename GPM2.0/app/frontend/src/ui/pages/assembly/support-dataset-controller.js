@@ -198,6 +198,12 @@ export function createSupportDatasetController({
     return { changed: false, supportDatasetId: currentSelection };
   }
 
+  function clearMainSelection(assembly) {
+    // Only an unfinished Ctrl/Cmd selection belongs to the changing Main tracks.
+    return assembly.subviewWorkspace?.activeId && assembly.subview?.summary ? {}
+      : { subviewTrackDragOffsets: [], subview: buildClearedSubviewState(assembly) };
+  }
+
   function buildAssemblyStateForSupportDatasetSelection(assembly, supportDatasetId) {
     const nextSupportDatasetClearedAssembly = {
       ...assembly,
@@ -207,9 +213,8 @@ export function createSupportDatasetController({
       ...nextSupportDatasetClearedAssembly,
       supportDatasetId,
       trackSelectedCtgIds: [],
-      subviewTrackDragOffsets: [],
+      ...clearMainSelection(assembly),
       selectedDeletedCtgRecordIds: [],
-      subview: buildClearedSubviewState(assembly),
       summary: "",
     };
   }
@@ -231,9 +236,8 @@ export function createSupportDatasetController({
       ctgDetailLoading: false,
       ctgDetailError: "",
       trackSelectedCtgIds: [],
-      subviewTrackDragOffsets: [],
+      ...clearMainSelection(assembly),
       selectedDeletedCtgRecordIds: [],
-      subview: buildClearedSubviewState(assembly),
       summary: "",
     };
   }

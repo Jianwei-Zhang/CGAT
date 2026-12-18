@@ -110,9 +110,18 @@ export function filterSubviewCompositionCandidates(candidates, { query = "", sou
   });
 }
 
+// Main primary/support are display slots. A mother contig keeps its dataset
+// identity in either slot; mirror, phased and reference sources stay distinct.
+export function sameMotherDataset(a, b) {
+  const mother = source => (source?.role === "primary" || source?.role === "support")
+    && (source.sourceType ?? "mother") === "mother" && !source.mirrored && !source.isMirror;
+  return mother(a) && mother(b) && Number(a.datasetId) > 0 && Number(a.datasetId) === Number(b.datasetId);
+}
+
 export function isSubviewCompositionSourceCompatible(candidate, member) {
   if (candidate?.sourceKey === member?.sourceKey) return true;
   const a = candidate?.source, z = member?.source;
+  if (a?.role !== z?.role && sameMotherDataset(a, z)) return true;
   return Boolean(member?.localFragment && a?.role === "phased" && z?.role === "phased"
     && a.phasedTrackId === z.phasedTrackId && a.hap === z.hap && a.datasetId === z.datasetId);
 }

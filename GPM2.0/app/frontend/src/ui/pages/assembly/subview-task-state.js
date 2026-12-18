@@ -6,10 +6,12 @@ import { normalizeSubviewAnchorStateByKey } from "./subview-anchor-state.js";
 import { resolveTrackPrefs } from "./track-prefs.js";
 import { normalizeViewportScrollState } from "./scroll-position-state.js";
 import { getAppSettings } from "../../../services/app-settings.js";
+import { normalizeSupportDatasetId } from "./selection-state.js";
 
 export const SUBVIEW_TASK_VERSION = 1;
 export const taskProjectKey = state => JSON.stringify([state.session?.workspacePath, state.session?.projectId]);
-export const taskScopeKey = assembly => JSON.stringify([assembly?.selectedChrName || "", assembly?.supportDatasetId ?? null]);
+// Keep the v1 tuple readable while sharing one task list per chromosome.
+export const taskScopeKey = assembly => JSON.stringify([assembly?.selectedChrName || "", null]);
 export const taskText = (value, limit) => String(value ?? "").replace(/\r\n?/g, "\n").trim().slice(0, limit);
 const object = value => value && typeof value === "object" && !Array.isArray(value);
 const normalized = new WeakMap();
@@ -67,14 +69,24 @@ export function normalizeSubviewTasks(value) {
     let scope;
     try { scope = JSON.parse(key); } catch { throw new Error("Invalid Local View task scope"); }
     if (!Array.isArray(scope) || scope.length !== 2 || typeof scope[0] !== "string" || !Array.isArray(tasks)) throw new Error("Invalid Local View task scope");
+    const group = scopes[taskScopeKey({ selectedChrName: scope[0] })] ||= [];
+    const used = new Set(group.map(task => task.id));
     const seen = new Set();
-    scopes[key] = tasks.flatMap(task => {
-      const id = String(task?.id || "");
+    for (const task of tasks) {
+      const originalId = String(task?.id || "");
       const snapshot = persistableSubviewSnapshot(task?.snapshot);
-      if (!/^local-[a-zA-Z0-9-]+$/.test(id) || seen.has(id) || !snapshot) throw new Error("Invalid Local View task definition");
-      seen.add(id);
-      return [{ id, name: taskText(task.name, 80), note: taskText(task.note, 4000), snapshot }];
-    });
+      if (!/^local-[a-zA-Z0-9-]+$/.test(originalId) || seen.has(originalId) || !snapshot) throw new Error("Invalid Local View task definition");
+      seen.add(originalId);
+      // Different legacy support scopes could legally reuse the same ID.
+      let id = originalId;
+      for (let n = 2; used.has(id); n++) id = `${originalId}-${n}`;
+      used.add(id);
+      const sourceDatasets = {
+        primary: normalizeSupportDatasetId(task.sourceDatasets?.primary),
+        support: normalizeSupportDatasetId(task.sourceDatasets?.support ?? scope[1]),
+      };
+      group.push({ id, name: taskText(task.name, 80), note: taskText(task.note, 4000), sourceDatasets, snapshot });
+    }
   }
   return { version: SUBVIEW_TASK_VERSION, scopes };
 }
@@ -88,7 +100,7 @@ export function updateSubviewTasks(document, assembly) {
   const scope = taskScopeKey(assembly);
   const tasks = (assembly.subviewWorkspace?.windows || []).flatMap(item => {
     const snapshot = durableSnapshot(item.snapshot);
-    return snapshot ? [{ id: item.id, name: item.name || "", note: item.note || "", snapshot }] : [];
+    return snapshot ? [{ id: item.id, name: item.name || "", note: item.note || "", sourceDatasets: item.sourceDatasets, snapshot }] : [];
   });
   const previous = document.scopes[scope];
   // An untouched empty scope is not an explicit user closure. Keeping it absent
@@ -103,7 +115,8 @@ export function updateSubviewTasks(document, assembly) {
         || JSON.stringify(old.snapshot[key]) === JSON.stringify(task.snapshot[key]))) task.snapshot = old.snapshot;
   });
   if (previous && previous.length === tasks.length && tasks.every((task, i) => task.id === previous[i].id
-    && task.name === previous[i].name && task.note === previous[i].note && task.snapshot === previous[i].snapshot)) return document;
+    && task.name === previous[i].name && task.note === previous[i].note && task.sourceDatasets === previous[i].sourceDatasets
+    && task.snapshot === previous[i].snapshot)) return document;
   return { version: SUBVIEW_TASK_VERSION, scopes: { ...document.scopes, [scope]: tasks } };
 }
 
