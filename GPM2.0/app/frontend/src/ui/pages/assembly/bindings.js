@@ -4,7 +4,7 @@ import { bindAssemblyScopePopovers } from "./scope-popover-runtime.js";
 import { bindFinalPathSelection } from "./final-path-selection-runtime.js";
 import { bindFinalPathTooltips } from "./final-path-tooltip-runtime.js";
 import { FLOATING_MENU_CLOSE_DELAY_MS } from "../floating-menu-runtime.js";
-import { bindSupportDatasetPicker } from "./support-dataset-picker-runtime.js";
+import { bindSupportDatasetPicker, clearPersistedTrackPickerOpen } from "./support-dataset-picker-runtime.js";
 import { bindAssemblyViewNavigation } from "./view-navigation-runtime.js";
 import { normalizeNonNegativeInt, normalizePositiveInt, normalizeTrackPrefInputValue, resolveTrackPrefs } from "./track-prefs.js";
 import { bindTrackNumberInput as bindTrackNumberInputRuntime } from "./track-number-input-runtime.js";
@@ -125,6 +125,12 @@ function setTrackComboOpenState(comboNode, isOpen) {
     if (isOpen) {
       syncTrackComboMenuPlacement(comboNode);
     } else {
+      if (comboNode.classList?.contains?.("is-track-picker")) {
+        clearPersistedTrackPickerOpen(
+          comboNode.ownerDocument || globalThis.document,
+          comboNode.dataset?.trackComboField || comboNode.getAttribute?.("data-track-combo-field") || "",
+        );
+      }
       if (comboNode.closest?.(ALIGNMENT_TOOLBAR_SELECTOR)) clearAnchoredPanelPlacement(menu);
       menu.style.top = "";
       menu.style.bottom = "";

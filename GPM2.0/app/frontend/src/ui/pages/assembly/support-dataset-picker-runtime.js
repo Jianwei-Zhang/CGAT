@@ -1,6 +1,25 @@
-import { bindDelayedFloatingClose, cancelDelayedFloatingClose } from "../floating-menu-runtime.js";
+import {
+  bindDelayedFloatingClose,
+  cancelDelayedFloatingClose,
+  scheduleDelayedFloatingClose,
+} from "../floating-menu-runtime.js";
 import { hideAppTooltips } from "../../app-tooltip-runtime.js";
 const BOUND = Symbol("supportDatasetPickerBound");
+const PERSISTED_OPEN_PICKER = new WeakMap();
+
+function ownerKeyFor(combo) {
+  return combo?.ownerDocument || globalThis.document || combo;
+}
+
+export function clearPersistedTrackPickerOpen(owner, field = null) {
+  if (!owner) return;
+  const entry = PERSISTED_OPEN_PICKER.get(owner);
+  if (!entry) return;
+  if (!field || entry.field === field) {
+    entry.cleanup?.();
+    PERSISTED_OPEN_PICKER.delete(owner);
+  }
+}
 
 // Keep the existing select/change data contract; only the visible popup is custom.
 export function bindSupportDatasetPicker({ select, setOpen, closeOthers }) {
@@ -9,11 +28,49 @@ export function bindSupportDatasetPicker({ select, setOpen, closeOthers }) {
   const options = [...(combo?.querySelectorAll("[data-support-dataset-option]") || [])];
   if (!toggle || !options.length || combo[BOUND]) return;
   combo[BOUND] = true;
+  const isTrackPicker = () => combo.classList.contains("is-track-picker");
+  const field = String(combo.dataset?.trackComboField || combo.getAttribute?.("data-track-combo-field") || "");
+  const owner = ownerKeyFor(combo);
   const closeTimer = Symbol("supportDatasetCloseTimer");
+  let detachDocPointer = null;
   const isOpen = () => combo.classList.contains("is-open");
   const activeIndex = () => {
     const matched = options.findIndex(option => option.dataset.supportDatasetOption === select.value);
     return matched >= 0 ? matched : 0;
+  };
+  const detachOutsideWatch = () => {
+    detachDocPointer?.();
+    detachDocPointer = null;
+  };
+  const cleanupLocal = () => {
+    detachOutsideWatch();
+    cancelDelayedFloatingClose(combo, closeTimer);
+  };
+  const rememberOpen = () => {
+    if (!isTrackPicker() || !field) return;
+    const prev = PERSISTED_OPEN_PICKER.get(owner);
+    if (prev && prev.cleanup !== cleanupLocal) prev.cleanup?.();
+    PERSISTED_OPEN_PICKER.set(owner, { field, cleanup: cleanupLocal });
+  };
+  const attachOutsideWatch = () => {
+    detachOutsideWatch();
+    const doc = combo.ownerDocument;
+    if (!isTrackPicker() || typeof doc?.addEventListener !== "function") return;
+    const onPointerMove = event => {
+      if (combo.isConnected === false || !isOpen()) {
+        detachOutsideWatch();
+        return;
+      }
+      if (combo.contains?.(event?.target)) {
+        cancelDelayedFloatingClose(combo, closeTimer);
+      } else if (!combo[closeTimer]) {
+        scheduleDelayedFloatingClose(combo, closeTimer, () => {
+          if (combo.isConnected !== false) close();
+        });
+      }
+    };
+    doc.addEventListener("pointermove", onPointerMove, true);
+    detachDocPointer = () => doc.removeEventListener?.("pointermove", onPointerMove, true);
   };
   const sync = () => {
     const matchedIndex = options.findIndex(option => option.dataset.supportDatasetOption === select.value);
@@ -21,7 +78,7 @@ export function bindSupportDatasetPicker({ select, setOpen, closeOthers }) {
     const displayText = selected
       ? selected.textContent
       : (toggle.dataset.supportDatasetEmptyLabel || toggle.textContent || "");
-    if (!combo.classList.contains("is-track-picker")) {
+    if (!isTrackPicker()) {
       toggle.textContent = displayText;
       toggle.setAttribute("data-app-tooltip", displayText);
       toggle.setAttribute("data-app-tooltip-overflow", "");
@@ -34,16 +91,20 @@ export function bindSupportDatasetPicker({ select, setOpen, closeOthers }) {
     });
   };
   const close = (restoreFocus = false) => {
-    cancelDelayedFloatingClose(combo, closeTimer);
+    cleanupLocal();
+    if (combo.isConnected === false) return;
+    if (isTrackPicker() && field) clearPersistedTrackPickerOpen(owner, field);
     setOpen(combo, false);
     if (restoreFocus) toggle.focus();
   };
-  const open = (index = activeIndex()) => {
+  const open = (index = activeIndex(), { preventScroll = false } = {}) => {
     cancelDelayedFloatingClose(combo, closeTimer);
     hideAppTooltips(combo);
     closeOthers(combo);
+    rememberOpen();
     setOpen(combo, true);
-    options[index].focus();
+    attachOutsideWatch();
+    options[index]?.focus?.(preventScroll ? { preventScroll: true } : undefined);
   };
   toggle.addEventListener("click", event => {
     event.preventDefault();
@@ -66,7 +127,12 @@ export function bindSupportDatasetPicker({ select, setOpen, closeOthers }) {
       const changed = select.value !== value;
       select.value = value;
       sync();
-      close(true);
+      if (isTrackPicker()) {
+        cancelDelayedFloatingClose(combo, closeTimer);
+        rememberOpen();
+      } else {
+        close(true);
+      }
       if (changed) {
         const EventClass = select.ownerDocument?.defaultView?.Event || globalThis.Event;
         select.dispatchEvent(new EventClass("change", { bubbles: true }));
@@ -86,10 +152,16 @@ export function bindSupportDatasetPicker({ select, setOpen, closeOthers }) {
       }
     });
   });
-  bindDelayedFloatingClose(combo, () => close(), { timerKey: closeTimer });
+  bindDelayedFloatingClose(combo, () => {
+    if (combo.isConnected !== false) close();
+  }, { timerKey: closeTimer });
   combo.addEventListener("focusout", event => {
+    if (combo.isConnected === false) return;
     if (!combo.contains(event.relatedTarget)) close();
   });
   select.addEventListener("change", sync);
   sync();
+  if (isTrackPicker() && field && PERSISTED_OPEN_PICKER.get(owner)?.field === field) {
+    open(activeIndex(), { preventScroll: true });
+  }
 }
