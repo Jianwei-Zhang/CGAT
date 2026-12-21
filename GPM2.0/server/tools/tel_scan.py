@@ -15,6 +15,9 @@ except ModuleNotFoundError:
     from .annotation_library import verify_snapshot
 
 
+TERMINAL_WINDOW_BP = 50_000
+
+
 def fail(message):
     raise ValueError(message)
 
@@ -81,13 +84,19 @@ def scan_pattern(sequence, pattern, min_repeat):
 def iter_rule_hits(sequence, rule):
     motif = rule["motif"]
     min_repeat = rule["min_repeat"]
-    for start_bp, end_bp, repeat_count in scan_pattern(sequence, motif, min_repeat):
-        yield start_bp, end_bp, repeat_count, "+"
     rc = reverse_complement(motif)
-    if rc == motif:
-        return
-    for start_bp, end_bp, repeat_count in scan_pattern(sequence, rc, min_repeat):
-        yield start_bp, end_bp, repeat_count, "-"
+    patterns = [(motif, "+")]
+    if rc != motif:
+        patterns.append((rc, "-"))
+    if len(sequence) <= 2 * TERMINAL_WINDOW_BP:
+        windows = [(0, sequence)]
+    else:
+        windows = [(0, sequence[:TERMINAL_WINDOW_BP]),
+                   (len(sequence) - TERMINAL_WINDOW_BP, sequence[-TERMINAL_WINDOW_BP:])]
+    for offset, window in windows:
+        for pattern, strand in patterns:
+            for start_bp, end_bp, repeat_count in scan_pattern(window, pattern, min_repeat):
+                yield offset + start_bp, offset + end_bp, repeat_count, strand
 
 
 def parse_dataset_specs(values):

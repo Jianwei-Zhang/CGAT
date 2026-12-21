@@ -15,10 +15,25 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 from workspace_layout import initialize_workspace, WorkspaceLayout
-from tel_scan import scan
+from tel_scan import iter_rule_hits, scan
 
 
 class TelScanTests(unittest.TestCase):
+    def test_long_contig_only_scans_terminal_windows_in_source_coordinates(self):
+        seq = bytearray(b"N" * 150_000)
+        for offset, motif in [(49_900, b"TTAGG"), (60_000, b"TTAGG"), (100_000, b"CCTAA")]:
+            seq[offset:offset + 100] = motif * 20
+        hits = iter_rule_hits(seq.decode(), {"motif": "TTAGG", "min_repeat": 20})
+        self.assertEqual(list(hits), [(49_901, 50_000, 20, "+"), (100_001, 100_100, 20, "-")])
+
+    def test_short_and_touching_windows_return_one_intact_midpoint_hit(self):
+        for length in (80_000, 100_000):
+            with self.subTest(length=length):
+                flank = length // 2 - 50
+                seq = "N" * flank + "TTAGG" * 20 + "N" * flank
+                hits = iter_rule_hits(seq, {"motif": "TTAGG", "min_repeat": 20})
+                self.assertEqual(list(hits), [(flank + 1, flank + 100, 20, "+")])
+
     def test_both_layouts_preserve_literal_repeat_strands_coordinates_and_provenance(self):
         for version in (1, 2):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:

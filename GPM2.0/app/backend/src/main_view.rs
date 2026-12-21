@@ -2270,6 +2270,89 @@ mod tests {
     }
 
     #[test]
+    fn historical_telomere_marks_are_filtered_in_details_preview_and_catalog() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_workspace_schema(&conn).unwrap();
+        seed_basic_data(&conn);
+        conn.execute_batch(
+            "UPDATE source_seq SET length=1000000 WHERE id=1;
+             UPDATE assembly_seq SET source_end=1000000 WHERE id=1;
+             INSERT INTO telomere_rule (rule_id,motif,min_repeat) VALUES
+                 ('plant','TTTAGGG',5), ('rc','CCCTAAA',5), ('short','TTAGG',5);
+             INSERT INTO source_seq_telomere_mark
+                 (source_seq_id,rule_id,assigned_chr_name,motif,min_repeat,repeat_count,start_bp,end_bp,strand)
+             VALUES (1,'plant','chr1','TTTAGGG',5,15,1,105,'+'),
+                    (1,'rc','chr1','CCCTAAA',5,20,999861,1000000,'-'),
+                    (1,'short','chr1','TTAGG',5,5,200,224,'+'),
+                    (1,'plant','chr1','TTTAGGG',5,30,500000,500209,'+'),
+                    (1,'short','chr1',' TTAGG ',5,19,300,394,'+'),
+                    (1,'short','chr1','TTAGG',5,20,50000,50099,'+'),
+                    (1,'short','chr1','TTAGG',5,20,50001,50100,'+'),
+                    (1,'short','chr1','TTAGG',5,20,949901,950000,'+'),
+                    (1,'short','chr1','TTAGG',5,20,949902,950001,'+');
+             INSERT INTO source_seq_centromere_mark
+                 (source_seq_id,cen_id,assigned_chr_name,query_name,start_bp,end_bp,strand,align_length,identity,mapq)
+             VALUES (1,'cen','chr1','centromere',400000,450000,'+',50001,96.5,60);",
+        )
+        .unwrap();
+
+        let details = list_chr_view_ctgs_with_connection(&conn, 1, Some("chr1"), None).unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(
+            details[0]
+                .telomere_marks
+                .iter()
+                .map(|m| (m.start_bp, m.end_bp))
+                .collect::<Vec<_>>(),
+            [
+                (1, 105),
+                (50_000, 50_099),
+                (949_902, 950_001),
+                (999_861, 1_000_000)
+            ]
+        );
+        let cen = &details[0].centromere_marks;
+        assert_eq!(cen.len(), 1);
+        assert_eq!((cen[0].start_bp, cen[0].end_bp), (400_000, 450_000));
+
+        let preview =
+            list_chr_view_ctgs_with_connection_options(&conn, 1, Some("chr1"), None, false)
+                .unwrap();
+        let catalog = end_marks::marker_sources(&conn, 1).unwrap();
+        assert_eq!(preview.len(), 1);
+        assert_eq!(catalog.len(), 1);
+        let catalog = serde_json::to_value(&catalog[0]).unwrap();
+        for marks in [
+            serde_json::to_value(&preview[0].preview_marks).unwrap(),
+            catalog["previewMarks"].clone(),
+        ] {
+            let mut marks: Vec<_> = marks
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    (
+                        m["startBp"].as_i64().unwrap(),
+                        m["endBp"].as_i64().unwrap(),
+                        m["kind"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            marks.sort_unstable(); // Catalog order is not part of the wire contract.
+            assert_eq!(
+                marks,
+                [
+                    (1, 105, "tel"),
+                    (50_000, 50_099, "tel"),
+                    (400_000, 450_000, "cen"),
+                    (949_902, 950_001, "tel"),
+                    (999_861, 1_000_000, "tel")
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn chr_view_total_length_and_chr_summary_use_visible_member_ranges() {
         let temp = tempdir().unwrap();
         let db_path = temp.path().join("project.sqlite");

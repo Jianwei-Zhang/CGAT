@@ -31,7 +31,8 @@ class AnnotationLibraryTests(unittest.TestCase):
 
     def test_official_only_is_automatic_and_source_data_are_pinned(self):
         manifest = self.prepare()
-        self.assertEqual(len(manifest["tel"]), 3)
+        self.assertEqual({row["motif"]: row["min_repeat"] for row in manifest["tel"]},
+                         {"TTTAGGG": 15, "TTAGGG": 17, "TTAGG": 20})
         self.assertEqual(len(manifest["cen"]), 4)
         for entry in json.loads((self.server / "library/cen/sources.json").read_text())["entries"]:
             path = self.server / "library/cen" / (entry["id"] + ".fa")
@@ -39,9 +40,9 @@ class AnnotationLibraryTests(unittest.TestCase):
 
     def test_union_deduplicates_but_keeps_every_note_and_source(self):
         write_tsv(self.server / "local/library/tel.tsv", TEL_FIELDS,
-                  [{"id": "custom", "motif": "TTAGGG", "min_repeat": 5, "note": 'local "evidence"'}])
-        manifest = self.prepare([("TTAGGG", 5), ("TTAGGG", 20)])
-        group = next(row for row in manifest["tel"] if row["motif"] == "TTAGGG" and row["min_repeat"] == 5)
+                  [{"id": "custom", "motif": "TTAGGG", "min_repeat": 17, "note": 'local "evidence"'}])
+        manifest = self.prepare([("TTAGGG", 17), ("TTAGGG", 20)])
+        group = next(row for row in manifest["tel"] if row["motif"] == "TTAGGG" and row["min_repeat"] == 17)
         self.assertEqual([e["source"] for e in group["entries"]], ["official", "local", "parameter"])
         self.assertEqual(group["entries"][1]["note"], 'local "evidence"')
         self.assertEqual(len(manifest["tel"]), 4)

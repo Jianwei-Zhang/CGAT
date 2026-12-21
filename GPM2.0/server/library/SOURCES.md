@@ -13,8 +13,12 @@ The cited primary abstracts were checked through Europe PMC on the curation date
 The reported plant strand CCCTAAA is reverse-complement equivalent to TTTAGGG;
 GPM scans both strands automatically.
 
-`min_repeat=5` is GPM's sensitivity policy, not a threshold derived from those
-papers and not sufficient on its own to claim a complete functional telomere.
+The official rules require a tandem span of at least 100 bp: 15 copies of
+TTTAGGG (105 bp), 17 of TTAGGG (102 bp), or 20 of TTAGG (100 bp). The
+annotation scanner searches the first and last 50 kb of each source contig,
+scanning contigs up to 100 kb once in full. Custom rules retain their own
+minimum repeat counts. These defaults are GPM detection policy, not thresholds
+from the cited papers or proof of a complete functional telomere.
 GRT retains the 2,000-bp terminal search window and >=500-bp donor requirement.
 Adding the TTAGG family expands the old default motif coverage intentionally.
 

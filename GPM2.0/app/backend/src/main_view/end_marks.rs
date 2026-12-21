@@ -1,6 +1,9 @@
 //! Both full Overview and scoped Preview deltas pass through this reader.
 use super::*;
 
+const TELOMERE_MIN_BP: i64 = 100;
+const TELOMERE_TERMINAL_WINDOW_BP: i64 = 50_000;
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewMark {
@@ -39,19 +42,34 @@ fn mark_query(conn: &Connection, details: bool, catalog: bool) -> Result<String>
         } else {
             String::new()
         };
-        let (names, joins, scope) = if catalog {
+        let source_join = if catalog || kind == "tel" {
+            "JOIN source_seq ss ON ss.id=s.source_seq_id"
+        } else {
+            ""
+        };
+        // Filter original source coordinates before clipping to the placed segment.
+        let tel_filter = if kind == "tel" {
+            format!(
+                "AND m.repeat_count * LENGTH(TRIM(m.motif)) >= {TELOMERE_MIN_BP}
+                AND (m.start_bp <= {TELOMERE_TERMINAL_WINDOW_BP}
+                     OR ss.length - m.end_bp < {TELOMERE_TERMINAL_WINDOW_BP})"
+            )
+        } else {
+            String::new()
+        };
+        let (names, dataset_join, scope) = if catalog {
             (
                 ",ss.seq_name,ds.name,c.name",
-                "JOIN source_seq ss ON ss.id=s.source_seq_id JOIN dataset ds ON ds.id=ss.dataset_id",
+                "JOIN dataset ds ON ds.id=ss.dataset_id",
                 "",
             )
         } else {
             ("", "", "AND c.id IN (SELECT value FROM json_each(?2))")
         };
         branches.push(format!("SELECT c.id AS id,'{kind}' AS kind,MAX(m.start_bp,s.source_start) AS lo,MIN(m.end_bp,s.source_end) AS hi,s.source_start,s.source_end,s.orient {extra}{names}
-            FROM assembly_ctg c JOIN assembly_seq s ON s.id=c.assembly_seq_id JOIN {table} m ON m.source_seq_id=s.source_seq_id {joins}
+            FROM assembly_ctg c JOIN assembly_seq s ON s.id=c.assembly_seq_id JOIN {table} m ON m.source_seq_id=s.source_seq_id {source_join} {dataset_join}
             WHERE c.project_id=?1 AND s.project_id=c.project_id AND s.hidden=0 AND m.assigned_chr_name=c.assigned_chr_name
-              {scope} AND m.end_bp>=s.source_start AND m.start_bp<=s.source_end"));
+              {scope} {tel_filter} AND m.end_bp>=s.source_start AND m.start_bp<=s.source_end"));
     }
     Ok(branches.join(" UNION ALL "))
 }
