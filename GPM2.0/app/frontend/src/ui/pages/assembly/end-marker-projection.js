@@ -1,3 +1,70 @@
+// Shared telomere display guards (aligned with Server tel_scan / App Rust end_marks):
+// only tandem tracts >= 100 bp located within 50 kb of a contig/chromosome end are shown.
+export const TELOMERE_MIN_BP = 100;
+export const TELOMERE_TERMINAL_WINDOW_BP = 50_000;
+export const TELOMERE_CHROMOSOME_END_MAX_MARGIN_BP = 1_000_000;
+export const TELOMERE_CHROMOSOME_END_RATIO = 0.05;
+
+export function telomereMarkMeetsMinLength(mark) {
+  const repeatCount = Number(mark?.repeatCount ?? mark?.repeat_count);
+  const motif = String(mark?.motif ?? "").trim();
+  if (Number.isFinite(repeatCount) && repeatCount > 0 && motif.length > 0) {
+    return repeatCount * motif.length >= TELOMERE_MIN_BP;
+  }
+  return true;
+}
+
+export function isDisplayableTelomereMark(mark, contigLengthBp = 0, { useSourceCoords = false } = {}) {
+  if (!telomereMarkMeetsMinLength(mark)) return false;
+  const length = Number(contigLengthBp);
+  if (!Number.isSafeInteger(length) || length <= 0) return true;
+  const start = Number(
+    useSourceCoords
+      ? (mark?.startBp ?? mark?.start_bp ?? mark?.ctgStart ?? mark?.ctg_start)
+      : (mark?.ctgStart ?? mark?.ctg_start ?? mark?.startBp ?? mark?.start_bp),
+  );
+  const end = Number(
+    useSourceCoords
+      ? (mark?.endBp ?? mark?.end_bp ?? mark?.ctgEnd ?? mark?.ctg_end)
+      : (mark?.ctgEnd ?? mark?.ctg_end ?? mark?.endBp ?? mark?.end_bp),
+  );
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start <= 0 || end < start) {
+    return true;
+  }
+  const clampedEnd = Math.min(end, length);
+  return start <= TELOMERE_TERMINAL_WINDOW_BP || (length - clampedEnd) < TELOMERE_TERMINAL_WINDOW_BP;
+}
+
+export function chromosomeEndMarginBp(chrSpanBp) {
+  const span = Math.max(1, Number(chrSpanBp) || 1);
+  return Math.min(
+    TELOMERE_CHROMOSOME_END_MAX_MARGIN_BP,
+    Math.max(TELOMERE_TERMINAL_WINDOW_BP, Math.round(span * TELOMERE_CHROMOSOME_END_RATIO)),
+  );
+}
+
+export function filterTerminalMarksOnSpan(
+  marks,
+  offsetBp,
+  totalLengthBp,
+  windowBp = TELOMERE_TERMINAL_WINDOW_BP,
+) {
+  if (!Array.isArray(marks) || marks.length === 0) return [];
+  const total = Number(totalLengthBp);
+  const offset = Number(offsetBp);
+  const windowSize = Number(windowBp);
+  if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(offset) || !Number.isFinite(windowSize) || windowSize <= 0) {
+    return marks;
+  }
+  return marks.filter((mark) => {
+    if (mark?.kind !== "tel") return true;
+    const start = offset + Number(mark.start);
+    const end = offset + Number(mark.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
+    return start < windowSize || (total - end) < windowSize;
+  });
+}
+
 // DB intervals are 1-based inclusive. Display bars use 0-based, half-open
 // offsets; intersect before reflecting, so a discarded mark never hugs an edge.
 function project(kind, start, end, low, high, reverse) {
@@ -17,7 +84,11 @@ function* marks(ctg) {
 
 export function sourceBarMarks(ctg, length, reverse) {
   if (!(ctg.previewMarks?.length || ctg.telomereMarks?.length || ctg.centromereMarks?.length)) return [];
-  return Array.from(marks(ctg), m => project(m.kind, m.ctgStart, m.ctgEnd, 1, length, reverse)).filter(Boolean);
+  const ctgLen = Number(length) || Number(ctg.totalLength ?? ctg.lengthBp) || 0;
+  return Array.from(marks(ctg), (m) => {
+    if (m.kind === "tel" && !isDisplayableTelomereMark(m, ctgLen)) return null;
+    return project(m.kind, m.ctgStart, m.ctgEnd, 1, length, reverse);
+  }).filter(Boolean);
 }
 
 const sourceKey = (dataset, name) => JSON.stringify([dataset, name]);
@@ -53,7 +124,9 @@ export function createSegmentMarkerProjector(ctgs = []) {
       source?.contig || segment.originId || segment.ctgName)) : [byId.get(id)];
     for (const ctg of matches || []) {
       if (!ctg) continue;
+      const ctgLen = original && ctg.sourceFragment ? 0 : (Number(ctg.totalLength ?? ctg.lengthBp) || 0);
       for (const m of marks(ctg)) {
+        if (m.kind === "tel" && !isDisplayableTelomereMark(m, ctgLen, { useSourceCoords: original })) continue;
         const part = project(m.kind, original ? m.startBp : m.ctgStart,
           original ? m.endBp : m.ctgEnd, low, high, reverse);
         if (part) result.set(`${part.kind}:${part.start}:${part.end}`, part);

@@ -1,5 +1,5 @@
 import { normalizePositiveInt } from "./track-prefs.js";
-import { markerBarRect } from "./end-marker-projection.js";
+import { isDisplayableTelomereMark, markerBarRect } from "./end-marker-projection.js";
 
 function resolveTelomereRuleClass(ruleId) {
   const text = String(ruleId || "");
@@ -34,7 +34,9 @@ export function renderTelomereMarkersForTrackCtg({ ctg, rect, y, barHeight, flip
   if (!Array.isArray(ctg?.telomereMarks) || ctg.telomereMarks.length === 0) {
     return "";
   }
+  const ctgLength = normalizePositiveInt(ctg.lengthBp ?? ctg.totalLength) || 0;
   return ctg.telomereMarks
+    .filter((mark) => isDisplayableTelomereMark(mark, ctgLength))
     .map((mark) => {
       const geometry = markGeometry(mark, ctg, rect, flipped);
       if (!geometry) return "";

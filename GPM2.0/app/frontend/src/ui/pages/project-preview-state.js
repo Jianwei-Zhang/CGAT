@@ -1,4 +1,9 @@
-import { createSegmentMarkerProjector, sourceBarMarks } from "./assembly/end-marker-projection.js";
+import {
+  chromosomeEndMarginBp,
+  createSegmentMarkerProjector,
+  filterTerminalMarksOnSpan,
+  sourceBarMarks,
+} from "./assembly/end-marker-projection.js";
 import {
   isFinalPathGapSegment,
   isFinalPathRefSegment,
@@ -240,6 +245,12 @@ export function buildProjectPreviewModel({ chromosomes = [], referenceGenomeId =
         }
         parts.push(part);
       }
+      for (const part of parts) {
+        if (!part.marks?.length) continue;
+        const kept = filterTerminalMarksOnSpan(part.marks, part.start, cursor);
+        if (kept.length) part.marks = kept;
+        else delete part.marks;
+      }
       const track = (phasedChrTracksByChr[chrName] || []).find(track => text(track.label) === name);
       paths.push({ name, phasedTrackKey: text(track?.haplotypeKey), length: cursor, parts });
     }
@@ -308,6 +319,16 @@ export function buildProjectPreviewModel({ chromosomes = [], referenceGenomeId =
     const start = extents.reduce((min, item) => Math.min(min, item.start), Math.min(0, hasReference ? reference.start : 0));
     const end = extents.reduce((max, item) => Math.max(max, item.start + item.length),
       paths.reduce((max, path) => Math.max(max, path.length), Math.max(1, hasReference ? reference.start + refLength : 0)));
+    const chrSpan = Math.max(1, end - start);
+    const chrEndMargin = chromosomeEndMarginBp(chrSpan);
+    for (const row of rows) {
+      for (const item of row.positioned) {
+        if (!item.marks?.length) continue;
+        const kept = filterTerminalMarksOnSpan(item.marks, item.start - start, chrSpan, chrEndMargin);
+        if (kept.length) item.marks = kept;
+        else delete item.marks;
+      }
+    }
     return { chrName, refLength, hasReference, reference, refHighlights, tracks: rows, paths,
       domain: { start, end }, unresolvedCount,
       unpositionedCount: rows.reduce((sum, row) => sum + row.unpositioned.length, 0) };

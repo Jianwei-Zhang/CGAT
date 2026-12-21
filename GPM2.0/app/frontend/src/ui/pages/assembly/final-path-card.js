@@ -1,4 +1,4 @@
-import { createSegmentMarkerProjector, markerBarRect, markerCheckboxes, markerColors, markerVisibilityAttrs } from "./end-marker-projection.js";
+import { createSegmentMarkerProjector, filterTerminalMarksOnSpan, markerBarRect, markerCheckboxes, markerColors, markerVisibilityAttrs } from "./end-marker-projection.js";
 import { buildFinalPathTooltip, describeFinalPathRefinement } from "./final-path-presentation.js";
 import { createContigColorResolver } from "./contig-colors.js";
 import { FINAL_PATH_SEGMENT_MIN_WIDTH_PX, resolveFinalPathVisualLayouts } from "./final-path-visual-layout.js";
@@ -1390,7 +1390,7 @@ export function renderFinalPathGraph({
           >
             ${controlledTooltips ? `<desc>${escapeHtml(tooltipText)}</desc>` : `<title>${escapeHtml(tooltipText)}</title>`}
           </rect>
-          ${projectMarks(segment).map(mark => {
+          ${filterTerminalMarksOnSpan(projectMarks(segment), item.startBp, actualSpanBp).map(mark => {
             const ink = markerBarRect(mark, resolveFinalPathSegmentLengthBp(segment), { x: visualStartX, width: barWidth });
             return `<rect data-path-mark="${mark.kind}" x="${ink.x.toFixed(2)}" y="${graphMetrics.barY + 1}" width="${ink.width.toFixed(2)}" height="${graphMetrics.barHeight - 2}" rx="1.5" ry="1.5" fill="${markerColors[mark.kind]}" fill-opacity="0.92" pointer-events="none"/>`;
           }).join("")}

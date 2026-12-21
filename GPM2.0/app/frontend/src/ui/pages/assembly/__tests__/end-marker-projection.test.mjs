@@ -1,7 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createSegmentMarkerProjector, markerBarRect, markerCheckboxes, renderPreviewMarkerToggleButtons } from "../end-marker-projection.js";
+import {
+  chromosomeEndMarginBp,
+  createSegmentMarkerProjector,
+  filterTerminalMarksOnSpan,
+  isDisplayableTelomereMark,
+  markerBarRect,
+  markerCheckboxes,
+  renderPreviewMarkerToggleButtons,
+} from "../end-marker-projection.js";
+import { buildProjectPreviewModel } from "../../project-preview-state.js";
 import { runFinalPathExportStep, buildViewportScopedSvgMarkup } from "../final-path-export-runtime.js";
 import { PDFDocument } from "pdf-lib";
 
@@ -70,4 +79,96 @@ test("markerBarRect enforces a 6px minimum visible width bounded by bar width an
   assert.match(assemblyCss, /\.track-centromere-marker\s*\{[^}]*fill:\s*var\(--end-marker-cen-color/);
   assert.match(previewCss, /\[data-preview-mark="tel"\]\s*\{[^}]*var\(--end-marker-tel-color/);
   assert.match(previewCss, /\[data-preview-mark="cen"\]\s*\{[^}]*var\(--end-marker-cen-color/);
+});
+
+test("telomere display guards suppress low-repeat and interior marks while preserving terminal telomeres and interior centromeres", () => {
+  const tenMb = 10_000_000;
+  assert.equal(isDisplayableTelomereMark({ motif: "TTAGG", repeatCount: 5, ctgStart: 1, ctgEnd: 25 }, tenMb), false);
+  assert.equal(isDisplayableTelomereMark({ motif: "TTTAGGG", repeatCount: 14, ctgStart: 1, ctgEnd: 98 }, tenMb), false);
+  assert.equal(isDisplayableTelomereMark({ motif: "TTTAGGG", repeatCount: 15, ctgStart: 1, ctgEnd: 105 }, tenMb), true);
+  assert.equal(isDisplayableTelomereMark({ motif: "TTTAGGG", repeatCount: 30, ctgStart: 5_000_000, ctgEnd: 5_000_209 }, tenMb), false);
+  assert.equal(isDisplayableTelomereMark({ motif: "CCCTAAA", repeatCount: 20, ctgStart: 9_999_861, ctgEnd: 10_000_000 }, tenMb), true);
+
+  const pathLen = 60_000_000;
+  const filtered = filterTerminalMarksOnSpan(
+    [
+      { kind: "tel", start: 0, end: 140 },
+      { kind: "tel", start: 29_999_900, end: 30_000_000 },
+      { kind: "cen", start: 25_000_000, end: 26_000_000 },
+      { kind: "tel", start: 59_999_860, end: 60_000_000 },
+    ],
+    0,
+    pathLen,
+  );
+  assert.deepEqual(filtered, [
+    { kind: "tel", start: 0, end: 140 },
+    { kind: "cen", start: 25_000_000, end: 26_000_000 },
+    { kind: "tel", start: 59_999_860, end: 60_000_000 },
+  ]);
+
+  assert.equal(chromosomeEndMarginBp(60_000_000), 1_000_000);
+  assert.equal(chromosomeEndMarginBp(2_000_000), 100_000);
+  assert.equal(chromosomeEndMarginBp(100_000), 50_000);
+
+  const cards = buildProjectPreviewModel({
+    chromosomes: [{ chrName: "C01", chrLength: 60_000_000 }],
+    referenceGenomeId: 1,
+    project: { primaryDatasetId: 1, supportDatasetIds: [2] },
+    datasets: [
+      { datasetId: 1, name: "DS1_hifiasm" },
+      { datasetId: 2, name: "DS4_nextdenovo" },
+    ],
+    ctgs: [
+      {
+        assemblyCtgId: 1,
+        datasetId: 1,
+        datasetName: "DS1_hifiasm",
+        name: "ctg_full",
+        totalLength: 60_000_000,
+        assignedChrName: "C01",
+        anchorStart: 0,
+        previewMarks: [
+          { kind: "tel", startBp: 1, endBp: 210, ctgStart: 1, ctgEnd: 210 },
+          { kind: "tel", startBp: 15_000_000, endBp: 15_000_210, ctgStart: 15_000_000, ctgEnd: 15_000_210 },
+          { kind: "cen", startBp: 28_000_000, endBp: 29_000_000, ctgStart: 28_000_000, ctgEnd: 29_000_000 },
+          { kind: "tel", startBp: 59_999_791, endBp: 60_000_000, ctgStart: 59_999_791, ctgEnd: 60_000_000 },
+        ],
+      },
+      {
+        assemblyCtgId: 2,
+        datasetId: 2,
+        datasetName: "DS4_nextdenovo",
+        name: "ctg_mid_frag",
+        totalLength: 3_000_000,
+        assignedChrName: "C01",
+        anchorStart: 25_000_000,
+        previewMarks: [
+          { kind: "tel", startBp: 1, endBp: 210, ctgStart: 1, ctgEnd: 210 },
+          { kind: "cen", startBp: 1_000_000, endBp: 1_100_000, ctgStart: 1_000_000, ctgEnd: 1_100_000 },
+        ],
+      },
+    ],
+    finalPathByChr: {
+      C01: {
+        segments: [
+          { type: "ctg", assemblyCtgId: 1, datasetName: "DS1_hifiasm", start: 1, end: 30_000_000, overallLen: 60_000_000 },
+          { type: "ctg", assemblyCtgId: 2, datasetName: "DS4_nextdenovo", start: 1, end: 3_000_000, overallLen: 3_000_000 },
+          { type: "ctg", assemblyCtgId: 1, datasetName: "DS1_hifiasm", start: 33_000_001, end: 60_000_000, overallLen: 60_000_000 },
+        ],
+      },
+    },
+  });
+  const card = cards[0];
+  const pathTelCount = card.paths[0].parts.flatMap((p) => p.marks || []).filter((m) => m.kind === "tel").length;
+  const pathCenCount = card.paths[0].parts.flatMap((p) => p.marks || []).filter((m) => m.kind === "cen").length;
+  assert.equal(pathTelCount, 2, "Final Path must keep only 5' and 3' terminal telomeres and suppress buried junction/interior telomeres");
+  assert.equal(pathCenCount, 2, "Final Path must preserve interior centromeres");
+
+  const ds1Marks = card.tracks.find((t) => t.name === "DS1_hifiasm").positioned[0].marks || [];
+  assert.equal(ds1Marks.filter((m) => m.kind === "tel").length, 2);
+  assert.equal(ds1Marks.filter((m) => m.kind === "cen").length, 1);
+
+  const ds4Marks = card.tracks.find((t) => t.name === "DS4_nextdenovo").positioned[0].marks || [];
+  assert.equal(ds4Marks.filter((m) => m.kind === "tel").length, 0, "Fragmented interior contig in DS4 must not show interior telomere bars");
+  assert.equal(ds4Marks.filter((m) => m.kind === "cen").length, 1);
 });

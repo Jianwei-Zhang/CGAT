@@ -265,3 +265,37 @@ test("support mirror uses live annotations and does not borrow primary evidence"
     assert.equal([...html.matchAll(new RegExp(`data-${kind}-contig-id="202"`, "g"))].length, 2);
   }
 });
+
+test("assembly track filters out low-repeat and interior telomere marks while keeping terminal telomeres and interior centromeres", () => {
+  const state = createState();
+  state.assembly.chromosomes = [{ chrName: "Chr01", chrOrder: 1, chrLength: 10_000_000, ctgCount: 1, placedBp: 10_000_000 }];
+  state.assembly.chrCtgs = [
+    {
+      assemblyCtgId: 301,
+      name: "long_ctg",
+      assignedChrName: "Chr01",
+      memberCount: 1,
+      totalLength: 10_000_000,
+      anchorStart: 1,
+      refOrient: "+",
+      telomereMarks: [
+        { ruleId: "tel_left", motif: "TTTAGGG", minRepeat: 15, repeatCount: 20, startBp: 1, endBp: 140, strand: "+", ctgStart: 1, ctgEnd: 140 },
+        { ruleId: "tel_weak", motif: "TTAGG", minRepeat: 5, repeatCount: 5, startBp: 300, endBp: 324, strand: "+", ctgStart: 300, ctgEnd: 324 },
+        { ruleId: "tel_its", motif: "TTTAGGG", minRepeat: 15, repeatCount: 40, startBp: 5_000_000, endBp: 5_000_279, strand: "+", ctgStart: 5_000_000, ctgEnd: 5_000_279 },
+        { ruleId: "tel_right", motif: "CCCTAAA", minRepeat: 15, repeatCount: 25, startBp: 9_999_826, endBp: 10_000_000, strand: "-", ctgStart: 9_999_826, ctgEnd: 10_000_000 },
+      ],
+      centromereMarks: [
+        { cenId: "cen", queryName: "Chr01_centromere", startBp: 4_500_000, endBp: 4_600_000, strand: "+", alignLength: 100_000, identity: 96.5, mapq: 60, ctgStart: 4_500_000, ctgEnd: 4_600_000 },
+      ],
+      nRegions: [],
+      hits: [],
+    },
+  ];
+  state.assembly.supportChrCtgs = [];
+  const html = renderAssemblyPage(state);
+  assert.match(html, /data-telomere-rule-id="tel_left"/);
+  assert.match(html, /data-telomere-rule-id="tel_right"/);
+  assert.doesNotMatch(html, /data-telomere-rule-id="tel_weak"/);
+  assert.doesNotMatch(html, /data-telomere-rule-id="tel_its"/);
+  assert.match(html, /data-centromere-cen-id="cen"/);
+});
