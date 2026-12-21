@@ -311,3 +311,12 @@ test("inline folder rename commits valid changes, rejects duplicates and cancels
   assert.equal(s.getState().importer.libraryRenamingId, "");
   assert.equal(readProjectLibrary().partitions.find(node => node.id === "rice").name, "籼稻");
 }));
+
+test("Home export icon mirrors import icon (FolderOutput opposite FolderInput)", () => {
+  const importSvg = projectIcon("import");
+  const exportSvg = projectIcon("export");
+  assert.match(importSvg, /d="M2 13h10"/);
+  assert.match(importSvg, /d="m9 16 3-3-3-3"/);
+  assert.match(exportSvg, /d="M2 13h10"/);
+  assert.match(exportSvg, /d="m5 10-3 3 3 3"/);
+});
