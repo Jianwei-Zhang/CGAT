@@ -59,9 +59,9 @@ test("markerBarRect enforces a 6px minimum visible width bounded by bar width an
   assert.equal(tinyOnNarrow.x, 50);
 
   const escape = (v) => String(v);
-  const labels = { telomereMarkers: "Tel 标记", centromereMarkers: "着丝粒候选区域" };
+  const labels = { telomereMarkers: "端粒标记", centromereMarkers: "着丝粒候选区域" };
   const assemblyMarkup = markerCheckboxes({ showTelomeres: true, showCentromeres: false }, labels, escape);
-  assert.match(assemblyMarkup, /class="end-marker-pill is-tel is-active"[^>]*data-app-tooltip="Tel 标记"/);
+  assert.match(assemblyMarkup, /class="end-marker-pill is-tel is-active"[^>]*data-app-tooltip="端粒标记"/);
   assert.match(assemblyMarkup, /class="end-marker-pill is-cen"[^>]*data-app-tooltip="着丝粒候选区域"/);
   assert.match(assemblyMarkup, /end-marker-pill-dot/);
 

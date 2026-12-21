@@ -239,7 +239,7 @@ export const zh = {
   },
   trackControls: {
     markerDisplay: "标记显示",
-    telomereMarkers: "Tel 标记",
+    telomereMarkers: "端粒标记",
     centromereMarkers: "着丝粒候选区域",
     approximateReferenceProjection: "区间投影：缺少精确比对映射",
     supportDataset: "辅助数据集",

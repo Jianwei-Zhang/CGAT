@@ -347,11 +347,11 @@ test("Home-only switches control both bars and every exported card without chang
   assert.deepEqual(card.paths[0].parts[0].marks, [{kind:"tel",start:0,end:7},{kind:"cen",start:10,end:20}]);
   const initial = renderProjectPreviewCard(card,getMessages(state,"projectPreview"));
   assert.equal(initial.match(/data-preview-mark="tel"/g).length, 2);
-  assert.match(initial, /data-preview-mark="tel" data-app-tooltip="Tel 标记&#10;|data-preview-mark="tel" data-app-tooltip="Tel 标记\n/);
+  assert.match(initial, /data-preview-mark="tel" data-app-tooltip="端粒标记&#10;|data-preview-mark="tel" data-app-tooltip="端粒标记\n/);
   assert.match(initial, /data-preview-mark="cen" data-app-tooltip="着丝粒候选区域\n/);
-  assert.match(initial, /data-preview-mark="tel" data-app-tooltip="Tel 标记\nchr01: 1–7 \(7 bp\)/);
+  assert.match(initial, /data-preview-mark="tel" data-app-tooltip="端粒标记\nchr01: 1–7 \(7 bp\)/);
   assert.match(initial, /data-preview-mark="cen" data-app-tooltip="着丝粒候选区域\nchr01: 11–20 \(10 bp\)/);
-  assert.match(initial, /data-preview-mark="tel" data-app-tooltip="Tel 标记\ndonor0: 90–106 \(17 bp\)"/);
+  assert.match(initial, /data-preview-mark="tel" data-app-tooltip="端粒标记\ndonor0: 90–106 \(17 bp\)"/);
   assert.match(initial, /data-preview-mark="cen" data-app-tooltip="着丝粒候选区域\ndonor0: 110–119 \(10 bp\)"/);
   const previewCss = readFileSync(new URL("../../../styles/project-preview.css", import.meta.url), "utf8");
   assert.match(previewCss, /\.project-preview-page \[data-preview-mark\]\s*\{[^}]*pointer-events:\s*auto;/);
