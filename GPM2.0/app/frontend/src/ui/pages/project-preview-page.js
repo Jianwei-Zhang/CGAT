@@ -49,8 +49,41 @@ function renderHighlight(patch, length, labels) {
   return `<span class="project-preview-used" style="left:${percent(patch.start / length * 100)}%;width:${percent((patch.end - patch.start) / length * 100)}%;--source-color:${contigColorToken(patch.part.role, "stroke")}" data-app-tooltip="${html(`${labels.used}: ${partTitle(patch.part, labels)}`)}"></span>`;
 }
 
-function previewMarkHtml(marks, length, offset = 0) {
-  return (marks || []).map(mark => `<i aria-hidden="true" data-preview-mark="${html(mark.kind)}" style="left:${percent((mark.start-offset)/length*100)}%;width:${percent((mark.end-mark.start)/length*100)}%"></i>`).join("");
+function previewMarkTooltip(mark, context, labels) {
+  const kindLabel = mark.kind === "tel"
+    ? (labels?.telomereMark || "Tel")
+    : (labels?.centromereMark || "Cen");
+  const markLength = Math.max(0, Number(mark.end) - Number(mark.start));
+  const lines = [kindLabel];
+  if (context?.part) {
+    const { part, pathName } = context;
+    const axisName = pathName || "Final Path";
+    const pathStart = Math.max(1, Number(part.start || 0) + Number(mark.start) + 1);
+    const pathEnd = Math.max(pathStart, Number(part.start || 0) + Number(mark.end));
+    const op = part.segment?.refinement?.operation;
+    if (mark.kind === "tel" && (op === "prepend_tel" || op === "append_tel") && markLength <= 1) {
+      lines.push(`${axisName}: ${number(pathStart)} bp`);
+    } else {
+      lines.push(`${axisName}: ${number(pathStart)}–${number(pathEnd)} (${number(markLength)} bp)`);
+    }
+    if (part.source?.contigName) {
+      lines.push(`${labels?.source || "Source"}: ${part.source.datasetName ? `${part.source.datasetName} / ` : ""}${part.source.contigName}`);
+    }
+  } else if (context?.item) {
+    const { item } = context;
+    const ctgStart = item.reverse
+      ? Math.max(1, Number(item.length || 0) - Number(mark.end) + 1)
+      : Math.max(1, Number(mark.start) + 1);
+    const ctgEnd = item.reverse
+      ? Math.max(ctgStart, Number(item.length || 0) - Number(mark.start))
+      : Math.max(ctgStart, Number(mark.end));
+    lines.push(`${item.name}: ${number(ctgStart)}–${number(ctgEnd)} (${number(markLength)} bp)`);
+  }
+  return lines.filter(Boolean).join("\n");
+}
+
+function previewMarkHtml(marks, length, offset = 0, context = null, labels = null) {
+  return (marks || []).map(mark => `<i data-preview-mark="${html(mark.kind)}" data-app-tooltip="${html(previewMarkTooltip(mark, context, labels))}" style="left:${percent((mark.start-offset)/length*100)}%;width:${percent((mark.end-mark.start)/length*100)}%"></i>`).join("");
 }
 
 function renderContig(item, track, domain, labels) {
@@ -68,7 +101,7 @@ function renderContig(item, track, domain, labels) {
   const title = [item.name, `${labels.length}: ${number(item.length)} bp`,
     item.highlights.length ? `${labels.used}: ${item.highlights.map(patch => partTitle(patch.part, labels)).join("; ")}` : ""].filter(Boolean).join("\n");
   return `<span class="project-preview-contig${item.highlights.length ? " is-adopted" : " is-context"}" data-preview-source-length="${item.length}" style="left:${percent(start)}%;width:${percent(width)}%;top:2px;background:${contigColorToken(track.role)};border-color:${contigColorToken(track.role, "stroke")};--preview-source-stroke:${contigColorToken(track.role, "stroke")};color:${contigColorToken(track.role, "text")}" data-app-tooltip="${html(title)}">
-    ${previewMarkHtml(item.marks, visibleLength, clipped)}
+    ${previewMarkHtml(item.marks, visibleLength, clipped, { item }, labels)}
     ${item.highlights.map(patch => renderHighlight({ ...patch, start: Math.max(0, patch.start - clipped), end: Math.min(visibleLength, patch.end - clipped) }, visibleLength, labels)).join("")}
     ${item.highlights.length ? `<span class="project-preview-contig-label" data-preview-source-fit-label="1">${html(item.name)}${(item.displayOrient || (item.reverse ? "-" : "+")) === "-" ? " (−)" : ""}</span>` : ""}
   </span>`;
@@ -104,7 +137,7 @@ export function renderProjectPreviewCard(card, labels, details = true, expanded 
     </div></div>`).join("");
   const paths = card.paths.map(path => path.parts.length ? `<div class="project-preview-path" data-preview-path="${html(path.name)}">
     <div class="project-preview-row"><span class="project-preview-track-label project-preview-final-label" data-app-tooltip="${html(path.name)}" data-app-tooltip-overflow="small">Final Path${path.name !== card.chrName ? `<small>${html(path.name)}</small>` : ""}</span>
-      <span class="project-preview-plot project-preview-final-plot" data-final-path-strip="1" data-final-path-name="${html(path.name)}" data-final-path-domain="${domain.end - domain.start}"${path.name !== card.chrName ? ` data-app-tooltip="${html(path.name)}"` : ""} data-preview-linear="1" data-preview-domain-start="${domain.start}" style="height:20px">${(details ? path.parts : []).map(part => `<span class="project-preview-final-part${part.gap ? " is-gap" : ""}" data-final-path-segment="1" data-final-path-kind="${part.gap ? "gap" : "ctg"}" data-final-path-length="${part.length}" style="left:${percent((part.start - (expanded ? domain.start : 0)) / (domain.end - domain.start) * 100)}%;width:${percent(part.length / (domain.end - domain.start) * 100)}%;background:${part.gap ? "var(--gap-marker-fill, #ffffff)" : contigColorToken(part.role)};border-color:${part.gap ? "var(--border-strong)" : contigColorToken(part.role, "stroke")};color:${part.gap ? "var(--gap-marker-text, #1b1b1b)" : contigColorToken(part.role, "text")}" data-app-tooltip="${html(`${partTitle(part, labels)}\n${labels.length}: ${number(part.length)} bp`)}">${previewMarkHtml(part.marks, part.length)}<span data-final-path-fit-label>${html(part.gap ? "" : resolveFinalPathSegmentDisplayName(part.segment))}${!part.gap && (part.source?.orient === "-" || part.segment.orient === "-") ? " (−)" : ""}</span></span>`).join("")}</span>
+      <span class="project-preview-plot project-preview-final-plot" data-final-path-strip="1" data-final-path-name="${html(path.name)}" data-final-path-domain="${domain.end - domain.start}"${path.name !== card.chrName ? ` data-app-tooltip="${html(path.name)}"` : ""} data-preview-linear="1" data-preview-domain-start="${domain.start}" style="height:20px">${(details ? path.parts : []).map(part => `<span class="project-preview-final-part${part.gap ? " is-gap" : ""}" data-final-path-segment="1" data-final-path-kind="${part.gap ? "gap" : "ctg"}" data-final-path-length="${part.length}" style="left:${percent((part.start - (expanded ? domain.start : 0)) / (domain.end - domain.start) * 100)}%;width:${percent(part.length / (domain.end - domain.start) * 100)}%;background:${part.gap ? "var(--gap-marker-fill, #ffffff)" : contigColorToken(part.role)};border-color:${part.gap ? "var(--border-strong)" : contigColorToken(part.role, "stroke")};color:${part.gap ? "var(--gap-marker-text, #1b1b1b)" : contigColorToken(part.role, "text")}" data-app-tooltip="${html(`${partTitle(part, labels)}\n${labels.length}: ${number(part.length)} bp`)}">${previewMarkHtml(part.marks, part.length, 0, { part, pathName: path.name }, labels)}<span data-final-path-fit-label>${html(part.gap ? "" : resolveFinalPathSegmentDisplayName(part.segment))}${!part.gap && (part.source?.orient === "-" || part.segment.orient === "-") ? " (−)" : ""}</span></span>`).join("")}</span>
     </div></div>` : `<div class="project-preview-row"><span class="project-preview-track-label project-preview-final-label">Final Path${path.name !== card.chrName ? `<small>${html(path.name)}</small>` : ""}</span><span class="project-preview-empty-track">${html(labels.noPath)}</span></div>`).join("");
   const pathSummary = card.paths.filter(path => path.parts.length).map(path => bpLabel(path.length)).join(" / ");
   const summary = [card.hasReference ? `Ref ${bpLabel(card.refLength)}` : "", pathSummary ? `Final Path ${pathSummary}` : ""].filter(Boolean).join(" · ");

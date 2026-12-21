@@ -668,7 +668,7 @@ export function renderSubviewCompositionAlignmentCard({
     ${statusMarkup ? `<div class="subview-evidence-status" role="status">${statusMarkup}</div>` : ""}
     <div class="assembly-track-layout subview-track-layout">
       ${renderAlignmentIdentityLegend(i18n.trackControls, escapeAttr)}
-      <div class="assembly-track-label-column subview-track-label-column" style="width:136px;height:${CONTENT_HEIGHT}px">
+      <div class="assembly-track-label-column subview-track-label-column" style="width:136px;height:${CONTENT_HEIGHT}px;--track-label-row-height:${BAR_HEIGHT + 8}px">
         <div class="assembly-track-label-row" style="top:${TOP_Y - 4}px" data-app-tooltip="${escapeAttr(i18n.subview.tools.compositionManager.lanes.top)}" data-app-tooltip-overflow="span" aria-label="${escapeAttr(i18n.subview.tools.compositionManager.lanes.top)}"><span>${escapeHtml(i18n.subview.tools.compositionManager.lanes.top)}</span></div>
         ${renderTrackOrderToggleButton({
           className: "is-in-label-column",

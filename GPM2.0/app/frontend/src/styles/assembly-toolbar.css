@@ -423,6 +423,7 @@
 .assembly-track-label-row > .assembly-track-label-name {
   flex: 0 1 auto;
   min-width: 0;
+  line-height: 1.2;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -430,6 +431,7 @@
 .assembly-track-label-row > .assembly-track-role-marker {
   flex: 0 0 auto;
   max-width: none;
+  line-height: 1.2;
   overflow: visible;
   margin-inline-start: 4px;
   white-space: nowrap;

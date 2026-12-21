@@ -1888,7 +1888,7 @@ function renderSubviewAlignmentCard(
     <article class="assembly-track-panel subview-alignment-card" data-grt-result-scene-visible="${grtResultScene.hasVisibleResult ? "1" : "0"}">
       <div class="assembly-track-layout subview-track-layout">
         ${renderAlignmentIdentityLegend(i18n.trackControls, escapeAttr)}
-        <div class="assembly-track-label-column subview-track-label-column" style="width:${svgModel.labelColumnWidth}px;height:${svgModel.contentBottom}px">
+        <div class="assembly-track-label-column subview-track-label-column" style="width:${svgModel.labelColumnWidth}px;height:${svgModel.contentBottom}px;--track-label-row-height:${svgModel.barHeight}px">
           <div class="assembly-track-label-row${topRowClass}" style="top:${svgModel.topLabelTop}px" data-app-tooltip="${escapeAttr(topDisplayCtgName)}" data-app-tooltip-overflow="span" aria-label="${escapeAttr(topDisplayCtgName)}"><span>${escapeHtml(topVisibleCtgName)}</span></div>
           ${renderSubviewTrackOrderToggleButton({
             className: "is-in-label-column",
@@ -3243,7 +3243,7 @@ function renderSubviewTrackPairAlignmentCard(
     <article class="assembly-track-panel subview-alignment-card" data-grt-result-scene-visible="${grtResultScene.hasVisibleResult ? "1" : "0"}">
       <div class="assembly-track-layout subview-track-layout">
         ${renderAlignmentIdentityLegend(i18n.trackControls, escapeAttr)}
-        <div class="assembly-track-label-column subview-track-label-column" style="width:${LABEL_COLUMN_WIDTH_PX}px;height:${contentBottom}px">
+        <div class="assembly-track-label-column subview-track-label-column" style="width:${LABEL_COLUMN_WIDTH_PX}px;height:${contentBottom}px;--track-label-row-height:${TRACK_BAR_HEIGHT + 2 * TRACK_LABEL_OFFSET_Y}px">
           <div class="assembly-track-label-row${topRoleClass}" style="top:${resolvedTopLayout.labelTop}px" data-app-tooltip="${escapeAttr(topTrackLabel)}" data-app-tooltip-overflow=".assembly-track-label-name" aria-label="${escapeAttr(topTrack.role === "ref" ? `${topTrackLabel} [R]` : topTrackLabel)}">${renderTrackIdentity(topVisibleTrackLabel, topTrack.role)}</div>
           ${renderSubviewTrackOrderToggleButton({
             className: "is-in-label-column",

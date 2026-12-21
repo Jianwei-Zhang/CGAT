@@ -1530,6 +1530,8 @@ test("four dataset Assembly renders all four project datasets on both top and bo
     /<span class="assembly-track-label-name[^"]*"[^>]*data-track-label-role="primary"[^>]*>ds-33<\/span><div[^>]*is-track-picker[^>]*data-track-combo-field="primaryTrackDatasetId"[\s\S]*?<\/div><span class="assembly-track-role-marker" aria-hidden="true">\[P\]<\/span>/,
   );
   assert.match(css, /\.assembly-track-combo\.is-track-picker\s*\{[^}]*flex:\s*0 0 auto;[^}]*min-width:\s*18px;/);
+  assert.match(css, /\.assembly-track-label-row\s*\{[^}]*height:\s*var\(--track-label-row-height,\s*18px\);[^}]*line-height:\s*1;/);
+  assert.match(html, /data-main-track-labels style="[^"]*--track-label-row-height:18px"/);
   assert.match(css, /\.assembly-track-label-name\.is-track-selectable:hover\s*\{/);
   assert.doesNotMatch(css, /\.assembly-track-label-row\.is-track-selectable:hover\s*\{/);
   const popupRule = css.match(/\.assembly-track-select-shell\.is-support \.assembly-track-combo-menu\s*\{([^}]*)\}/)?.[1];

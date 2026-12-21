@@ -2253,7 +2253,7 @@ function renderAssemblyTracks(args) {
       ${grtResultToastMarkup}
       <div class="assembly-track-layout">
         ${renderAlignmentIdentityLegend(i18n.trackControls, escapeAttr)}
-        <div class="assembly-track-label-column" data-main-track-labels style="width:${LABEL_COLUMN_WIDTH_PX}px;height:${contentBottom}px">
+        <div class="assembly-track-label-column" data-main-track-labels style="width:${LABEL_COLUMN_WIDTH_PX}px;height:${contentBottom}px;--track-label-row-height:${TRACK_LABEL_ROW_HEIGHT}px">
           ${labelRows}
         </div>
         <div
