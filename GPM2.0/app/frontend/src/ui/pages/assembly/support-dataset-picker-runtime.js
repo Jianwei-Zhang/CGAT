@@ -1,4 +1,5 @@
 import { bindDelayedFloatingClose, cancelDelayedFloatingClose } from "../floating-menu-runtime.js";
+import { hideAppTooltips } from "../../app-tooltip-runtime.js";
 const BOUND = Symbol("supportDatasetPickerBound");
 
 // Keep the existing select/change data contract; only the visible popup is custom.
@@ -39,6 +40,7 @@ export function bindSupportDatasetPicker({ select, setOpen, closeOthers }) {
   };
   const open = (index = activeIndex()) => {
     cancelDelayedFloatingClose(combo, closeTimer);
+    hideAppTooltips(combo);
     closeOthers(combo);
     setOpen(combo, true);
     options[index].focus();

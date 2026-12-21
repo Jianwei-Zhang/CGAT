@@ -1026,7 +1026,7 @@ function renderTrackDatasetSelect(layout, options, labels) {
   ).join("");
   const menuHtml = options.map((dataset) => {
     const active = dataset === selected;
-    return `<button type="button" class="assembly-track-combo-option${active ? " is-active" : ""}" data-support-dataset-option="${dataset.datasetId}" role="option" aria-selected="${active}" tabindex="-1" data-app-tooltip="${escapeAttr(dataset.label)}" data-app-tooltip-overflow>${escapeHtml(dataset.label)}</button>`;
+    return `<button type="button" class="assembly-track-combo-option${active ? " is-active" : ""}" data-support-dataset-option="${dataset.datasetId}" role="option" aria-selected="${active}" tabindex="-1">${escapeHtml(dataset.label)}</button>`;
   }).join("");
   const emptyLabelAttr = emptyLabel ? ` data-support-dataset-empty-label="${escapeAttr(emptyLabel)}"` : "";
   return `<div class="assembly-track-select-shell assembly-track-combo is-support is-track-picker" data-track-combo-field="${field}"><button type="button" id="${id}-toggle" class="assembly-support-dataset-toggle" data-track-combo-toggle data-support-dataset-label="${escapeAttr(label)}"${emptyLabelAttr} aria-label="${escapeAttr(`${label}: ${displayLabel}`)}" aria-haspopup="listbox" aria-expanded="false" aria-controls="${id}-menu" data-app-tooltip="${escapeAttr(hint)}">▾</button><select id="${id}" class="assembly-support-dataset-value" hidden aria-hidden="true" tabindex="-1">${optionsHtml}</select><div id="${id}-menu" class="assembly-track-combo-menu is-hidden" role="listbox" aria-label="${escapeAttr(label)}">${menuHtml}</div></div>`;

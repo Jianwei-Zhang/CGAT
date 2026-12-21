@@ -1517,7 +1517,8 @@ test("four dataset Assembly renders all four project datasets on both top and bo
   const css = readStylesheetTree(new URL("../../../../styles/components.css", import.meta.url), "utf8");
   assert.match(css, /\.assembly-track-select-shell\.is-support\s*\{[^}]*overflow:\s*visible;/);
   assert.match(css, /\.assembly-support-dataset-value\s*\{[^}]*display:\s*none;/);
-  assert.match(menu, /data-support-dataset-option="22"[^>]*data-app-tooltip="nextdenovo_with_a_very_long_name"/);
+  assert.doesNotMatch(menu, /data-app-tooltip=/);
+  assert.match(menu, /data-support-dataset-option="22"[^>]*>nextdenovo_with_a_very_long_name<\/button>/);
   assert.match(html, /id="assembly-support-dataset-id-toggle"[^>]*aria-label="上轨数据集: nextdenovo_with_a_very_long_name"/);
   assert.equal((html.match(/is-track-picker/g) || []).length, 2);
   assert.doesNotMatch(html.split('data-main-track-labels')[0], /data-support-dataset-option|data-support-dataset-label/);

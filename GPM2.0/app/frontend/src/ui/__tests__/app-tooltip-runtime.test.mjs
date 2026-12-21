@@ -569,3 +569,33 @@ test("ordinary hints and object details are never suppressed by text equality", 
     assert.equal(h.panel.textContent, "Explain or inspect");
   }
 });
+
+test("track dataset dropdown options and expanded picker trigger never bubble tooltips over the menu", () => {
+  const h = tooltipFixture();
+  const row = h.create("div", {
+    class: "assembly-track-label-row has-dataset-picker",
+    "data-app-tooltip": "辅助数据集轨道（DS3_verkko）",
+    "data-app-tooltip-overflow": ".assembly-track-label-name",
+  });
+  const name = h.create("span", { class: "assembly-track-label-name" });
+  name.textContent = "DS3_verkko";
+  const picker = h.create("div", { class: "assembly-track-select-shell assembly-track-combo is-support is-track-picker is-open" });
+  const toggle = h.create("button", {
+    class: "assembly-support-dataset-toggle",
+    "aria-expanded": "true",
+    "data-app-tooltip": "切换上轨数据集",
+  });
+  const menu = h.create("div", { class: "assembly-track-combo-menu", role: "listbox" });
+  const option = h.create("button", { class: "assembly-track-combo-option", role: "option" });
+  option.textContent = "DS1_hifiasm_bp_p_ctg";
+  menu.append(option);
+  picker.append(toggle, menu);
+  row.append(name, picker);
+  assert.equal(findAppTooltipTarget(option), null);
+  assert.equal(findAppTooltipTarget(menu), null);
+  assert.equal(findAppTooltipTarget(toggle), null);
+  assert.equal(findAppTooltipTarget(name), row);
+  toggle.setAttribute("aria-expanded", "false");
+  picker.setAttribute("class", "assembly-track-select-shell assembly-track-combo is-support is-track-picker");
+  assert.equal(findAppTooltipTarget(toggle), toggle);
+});
