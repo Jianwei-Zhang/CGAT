@@ -121,7 +121,7 @@ test("assembly main view renders v1-style collapsible menus with selectable pres
   assert.doesNotMatch(html, /<datalist id="assembly-track-support-ds-ctg-len-options">/);
 });
 
-test("top and bottom track length presets and positive input values use the theme danger color only in those controls", () => {
+test("filter numeric presets and positive input values use the theme danger color in both Main and Local views", () => {
   for (const value of [0, 1, 1000, 12345]) {
     const html = renderAssemblyPage(createState({
       assembly: { trackView: { supportDsCtgLen: value, primaryDsCtgLen: value } },
@@ -131,12 +131,39 @@ test("top and bottom track length presets and positive input values use the them
       assert.ok(input.includes(`value="${value}"`));
       assert.ok(input.includes(`data-track-nonzero="${value > 0}"`));
     }
-    for (const id of ["assembly-track-alignment-length", "assembly-track-identity-pct"]) {
-      assert.doesNotMatch(html.match(new RegExp(`<input\\s+id="${id}"[^>]*>`))[0], /data-track-nonzero/);
+  }
+  for (const [alignmentVal, identityVal] of [[1, 0], [1000, 1], [10000, 85], [100000, 95]]) {
+    const html = renderAssemblyPage(createState({
+      assembly: {
+        trackView: { alignmentLength: alignmentVal, minIdentityPct: identityVal },
+        subviewTrackView: { alignmentLength: alignmentVal, minIdentityPct: identityVal },
+        subview: {
+          mode: "2-contig",
+          summary: {
+            mode: "2-contig",
+            top: { role: "primary", contigId: 2 },
+            bottom: { role: "primary", contigId: 5 },
+          },
+        },
+      },
+    }));
+    for (const id of ["assembly-track-alignment-length", "subview-track-alignment-length"]) {
+      const input = html.match(new RegExp(`<input\\s+id="${id}"[^>]*>`))[0];
+      assert.ok(input.includes(`value="${alignmentVal}"`));
+      assert.ok(input.includes(`data-track-nonzero="${alignmentVal > 0}"`));
+    }
+    for (const id of ["assembly-track-identity-pct", "subview-track-identity-pct"]) {
+      const input = html.match(new RegExp(`<input\\s+id="${id}"[^>]*>`))[0];
+      assert.ok(input.includes(`value="${identityVal}"`));
+      assert.ok(input.includes(`data-track-nonzero="${identityVal > 0}"`));
     }
   }
   const css = readStylesheetTree(new URL("../../../../styles/components.css", import.meta.url), "utf8");
-  assert.match(css, /\.assembly-track-combo\[data-track-combo-field="supportDsCtgLen"\] \.assembly-track-combo-input\[data-track-nonzero="true"\],\s*\.assembly-track-combo\[data-track-combo-field="supportDsCtgLen"\] \.assembly-track-combo-option:not\(\[data-track-combo-value="0"\]\),\s*\.assembly-track-combo\[data-track-combo-field="primaryDsCtgLen"\] \.assembly-track-combo-input\[data-track-nonzero="true"\],\s*\.assembly-track-combo\[data-track-combo-field="primaryDsCtgLen"\] \.assembly-track-combo-option:not\(\[data-track-combo-value="0"\]\)\s*\{\s*color: var\(--danger, #b91c1c\);/);
+  for (const field of ["supportDsCtgLen", "primaryDsCtgLen", "alignmentLength", "minIdentityPct"]) {
+    assert.match(css, new RegExp(`\\.assembly-track-combo\\[data-track-combo-field="${field}"\\] \\.assembly-track-combo-input\\[data-track-nonzero="true"\\]`));
+    assert.match(css, new RegExp(`\\.assembly-track-combo\\[data-track-combo-field="${field}"\\] \\.assembly-track-combo-option:not\\(\\[data-track-combo-value="0"\\]\\)`));
+  }
+  assert.match(css, /color: var\(--danger, #b91c1c\);/);
 });
 
 test("main and local parameter explanations belong to label text, not input containers, in both languages", () => {
@@ -581,8 +608,9 @@ test("main primary track label is selectable for track-level context menu action
 
   assert.match(
     html,
-    /class="assembly-track-label-row[^"]*is-track-selectable[^"]*"[^>]*data-track-label-role="primary"[^>]*data-track-label-selectable="1"[^>]*data-app-tooltip="主数据集轨道（hifiasm）"[^>]*>\s*<span class="assembly-track-label-name">hifiasm<\/span><span class="assembly-track-role-marker" aria-hidden="true">\[P\]<\/span>/,
+    /<div class="assembly-track-label-row[^"]*"[^>]*data-app-tooltip="主数据集轨道（hifiasm）"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-track-selectable[^"]*"[^>]*data-track-label-role="primary"[^>]*data-track-label-selectable="1"[^>]*>hifiasm<\/span>[\s\S]*?<span class="assembly-track-role-marker" aria-hidden="true">\[P\]<\/span>/,
   );
+  assert.doesNotMatch(html, /class="assembly-track-label-row[^"]*is-track-selectable/);
 });
 
 test("main assembly ctg labels expose runtime lookup metadata", () => {
@@ -1493,8 +1521,17 @@ test("four dataset Assembly renders all four project datasets on both top and bo
   assert.match(html, /id="assembly-support-dataset-id-toggle"[^>]*aria-label="上轨数据集: nextdenovo_with_a_very_long_name"/);
   assert.equal((html.match(/is-track-picker/g) || []).length, 2);
   assert.doesNotMatch(html.split('data-main-track-labels')[0], /data-support-dataset-option|data-support-dataset-label/);
-  assert.match(html, /data-track-label-role="support"[^>]*>\s*<span[^>]*>nextdenovo_with_a_very_long_name<\/span><span[^>]*>\[A\]<\/span>\s*<\/div>\s*<div[^>]*is-track-picker[^>]*data-track-combo-field="supportDatasetId"/);
-  assert.match(html, /data-track-label-role="primary"[^>]*>\s*<span[^>]*>ds-33<\/span><span[^>]*>\[P\]<\/span>\s*<\/div>\s*<div[^>]*is-track-picker[^>]*data-track-combo-field="primaryTrackDatasetId"/);
+  assert.match(
+    html,
+    /<span class="assembly-track-label-name[^"]*"[^>]*data-track-label-role="support"[^>]*>nextdenovo_with_a_very_long_name<\/span><div[^>]*is-track-picker[^>]*data-track-combo-field="supportDatasetId"[\s\S]*?<\/div><span class="assembly-track-role-marker" aria-hidden="true">\[A\]<\/span>/,
+  );
+  assert.match(
+    html,
+    /<span class="assembly-track-label-name[^"]*"[^>]*data-track-label-role="primary"[^>]*>ds-33<\/span><div[^>]*is-track-picker[^>]*data-track-combo-field="primaryTrackDatasetId"[\s\S]*?<\/div><span class="assembly-track-role-marker" aria-hidden="true">\[P\]<\/span>/,
+  );
+  assert.match(css, /\.assembly-track-combo\.is-track-picker\s*\{[^}]*flex:\s*0 0 auto;[^}]*min-width:\s*18px;/);
+  assert.match(css, /\.assembly-track-label-name\.is-track-selectable:hover\s*\{/);
+  assert.doesNotMatch(css, /\.assembly-track-label-row\.is-track-selectable:hover\s*\{/);
   const popupRule = css.match(/\.assembly-track-select-shell\.is-support \.assembly-track-combo-menu\s*\{([^}]*)\}/)?.[1];
   assert.match(popupRule, /grid-template-columns:\s*minmax\(0,\s*1fr\);/);
   assert.doesNotMatch(popupRule, /width:\s*max-content|right:\s*auto/);

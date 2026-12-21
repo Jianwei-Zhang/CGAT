@@ -237,7 +237,7 @@ test("completed windows clear Main draft and multiselection without losing their
   store.setState({ assembly: { ...startSubviewWindowDraft(store.getState().assembly),
     trackSelectedCtgIds: [2, 5], subview: { mode: "track-pair", selectedTrackSelections: selections } } });
   assert.deepEqual(store.getState().assembly.subviewWorkspace.pendingSelection.selectedTrackSelections, selections);
-  assert.match(renderAssemblyPage(store.getState()), /class="assembly-track-label-row[^"\n]*is-subview-track-selected/);
+  assert.match(renderAssemblyPage(store.getState()), /class="assembly-track-label-name[^"\n]*is-subview-track-selected/);
   store.setState({ assembly: { ...store.getState().assembly, subview: { ...store.getState().assembly.subview,
     summary: { mode: "track-pair", topTrack: selections[0], bottomTrack: selections[1] } } } });
   const id = store.getState().assembly.subviewWorkspace.activeId;
@@ -247,7 +247,7 @@ test("completed windows clear Main draft and multiselection without losing their
   changeSubviewWindow(store, id, "activate");
   assert.equal(store.getState().assembly.subviewWorkspace.pendingSelection, null);
   const html = renderAssemblyPage(store.getState());
-  assert.doesNotMatch(html, /class="assembly-track-label-row[^"\n]*is-subview-track-selected/);
+  assert.doesNotMatch(html, /class="assembly-track-label-name[^"\n]*is-subview-track-selected/);
 });
 
 test("titles use current order numbers and retain full dataset detail in tooltips", async () => {

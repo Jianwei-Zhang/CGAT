@@ -25,6 +25,14 @@ export const TRACK_PREF_OPTIONS = Object.freeze({
   minIdentityPct: IDENTITY_PCT_OPTIONS,
 });
 
+export const NONZERO_HIGHLIGHT_TRACK_PREF_FIELDS = Object.freeze(
+  new Set(["supportDsCtgLen", "primaryDsCtgLen", "alignmentLength", "minIdentityPct"]),
+);
+
+export function isNonzeroHighlightTrackPrefField(field) {
+  return NONZERO_HIGHLIGHT_TRACK_PREF_FIELDS.has(String(field || "").trim());
+}
+
 // Manual input is stricter than legacy persisted preference normalization.
 export function normalizeTrackPrefInputValue(field, rawValue) {
   const text = String(rawValue ?? "");

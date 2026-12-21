@@ -266,7 +266,7 @@ test("auxiliary length input color follows positive drafts, presets, zero, Escap
   assert.deepEqual(h.commits, [50000, 0]);
 });
 
-test("positive auxiliary length remains highlighted after toolbar refresh; other numeric controls do not opt in", () => {
+test("positive filter inputs remain highlighted after toolbar refresh; non-filter numeric controls do not opt in", () => {
   const h = setup({ field: "supportDsCtgLen", initial: 1000 });
   h.input.focus();
   assert.equal(h.input.attributes["data-track-nonzero"], "true");
@@ -276,6 +276,15 @@ test("positive auxiliary length remains highlighted after toolbar refresh; other
   assert.equal(h.doc.activeElement.value, "4321");
   assert.equal(h.doc.activeElement.attributes["data-track-nonzero"], "true");
   for (const field of ["alignmentLength", "minIdentityPct"]) {
+    const filter = setup({ field, initial: 10 });
+    filter.input.focus();
+    assert.equal(filter.input.attributes["data-track-nonzero"], "true");
+    filter.edit("0");
+    assert.equal(filter.input.attributes["data-track-nonzero"], "false");
+    filter.edit("20");
+    assert.equal(filter.input.attributes["data-track-nonzero"], "true");
+  }
+  for (const field of ["minTickUnitKb", "maxTickCount"]) {
     const other = setup({ field, initial: 10 });
     other.input.focus(); other.edit("20");
     assert.equal(other.input.attributes["data-track-nonzero"], undefined);

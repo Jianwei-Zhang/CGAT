@@ -1059,7 +1059,11 @@
 .assembly-track-combo[data-track-combo-field="supportDsCtgLen"] .assembly-track-combo-input[data-track-nonzero="true"],
 .assembly-track-combo[data-track-combo-field="supportDsCtgLen"] .assembly-track-combo-option:not([data-track-combo-value="0"]),
 .assembly-track-combo[data-track-combo-field="primaryDsCtgLen"] .assembly-track-combo-input[data-track-nonzero="true"],
-.assembly-track-combo[data-track-combo-field="primaryDsCtgLen"] .assembly-track-combo-option:not([data-track-combo-value="0"]) {
+.assembly-track-combo[data-track-combo-field="primaryDsCtgLen"] .assembly-track-combo-option:not([data-track-combo-value="0"]),
+.assembly-track-combo[data-track-combo-field="alignmentLength"] .assembly-track-combo-input[data-track-nonzero="true"],
+.assembly-track-combo[data-track-combo-field="alignmentLength"] .assembly-track-combo-option:not([data-track-combo-value="0"]),
+.assembly-track-combo[data-track-combo-field="minIdentityPct"] .assembly-track-combo-input[data-track-nonzero="true"],
+.assembly-track-combo[data-track-combo-field="minIdentityPct"] .assembly-track-combo-option:not([data-track-combo-value="0"]) {
   color: var(--danger, #b91c1c);
 }
 
@@ -1191,15 +1195,16 @@
   background: var(--surface-subtle, #f8fafc);
 }
 
-/* The name selects a comparison. Its sibling arrow changes only this dataset. */
-.assembly-track-label-row.has-dataset-picker { right: 24px; padding-right: 2px; }
+/* The name selects a comparison; its non-shrinking sibling arrow sits to the left of [A]/[P]. */
+.assembly-track-label-row.has-dataset-picker { overflow: visible; }
+.assembly-track-label-row:has(.is-track-picker.is-open) { z-index: 40; }
 .assembly-track-label-column:has(.is-track-picker.is-open) { z-index: 35; }
 .assembly-track-combo.is-track-picker {
-  position: absolute; right: 2px; margin-top: -2px; width: 22px; min-width: 0;
-  border: 0; background: transparent;
+  position: relative; flex: 0 0 auto; width: 18px; min-width: 18px; height: 18px;
+  margin-inline-start: 2px; border: 0; background: transparent;
 }
 .is-track-picker .assembly-support-dataset-toggle {
-  display: grid; place-items: center; width: 100%; height: 22px; min-height: 0; padding: 0;
+  display: grid; place-items: center; width: 100%; height: 18px; min-height: 0; padding: 0;
   border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); line-height: 1;
 }
 .is-track-picker .assembly-support-dataset-toggle:is(:hover, [aria-expanded="true"]) {
@@ -1254,17 +1259,19 @@
   color: var(--theme-amber-ink, #6a5536);
 }
 
-.assembly-track-label-row.is-track-selectable {
+.assembly-track-label-name.is-track-selectable {
   cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 3px;
   transition: background-color 120ms ease, box-shadow 120ms ease;
 }
 
-.assembly-track-label-row.is-track-selectable:hover {
-  background: rgba(95, 130, 171, 0.12);
+.assembly-track-label-name.is-track-selectable:hover {
+  background: rgba(95, 130, 171, 0.14);
 }
 
-.assembly-track-label-row.is-subview-track-selected {
-  background: rgba(95, 130, 171, 0.2);
+.assembly-track-label-name.is-subview-track-selected {
+  background: rgba(95, 130, 171, 0.22);
   box-shadow: inset -2px 0 0 #4f7aa8;
 }
 

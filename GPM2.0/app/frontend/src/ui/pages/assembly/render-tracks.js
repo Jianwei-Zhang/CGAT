@@ -31,6 +31,7 @@ import {
   MAX_TICK_COUNT_OPTIONS,
   MIN_TICK_UNIT_KB_OPTIONS,
   SUPPORT_DS_CTG_LEN_BP_OPTIONS,
+  isNonzeroHighlightTrackPrefField,
   normalizeNonNegativeInt,
   normalizePositiveInt,
   resolveTrackInnerWidthFromScale,
@@ -1004,7 +1005,7 @@ function renderCreatePhasedTrackButton({ phasedAssemblyEnabled, phasedTrackCount
   return `<button type="button" class="button ghost tiny" data-create-phased-track="1" ${disabled}>${escapeHtml(label)}</button>`;
 }
 
-function renderTrackDatasetSelect(layout, options, labelTop, labels) {
+function renderTrackDatasetSelect(layout, options, labels) {
   if (!options.length || !["support", "primary"].includes(layout.id)) return "";
   const top = layout.id === "support";
   const id = `assembly-${layout.id}-dataset-id`;
@@ -1028,13 +1029,7 @@ function renderTrackDatasetSelect(layout, options, labelTop, labels) {
     return `<button type="button" class="assembly-track-combo-option${active ? " is-active" : ""}" data-support-dataset-option="${dataset.datasetId}" role="option" aria-selected="${active}" tabindex="-1" data-app-tooltip="${escapeAttr(dataset.label)}" data-app-tooltip-overflow>${escapeHtml(dataset.label)}</button>`;
   }).join("");
   const emptyLabelAttr = emptyLabel ? ` data-support-dataset-empty-label="${escapeAttr(emptyLabel)}"` : "";
-  return `
-    <div class="assembly-track-select-shell assembly-track-combo is-support is-track-picker" data-track-combo-field="${field}" style="top:${labelTop}px">
-      <button type="button" id="${id}-toggle" class="assembly-support-dataset-toggle" data-track-combo-toggle data-support-dataset-label="${escapeAttr(label)}"${emptyLabelAttr} aria-label="${escapeAttr(`${label}: ${displayLabel}`)}" aria-haspopup="listbox" aria-expanded="false" aria-controls="${id}-menu" data-app-tooltip="${escapeAttr(hint)}">▾</button>
-      <select id="${id}" class="assembly-support-dataset-value" hidden aria-hidden="true" tabindex="-1">${optionsHtml}</select>
-      <div id="${id}-menu" class="assembly-track-combo-menu is-hidden" role="listbox" aria-label="${escapeAttr(label)}">${menuHtml}</div>
-    </div>
-  `;
+  return `<div class="assembly-track-select-shell assembly-track-combo is-support is-track-picker" data-track-combo-field="${field}"><button type="button" id="${id}-toggle" class="assembly-support-dataset-toggle" data-track-combo-toggle data-support-dataset-label="${escapeAttr(label)}"${emptyLabelAttr} aria-label="${escapeAttr(`${label}: ${displayLabel}`)}" aria-haspopup="listbox" aria-expanded="false" aria-controls="${id}-menu" data-app-tooltip="${escapeAttr(hint)}">▾</button><select id="${id}" class="assembly-support-dataset-value" hidden aria-hidden="true" tabindex="-1">${optionsHtml}</select><div id="${id}-menu" class="assembly-track-combo-menu is-hidden" role="listbox" aria-label="${escapeAttr(label)}">${menuHtml}</div></div>`;
 }
 
 function renderSupportDsCtgLenControl({
@@ -1110,7 +1105,7 @@ function renderTrackNumberInput({ field, id, label, openOptionLabel = "", value,
         pattern="[0-9]*"
         value="${escapeAttr(String(normalized))}"
         autocomplete="off"
-        ${field === "supportDsCtgLen" || field === "primaryDsCtgLen" ? `data-track-nonzero="${normalized > 0}"` : ""}
+        ${isNonzeroHighlightTrackPrefField(field) ? `data-track-nonzero="${normalized > 0}"` : ""}
         aria-controls="${escapeAttr(menuId)}"
         aria-expanded="false"
       >
@@ -1910,8 +1905,9 @@ function renderAssemblyTracks(args) {
       const selectableTrackLabel = trackLabelRole && layout.selectable !== false;
       const isSelectedTrackLabel = selectableTrackLabel && isSubviewTrackLabelSelected(layout, trackLabelRole);
       const roleClass =
-        `${layout.id === "ref" ? " is-ref" : layout.className ? ` ${layout.className}` : ""}`
-        + `${selectableTrackLabel ? " is-track-selectable" : ""}`
+        `${layout.id === "ref" ? " is-ref" : layout.className ? ` ${layout.className}` : ""}`;
+      const nameStateClass =
+        `${selectableTrackLabel ? "is-track-selectable" : ""}`
         + `${isSelectedTrackLabel ? " is-subview-track-selected" : ""}`;
       const labelTop = Number.isFinite(layout.labelTop) ? layout.labelTop : layout.rowTop;
       const trackLabelDatasetId = normalizeSupportDatasetId(layout.datasetId);
@@ -1923,13 +1919,13 @@ function renderAssemblyTracks(args) {
         ? ` data-track-label-phased-track-id="${phasedTrackId || 0}" data-track-label-phased-haplotype-key="${escapeAttr(phasedHaplotypeKey)}"`
         : "";
       const trackLabelAttrs = selectableTrackLabel
-        ? ` data-track-label-role="${trackLabelRole}" data-track-label-selectable="1" data-track-label-source="${trackLabelSource}" data-track-label-is-mirror="${trackLabelIsMirror}" data-track-label-dataset-id="${trackLabelDatasetId || 0}"${phasedTrackAttrs}`
+        ? `data-track-label-role="${trackLabelRole}" data-track-label-selectable="1" data-track-label-source="${trackLabelSource}" data-track-label-is-mirror="${trackLabelIsMirror}" data-track-label-dataset-id="${trackLabelDatasetId || 0}"${phasedTrackAttrs}`
         : "";
-      // Keep the picker outside the clickable comparison label and its context menu.
-      const picker = renderTrackDatasetSelect(layout, trackDatasetOptions, labelTop, i18n.trackControls);
-      return `<div class="assembly-track-label-row${roleClass}${picker ? " has-dataset-picker" : ""}" style="top:${labelTop}px"${trackLabelAttrs} data-app-tooltip="${escapeAttr(layout.label)}" data-app-tooltip-overflow=".assembly-track-label-name" aria-label="${escapeAttr(layout.id === "ref" ? `${layout.label} [R]` : layout.label)}">
-        ${renderTrackIdentity(layout.displayLabel ?? layout.label, layout.id === "ref" ? "ref" : layout.role)}
-      </div>${picker}`;
+      // Keep the picker and static role marker [A]/[P]/[R] outside the clickable comparison label.
+      const picker = renderTrackDatasetSelect(layout, trackDatasetOptions, i18n.trackControls);
+      return `<div class="assembly-track-label-row${roleClass}${picker ? " has-dataset-picker" : ""}" style="top:${labelTop}px" data-app-tooltip="${escapeAttr(layout.label)}" data-app-tooltip-overflow=".assembly-track-label-name" aria-label="${escapeAttr(layout.id === "ref" ? `${layout.label} [R]` : layout.label)}">
+        ${renderTrackIdentity(layout.displayLabel ?? layout.label, layout.id === "ref" ? "ref" : layout.role, { nameClass: nameStateClass, nameAttrs: trackLabelAttrs, between: picker })}
+      </div>`;
     })
     .join("");
 

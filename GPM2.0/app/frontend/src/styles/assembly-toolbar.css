@@ -433,4 +433,9 @@
   overflow: visible;
   margin-inline-start: 4px;
   white-space: nowrap;
+  cursor: default;
+  user-select: none;
+}
+.assembly-track-label-row > .is-track-picker + .assembly-track-role-marker {
+  margin-inline-start: 2px;
 }

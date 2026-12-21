@@ -857,7 +857,7 @@ test("mirror track label is selectable and support mother selection does not aut
   const html = renderAssemblyPage(createState(baseState));
   assert.match(
     html,
-    /<div class="assembly-track-label-row[^"]*is-mirror-track[^"]*"[^>]*data-track-label-role="support"[^>]*data-track-label-selectable="1"[^>]*>[\s\S]*flye-镜像轨道/,
+    /<div class="assembly-track-label-row[^"]*is-mirror-track[^"]*"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-track-selectable[^"]*"[^>]*data-track-label-role="support"[^>]*data-track-label-selectable="1"[^>]*>flye-镜像轨道<\/span>/,
   );
 
   const selectedHtml = renderAssemblyPage(
@@ -874,11 +874,11 @@ test("mirror track label is selectable and support mother selection does not aut
   );
   assert.match(
     selectedHtml,
-    /<div class="assembly-track-label-row[^"]*is-companion[^"]*is-subview-track-selected[^"]*"[^>]*>\s*<span class="assembly-track-label-name">flye<\/span><span class="assembly-track-role-marker" aria-hidden="true">\[A\]<\/span>/,
+    /<div class="assembly-track-label-row[^"]*is-companion[^"]*"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-subview-track-selected[^"]*"[^>]*>flye<\/span>[\s\S]*?<span class="assembly-track-role-marker" aria-hidden="true">\[A\]<\/span>/,
   );
   assert.doesNotMatch(
     selectedHtml,
-    /<div class="assembly-track-label-row[^"]*is-mirror-track[^"]*is-subview-track-selected[^"]*"[^>]*>[\s\S]*flye-镜像轨道/,
+    /<div class="assembly-track-label-row[^"]*is-mirror-track[^"]*"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-subview-track-selected[^"]*"[^>]*>flye-镜像轨道/,
   );
 });
 
@@ -933,11 +933,11 @@ test("subview support track selection highlights only the matching dataset/sourc
 
   assert.match(
     html,
-    /<div class="assembly-track-label-row[^"]*is-companion[^"]*is-subview-track-selected[^"]*"[^>]*data-track-label-source="mother"[^>]*data-track-label-dataset-id="22"[^>]*>\s*<span class="assembly-track-label-name">flye<\/span><span class="assembly-track-role-marker" aria-hidden="true">\[A\]<\/span>/,
+    /<div class="assembly-track-label-row[^"]*is-companion[^"]*"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-subview-track-selected[^"]*"[^>]*data-track-label-source="mother"[^>]*data-track-label-dataset-id="22"[^>]*>flye<\/span>[\s\S]*?<span class="assembly-track-role-marker" aria-hidden="true">\[A\]<\/span>/,
   );
   assert.doesNotMatch(
     html,
-    /<div class="assembly-track-label-row[^"]*is-mirror-track[^"]*is-subview-track-selected[^"]*"[^>]*data-track-label-source="mirror"[^>]*data-track-label-dataset-id="33"[^>]*>[\s\S]*canu2-mirror/,
+    /<div class="assembly-track-label-row[^"]*is-mirror-track[^"]*"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-subview-track-selected[^"]*"[^>]*data-track-label-source="mirror"[^>]*data-track-label-dataset-id="33"[^>]*>[\s\S]*?canu2-mirror/,
   );
 });
 
@@ -966,7 +966,7 @@ test("reference track label is selectable for subview-track and ref members expo
 
   assert.match(
     html,
-    /<div class="assembly-track-label-row[^"]*is-ref[^"]*is-track-selectable[^"]*"[^>]*data-track-label-role="ref"[^>]*data-track-label-selectable="1"[^>]*data-track-label-is-mirror="0"[^>]*>/,
+    /<div class="assembly-track-label-row[^"]*is-ref[^"]*"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-track-selectable[^"]*"[^>]*data-track-label-role="ref"[^>]*data-track-label-selectable="1"[^>]*data-track-label-is-mirror="0"[^>]*>[^<]*<\/span><span class="assembly-track-role-marker" aria-hidden="true">\[R\]<\/span>/,
   );
   assert.match(
     html,

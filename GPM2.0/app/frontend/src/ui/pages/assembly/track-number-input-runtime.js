@@ -1,4 +1,4 @@
-import { normalizeTrackPrefInputValue } from "./track-prefs.js";
+import { isNonzeroHighlightTrackPrefField, normalizeTrackPrefInputValue } from "./track-prefs.js";
 
 export const TRACK_NUMBER_INPUT_IDLE_MS = 600;
 
@@ -35,7 +35,7 @@ export function bindTrackNumberInput({
   };
   const detachDocument = () => { documentListeners.splice(0).forEach(remove => remove()); };
   const syncThresholdColor = target => {
-    if (field === "supportDsCtgLen" || field === "primaryDsCtgLen") {
+    if (isNonzeroHighlightTrackPrefField(field)) {
       target.setAttribute?.("data-track-nonzero", String(normalizeTrackPrefInputValue(field, target.value) > 0));
     }
   };

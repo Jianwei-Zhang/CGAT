@@ -13,8 +13,13 @@ function renderTracks(locale, { primaryName = "hifiasm", supportName = "flye", s
 }
 
 function labelRows(html) {
-  return [...html.matchAll(/<div class="assembly-track-label-row[^"]*"([^>]+)>\s*<span class="assembly-track-label-name">([^<]*)<\/span>(?:<span class="assembly-track-role-marker" aria-hidden="true">([^<]*)<\/span>)?/g)]
-    .map(([, attrs, name, marker]) => ({ attrs, text: [name, marker].filter(Boolean).join(" ") }));
+  return [...html.matchAll(/<div class="assembly-track-label-row[^"]*"([^>]+)>\s*<span class="assembly-track-label-name[^"]*"([^>]*)>([^<]*)<\/span>(?:<div class="assembly-track-select-shell[\s\S]*?<\/div><\/div>)?(?:<span class="assembly-track-role-marker" aria-hidden="true">([^<]*)<\/span>)?/g)]
+    .map(([, rowAttrs, nameAttrs, name, marker]) => ({
+      rowAttrs,
+      nameAttrs,
+      attrs: `${rowAttrs}${nameAttrs}`,
+      text: [name, marker].filter(Boolean).join(" "),
+    }));
 }
 
 for (const locale of ["zh", "en"]) {
