@@ -476,10 +476,170 @@ export function createAssemblyDomPatchController({
     return touched;
   }
 
+  function syncTrackRowAttributes(liveRow, nextRow) {
+    for (const attr of ["class", "style", "data-app-tooltip", "data-app-tooltip-overflow", "aria-label"]) {
+      const nextValue = nextRow.getAttribute?.(attr);
+      if (nextValue === null || nextValue === undefined) {
+        liveRow.removeAttribute?.(attr);
+      } else {
+        liveRow.setAttribute?.(attr, nextValue);
+      }
+    }
+  }
+
+  function syncLiveTrackPickerInPlace(livePicker, nextPicker) {
+    const liveSelect = livePicker?.querySelector?.("select") || null;
+    const nextSelect = nextPicker?.querySelector?.("select") || null;
+    if (liveSelect && nextSelect) {
+      const liveOptions = Array.from(liveSelect.options || liveSelect.querySelectorAll?.("option") || []);
+      const nextOptions = Array.from(nextSelect.options || nextSelect.querySelectorAll?.("option") || []);
+      const sameOptionValues = liveOptions.length === nextOptions.length
+        && liveOptions.every((option, index) => String(option.value) === String(nextOptions[index].value));
+      if (!sameOptionValues && typeof liveSelect.replaceChildren === "function") {
+        liveSelect.replaceChildren(...nextOptions);
+      }
+      liveSelect.value = nextSelect.value;
+    }
+    const liveToggle = livePicker?.querySelector?.("[data-track-combo-toggle]") || null;
+    const nextToggle = nextPicker?.querySelector?.("[data-track-combo-toggle]") || null;
+    if (liveToggle && nextToggle) {
+      for (const attr of ["aria-label", "data-app-tooltip"]) {
+        const nextValue = nextToggle.getAttribute?.(attr);
+        if (nextValue === null || nextValue === undefined) {
+          liveToggle.removeAttribute?.(attr);
+        } else {
+          liveToggle.setAttribute?.(attr, nextValue);
+        }
+      }
+    }
+    const nextActiveValues = new Set(
+      Array.from(nextPicker?.querySelectorAll?.("[data-support-dataset-option]") || [])
+        .filter((option) => option.classList?.contains?.("is-active") || option.getAttribute?.("aria-selected") === "true")
+        .map((option) => String(option.dataset?.supportDatasetOption ?? option.getAttribute?.("data-support-dataset-option") ?? "")),
+    );
+    Array.from(livePicker?.querySelectorAll?.("[data-support-dataset-option]") || []).forEach((option) => {
+      const optionValue = String(option.dataset?.supportDatasetOption ?? option.getAttribute?.("data-support-dataset-option") ?? "");
+      const active = nextActiveValues.has(optionValue);
+      option.classList?.toggle?.("is-active", active);
+      option.setAttribute?.("aria-selected", String(active));
+    });
+  }
+
+  // Patch only the Main track rows and scroll canvas in place on de novo dataset switches so the
+  // card never rebuilds/flickers and live dataset pickers stay mounted, focused, and open.
+  function patchMainTrackLayoutForDatasetSwitch(routeHost, nextContent) {
+    const liveUnified = routeHost?.querySelector?.(".assembly-track-unified") || null;
+    const liveLayout = liveUnified?.querySelector?.(".assembly-track-layout:not(.subview-track-layout)") || null;
+    const liveLabels = liveLayout?.querySelector?.("[data-main-track-labels]") || null;
+    const liveScroll = liveLayout?.querySelector?.(".assembly-track-scroll") || null;
+    const nextUnified = nextContent?.querySelector?.(".assembly-track-unified") || null;
+    const nextLayout = nextUnified?.querySelector?.(".assembly-track-layout:not(.subview-track-layout)") || null;
+    const nextLabels = nextLayout?.querySelector?.("[data-main-track-labels]") || null;
+    const nextScroll = nextLayout?.querySelector?.(".assembly-track-scroll") || null;
+    if (!liveLayout || !liveLabels || !liveScroll || !nextLayout || !nextLabels || !nextScroll) {
+      return null;
+    }
+    if (typeof liveScroll.replaceWith !== "function" || typeof liveLabels.insertBefore !== "function") {
+      return null;
+    }
+    const getPicker = (row) => row?.querySelector?.(".is-track-picker[data-track-combo-field]") || null;
+    const getPickerField = (row) => {
+      const picker = getPicker(row);
+      return picker
+        ? String(picker.dataset?.trackComboField || picker.getAttribute?.("data-track-combo-field") || "").trim()
+        : "";
+    };
+    const getOptionSignature = (picker) =>
+      Array.from(picker?.querySelectorAll?.("[data-support-dataset-option]") || [])
+        .map((option) => String(option.dataset?.supportDatasetOption ?? option.getAttribute?.("data-support-dataset-option") ?? ""))
+        .join("\0");
+
+    const livePickerMap = new Map();
+    const livePickerOrder = [];
+    Array.from(liveLabels.children || []).forEach((row) => {
+      const field = getPickerField(row);
+      if (field) {
+        livePickerMap.set(field, { row, picker: getPicker(row) });
+        livePickerOrder.push(field);
+      }
+    });
+    const nextPickerMap = new Map();
+    const nextPickerOrder = [];
+    Array.from(nextLabels.children || []).forEach((row) => {
+      const field = getPickerField(row);
+      if (field) {
+        nextPickerMap.set(field, { row, picker: getPicker(row) });
+        nextPickerOrder.push(field);
+      }
+    });
+
+    const keptFields = livePickerOrder.filter((field) => nextPickerMap.has(field));
+    const nextKeptOrder = nextPickerOrder.filter((field) => livePickerMap.has(field));
+    if (keptFields.join(",") !== nextKeptOrder.join(",")) {
+      return null;
+    }
+    for (const field of keptFields) {
+      if (getOptionSignature(livePickerMap.get(field).picker) !== getOptionSignature(nextPickerMap.get(field).picker)) {
+        return null;
+      }
+    }
+
+    for (const attr of ["data-show-telomeres", "data-show-centromeres"]) {
+      const nextValue = nextUnified?.getAttribute?.(attr);
+      if (nextValue !== null && nextValue !== undefined) {
+        liveUnified.setAttribute?.(attr, nextValue);
+      }
+    }
+    const nextLabelStyle = nextLabels.getAttribute?.("style");
+    if (nextLabelStyle !== null && nextLabelStyle !== undefined) {
+      liveLabels.setAttribute?.("style", nextLabelStyle);
+    }
+
+    const keptFieldSet = new Set(keptFields);
+    Array.from(liveLabels.children || []).forEach((row) => {
+      const field = getPickerField(row);
+      if (!field || !keptFieldSet.has(field)) {
+        row.remove?.();
+      }
+    });
+
+    const keptRows = Array.from(liveLabels.children || []);
+    let keptIndex = 0;
+    Array.from(nextLabels.children || []).forEach((nextRow) => {
+      const nextField = getPickerField(nextRow);
+      const currentKept = keptRows[keptIndex] || null;
+      if (nextField && currentKept && getPickerField(currentKept) === nextField) {
+        syncTrackRowAttributes(currentKept, nextRow);
+        const liveName = currentKept.querySelector?.(".assembly-track-label-name") || null;
+        const nextName = nextRow.querySelector?.(".assembly-track-label-name") || null;
+        if (liveName && nextName && typeof liveName.replaceWith === "function") {
+          liveName.replaceWith(nextName);
+        }
+        const liveMarker = currentKept.querySelector?.(".assembly-track-role-marker") || null;
+        const nextMarker = nextRow.querySelector?.(".assembly-track-role-marker") || null;
+        if (liveMarker && nextMarker) {
+          liveMarker.textContent = nextMarker.textContent;
+        }
+        syncLiveTrackPickerInPlace(getPicker(currentKept), getPicker(nextRow));
+        keptIndex += 1;
+      } else {
+        liveLabels.insertBefore(nextRow, currentKept);
+      }
+    });
+
+    const prevScrollLeft = Number(liveScroll.scrollLeft || 0);
+    liveScroll.replaceWith(nextScroll);
+    if (Number.isFinite(prevScrollLeft)) {
+      nextScroll.scrollLeft = prevScrollLeft;
+    }
+    return liveLayout;
+  }
+
   return {
     createRenderedAssemblyMainTabContent,
     patchAssemblyStatusToast,
     patchGrtResultOverlaysDom,
+    patchMainTrackLayoutForDatasetSwitch,
     patchSubviewPanelDom,
     patchDeletedPrimaryTrackCtgsDom,
     patchPrimaryHiddenCtgDom,

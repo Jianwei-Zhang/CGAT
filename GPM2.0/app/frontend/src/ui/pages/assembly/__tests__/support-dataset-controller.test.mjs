@@ -22,18 +22,21 @@ test("support dataset switching persists offsets for every chromosome and datase
     setState(patch) { state = { ...state, ...patch }; },
   };
   let saved;
+  let rerenderCount = 0;
   const controller = createSupportDatasetController({
     session: {},
     buildClearedSubviewState: () => ({ summary: null }),
     getSupportDatasetOptions: () => [],
-    rerender() {},
+    rerender() { rerenderCount += 1; },
     async persistProjectAssemblyViewState(payload) { saved = payload; },
     async loadSupportChrCtgs() {
+      assert.equal(rerenderCount, 0, "must not flash an empty track before async contigs finish loading");
       assert.deepEqual(store.getState().assembly.trackDragOffsets, offsets);
       return [{ assemblyCtgId: 3 }];
     },
   });
   assert.equal(await controller.applySupportDatasetSelection({}, store, 3), true);
+  assert.equal(rerenderCount, 1);
   assert.deepEqual(saved.trackDragOffsets, offsets);
   assert.deepEqual(state.assembly.trackDragOffsets, offsets);
   assert.deepEqual(state.assembly.supportChrCtgs, [{ assemblyCtgId: 3 }]);
@@ -65,6 +68,7 @@ test("bottom track dataset switching loads chosen dataset, persists trackView, a
     setState(patch) { state = { ...state, ...patch }; },
   };
   let saved = null;
+  let rerenderCount = 0;
   const loadedDatasets = [];
   const controller = createSupportDatasetController({
     session: {},
@@ -79,10 +83,11 @@ test("bottom track dataset switching loads chosen dataset, persists trackView, a
       { datasetId: 22, label: "ds2" },
       { datasetId: 33, label: "ds3" },
     ],
-    rerender() {},
+    rerender() { rerenderCount += 1; },
     async persistProjectAssemblyViewState(payload) { saved = payload; },
     async loadSupportChrCtgs() { return []; },
     async loadPrimaryChrCtgs(_ws, _pid, _chr, datasetId) {
+      assert.equal(rerenderCount, 0, "must not flash an empty primary track before async contigs load");
       loadedDatasets.push(datasetId);
       return [{ assemblyCtgId: 330, name: "ds3_ctg" }];
     },
@@ -92,6 +97,7 @@ test("bottom track dataset switching loads chosen dataset, persists trackView, a
   });
 
   assert.equal(await controller.applyPrimaryTrackDatasetSelection({}, store, 33), true);
+  assert.equal(rerenderCount, 1);
   assert.deepEqual(loadedDatasets, [33]);
   assert.equal(state.assembly.primaryTrackDatasetId, 33);
   assert.equal(state.assembly.trackView.primaryTrackDatasetId, 33);

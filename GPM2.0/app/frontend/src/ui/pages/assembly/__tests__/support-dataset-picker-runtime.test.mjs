@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { bindSupportDatasetPicker } from "../support-dataset-picker-runtime.js";
+import { createAssemblyDomPatchController } from "../dom-patch-runtime.js";
 
 function setup() {
   const doc = { activeElement: null, defaultView: { Event } };
@@ -200,4 +201,192 @@ test("support dataset popup shares 400ms dismissal and cancels a stale timer on 
     const callback = [...timers.values()][0].callback; timers.clear(); callback();
     assert.equal(h.toggle.attributes["aria-expanded"], "false");
   } finally { globalThis.setTimeout = originalSet; globalThis.clearTimeout = originalClear; }
+});
+
+test("patchMainTrackLayoutForDatasetSwitch updates track rows and scroll in place without detaching live pickers", () => {
+  function el(tag, attrs = {}, text = "") {
+    const attributes = new Map(Object.entries(attrs));
+    const node = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      parentElement: null,
+      textContent: text,
+      scrollLeft: 0,
+      value: attrs.value ?? "",
+      get dataset() {
+        const out = {};
+        for (const [k, v] of attributes.entries()) {
+          if (k.startsWith("data-")) {
+            out[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = v;
+          }
+        }
+        return out;
+      },
+      classList: {
+        contains: (name) => String(attributes.get("class") || "").split(/\s+/).includes(name),
+        toggle(name, force) {
+          const list = new Set(String(attributes.get("class") || "").split(/\s+/).filter(Boolean));
+          const active = force === undefined ? !list.has(name) : Boolean(force);
+          if (active) list.add(name); else list.delete(name);
+          attributes.set("class", [...list].join(" "));
+        },
+      },
+      getAttribute: (name) => (attributes.has(name) ? attributes.get(name) : null),
+      setAttribute: (name, value) => { attributes.set(name, String(value)); },
+      removeAttribute: (name) => { attributes.delete(name); },
+      append(...items) {
+        for (const item of items) {
+          item.parentElement = this;
+          this.children.push(item);
+        }
+      },
+      insertBefore(item, ref) {
+        if (item.parentElement) item.remove();
+        item.parentElement = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, item);
+        else this.children.push(item);
+      },
+      replaceChildren(...items) {
+        this.children.forEach((child) => { child.parentElement = null; });
+        this.children = [];
+        this.append(...items);
+      },
+      remove() {
+        const parent = this.parentElement;
+        if (!parent) return;
+        const idx = parent.children.indexOf(this);
+        if (idx >= 0) parent.children.splice(idx, 1);
+        this.parentElement = null;
+      },
+      replaceWith(next) {
+        const parent = this.parentElement;
+        if (!parent) return;
+        const idx = parent.children.indexOf(this);
+        if (idx < 0) return;
+        if (next.parentElement) next.remove();
+        next.parentElement = parent;
+        parent.children[idx] = next;
+        this.parentElement = null;
+      },
+      matches(selector) {
+        if (selector === ".assembly-track-layout:not(.subview-track-layout)") {
+          return this.classList.contains("assembly-track-layout") && !this.classList.contains("subview-track-layout");
+        }
+        if (selector === ".is-track-picker[data-track-combo-field]") {
+          return this.classList.contains("is-track-picker") && attributes.has("data-track-combo-field");
+        }
+        if (selector === "select" || selector === "option") return this.tagName === selector.toUpperCase();
+        if (selector.startsWith(".")) return this.classList.contains(selector.slice(1));
+        if (selector.startsWith("[") && selector.endsWith("]")) return attributes.has(selector.slice(1, -1));
+        return false;
+      },
+      querySelectorAll(selector) {
+        const results = [];
+        const walk = (root) => {
+          for (const child of root.children) {
+            if (child.matches(selector)) results.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return results;
+      },
+      querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
+    };
+    return node;
+  }
+
+  function buildTrackTree({ supportName, supportId, primaryName, primaryId, refTop, primaryTop, includeMirror = false, scrollId = "s1", openSupport = false }) {
+    const host = el("div", { id: "route-host" });
+    const unified = el("div", { class: "assembly-track-unified", "data-show-telomeres": "true", "data-show-centromeres": "true" });
+    const layout = el("div", { class: "assembly-track-layout" });
+    const labels = el("div", { class: "assembly-track-label-column", "data-main-track-labels": "", style: `height:${primaryTop + 60}px` });
+    const makePickerRow = (field, name, selectedId, marker, top, isOpen = false) => {
+      const row = el("div", {
+        class: "assembly-track-label-row has-dataset-picker",
+        style: `top:${top}px`,
+        "data-app-tooltip": name,
+        "data-app-tooltip-overflow": ".assembly-track-label-name",
+        "aria-label": name,
+      });
+      const nameSpan = el("span", { class: "assembly-track-label-name is-track-selectable" }, name);
+      const picker = el("div", {
+        class: `assembly-track-combo is-track-picker${isOpen ? " is-open" : ""}`,
+        "data-track-combo-field": field,
+      });
+      const toggle = el("button", {
+        class: "assembly-support-dataset-toggle",
+        "data-track-combo-toggle": "",
+        "aria-label": `${field}: ${name}`,
+        "aria-expanded": String(isOpen),
+        "data-app-tooltip": `Switch ${field}`,
+      }, "▾");
+      const select = el("select", { value: String(selectedId) });
+      for (const optId of [22, 33, 44]) {
+        select.append(el("option", { value: String(optId) }, `ds-${optId}`));
+      }
+      select.value = String(selectedId);
+      const menu = el("div", { class: `assembly-track-combo-menu${isOpen ? "" : " is-hidden"}` });
+      for (const optId of [22, 33, 44]) {
+        const active = optId === selectedId;
+        menu.append(el("button", {
+          class: `assembly-track-combo-option${active ? " is-active" : ""}`,
+          "data-support-dataset-option": String(optId),
+          "aria-selected": String(active),
+        }, `ds-${optId}`));
+      }
+      picker.append(toggle, select, menu);
+      const markerSpan = el("span", { class: "assembly-track-role-marker", "aria-hidden": "true" }, marker);
+      row.append(nameSpan, picker, markerSpan);
+      return { row, picker, toggle, select, menu };
+    };
+    const support = makePickerRow("supportDatasetId", supportName, supportId, "[A]", 28, openSupport);
+    const refRow = el("div", { class: "assembly-track-label-row is-ref", style: `top:${refTop}px` });
+    refRow.append(el("span", { class: "assembly-track-label-name" }, "ref_chr01"), el("span", { class: "assembly-track-role-marker" }, "[R]"));
+    const primary = makePickerRow("primaryTrackDatasetId", primaryName, primaryId, "[P]", primaryTop, false);
+    labels.append(support.row, refRow, primary.row);
+    if (includeMirror) {
+      const mirrorRow = el("div", { class: "assembly-track-label-row is-mirror-track", style: `top:${primaryTop + 40}px` });
+      mirrorRow.append(el("span", { class: "assembly-track-label-name" }, "mirror_ds"));
+      labels.append(mirrorRow);
+    }
+    const scroll = el("div", { class: "assembly-track-scroll", "data-scroll-id": scrollId });
+    layout.append(labels, scroll);
+    unified.append(layout);
+    host.append(unified);
+    return { host, unified, layout, labels, support, primary, scroll };
+  }
+
+  const live = buildTrackTree({ supportName: "DS2", supportId: 22, primaryName: "DS1", primaryId: 33, refTop: 80, primaryTop: 140, scrollId: "before", openSupport: true });
+  live.scroll.scrollLeft = 420;
+  const next = buildTrackTree({ supportName: "DS4", supportId: 44, primaryName: "DS1", primaryId: 33, refTop: 92, primaryTop: 164, includeMirror: true, scrollId: "after", openSupport: false });
+
+  const { patchMainTrackLayoutForDatasetSwitch } = createAssemblyDomPatchController({
+    bindBandCanvasRuntime() {},
+    escapeHtml: (s) => s,
+    filterPrimaryTrackSelectionCtgIds: () => [],
+    getAssemblyI18n: () => ({}),
+    normalizeTrackSelectionCtgIds: () => [],
+    renderAssemblyMainTrackSections: () => "",
+  });
+
+  const patched = patchMainTrackLayoutForDatasetSwitch(live.host, next.host);
+  assert.equal(patched, live.layout, "must keep the live .assembly-track-layout node");
+  assert.equal(live.labels.children[0], live.support.row, "must keep the live support row without detaching");
+  assert.equal(live.labels.children[0].querySelector(".is-track-picker[data-track-combo-field]"), live.support.picker, "must keep exact live picker instance");
+  assert.equal(live.support.picker.classList.contains("is-open"), true, "open picker state must remain undisturbed");
+  assert.equal(live.support.toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(live.support.toggle.getAttribute("aria-label"), "supportDatasetId: DS4");
+  assert.equal(live.support.select.value, "44");
+  assert.equal(live.support.menu.children[2].classList.contains("is-active"), true);
+  assert.equal(live.support.menu.children[0].classList.contains("is-active"), false);
+  assert.equal(live.labels.children[0].querySelector(".assembly-track-label-name").textContent, "DS4");
+  assert.equal(live.labels.children[1].getAttribute("style"), "top:92px");
+  assert.equal(live.labels.children[2], live.primary.row, "must keep the live primary row without detaching");
+  assert.equal(live.primary.row.getAttribute("style"), "top:164px");
+  assert.equal(live.labels.children.length, 4, "must insert new mirror row in order");
+  const liveScrollAfter = live.layout.querySelector(".assembly-track-scroll");
+  assert.equal(liveScrollAfter.getAttribute("data-scroll-id"), "after");
+  assert.equal(liveScrollAfter.scrollLeft, 420, "must preserve horizontal scroll position");
 });

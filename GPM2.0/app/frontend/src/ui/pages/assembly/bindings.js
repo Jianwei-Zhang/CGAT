@@ -39,7 +39,9 @@ import { resolveSubviewCompositionScaleViewport } from "./subview-composition-la
 import { getSubviewComposition } from "./subview-composition-state.js";
 
 const ASSEMBLY_TRACK_COMBO_BOUND = Symbol("assemblyTrackComboBound");
+const DATASET_SELECT_BOUND = Symbol("datasetSelectBound");
 const MARKER_VISIBILITY_BOUND = Symbol("markerVisibilityBound");
+const TRACK_LABEL_BOUND = Symbol("trackLabelBound");
 const REQUIRED_BINDING_DEPS = [
   "appendFinalPathRow",
   "applySupportDatasetSelection",
@@ -1282,6 +1284,10 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
     });
   });
   trackLabelTargets.forEach((target) => {
+    if (target[TRACK_LABEL_BOUND]) {
+      return;
+    }
+    target[TRACK_LABEL_BOUND] = true;
     target.addEventListener("click", (event) => {
       event.preventDefault();
       const trackRole = target.dataset.trackLabelRole;
@@ -1551,16 +1557,25 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
     setOpen: setTrackComboOpenState,
     closeOthers: combo => closeTrackComboMenus(host, combo),
   });
-  supportDatasetSelect?.addEventListener("change", async () => {
-    await applySupportDatasetSelection(host, store, supportDatasetSelect.value);
-  });
+  if (supportDatasetSelect && !supportDatasetSelect[DATASET_SELECT_BOUND]) {
+    supportDatasetSelect[DATASET_SELECT_BOUND] = true;
+    supportDatasetSelect.addEventListener("change", async () => {
+      await applySupportDatasetSelection(host, store, supportDatasetSelect.value);
+    });
+  }
   bindSupportDatasetPicker({
     select: primaryDatasetSelect,
     setOpen: setTrackComboOpenState,
     closeOthers: combo => closeTrackComboMenus(host, combo),
   });
-  primaryDatasetSelect?.addEventListener("change", async () => {
-    await applyPrimaryTrackDatasetSelection(host, store, primaryDatasetSelect.value);
+  if (primaryDatasetSelect && !primaryDatasetSelect[DATASET_SELECT_BOUND]) {
+    primaryDatasetSelect[DATASET_SELECT_BOUND] = true;
+    primaryDatasetSelect.addEventListener("change", async () => {
+      await applyPrimaryTrackDatasetSelection(host, store, primaryDatasetSelect.value);
+    });
+  }
+  queryHostAll(".is-track-picker.is-open").forEach((combo) => {
+    syncTrackComboMenuPlacement(combo);
   });
 
   bindCtgActions(host, store);

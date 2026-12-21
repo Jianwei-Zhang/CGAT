@@ -273,17 +273,20 @@ export function createSupportDatasetController({
     );
     session.lastSupportDsSelection = supportDatasetId;
     const rerenderView = overrides.rerenderView || rerender;
-    rerenderView(host, store);
+    const willLoadSupportCtgs = Boolean(
+      state.session.workspacePath
+      && state.session.projectId
+      && state.assembly.selectedChrName
+      && supportDatasetId !== null,
+    );
+    if (!willLoadSupportCtgs) {
+      rerenderView(host, store);
+    }
     await (overrides.persistProjectAssemblyViewState || persistProjectAssemblyViewState)(
       buildPersistPayloadFromAssembly(state, nextAssemblyState, supportDatasetId),
     );
 
-    if (
-      !state.session.workspacePath
-      || !state.session.projectId
-      || !state.assembly.selectedChrName
-      || supportDatasetId === null
-    ) {
+    if (!willLoadSupportCtgs) {
       return true;
     }
 
@@ -349,17 +352,20 @@ export function createSupportDatasetController({
       overrides.storage || undefined,
     );
     const rerenderView = overrides.rerenderView || rerender;
-    rerenderView(host, store);
+    const willLoadPrimaryCtgs = Boolean(
+      state.session.workspacePath
+      && state.session.projectId
+      && state.assembly.selectedChrName,
+    );
+    if (!willLoadPrimaryCtgs) {
+      rerenderView(host, store);
+    }
     const supportDatasetId = normalizeSupportDatasetId(nextAssemblyState.supportDatasetId);
     await (overrides.persistProjectAssemblyViewState || persistProjectAssemblyViewState)(
       buildPersistPayloadFromAssembly(state, nextAssemblyState, supportDatasetId),
     );
 
-    if (
-      !state.session.workspacePath
-      || !state.session.projectId
-      || !state.assembly.selectedChrName
-    ) {
+    if (!willLoadPrimaryCtgs) {
       return true;
     }
 

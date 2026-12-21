@@ -431,6 +431,7 @@ const assemblyPageShellDeps = {
 const {
   patchAssemblyStatusToast,
   patchGrtResultOverlaysDom,
+  patchMainTrackLayoutForDatasetSwitch,
   patchSubviewPanelDom,
   patchPrimaryHiddenCtgDom,
   replaceRenderedAssemblySection,
@@ -651,7 +652,7 @@ const {
     loadDatasetChrCtgs(workspaceRoot, projectId, chrName, datasetId),
   persistProjectAssemblyViewState: (args) =>
     projectAssemblyViewStateRuntimeDeps.persistProjectAssemblyViewState(args),
-  rerender: (host, store) => rerender(host, store),
+  rerender: (host, store) => rerenderAssemblyForDatasetSwitch(host, store),
   session: assemblyPageSession,
 });
 const {
@@ -2077,6 +2078,55 @@ function rerenderAssemblyMainTab(host, store, { preserveTrackGeometry = false, m
       rerender: rerenderAssemblyMainTab,
       rerenderAssemblyMainTab,
     });
+  });
+  return true;
+}
+
+function rerenderAssemblyForDatasetSwitch(host, store) {
+  if (store.localViewRootStore) {
+    const root = getSubviewWorkspaceRuntime(store)?.root;
+    return rerenderAssemblyForDatasetSwitch(root || host, store.localViewRootStore);
+  }
+  cancelDeferredRerender();
+  const routeHost = resolveCurrentRouteHost(host);
+  if (!routeHost) {
+    rerender(host, store);
+    return;
+  }
+  const doc = routeHost.ownerDocument || globalThis.document;
+  if (!doc?.createElement) {
+    rerender(host, store);
+    return;
+  }
+  const template = doc.createElement("template");
+  template.innerHTML = renderAssemblyMainTrackSections(store.getState());
+  const nextContent = template.content;
+  const patchedLayout = patchMainTrackLayoutForDatasetSwitch(routeHost, nextContent);
+  if (!patchedLayout) {
+    return rerenderAssemblyMainTab(host, store);
+  }
+  patchAssemblyStatusToast(routeHost, nextContent);
+  if (routeHost.querySelector?.(".assembly-members-panel")) {
+    const membersTemplate = doc.createElement("template");
+    membersTemplate.innerHTML = renderAssemblyMainMembersPanelImpl(store.getState(), renderTracksDeps);
+    const replacedMembers = replaceRenderedAssemblySection(
+      routeHost,
+      membersTemplate.content,
+      ".assembly-members-panel",
+    );
+    if (replacedMembers) {
+      bindAssemblyPage(replacedMembers, store, {
+        scope: "main",
+        rerender: rerenderAssemblyMainTab,
+        rerenderAssemblyMainTab,
+      });
+    }
+  }
+  markNextTrackAutoFocusSuppressed();
+  bindAssemblyPage(patchedLayout, store, {
+    scope: "main",
+    rerender: rerenderAssemblyForDatasetSwitch,
+    rerenderAssemblyMainTab,
   });
   return true;
 }

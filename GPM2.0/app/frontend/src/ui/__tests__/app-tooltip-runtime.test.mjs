@@ -580,6 +580,8 @@ test("track dataset dropdown options and expanded picker trigger never bubble to
   const name = h.create("span", { class: "assembly-track-label-name" });
   name.textContent = "DS3_verkko";
   const picker = h.create("div", { class: "assembly-track-select-shell assembly-track-combo is-support is-track-picker is-open" });
+  const roleMarker = h.create("span", { class: "assembly-track-role-marker", "aria-hidden": "true" });
+  roleMarker.textContent = "[A]";
   const toggle = h.create("button", {
     class: "assembly-support-dataset-toggle",
     "aria-expanded": "true",
@@ -590,12 +592,14 @@ test("track dataset dropdown options and expanded picker trigger never bubble to
   option.textContent = "DS1_hifiasm_bp_p_ctg";
   menu.append(option);
   picker.append(toggle, menu);
-  row.append(name, picker);
+  row.append(name, picker, roleMarker);
   assert.equal(findAppTooltipTarget(option), null);
   assert.equal(findAppTooltipTarget(menu), null);
   assert.equal(findAppTooltipTarget(toggle), null);
+  assert.equal(findAppTooltipTarget(roleMarker), null);
   assert.equal(findAppTooltipTarget(name), row);
   toggle.setAttribute("aria-expanded", "false");
   picker.setAttribute("class", "assembly-track-select-shell assembly-track-combo is-support is-track-picker");
   assert.equal(findAppTooltipTarget(toggle), toggle);
+  assert.equal(findAppTooltipTarget(roleMarker), null);
 });
