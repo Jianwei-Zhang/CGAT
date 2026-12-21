@@ -2129,8 +2129,8 @@ else:
             self.assertEqual(refill["round"], 1)
             card = repair_card({"step2_scene": changes, "inputs":{"assemblies":[]}}, structural=True)
             self.assertEqual(card.count('<template id="step2-inspect-'), 1)
-            self.assertIn("引导参照（未写入 q2）：", card)
-            self.assertIn("Guide alignment (not inserted):", card)
+            self.assertIn("引导：", card)
+            self.assertIn("Guide: ", card)
             self.assertIn("中间序列坐标", card)
             path = server / "grt/evidence/step1/mummer/alignments.tsv"
             with path.open("a") as f:

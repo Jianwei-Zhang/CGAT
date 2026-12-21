@@ -24,7 +24,6 @@ test("approved name renderers explicitly opt in rather than globally suppressing
   const expectations = [
     ["shell/shell-select-runtime.js", /toggle\.setAttribute\("data-app-tooltip-overflow", "\[data-shell-select-caption\]"\)/],
     ["pages/assembly/render-tracks.js", /data-app-tooltip-overflow="\.assembly-track-label-name"/],
-    ["pages/assembly/render-tracks.js", /data-app-tooltip="\$\{escapeAttr\(dataset.label\)\}" data-app-tooltip-overflow/],
     ["pages/assembly/render-subview.js", /data-app-tooltip-overflow="\.subview-candidate-name"/],
     ["pages/assembly/render-subview-composition.js", /data-app-tooltip-overflow="strong"/],
     ["pages/assembly/final-path-card.js", /data-app-tooltip="\$\{escapeAttr\(fullDisplayName\)\}" data-app-tooltip-overflow/],
@@ -32,6 +31,7 @@ test("approved name renderers explicitly opt in rather than globally suppressing
     ["pages/project-preview-page.js", /data-app-tooltip-overflow="small"/],
   ];
   for (const [file, pattern] of expectations) assert.match(source(file), pattern, file);
+  assert.doesNotMatch(source("pages/assembly/render-tracks.js"), /class="assembly-track-combo-option[^"]*"[^>]*data-app-tooltip/);
   assert.doesNotMatch(source("pages/workspace-page.js"), /class="project-path project-detail-path"[^>]*data-app-tooltip/);
   assert.match(source("shell/app-shell.js"), /data-app-theme-toggle data-app-tooltip=/);
   assert.match(source("shell/app-shell.js"), /data-app-settings data-app-tooltip=/);
