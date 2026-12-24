@@ -23,42 +23,52 @@ pub(super) enum Component {
     Patch(String),
 }
 
-// Reversible UTF-8 byte escaping; reserve __ as the field separator and :: for
-// non-dataset namespaces. Names do not depend on which other paths are exported.
+// Escape UTF-8 bytes, including '%' itself, so ':' only separates fields.
 fn token(raw: &str) -> String {
     use std::fmt::Write as _;
-    let bytes = raw.as_bytes();
-    let mut out = String::new();
-    for (i, &b) in bytes.iter().enumerate() {
-        let safe_underscore = b == b'_'
-            && i > 0
-            && i + 1 < bytes.len()
-            && bytes[i - 1] != b'_'
-            && bytes[i + 1] != b'_';
-        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-') || safe_underscore {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
             out.push(char::from(b));
         } else {
-            write!(out, ":{b:02X}").unwrap();
+            write!(out, "%{b:02X}").unwrap();
         }
     }
     out
 }
 
+pub(super) fn contig_id(dataset: &str, name: &str) -> String {
+    format!("{}:{}", token(dataset), token(name))
+}
+
+#[test]
+fn contig_ids_escape_fields_without_reinterpreting_raw_fasta_names() {
+    assert_eq!(
+        contig_id("DS1_hifiasm_bp_p_ctg", "ptg000009l"),
+        "DS1_hifiasm_bp_p_ctg:ptg000009l"
+    );
+    assert_eq!(contig_id("ds", "ds:tigA"), "ds:ds%3AtigA");
+    assert_eq!(contig_id("a:b", "c"), "a%3Ab:c");
+    assert_eq!(contig_id("a", "b:c"), "a:b%3Ac");
+    assert_eq!(contig_id("a%3Ab", "c"), "a%253Ab:c");
+    assert_eq!(
+        contig_id("_a__b_", "#\t\n中.-"),
+        "_a__b_:%23%09%0A%E4%B8%AD.-"
+    );
+}
+
 impl Component {
-    pub(super) fn id(&self, qualified: bool) -> String {
+    // The number of separators distinguishes all four namespaces, regardless
+    // of whether the layout is exported with its component FASTA.
+    pub(super) fn id(&self) -> String {
         match self {
-            Self::Source { name, dataset, .. } if qualified => {
-                format!("{}__{}", token(name), token(dataset))
+            Self::Source { name, dataset, .. } => contig_id(dataset, name),
+            Self::Reference { name, genome, .. } => {
+                format!("ref:{}:{}", token(genome), token(name))
             }
-            Self::Reference { name, genome, .. } if qualified => {
-                format!("{}__ref::{}", token(name), token(genome))
+            Self::Auto { name, dataset, sha } => {
+                format!("auto:{}:{}:{sha}", token(dataset), token(name))
             }
-            Self::Source { name, .. } | Self::Reference { name, .. } => name.clone(),
-            Self::Auto { name, dataset, sha } if qualified => {
-                format!("{}__auto::{}::{sha}", token(name), token(dataset))
-            }
-            Self::Auto { name, sha, .. } => format!("{name}@{sha}"),
-            Self::Patch(sha) if qualified => format!("refine-{sha}__patch::sha256"),
             Self::Patch(sha) => format!("refine-{sha}"),
         }
     }
@@ -114,7 +124,7 @@ pub(super) fn export_agp_files(
 ) -> Result<Vec<PathBuf>> {
     let mut conn = open_workspace_db(db)?;
     let tx = conn.transaction()?;
-    let (agp, components) = plan_final_path_agp(&tx, project, &params.records, with_components)?;
+    let (agp, components) = plan_final_path_agp(&tx, project, &params.records)?;
     let target = &params.output_path;
     let dir = target
         .parent()

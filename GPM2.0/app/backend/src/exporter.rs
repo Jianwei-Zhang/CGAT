@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use crate::db::open_workspace_db;
 
 mod agp_bundle;
-use agp_bundle::Component;
 pub use agp_bundle::export_final_path_agp_bundle;
+use agp_bundle::{Component, contig_id};
 
 const DEFAULT_CHR_GAP_BP: i64 = 100;
 const DEFAULT_END_GAP_BP: i64 = 100;
@@ -132,6 +132,43 @@ struct CtgExportModel {
     members: Vec<CtgMemberModel>,
 }
 
+impl CtgExportModel {
+    // CLI chr-ctg AGP refers to assembled FASTA records, not raw source records.
+    // Bootstrap may already have qualified the source base of an assembly alias.
+    fn export_id(&self) -> Result<String> {
+        let member = self
+            .members
+            .first()
+            .context("missing assembly contig source")?;
+        let dataset = &member.dataset_name;
+        let name = self
+            .name
+            .strip_prefix(dataset)
+            .and_then(|s| s.strip_prefix(':'))
+            .filter(|base| {
+                base.strip_prefix(&member.source_seq_name)
+                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['@', '[']))
+            })
+            .unwrap_or(&self.name);
+        Ok(contig_id(dataset, name))
+    }
+}
+
+// A user alias and a bootstrap-qualified alias can normalize to the same ID.
+// Never publish two distinct assembled records under that one FASTA key.
+fn validate_assembly_ids(ctgs: &[CtgExportModel]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for ctg in ctgs {
+        if ctg.members.iter().any(|m| !m.hidden) && !seen.insert(ctg.export_id()?) {
+            bail!(
+                "ambiguous assembled contig ID {}; rename the contig before export",
+                ctg.export_id()?
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FaiEntry {
     length: u64,
@@ -145,6 +182,8 @@ struct CtgMemberModel {
     member_order: i64,
     source_seq_id: i64,
     source_seq_name: String,
+    dataset_name: String,
+    source_length: i64,
     instance_key: String,
     orient: String,
     source_start: i64,
@@ -313,7 +352,7 @@ fn build_final_path_agp(
     project_id: i64,
     records: &[FinalPathFastaRecord],
 ) -> Result<String> {
-    Ok(plan_final_path_agp(conn, project_id, records, false)?.0)
+    Ok(plan_final_path_agp(conn, project_id, records)?.0)
 }
 
 type AgpComponentInventory = BTreeMap<String, (Component, i64)>;
@@ -322,14 +361,8 @@ fn plan_final_path_agp(
     conn: &Connection,
     project_id: i64,
     records: &[FinalPathFastaRecord],
-    qualified: bool,
 ) -> Result<(String, AgpComponentInventory)> {
     validate_project_exists(conn, project_id)?;
-    // User axes and ordinary donors can legitimately reuse a chromosome ID.
-    let qualified = qualified
-        || conn.query_row("SELECT EXISTS(SELECT 1 FROM grt_backbone_axes)", [], |r| {
-            r.get::<_, bool>(0)
-        })?;
     if records.is_empty() {
         bail!("at least one final-path AGP record is required");
     }
@@ -366,6 +399,9 @@ fn plan_final_path_agp(
                     part += 1;
                 }
                 FinalPathExportSegment::RefinementPatch { sha256, start, end } => {
+                    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        bail!("invalid AGP refinement patch SHA-256");
+                    }
                     let length: i64 = conn.query_row(
                         "SELECT length(sequence) FROM project_refinement_patch WHERE project_id=?1 AND sha256=?2",
                         params![project_id, sha256], |row| row.get(0),
@@ -460,11 +496,7 @@ fn plan_final_path_agp(
                         .pop().with_context(|| format!("AGP assembly_ctg_id {assembly_ctg_id} not found in project {project_id}"))?;
                     let mut offset = 0_i64;
                     for member in ctg.members.iter().filter(|member| !member.hidden) {
-                        let (length, dataset): (i64, String) = conn.query_row(
-                            "SELECT s.length, d.name FROM source_seq s JOIN dataset d ON d.id=s.dataset_id WHERE s.id=?1",
-                            params![member.source_seq_id],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )?;
+                        let length = member.source_length;
                         if member.source_end < member.source_start {
                             bail!("invalid AGP source member range");
                         }
@@ -482,7 +514,7 @@ fn plan_final_path_agp(
                                 Component::Source {
                                     id: member.source_seq_id,
                                     name: member.source_seq_name.clone(),
-                                    dataset,
+                                    dataset: member.dataset_name.clone(),
                                 },
                                 length,
                                 if start <= end { first } else { last },
@@ -498,7 +530,7 @@ fn plan_final_path_agp(
                 }
             }
             for (component, length, start, end) in components {
-                let name = component.id(qualified);
+                let name = component.id();
                 validate_agp_id(&name)?;
                 let prior = identities
                     .entry(name.clone())
@@ -550,6 +582,7 @@ fn export_ctg_fasta_with_connection(
         bail!("no contigs matched export scope");
     }
 
+    validate_assembly_ids(&ctgs)?;
     let source_sequences = load_required_source_sequences(conn, &ctgs)?;
     let mut records = Vec::<(String, String)>::new();
     for ctg in &ctgs {
@@ -561,7 +594,7 @@ fn export_ctg_fasta_with_connection(
         if sequence.is_empty() {
             continue;
         }
-        records.push((ctg.name.clone(), sequence));
+        records.push((ctg.export_id()?, sequence));
     }
     if records.is_empty() {
         bail!("no non-empty contig sequence found in export scope");
@@ -618,7 +651,8 @@ fn export_chr_fasta_with_connection(
     let chr_groups = ordered_groups(conn, chr_groups)?;
     let mut records = Vec::<(String, String)>::new();
     for (chr_name, chr_ctgs) in chr_groups {
-        let merged_chunks = merge_ctg_chunks_for_chr(&chr_ctgs, &source_sequences)?;
+        let merged_chunks =
+            merge_ctg_chunks_for_chr(&chr_ctgs, &source_sequences, ChrAgpElement::Seq)?;
         let chr_sequence = chunks_to_sequence(&merged_chunks);
         if !chr_sequence.is_empty() {
             records.push((chr_name, chr_sequence));
@@ -1066,13 +1100,14 @@ fn export_ctg_agp_with_connection(
     if ctgs.is_empty() {
         bail!("no contigs matched export scope");
     }
+    validate_assembly_ids(&ctgs)?;
     let source_sequences = load_required_source_sequences(conn, &ctgs)?;
 
     let mut lines = vec!["##agp-version 2.0".to_string()];
     let mut object_count = 0_i64;
     for ctg in &ctgs {
         let chunks = build_ctg_chunks(ctg, &source_sequences)?;
-        let rows = chunks_to_agp_rows(&ctg.name, &chunks);
+        let rows = chunks_to_agp_rows(&ctg.export_id()?, &chunks);
         if rows.is_empty() {
             continue;
         }
@@ -1130,6 +1165,9 @@ fn export_chr_agp_with_connection(
     if ctgs.is_empty() {
         bail!("no contigs matched export scope");
     }
+    if element == ChrAgpElement::Ctg {
+        validate_assembly_ids(&ctgs)?;
+    }
     let source_sequences = load_required_source_sequences(conn, &ctgs)?;
     let (chr_groups, unplaced_ctgs) = split_ctgs_by_placement(ctgs);
     let chr_groups = ordered_groups(conn, chr_groups)?;
@@ -1140,30 +1178,7 @@ fn export_chr_agp_with_connection(
         ChrAgpElement::Ctg => {
             for (chr_name, chr_ctgs) in chr_groups {
                 if chr_ctgs.iter().any(|ctg| fragment_member(ctg).is_some()) {
-                    let mut chunks = merge_ctg_chunks_for_chr(&chr_ctgs, &source_sequences)?;
-                    for chunk in &mut chunks {
-                        if let CtgChunk::Sequence {
-                            component_id,
-                            component_start,
-                            component_end,
-                            orient,
-                            sequence,
-                        } = chunk
-                            && let Some(ctg) = chr_ctgs.iter().find(|ctg| {
-                                ctg.members.iter().any(|m| {
-                                    m.source_seq_name == *component_id
-                                        && m.source_start == *component_start
-                                        && m.source_end == *component_end
-                                        && m.orient == *orient
-                                })
-                            })
-                        {
-                            *component_id = ctg.name.clone();
-                            *component_start = 1;
-                            *component_end = sequence.len() as i64;
-                            *orient = "+".into();
-                        }
-                    }
+                    let chunks = merge_ctg_chunks_for_chr(&chr_ctgs, &source_sequences, element)?;
                     lines.extend(chunks_to_agp_rows(&chr_name, &chunks));
                     object_count += 1;
                     continue;
@@ -1200,7 +1215,7 @@ fn export_chr_agp_with_connection(
                         begin,
                         begin + ctg_len - 1,
                         part,
-                        ctg.name,
+                        ctg.export_id()?,
                         ctg_len,
                         orient
                     ));
@@ -1228,7 +1243,7 @@ fn export_chr_agp_with_connection(
                         "{}\t1\t{}\t1\tW\t{}\t1\t{}\t{}",
                         chr_un_object_name(&ctg),
                         ctg_len,
-                        ctg.name,
+                        ctg.export_id()?,
                         ctg_len,
                         orient
                     ));
@@ -1238,7 +1253,8 @@ fn export_chr_agp_with_connection(
         }
         ChrAgpElement::Seq => {
             for (chr_name, chr_ctgs) in chr_groups {
-                let merged_chunks = merge_ctg_chunks_for_chr(&chr_ctgs, &source_sequences)?;
+                let merged_chunks =
+                    merge_ctg_chunks_for_chr(&chr_ctgs, &source_sequences, element)?;
                 let rows = chunks_to_agp_rows(&chr_name, &merged_chunks);
                 if rows.is_empty() {
                     continue;
@@ -1407,10 +1423,13 @@ fn load_ctg_models(
             s.hidden,
             s.left_end_type,
             s.right_end_type,
-            s.instance_key
+            s.instance_key,
+            d.name,
+            ss.length
          FROM assembly_ctg c
          JOIN assembly_seq s ON s.id = c.assembly_seq_id
          JOIN source_seq ss ON ss.id = s.source_seq_id
+         JOIN dataset d ON d.id = ss.dataset_id
          WHERE c.id = ?1
          ORDER BY c.id",
     )?;
@@ -1428,6 +1447,8 @@ fn load_ctg_models(
                     left_end_type: row.get(7)?,
                     right_end_type: row.get(8)?,
                     instance_key: row.get(9)?,
+                    dataset_name: row.get(10)?,
+                    source_length: row.get(11)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1582,7 +1603,7 @@ fn build_ctg_chunks(
             &member.orient,
         )?;
         chunks.push(CtgChunk::Sequence {
-            component_id: member.source_seq_name.clone(),
+            component_id: contig_id(&member.dataset_name, &member.source_seq_name),
             component_start: member.source_start,
             component_end: member.source_end,
             orient: member.orient.clone(),
@@ -1856,6 +1877,7 @@ fn original_terminal_gap(
 fn merge_ctg_chunks_for_chr(
     chr_ctgs: &[CtgExportModel],
     source_sequences: &HashMap<i64, String>,
+    element: ChrAgpElement,
 ) -> Result<Vec<CtgChunk>> {
     let mut merged = Vec::<CtgChunk>::new();
     let mut has_output = false;
@@ -1892,7 +1914,23 @@ fn merge_ctg_chunks_for_chr(
                 });
             }
         }
-        for chunk in chunks.into_iter().skip(start_index) {
+        for mut chunk in chunks.into_iter().skip(start_index) {
+            // Keep the owning contig instead of matching potentially identical
+            // source slices by name and coordinates after merging.
+            if element == ChrAgpElement::Ctg
+                && let CtgChunk::Sequence {
+                    component_id,
+                    component_start,
+                    component_end,
+                    orient,
+                    sequence,
+                } = &mut chunk
+            {
+                *component_id = ctg.export_id()?;
+                *component_start = 1;
+                *component_end = sequence.len() as i64;
+                *orient = "+".into();
+            }
             last_component_is_gap = matches!(chunk, CtgChunk::Gap { .. });
             merged.push(chunk);
         }
@@ -2493,11 +2531,11 @@ mod tests {
         assert_eq!(
             text,
             "##agp-version 2.1\n\
-Chr01A\t1\t4\t1\tW\ttigB\t9\t12\t-\n\
+Chr01A\t1\t4\t1\tW\tsupport:tigB\t9\t12\t-\n\
 Chr01A\t5\t11\t2\tN\t7\tcontig\tno\tna\n\
-Chr01A\t12\t15\t3\tW\ttigA\t4\t7\t-\n\
-Chr01A\t16\t19\t4\tW\trefChr\t25\t28\t-\n\
-Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
+Chr01A\t12\t15\t3\tW\tprimary:tigA\t4\t7\t-\n\
+Chr01A\t16\t19\t4\tW\tref:ref:refChr\t25\t28\t-\n\
+Chr01B\t1\t3\t1\tW\tprimary:tigA\t2\t4\t+\n"
         );
         // Reconstruct each object from AGP and compare to the existing FASTA
         // assembler using the same path (non-palindromic sources expose flips).
@@ -2526,9 +2564,9 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
                     reconstructed.push_str(&"N".repeat(fields[5].parse().unwrap()));
                 } else {
                     let source = match fields[5] {
-                        "tigA" => &sources[&1],
-                        "tigB" => &sources[&2],
-                        "refChr" => &references["refChr"],
+                        "primary:tigA" => &sources[&1],
+                        "support:tigB" => &sources[&2],
+                        "ref:ref:refChr" => &references["refChr"],
                         _ => panic!("unexpected component"),
                     };
                     reconstructed.push_str(
@@ -2592,11 +2630,11 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
             }],
         )
         .unwrap();
-        assert!(positive.contains("\tW\ttigA\t4\t7\t+"));
+        assert!(positive.contains("\tW\tprimary:tigA\t4\t7\t+"));
     }
 
     #[test]
-    fn final_path_agp_rejects_invalid_ranges_identity_collisions_and_foreign_ctgs_before_writing() {
+    fn final_path_agp_rejects_invalid_ranges_and_foreign_ctgs_before_writing() {
         let (_temp, db, conn) = agp_fixture();
         let valid = super::FinalPathExportSegment::Source {
             dataset_name: "primary".into(),
@@ -2701,7 +2739,7 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
         );
         conn.execute("UPDATE source_seq SET seq_name = 'tigA' WHERE id = 2", [])
             .unwrap();
-        let collision = super::FinalPathFastaRecord {
+        let shared_name = super::FinalPathFastaRecord {
             final_path_segments: vec![
                 valid,
                 super::FinalPathExportSegment::Source {
@@ -2713,12 +2751,9 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
             ],
             ..record
         };
-        assert!(
-            super::build_final_path_agp(&conn, 1, &[collision])
-                .unwrap_err()
-                .to_string()
-                .contains("ambiguous AGP component ID")
-        );
+        let layout = super::build_final_path_agp(&conn, 1, &[shared_name]).unwrap();
+        assert!(layout.contains("\tW\tprimary:tigA\t1\t4\t+"));
+        assert!(layout.contains("\tW\tsupport:tigA\t1\t4\t+"));
     }
 
     #[test]
@@ -2830,15 +2865,21 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
             );
         }
         assert_eq!(components.len(), 5);
-        assert_eq!(components["tigA__primary"], "ACGTryswkN");
-        assert_eq!(components["tigA__asm:20A:5F:5F1"].len(), 20);
-        assert_eq!(components["refChr__ref::ref"].len(), 100);
+        assert_eq!(components["primary:tigA"], "ACGTryswkN");
+        assert_eq!(components["asm%20A__1:tigA"].len(), 20);
+        assert_eq!(components["ref:ref:refChr"].len(), 100);
+        assert_eq!(
+            components[format!("auto:Tool%20A:tigA:{version}").as_str()],
+            "TGCAR"
+        );
+        assert_eq!(components[format!("refine-{sha}").as_str()], "ACRY");
+        let layout = fs::read_to_string(dest).unwrap();
+        assert_eq!(
+            layout,
+            super::build_final_path_agp(&conn, 1, &params.records).unwrap()
+        );
         let mut rebuilt = HashMap::<String, String>::new();
-        for row in fs::read_to_string(dest)
-            .unwrap()
-            .lines()
-            .filter(|l| !l.starts_with('#'))
-        {
+        for row in layout.lines().filter(|l| !l.starts_with('#')) {
             let f: Vec<_> = row.split('\t').collect();
             let seq = rebuilt.entry(f[0].into()).or_default();
             assert_eq!(f[1].parse::<usize>().unwrap(), seq.len() + 1);
@@ -2857,7 +2898,7 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
         }
         for (chr, seq) in super::build_final_path_fasta_records(&conn, 1, &params.records).unwrap()
         {
-            assert!(seq.eq_ignore_ascii_case(&rebuilt[&chr]));
+            assert_eq!(seq, rebuilt[&chr]);
         }
         let single = ExportProjectFinalPathFastaParams {
             output_path: root.join("single.agp"),
@@ -2866,7 +2907,7 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
         let paths = export_final_path_agp_bundle(&db, 1, &single).unwrap();
         assert_eq!(
             fs::read_to_string(&paths[1]).unwrap(),
-            ">tigA__primary\nACGTryswkN\n"
+            ">primary:tigA\nACGTryswkN\n"
         );
     }
 
@@ -2995,15 +3036,34 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
     }
 
     #[test]
+    fn cli_assembly_ids_detect_alias_collisions_without_stripping_raw_source_prefixes() {
+        let (_temp, _db, conn) = agp_fixture();
+        let mut ctgs = super::load_ctg_models(&conn, 1, None, None, false).unwrap();
+        ctgs[0].name = "tigA".into();
+        let mut alias = ctgs[0].clone();
+        alias.id = 2;
+        alias.name = "primary:tigA".into();
+        ctgs.push(alias);
+        assert!(super::validate_assembly_ids(&ctgs).is_err());
+        ctgs[1].members[0].source_seq_name = "primary:tigA".into();
+        assert_eq!(ctgs[1].export_id().unwrap(), "primary:primary%3AtigA");
+        super::validate_assembly_ids(&ctgs).unwrap();
+    }
+
+    #[test]
     fn split_source_chromosome_export_restores_original_gaps_on_both_strands() {
         for orient in ["+", "-"] {
             let conn = Connection::open_in_memory().unwrap();
             let sequence = "NACNTNNGGN";
             crate::source_fragments::tests::seed(&conn, sequence, orient);
+            conn.execute("UPDATE assembly_ctg SET name='primary:' || name", [])
+                .unwrap();
             crate::source_fragments::split_new_source_instances(&conn, 1, 0).unwrap();
             let ctgs = super::load_ctg_models(&conn, 1, Some("Chr01"), None, false).unwrap();
             let sources = HashMap::from([(1, sequence.to_string())]);
-            let chunks = super::merge_ctg_chunks_for_chr(&ctgs, &sources).unwrap();
+            let chunks =
+                super::merge_ctg_chunks_for_chr(&ctgs, &sources, super::ChrAgpElement::Seq)
+                    .unwrap();
             let expected = if orient == "+" {
                 sequence.into()
             } else {
@@ -3012,6 +3072,19 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
             assert_eq!(super::chunks_to_sequence(&chunks), expected);
             assert_eq!(super::chunks_total_length(&chunks), 10);
             let rows = super::chunks_to_agp_rows("Chr01", &chunks);
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains("\tW\tprimary:scaffold\t2\t3\t"))
+            );
+            let assembled =
+                super::merge_ctg_chunks_for_chr(&ctgs, &sources, super::ChrAgpElement::Ctg)
+                    .unwrap();
+            let assembled_rows = super::chunks_to_agp_rows("Chr01", &assembled);
+            assert!(
+                assembled_rows
+                    .iter()
+                    .any(|row| row.contains("\tW\tprimary:scaffold%5B2-3%5D%40Chr01\t1\t2\t+"))
+            );
             assert_eq!(rows.last().unwrap().split('\t').nth(2), Some("10"));
             assert!(
                 rows.iter()
@@ -3162,7 +3235,7 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
         )
         .unwrap();
         let ctg_fa_text = fs::read_to_string(&ctg_fa.output_path).unwrap();
-        assert!(ctg_fa_text.contains(">Ctg1"));
+        assert!(ctg_fa_text.contains(">ds:Ctg1"));
         assert!(ctg_fa_text.contains("AAAA"));
         assert!(ctg_fa_text.contains("CCCC"));
         assert!(ctg_fa.output_path.to_string_lossy().ends_with(".ctg.seq"));
@@ -3207,6 +3280,7 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
         .unwrap();
         let ctg_agp_text = fs::read_to_string(&ctg_agp.output_path).unwrap();
         assert!(ctg_agp_text.contains("##agp-version 2.0"));
+        assert!(ctg_agp_text.contains("ds:Ctg1\t1\t4\t1\tW\tds:tigA\t1\t4\t+"));
         assert!(!ctg_agp_text.contains("\tU\t2\tcontig\tno\tna"));
         assert!(
             ctg_agp
@@ -3227,10 +3301,10 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
         .unwrap();
         let chr_agp_ctg_text = fs::read_to_string(&chr_agp_ctg.output_path).unwrap();
         assert!(chr_agp_ctg_text.contains("##agp-version 2.0"));
-        assert!(chr_agp_ctg_text.contains("\tW\tCtg1\t1\t4\t+"));
+        assert!(chr_agp_ctg_text.contains("\tW\tds:Ctg1\t1\t4\t+"));
         assert!(chr_agp_ctg_text.contains("\tU\t100\tcontig\tno\tna"));
-        assert!(chr_agp_ctg_text.contains("\tW\tCtg2\t1\t4\t+"));
-        assert!(chr_agp_ctg_text.contains("ChrUN-CtgUN1\t1\t4\t1\tW\tCtgUN1\t1\t4\t+"));
+        assert!(chr_agp_ctg_text.contains("\tW\tds:Ctg2\t1\t4\t+"));
+        assert!(chr_agp_ctg_text.contains("ChrUN-CtgUN1\t1\t4\t1\tW\tds:CtgUN1\t1\t4\t+"));
         assert!(
             chr_agp_ctg
                 .output_path
@@ -3250,10 +3324,10 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
         .unwrap();
         let chr_agp_seq_text = fs::read_to_string(&chr_agp_seq.output_path).unwrap();
         assert!(chr_agp_seq_text.contains("##agp-version 2.0"));
-        assert!(chr_agp_seq_text.contains("\tW\ttigA\t1\t4\t+"));
-        assert!(chr_agp_seq_text.contains("\tW\ttigB\t1\t4\t+"));
+        assert!(chr_agp_seq_text.contains("\tW\tds:tigA\t1\t4\t+"));
+        assert!(chr_agp_seq_text.contains("\tW\tds:tigB\t1\t4\t+"));
         assert!(chr_agp_seq_text.contains("\tU\t100\tcontig\tno\tna"));
-        assert!(chr_agp_seq_text.contains("ChrUN-CtgUN1\t1\t4\t1\tW\ttigD\t1\t4\t-"));
+        assert!(chr_agp_seq_text.contains("ChrUN-CtgUN1\t1\t4\t1\tW\tds:tigD\t1\t4\t-"));
         assert!(
             chr_agp_seq
                 .output_path
@@ -3484,6 +3558,8 @@ Chr01B\t1\t3\t1\tW\ttigA\t2\t4\t+\n"
                 member_order: 1,
                 source_seq_id,
                 source_seq_name: source_seq_name.to_string(),
+                dataset_name: "ds".into(),
+                source_length: source_end,
                 instance_key: String::new(),
                 orient: "+".to_string(),
                 source_start: 1,
