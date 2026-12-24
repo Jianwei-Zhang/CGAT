@@ -3,6 +3,12 @@ import { buildFinalPathTooltip, describeFinalPathRefinement } from "./final-path
 import { createContigColorResolver } from "./contig-colors.js";
 import { FINAL_PATH_SEGMENT_MIN_WIDTH_PX, resolveFinalPathVisualLayouts } from "./final-path-visual-layout.js";
 import { renderViewTickControl } from "./view-navigation-ui.js";
+import { renderTrackIdentity, resolveTrackRoleTooltips } from "./track-identity.js";
+import {
+  buildFinalPathReferenceBands,
+  buildFinalPathReferenceRenderShapes,
+  normalizeFinalPathReferenceMembers,
+} from "./final-path-reference.js";
 import { estimateGraphTextWidth, getGraphFontSize } from "../../../services/app-settings.js";
 import {
   DEFAULT_MAX_TICK_COUNT,
@@ -133,6 +139,12 @@ const FINAL_PATH_GRAPH_BAR_Y = 70;
 const FINAL_PATH_GRAPH_BAR_HEIGHT = 14;
 const FINAL_PATH_GRAPH_TEXT_OFFSET_Y = 11;
 const FINAL_PATH_GRAPH_BAR_RADIUS = 4;
+const FINAL_PATH_DUAL_GRAPH_HEIGHT = 216;
+const FINAL_PATH_DUAL_REF_BAR_Y = 46;
+const FINAL_PATH_DUAL_REF_BAR_HEIGHT = 14;
+const FINAL_PATH_DUAL_RIBBON_TOP_Y = 60;
+const FINAL_PATH_DUAL_BAR_Y = 132;
+const FINAL_PATH_DUAL_TICK_Y2 = 148;
 const FINAL_PATH_GAP_LABEL_TEXT = "GAP";
 const TRACK_EDGE_LABEL_PADDING = 16;
 
@@ -1080,13 +1092,25 @@ export function renderFinalPathGraph({
   targetChrName = "",
   allGraphLabel = "",
   labels = {},
+  trackLabels = {},
+  referenceLabels = {},
+  referenceView = null,
+  alignmentTrackView = null,
   controlledTooltips = false,
 }) {
   const resolveColorRole = createContigColorResolver({ ...ctgColorContext, primaryDatasetName });
   const projectMarks = createSegmentMarkerProjector([...(ctgColorContext.sourceCtgs || []), ...(ctgColorContext.markerSources || [])]);
   const segments = resolveGraphSegmentsForRender(finalPathEntry, previewSegmentOrder);
   const actualSpanBp = Math.max(1, normalizePositiveInt(resolveFinalPathTotalLengthBp(finalPathEntry)) ?? 1);
-  const domainSpanBp = Math.max(actualSpanBp, normalizePositiveInt(scaleDomainSpanBp) ?? actualSpanBp);
+  const isDualReferenceMode = !compact
+    && referenceView?.enabled === true
+    && normalizePositiveInt(referenceView?.chrLength) !== null;
+  const refChrLength = isDualReferenceMode ? normalizePositiveInt(referenceView.chrLength) : null;
+  const domainSpanBp = Math.max(
+    actualSpanBp,
+    normalizePositiveInt(scaleDomainSpanBp) ?? actualSpanBp,
+    refChrLength ?? 1,
+  );
   const baseViewportPx = normalizePositiveInt(trackViewportPx) ?? FINAL_PATH_GRAPH_VIEWPORT_PX;
   const resolvedTrackPrefs = resolveTrackPrefs(trackControls);
   const normalizedLengthLabel = normalizeString(rightLengthLabel);
@@ -1121,16 +1145,30 @@ export function renderFinalPathGraph({
         textOffsetY: 9,
         barRadius: 2,
       }
-    : {
-      height: FINAL_PATH_GRAPH_HEIGHT,
-      rulerY: FINAL_PATH_GRAPH_RULER_Y,
-      tickY1: FINAL_PATH_GRAPH_TICK_Y1,
-      tickY2: FINAL_PATH_GRAPH_TICK_Y2,
-      barY: FINAL_PATH_GRAPH_BAR_Y,
-      barHeight: FINAL_PATH_GRAPH_BAR_HEIGHT,
-      textOffsetY: FINAL_PATH_GRAPH_TEXT_OFFSET_Y,
-      barRadius: FINAL_PATH_GRAPH_BAR_RADIUS,
-    };
+    : isDualReferenceMode
+      ? {
+        height: FINAL_PATH_DUAL_GRAPH_HEIGHT,
+        rulerY: FINAL_PATH_GRAPH_RULER_Y,
+        tickY1: FINAL_PATH_GRAPH_TICK_Y1,
+        tickY2: FINAL_PATH_DUAL_TICK_Y2,
+        refBarY: FINAL_PATH_DUAL_REF_BAR_Y,
+        refBarHeight: FINAL_PATH_DUAL_REF_BAR_HEIGHT,
+        ribbonTopY: FINAL_PATH_DUAL_RIBBON_TOP_Y,
+        barY: FINAL_PATH_DUAL_BAR_Y,
+        barHeight: FINAL_PATH_GRAPH_BAR_HEIGHT,
+        textOffsetY: FINAL_PATH_GRAPH_TEXT_OFFSET_Y,
+        barRadius: FINAL_PATH_GRAPH_BAR_RADIUS,
+      }
+      : {
+        height: FINAL_PATH_GRAPH_HEIGHT,
+        rulerY: FINAL_PATH_GRAPH_RULER_Y,
+        tickY1: FINAL_PATH_GRAPH_TICK_Y1,
+        tickY2: FINAL_PATH_GRAPH_TICK_Y2,
+        barY: FINAL_PATH_GRAPH_BAR_Y,
+        barHeight: FINAL_PATH_GRAPH_BAR_HEIGHT,
+        textOffsetY: FINAL_PATH_GRAPH_TEXT_OFFSET_Y,
+        barRadius: FINAL_PATH_GRAPH_BAR_RADIUS,
+      };
   const graphScale = Math.max(1, getGraphFontSize() / 12);
   for (const key of Object.keys(graphMetrics)) graphMetrics[key] *= graphScale;
   const tickBp = resolveTickBpFromScale({
@@ -1182,8 +1220,13 @@ export function renderFinalPathGraph({
     .join("");
 
   const layoutItems = resolveSegmentLayoutItems(segments, domainSpanBp, innerWidth);
-  const visualLayouts = resolveFinalPathVisualLayouts(layoutItems, innerWidth);
-  const gapMarkerLayouts = resolveGapMarkerLayouts(layoutItems, innerWidth, visualLayouts);
+  const rawBottomBudget = isDualReferenceMode ? (innerWidth * actualSpanBp) / domainSpanBp : innerWidth;
+  const minSegmentBudget = Math.min(innerWidth, FINAL_PATH_SEGMENT_MIN_WIDTH_PX * layoutItems.length);
+  const bottomBudget = isDualReferenceMode
+    ? Math.min(innerWidth, Math.max(rawBottomBudget, minSegmentBudget))
+    : innerWidth;
+  const visualLayouts = resolveFinalPathVisualLayouts(layoutItems, bottomBudget);
+  const gapMarkerLayouts = resolveGapMarkerLayouts(layoutItems, bottomBudget, visualLayouts);
   const ctgLabelPlacements = resolveFinalPathCtgLabelPlacements(
     layoutItems,
     gapMarkerLayouts,
@@ -1364,18 +1407,173 @@ export function renderFinalPathGraph({
       `
     : "";
 
-  return `
-    <div class="assembly-final-path-layout assembly-track-layout">
+  let refTrackNodes = "";
+  let refRibbonNodes = "";
+  let refStatusBar = "";
+  if (isDualReferenceMode) {
+    const segmentVisualById = new Map();
+    layoutItems.forEach((item, index, items) => {
+      if (!isFinalPathCtgSegment(item.segment)) {
+        return;
+      }
+      const segmentId = normalizeString(item.segment.segmentId);
+      if (!segmentId) {
+        return;
+      }
+      const { visualStartX, barWidth } = resolveFinalPathCtgVisualLayout(
+        items,
+        index,
+        item,
+        innerWidth,
+        gapMarkerLayouts,
+        visualLayouts,
+      );
+      segmentVisualById.set(segmentId, { visualStartX, barWidth });
+    });
+
+    const refMembersNormalized = normalizeFinalPathReferenceMembers(referenceView.refMembers, {
+      parentChrName: referenceView.parentChrName,
+      chrLength: refChrLength,
+    });
+    const refBarRadius = (graphMetrics.barRadius / 2).toFixed(2);
+    const refBarRects = refMembersNormalized.members
+      .map((member) => {
+        const x = (innerWidth * (member.segmentStartBp - 1)) / domainSpanBp;
+        const endX = (innerWidth * member.segmentEndBp) / domainSpanBp;
+        const width = Math.max(1, endX - x);
+        return `<rect class="final-path-ref-bar" x="${x.toFixed(2)}" y="${graphMetrics.refBarY.toFixed(2)}" width="${width.toFixed(2)}" height="${graphMetrics.refBarHeight.toFixed(2)}" rx="${refBarRadius}" ry="${refBarRadius}" pointer-events="none" />`;
+      })
+      .join("");
+    refTrackNodes = `<g class="final-path-ref-track" data-final-path-ref-track="1">${refBarRects}</g>`;
+
+    const bandResult = buildFinalPathReferenceBands({
+      segments,
+      itemsByTupleKey: referenceView.itemsByTupleKey,
+      parentChrName: referenceView.parentChrName,
+      chrLength: refChrLength,
+      referenceChrId: referenceView.referenceChrId,
+      refMembers: refMembersNormalized.members,
+      hasExplicitRefMembers: Boolean(referenceView.hasExplicitRefMembers || refMembersNormalized.hasExplicitMembers),
+      trackView: alignmentTrackView || trackControls,
+      resolveColorRole,
+    });
+    const renderShapes = buildFinalPathReferenceRenderShapes({
+      bands: bandResult.bands,
+      segmentVisualById,
+      innerWidth,
+      domainSpanBp,
+      topY: graphMetrics.ribbonTopY,
+      bottomY: graphMetrics.barY,
+      parentChrName: referenceView.parentChrName,
+      labels: referenceLabels,
+    });
+
+    if (renderShapes.mode === "dense") {
+      const batchNodes = renderShapes.batches
+        .map((batch) =>
+          `<path class="${batch.className}" data-fp-ref-batch="1" data-fp-ref-batch-count="${batch.count}" data-fp-ref-direction="${batch.direction}" d="${batch.d}" ${batch.svgAttrs} pointer-events="none" />`,
+        )
+        .join("");
+      refRibbonNodes = `<g class="final-path-ref-ribbons is-dense" data-final-path-ref-ribbons="1" data-final-path-ref-mode="dense" data-final-path-ref-count="${renderShapes.shapes.length}">${batchNodes}</g>`;
+    } else {
+      const polygonNodes = renderShapes.shapes
+        .map((shape) => {
+          const tooltipAttr = controlledTooltips && shape.tooltipText
+            ? ` data-app-tooltip="${escapeAttr(shape.tooltipText)}"`
+            : "";
+          const titleNode = !controlledTooltips && shape.tooltipText
+            ? `<title>${escapeHtml(shape.tooltipText)}</title>`
+            : "";
+          return `<polygon class="${shape.className}" data-fp-ref-segment-id="${escapeAttr(shape.band.segmentId)}" data-fp-ref-direction="${shape.band.effectiveReverse ? "reverse" : "forward"}" data-fp-ref-approximate="${shape.band.approximate ? "1" : "0"}" points="${shape.points}" ${shape.svgAttrs}${tooltipAttr}>${titleNode}</polygon>`;
+        })
+        .join("");
+      refRibbonNodes = `<g class="final-path-ref-ribbons" data-final-path-ref-ribbons="1" data-final-path-ref-mode="sparse" data-final-path-ref-count="${renderShapes.shapes.length}">${polygonNodes}</g>`;
+    }
+
+    const statusNotes = [];
+    let statusKind = referenceView.status || "ready";
+    if (referenceView.status === "loading") {
+      statusNotes.push(String(referenceLabels.loading || "Loading reference synteny evidence…"));
+    } else if (referenceView.status === "error") {
+      statusNotes.push(String(referenceLabels.error || "Failed to load reference synteny evidence"));
+    } else {
+      if (renderShapes.mode === "dense") {
+        statusNotes.push(
+          String(referenceLabels.denseSummary || "Rendered {shown} synteny ribbons in {batches} batches ({total} total)")
+            .replace("{shown}", String(renderShapes.shapes.length))
+            .replace("{total}", String(bandResult.totalAlignmentBands + bandResult.directRefBands))
+            .replace("{batches}", String(renderShapes.batches.length)),
+        );
+      } else if (bandResult.totalAlignmentBands === 0 && bandResult.directRefBands === 0 && bandResult.queryCount > 0) {
+        statusKind = "empty";
+        statusNotes.push(String(referenceLabels.empty || "No reference alignment evidence for the current path"));
+      } else if (bandResult.totalAlignmentBands > 0 && bandResult.visibleAlignmentBands === 0 && bandResult.directRefBands === 0) {
+        statusKind = "filtered";
+        statusNotes.push(
+          String(referenceLabels.filteredEmpty || "No synteny ribbons match the current filters ({total} available)")
+            .replace("{total}", String(bandResult.totalAlignmentBands)),
+        );
+      }
+      if (referenceView.sourceMode === "fallback" && (referenceView.partialCoverage || bandResult.unresolvedSegmentCount > 0)) {
+        statusNotes.push(String(referenceLabels.fallbackPartial || "Showing reference alignments from loaded contigs only (partial coverage)"));
+      } else if (bandResult.unresolvedSegmentCount > 0 || bandResult.unlocatableSegmentCount > 0) {
+        statusNotes.push(String(referenceLabels.partialCoverage || "Partial reference coverage (some segments lack alignment data)"));
+      }
+    }
+    if (statusNotes.length > 0) {
+      const retryButton = referenceView.status === "error"
+        ? `<button type="button" class="button ghost tiny final-path-ref-retry" data-final-path-reference-retry="1">${escapeHtml(String(referenceLabels.retry || "Retry"))}</button>`
+        : "";
+      refStatusBar = `<div class="final-path-ref-status-bar${referenceView.status === "error" ? " is-error" : ""}" data-final-path-ref-status="${escapeAttr(statusKind)}"><span class="final-path-ref-status-text">${escapeHtml(statusNotes.join(" · "))}</span>${retryButton}</div>`;
+    }
+  }
+
+  const refTrackLabel = normalizeString(referenceView?.parentChrName) || "Reference";
+  const dualBottomLabel = normalizedAllGraphLabel
+    || (normalizeString(referenceView?.targetChrName) && normalizeString(referenceView?.targetChrName) !== normalizeString(referenceView?.parentChrName)
+      ? normalizeString(referenceView.targetChrName)
+      : "Final Path");
+  const labelGutterMarkup = isDualReferenceMode
+    ? `
+      <div
+        class="assembly-final-path-label-spacer assembly-track-label-column is-dual-reference"
+        style="width:${FINAL_PATH_LABEL_COLUMN_WIDTH_PX}px"
+      >
+        <div
+          class="final-path-track-label-row is-ref"
+          data-final-path-ref-label="1"
+          style="top:${(graphMetrics.refBarY + 4).toFixed(2)}px;height:${graphMetrics.refBarHeight.toFixed(2)}px"
+          data-app-tooltip="${escapeAttr(refTrackLabel)}"
+          data-app-tooltip-overflow=".assembly-track-label-name"
+          aria-label="${escapeAttr(`${refTrackLabel} [R]`)}"
+        >${renderTrackIdentity(refTrackLabel, "ref", { roleTooltips: resolveTrackRoleTooltips(trackLabels) })}</div>
+        <div
+          class="final-path-track-label-row is-final-path"
+          data-final-path-path-label="1"
+          style="top:${(graphMetrics.barY + 4).toFixed(2)}px;height:${graphMetrics.barHeight.toFixed(2)}px"
+          data-app-tooltip="${escapeAttr(dualBottomLabel)}"
+          data-app-tooltip-overflow="strong"
+          ${normalizedAllGraphLabel ? `data-final-path-all-graph-label="${escapeAttr(normalizedAllGraphLabel)}"` : ""}
+        ><strong>${escapeHtml(dualBottomLabel)}</strong></div>
+      </div>
+    `
+    : `
       <div
         class="assembly-final-path-label-spacer assembly-track-label-column"
         data-app-tooltip="${escapeAttr(normalizedAllGraphLabel || "Final Path")}" data-app-tooltip-overflow="strong"
         style="width:${FINAL_PATH_LABEL_COLUMN_WIDTH_PX}px"
         ${normalizedAllGraphLabel ? `data-final-path-all-graph-label="${escapeAttr(normalizedAllGraphLabel)}"` : ""}
       ><strong>${escapeHtml(normalizedAllGraphLabel || "Final Path")}</strong></div>
+    `;
+
+  return `
+    <div class="assembly-final-path-layout assembly-track-layout">
+      ${labelGutterMarkup}
       <div class="assembly-track-scroll assembly-final-path-svg-wrap" data-final-path-graph-viewport>
         <svg
           class="assembly-track-svg assembly-final-path-svg" ${markerVisibilityAttrs(trackControls)}
           data-final-path-graph-svg
+         ${isDualReferenceMode ? ' data-final-path-dual-reference="1"' : ""}
          ${targetChrAttr}
           width="${renderInnerWidth}"
           height="${graphMetrics.height}"
@@ -1383,11 +1581,14 @@ export function renderFinalPathGraph({
           preserveAspectRatio="xMinYMin meet"
         >
           ${rulerNodes}
+          ${refRibbonNodes}
+          ${refTrackNodes}
           ${segmentNodes}
           ${lengthLabelNode}
         </svg>
       </div>
     </div>
+    ${refStatusBar}
   `;
 }
 
@@ -1731,6 +1932,8 @@ export function renderFinalPathCard(
     finalPathEntry,
     viewMode = "graph",
     trackView = null,
+    alignmentTrackView = null,
+    referenceView = null,
     trackViewportPx = null,
     primaryDatasetName = "",
     ctgColorContext = {},
@@ -1760,6 +1963,7 @@ export function renderFinalPathCard(
   const i18n = deps.i18n || {};
   const labels = i18n.page || {};
   const trackLabels = i18n.trackControls || {};
+  const referenceLabels = i18n.finalPathReference || {};
   const normalizedProjectName = normalizeString(projectName) || "project";
   const normalizedChrName = normalizeString(chrName || finalPathEntry?.chrName);
   if (!normalizedChrName) {
@@ -1894,6 +2098,10 @@ export function renderFinalPathCard(
         targetChrName: allMode ? entry.chrName : "",
         allGraphLabel: allMode ? entry.label : "",
         labels,
+        trackLabels,
+        referenceLabels,
+        referenceView: allMode ? null : referenceView,
+        alignmentTrackView,
         controlledTooltips,
       });
     const graphAddon = normalizedViewMode === "graph"
@@ -1917,13 +2125,20 @@ export function renderFinalPathCard(
     ? `<div class="final-path-all-card-stack" data-final-path-all-stack="true">${displayEntries.map((entry) => renderSingleBody(entry, { allMode: true })).join("")}</div>`
     : renderSingleBody(singleEntry);
 
+  const showReferenceToggle = normalizedViewMode === "graph" && !isAllMode && referenceView?.available === true;
+  const referenceToggleActive = referenceView?.enabled === true;
+  const referenceToggleHint = String(referenceLabels.toggleHint || "Reference synteny track");
+  const referenceTogglePill = showReferenceToggle
+    ? `<button type="button" class="end-marker-pill is-ref-synteny${referenceToggleActive ? " is-active" : ""}" data-final-path-reference-toggle="1" aria-pressed="${referenceToggleActive ? "true" : "false"}" data-app-tooltip="${escapeAttr(referenceToggleHint)}" aria-label="${escapeAttr(referenceToggleHint)}"><span class="end-marker-pill-dot" aria-hidden="true"></span><span class="end-marker-pill-text">Ref [R]</span></button>`
+    : "";
+
   return `
     <article class="card final-path-card" data-final-path-view-mode="${escapeAttr(normalizedViewMode)}" data-final-path-target-chr-name="${escapeAttr(singleEntry.chrName)}">
       <div class="assembly-members-panel-head final-path-card-head">
         <div class="final-path-card-title-row">
           <strong>${escapeHtml(title)}</strong>
           ${phasedSelector}
-          ${normalizedViewMode === "graph" ? `<span class="end-marker-controls">${markerCheckboxes(trackControls, trackLabels, escapeHtml)}</span>` : ""}
+          ${normalizedViewMode === "graph" ? `<span class="end-marker-controls">${markerCheckboxes(trackControls, trackLabels, escapeHtml)}${referenceTogglePill}</span>` : ""}
           <div class="final-path-card-toggle" role="tablist" aria-label="${escapeAttr(title)}">
             <button
               type="button"

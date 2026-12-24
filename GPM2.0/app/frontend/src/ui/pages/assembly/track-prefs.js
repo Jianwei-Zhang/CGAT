@@ -109,6 +109,8 @@ export function resolveTrackPrefs(trackView) {
     ...(trackView?.fullRange === true ? { fullRange: true } : {}),
     // Explicit navigation may fit content that extends beyond the base ruler.
     ...(trackView?.allowSubViewportScale === true ? { allowSubViewportScale: true } : {}),
+    // Final Path reference synteny track defaults ON; emit only explicit false override.
+    ...(trackView?.showReference === false ? { showReference: false } : {}),
     // Legacy fields remain readable for compatibility, but are not the live scale model.
     visibleSpanBp: normalizePositiveInt(trackView?.visibleSpanBp)
       ?? Math.min(Number.MAX_SAFE_INTEGER, minTickUnitKb * 1000 * maxTickCount),

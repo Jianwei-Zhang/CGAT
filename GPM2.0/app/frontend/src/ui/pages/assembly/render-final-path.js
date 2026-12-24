@@ -19,6 +19,7 @@ import {
 import { buildFinalPathLogModel } from "./final-path-log-state.js";
 import { resolveFinalPathHistoryStatus } from "./final-path-history-state.js";
 import { getFinalPathGraphPreviewState } from "./final-path-graph-drag-runtime.js";
+import { readFinalPathReferenceView } from "./final-path-reference-runtime.js";
 
 const DEFAULT_TRACK_VIEWPORT_PX = 1200;
 
@@ -269,6 +270,12 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
   const finalPathHistory = resolveFinalPathHistoryStatus(assembly, {
     chrNames: finalPathEntriesWithLog.map((entry) => entry.chrName),
   });
+  const referenceView = normalizedViewMode === "graph" && !isAllPhasedFinalPath
+    ? readFinalPathReferenceView(state, {
+      store: deps.store || null,
+      finalPathEntry: currentFinalPath,
+    })
+    : null;
   return renderFinalPathCard(
     {
       projectName: String(session.projectName || session.projectId || "project"),
@@ -277,6 +284,8 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
       viewMode: assembly.finalPathViewMode,
       trackView: { ...assembly.finalPathTrackView, showTelomeres: assembly.trackView?.showTelomeres,
         showCentromeres: assembly.trackView?.showCentromeres },
+      alignmentTrackView: assembly.trackView,
+      referenceView,
       trackViewportPx: getMeasuredTrackViewportPx("final-path"),
       primaryDatasetName,
       ctgColorContext: { primaryDatasetId: currentProject?.primaryDatasetId,

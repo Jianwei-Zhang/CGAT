@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { renderFinalPathCard, renderFinalPathGraph } from "../final-path-card.js";
+import { buildFinalPathReferenceLocatorTupleKey } from "../final-path-reference.js";
 import { renderDegapJobCard, renderDegapRuntime } from "../degap-card.js";
 import { readStylesheetTree } from "../../../../styles/__tests__/style-test-support.mjs";
 
@@ -1847,4 +1848,319 @@ test("fitted Final Path ignores legacy manual spacing and automatically avoids o
 test("single-path graph identifies its label column instead of leaving a blank block", () => {
   const output = renderFinalPathGraph({ segments: [], ...createDeps(), i18n: createI18n() });
   assert.match(output, /assembly-final-path-label-spacer[\s\S]*?<strong>Final Path<\/strong>/);
+});
+
+test("dual-track Final Path renders Ref [R] bar, synteny ribbons, true-to-scale budget, and ON/OFF toggle without breaking DOM contracts", () => {
+  const seg1 = {
+    segmentId: "seg-1",
+    type: "ctg",
+    assemblyCtgId: 11,
+    datasetName: "DS1",
+    ctgName: "ctg1",
+    overallLen: 50000,
+    start: 1,
+    end: 25000,
+    source: { dataset: "DS1", contig: "ctg1" },
+  };
+  const seg2 = {
+    segmentId: "seg-2",
+    type: "ctg",
+    assemblyCtgId: 12,
+    datasetName: "DS1",
+    ctgName: "ctg2",
+    overallLen: 50000,
+    start: 25000,
+    end: 1,
+    source: { dataset: "DS1", contig: "ctg2" },
+  };
+  const entry = {
+    mode: "segments",
+    chrName: "Chr01",
+    totalLength: 50000,
+    segments: [seg1, seg2],
+  };
+  const key1 = buildFinalPathReferenceLocatorTupleKey({ datasetName: "DS1", contigName: "ctg1", low: 1, high: 25000 });
+  const key2 = buildFinalPathReferenceLocatorTupleKey({ datasetName: "DS1", contigName: "ctg2", low: 1, high: 25000 });
+  const itemsByTupleKey = new Map([
+    [key1, {
+      status: "resolved",
+      hits: [{
+        hitId: 1, sourceSeqId: 10, queryStart: 1, queryEnd: 25000, queryOffset: 0,
+        refStart: 1, refEnd: 25000, strand: "+", identityPct: 98, alignLength: 25000, approximate: false,
+      }],
+    }],
+    [key2, {
+      status: "resolved",
+      hits: [{
+        hitId: 2, sourceSeqId: 11, queryStart: 1, queryEnd: 25000, queryOffset: 0,
+        refStart: 50001, refEnd: 75000, strand: "+", identityPct: 92, alignLength: 25000, approximate: false,
+      }],
+    }],
+  ]);
+
+  // Final Path (50 kb) shorter than Ref (100 kb): bottom budget must be W * 50000 / 100000 = 500 (not stretched to 1000).
+  const dualHtml = renderFinalPathCard({
+    projectName: "Demo",
+    chrName: "Chr01",
+    finalPathEntry: entry,
+    viewMode: "graph",
+    trackViewportPx: 1000,
+    primaryDatasetName: "DS1",
+    alignmentTrackView: { alignmentLength: 10000, minIdentityPct: 0 },
+    referenceView: {
+      available: true,
+      enabled: true,
+      showReference: true,
+      parentChrName: "Chr01",
+      targetChrName: "Chr01",
+      chrLength: 100000,
+      referenceChrId: 4,
+      refMembers: [{ segmentStartBp: 1, segmentEndBp: 100000 }],
+      hasExplicitRefMembers: true,
+      status: "ready",
+      sourceMode: "backend",
+      partialCoverage: false,
+      errorMessage: "",
+      itemsByTupleKey,
+    },
+    controlledTooltips: true,
+  }, { ...createDeps(), i18n: createI18n() });
+
+  assert.match(dualHtml, /data-final-path-reference-toggle="1"[^>]*aria-pressed="true"/);
+  assert.match(dualHtml, /data-final-path-dual-reference="1"/);
+  assert.match(dualHtml, /height="216"/);
+  assert.match(dualHtml, /class="final-path-ref-bar" x="0\.00" y="46\.00" width="1000\.00" height="14\.00"/);
+  assert.match(dualHtml, /class="track-tick-guide is-major"[^>]*y2="148\.00"/);
+  assert.match(dualHtml, /data-final-path-ref-label="1"[\s\S]*Chr01[\s\S]*\[R\]/);
+  assert.match(dualHtml, /data-final-path-path-label="1"[\s\S]*<strong>Final Path<\/strong>/);
+
+  // Verify bottom bars occupy [0, 500] total width (250 each), NOT stretched to 1000.
+  const seg1Slot = dualHtml.match(/data-final-path-segment-id="seg-1"[\s\S]*?data-final-path-slot-left="([^"]+)"[\s\S]*?data-final-path-slot-right="([^"]+)"/);
+  const seg2Slot = dualHtml.match(/data-final-path-segment-id="seg-2"[\s\S]*?data-final-path-slot-left="([^"]+)"[\s\S]*?data-final-path-slot-right="([^"]+)"/);
+  assert.ok(seg1Slot && seg2Slot);
+  assert.equal(seg1Slot[1], "0.00");
+  assert.equal(seg1Slot[2], "250.00");
+  assert.equal(seg2Slot[1], "250.00");
+  assert.equal(seg2Slot[2], "500.00");
+
+  // Only bottom groups own data-final-path-segment-id / slot attributes / .track-ctg.
+  assert.equal((dualHtml.match(/data-final-path-segment-id=/g) || []).length, 2);
+  assert.equal((dualHtml.match(/class="track-ctg(?=[" ])/g) || []).length, 2);
+  assert.equal((dualHtml.match(/class="final-path-ref-ribbon\b/g) || []).length, 2);
+
+  // Drag reorder preview moves ribbon bottom endpoints by segmentId (seg-2 now at [0, 250], seg-1 at [250, 500]).
+  const reorderedHtml = renderFinalPathCard({
+    projectName: "Demo",
+    chrName: "Chr01",
+    finalPathEntry: entry,
+    viewMode: "graph",
+    trackViewportPx: 1000,
+    primaryDatasetName: "DS1",
+    graphPreviewSegmentOrder: ["seg-2", "seg-1"],
+    alignmentTrackView: { alignmentLength: 10000, minIdentityPct: 0 },
+    referenceView: {
+      available: true,
+      enabled: true,
+      showReference: true,
+      parentChrName: "Chr01",
+      targetChrName: "Chr01",
+      chrLength: 100000,
+      referenceChrId: 4,
+      refMembers: [{ segmentStartBp: 1, segmentEndBp: 100000 }],
+      hasExplicitRefMembers: true,
+      status: "ready",
+      sourceMode: "backend",
+      partialCoverage: false,
+      errorMessage: "",
+      itemsByTupleKey,
+    },
+    controlledTooltips: true,
+  }, { ...createDeps(), i18n: createI18n() });
+  // seg-1 (forward) moved to [250, 500] at bottom, top stays [0, 250]
+  assert.match(reorderedHtml, /data-fp-ref-segment-id="seg-1"[^>]*points="0\.00,60\.00 250\.00,60\.00 500\.00,132\.00 250\.00,132\.00"/);
+
+  // Longer Final Path (50 kb) than Ref (25 kb): Ref bar scales to W * 25000 / 50000 = 500.
+  const longerFpHtml = renderFinalPathGraph({
+    ...createDeps(),
+    finalPathEntry: entry,
+    trackViewportPx: 1000,
+    referenceView: {
+      available: true,
+      enabled: true,
+      parentChrName: "Chr01",
+      targetChrName: "Chr01",
+      chrLength: 25000,
+      refMembers: [],
+      status: "ready",
+      itemsByTupleKey: new Map(),
+    },
+  });
+  assert.match(longerFpHtml, /class="final-path-ref-bar" x="0\.00" y="46\.00" width="500\.00" height="14\.00"/);
+
+  // Short refinement_patch segments keep at least FINAL_PATH_SEGMENT_MIN_WIDTH_PX (8px) even against a much larger Ref.
+  const patchSha = "a".repeat(64);
+  const shortPatchEntry = {
+    chrName: "Chr01",
+    mode: "segments",
+    segments: [
+      {
+        segmentId: "seg-main",
+        type: "ctg",
+        assemblyCtgId: 11,
+        datasetName: "DS1",
+        ctgName: "tig1",
+        overallLen: 5000000,
+        start: 1,
+        end: 5000000,
+        source: { dataset: "DS1", contig: "tig1", start: 1, end: 5000000 },
+      },
+      {
+        segmentId: "seg-patch",
+        type: "ctg",
+        sourceKind: "refinement_patch",
+        refinementPatchSha256: patchSha,
+        ctgName: "patch-1",
+        overallLen: 120,
+        start: 1,
+        end: 120,
+        refinement: { mode: "manual", tool: "degap", locusId: "gap-1" },
+      },
+    ],
+  };
+  const patchDualHtml = renderFinalPathGraph({
+    ...createDeps(),
+    finalPathEntry: shortPatchEntry,
+    trackViewportPx: 1000,
+    referenceView: {
+      available: true,
+      enabled: true,
+      parentChrName: "Chr01",
+      targetChrName: "Chr01",
+      chrLength: 10000000,
+      refMembers: [{ segmentStartBp: 1, segmentEndBp: 10000000 }],
+      hasExplicitRefMembers: true,
+      status: "ready",
+      itemsByTupleKey: new Map(),
+    },
+  });
+  const patchSlot = patchDualHtml.match(/data-final-path-segment-id="seg-patch"[\s\S]*?data-final-path-slot-left="([^"]+)"[\s\S]*?data-final-path-slot-right="([^"]+)"/);
+  assert.ok(patchSlot);
+  assert.ok(Number(patchSlot[2]) - Number(patchSlot[1]) >= 8, "refinement patch must retain >= 8px floor width");
+  assert.doesNotMatch(patchDualHtml, /data-fp-ref-segment-id="seg-patch"/);
+
+  // Very short total Final Path vs large Ref still preserves 8px floor for every segment.
+  const tinyPathDualHtml = renderFinalPathGraph({
+    ...createDeps(),
+    finalPathEntry: {
+      chrName: "Chr01",
+      mode: "segments",
+      segments: [shortPatchEntry.segments[1]],
+    },
+    trackViewportPx: 1000,
+    referenceView: {
+      available: true,
+      enabled: true,
+      parentChrName: "Chr01",
+      targetChrName: "Chr01",
+      chrLength: 10000000,
+      refMembers: [{ segmentStartBp: 1, segmentEndBp: 10000000 }],
+      hasExplicitRefMembers: true,
+      status: "ready",
+      itemsByTupleKey: new Map(),
+    },
+  });
+  const tinySlot = tinyPathDualHtml.match(/data-final-path-segment-id="seg-patch"[\s\S]*?data-final-path-slot-left="([^"]+)"[\s\S]*?data-final-path-slot-right="([^"]+)"/);
+  assert.ok(tinySlot);
+  assert.equal(Number(tinySlot[2]) - Number(tinySlot[1]), 8);
+
+  // Turning Ref OFF restores exact single-track layout (height=154, barY=70) and aria-pressed="false".
+  const offHtml = renderFinalPathCard({
+    projectName: "Demo",
+    chrName: "Chr01",
+    finalPathEntry: entry,
+    viewMode: "graph",
+    trackViewportPx: 1000,
+    referenceView: { available: true, enabled: false, showReference: false, chrLength: 100000 },
+  }, { ...createDeps(), i18n: createI18n() });
+  assert.match(offHtml, /data-final-path-reference-toggle="1"[^>]*aria-pressed="false"/);
+  assert.match(offHtml, /height="154"/);
+  assert.doesNotMatch(offHtml, /data-final-path-dual-reference="1"/);
+  assert.doesNotMatch(offHtml, /final-path-ref-bar/);
+
+  // Compact mode (DEGAP) ignores dual-track even if referenceView is passed.
+  const compactHtml = renderFinalPathGraph({
+    ...createDeps(),
+    finalPathEntry: entry,
+    compact: "degap",
+    trackViewportPx: 1000,
+    referenceView: { available: true, enabled: true, parentChrName: "Chr01", chrLength: 100000, itemsByTupleKey },
+  });
+  assert.match(compactHtml, /height="78"/);
+  assert.doesNotMatch(compactHtml, /final-path-ref-bar/);
+
+  // Error state renders explicit Retry button without leaking into SVG.
+  const errorHtml = renderFinalPathCard({
+    projectName: "Demo",
+    chrName: "Chr01",
+    finalPathEntry: entry,
+    viewMode: "graph",
+    trackViewportPx: 1000,
+    referenceView: {
+      available: true,
+      enabled: true,
+      parentChrName: "Chr01",
+      targetChrName: "Chr01",
+      chrLength: 100000,
+      status: "error",
+      errorMessage: "DB error",
+      itemsByTupleKey: new Map(),
+    },
+  }, { ...createDeps(), i18n: createI18n() });
+  assert.match(errorHtml, /data-final-path-ref-status="error"[\s\S]*data-final-path-reference-retry="1"/);
+});
+
+test("dual-track Final Path switches to dense compound-path batches at >= 1000 ribbons and shows summary", () => {
+  const seg = {
+    segmentId: "seg-dense",
+    type: "ctg",
+    datasetName: "DS1",
+    ctgName: "ctg1",
+    overallLen: 50000,
+    start: 1,
+    end: 50000,
+    source: { dataset: "DS1", contig: "ctg1" },
+  };
+  const key = buildFinalPathReferenceLocatorTupleKey({ datasetName: "DS1", contigName: "ctg1", low: 1, high: 50000 });
+  const hits = Array.from({ length: 1020 }, (_, i) => ({
+    hitId: i + 1,
+    sourceSeqId: 10,
+    queryStart: i * 40 + 1,
+    queryEnd: i * 40 + 20,
+    queryOffset: 0,
+    refStart: i * 40 + 1,
+    refEnd: i * 40 + 20,
+    strand: "+",
+    identityPct: 95,
+    alignLength: 12000,
+    approximate: false,
+  }));
+  const html = renderFinalPathGraph({
+    ...createDeps(),
+    finalPathEntry: { mode: "segments", chrName: "Chr01", totalLength: 50000, segments: [seg] },
+    trackViewportPx: 1000,
+    alignmentTrackView: { alignmentLength: 10000, minIdentityPct: 0 },
+    referenceView: {
+      available: true,
+      enabled: true,
+      parentChrName: "Chr01",
+      targetChrName: "Chr01",
+      chrLength: 50000,
+      status: "ready",
+      itemsByTupleKey: new Map([[key, { status: "resolved", hits }]]),
+    },
+  });
+  assert.match(html, /data-final-path-ref-mode="dense"/);
+  assert.match(html, /data-fp-ref-batch="1"/);
+  assert.doesNotMatch(html, /<polygon class="final-path-ref-ribbon/);
+  assert.match(html, /1020/);
 });

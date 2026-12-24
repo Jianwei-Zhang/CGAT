@@ -557,12 +557,13 @@ test("end tick keeps k-unit label and hides previous label when text overlaps", 
     }),
   );
 
-  const tickGuideCount = (html.match(/track-tick-guide/g) || []).length;
-  const tickLabelCount = (html.match(/track-tick-label/g) || []).length;
+  const mainHtml = html.split('<article class="card final-path-card"')[0];
+  const tickGuideCount = (mainHtml.match(/track-tick-guide/g) || []).length;
+  const tickLabelCount = (mainHtml.match(/track-tick-label/g) || []).length;
 
-  assert.match(html, /data-ref-span-bp="4899999"/);
-  assert.match(html, /<text class="track-tick-label"[^>]*>4,899,999 bp<\/text>/);
-  assert.doesNotMatch(html, /<text class="track-tick-label"[^>]*>4,750k<\/text>/);
-  assert.doesNotMatch(html, /<text class="track-tick-label"[^>]*>4,899,999<\/text>/);
+  assert.match(mainHtml, /data-ref-span-bp="4899999"/);
+  assert.match(mainHtml, /<text class="track-tick-label"[^>]*>4,899,999 bp<\/text>/);
+  assert.doesNotMatch(mainHtml, /<text class="track-tick-label"[^>]*>4,750k<\/text>/);
+  assert.doesNotMatch(mainHtml, /<text class="track-tick-label"[^>]*>4,899,999<\/text>/);
   assert.equal(tickGuideCount, tickLabelCount + 1);
 });

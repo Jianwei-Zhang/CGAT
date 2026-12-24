@@ -8,6 +8,7 @@ import {
   resolveTrackPrefs,
   resolveTickBpFromScale,
 } from "../track-prefs.js";
+import { rememberChromosomeView, restoreChromosomeView } from "../chromosome-view-state.js";
 
 test("manual track inputs accept only safe decimal integers within the field range", () => {
   for (const field of ["minTickUnitKb", "maxTickCount", "alignmentLength", "supportDsCtgLen", "primaryDsCtgLen", "minIdentityPct"]) {
@@ -180,4 +181,37 @@ test("automatic spacing follows viewing range and viewport width rather than sav
   assert.equal(resolveTickBpFromScale(scale), 100_000);
   assert.equal(resolveTickBpFromScale({ ...scale, visibleSpanBp: 10_000_000 }), 1_000_000);
   assert.equal(resolveTickBpFromScale({ ...scale, baseViewportPx: 600 }), 200_000);
+});
+
+test("resolveTrackPrefs emits showReference only on explicit false and chromosome view carries live showReference", () => {
+  assert.equal(Object.hasOwn(resolveTrackPrefs({}), "showReference"), false);
+  assert.equal(Object.hasOwn(resolveTrackPrefs({ showReference: true }), "showReference"), false);
+  assert.equal(resolveTrackPrefs({ showReference: false }).showReference, false);
+
+  let state = {
+    session: { workspacePath: "/ws", projectId: 7 },
+    assembly: { selectedChrName: "Chr01", loading: false, trackView: { alignmentLength: 10000 } },
+  };
+  const store = {
+    getState: () => state,
+    setState: (patch) => { state = { ...state, ...patch }; },
+  };
+  rememberChromosomeView(store, state);
+
+  // Switch to Chr02 and toggle showReference OFF -> returning to Chr01 carries live OFF.
+  state = {
+    ...state,
+    assembly: { ...state.assembly, selectedChrName: "Chr02", trackView: { alignmentLength: 10000, showReference: false } },
+  };
+  rememberChromosomeView(store, state);
+  const restoredChr1Off = restoreChromosomeView(store, "Chr01", state);
+  assert.equal(restoredChr1Off.trackView.showReference, false);
+
+  // Toggle showReference back ON -> returning to Chr02 does NOT restore stale false snapshot.
+  state = {
+    ...state,
+    assembly: { ...state.assembly, selectedChrName: "Chr01", trackView: { alignmentLength: 10000 } },
+  };
+  const restoredChr2On = restoreChromosomeView(store, "Chr02", state);
+  assert.equal(Object.hasOwn(restoredChr2On.trackView, "showReference"), false);
 });

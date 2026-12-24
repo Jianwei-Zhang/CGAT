@@ -1142,3 +1142,19 @@ test("Escape inside an editable field or dialog and outside Assembly leaves edit
     assert.equal(f.store.getState().assembly.selectedCtgId, 1);
   }
 });
+
+test("snapshotWithoutFinalPathSelection strips drag transforms and delete-source classes while preserving dual-track Ref bars", () => {
+  const f = fixture();
+  f.graph.setAttribute("transform", "translate(42.00 0)");
+  f.graph.setAttribute("class", `${f.graph.getAttribute("class") || ""} is-drag-delete-source`.trim());
+  f.graph.setAttribute("data-final-path-selected", "1");
+  const refBar = new Element(f.host.ownerDocument, { class: "final-path-ref-bar", x: "0", y: "46" });
+  refBar.tag = "rect";
+  f.host.append(refBar);
+
+  const markup = snapshotWithoutFinalPathSelection(f.host);
+  assert.doesNotMatch(markup, /translate\(42\.00 0\)/);
+  assert.doesNotMatch(markup, /is-drag-delete-source/);
+  assert.doesNotMatch(markup, /data-final-path-selected/);
+  assert.match(markup, /final-path-ref-bar/);
+});

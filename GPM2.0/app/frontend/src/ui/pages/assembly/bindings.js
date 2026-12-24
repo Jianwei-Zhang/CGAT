@@ -17,6 +17,8 @@ import {
 import { bindFinalPathCardDrag } from "./final-path-card-drag-runtime.js";
 import { bindFinalPathExport } from "./final-path-export-runtime.js";
 import { bindFinalPathGraphDrag } from "./final-path-graph-drag-runtime.js";
+import { resolveFinalPathReferenceEligibility } from "./final-path-reference.js";
+import { ensureFinalPathReferenceEvidence } from "./final-path-reference-runtime.js";
 import { normalizeFinalPathViewMode } from "./final-path-state.js";
 import {
   buildFinalPathTrackViewportKey,
@@ -41,6 +43,8 @@ import { getSubviewComposition } from "./subview-composition-state.js";
 const ASSEMBLY_TRACK_COMBO_BOUND = Symbol("assemblyTrackComboBound");
 const DATASET_SELECT_BOUND = Symbol("datasetSelectBound");
 const MARKER_VISIBILITY_BOUND = Symbol("markerVisibilityBound");
+const FINAL_PATH_REF_TOGGLE_BOUND = Symbol("finalPathRefToggleBound");
+const FINAL_PATH_REF_RETRY_BOUND = Symbol("finalPathRefRetryBound");
 const TRACK_LABEL_BOUND = Symbol("trackLabelBound");
 const REQUIRED_BINDING_DEPS = [
   "appendFinalPathRow",
@@ -522,6 +526,52 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
       input.addEventListener("change", () => input[MARKER_VISIBILITY_BOUND]());
     }
     input[MARKER_VISIBILITY_BOUND] = onChange;
+  });
+  queryHostAll("[data-final-path-reference-toggle='1']").forEach((button) => {
+    const onClick = (event) => {
+      event.preventDefault();
+      const current = rootStore.getState();
+      const currentTrackView = current.assembly?.trackView || {};
+      const nextShowReference = currentTrackView.showReference === false;
+      const nextPrefs = resolveTrackPrefs({
+        ...currentTrackView,
+        showReference: nextShowReference,
+      });
+      rootStore.setState({
+        ...current,
+        assembly: {
+          ...current.assembly,
+          trackView: nextPrefs,
+        },
+      });
+      rerenderFinalPathCard(host, rootStore);
+      void persistMainTrackViewState(host, rootStore);
+    };
+    if (!button[FINAL_PATH_REF_TOGGLE_BOUND]) {
+      button.addEventListener("click", (event) => button[FINAL_PATH_REF_TOGGLE_BOUND](event));
+    }
+    button[FINAL_PATH_REF_TOGGLE_BOUND] = onClick;
+  });
+  queryHostAll("[data-final-path-reference-retry='1']").forEach((button) => {
+    const onClick = (event) => {
+      event.preventDefault();
+      const ensureRefEvidence = deps.ensureFinalPathReferenceEvidence || ensureFinalPathReferenceEvidence;
+      void ensureRefEvidence(
+        host,
+        rootStore,
+        {
+          rerenderFinalPathCard,
+          ...(Object.prototype.hasOwnProperty.call(deps, "listFinalPathReferenceHits")
+            ? { listFinalPathReferenceHits: deps.listFinalPathReferenceHits }
+            : {}),
+        },
+        { forceRetry: true },
+      );
+    };
+    if (!button[FINAL_PATH_REF_RETRY_BOUND]) {
+      button.addEventListener("click", (event) => button[FINAL_PATH_REF_RETRY_BOUND](event));
+    }
+    button[FINAL_PATH_REF_RETRY_BOUND] = onClick;
   });
   bindMarkerDisplayMenus(host);
   const searchButton = queryHost("#assembly-search-button");
@@ -1201,6 +1251,15 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   (deps.bindFinalPathExport || bindFinalPathExport)(host, store, deps);
   deps.bindDegapCard?.(host, store);
   deps.bindManualRefinementCard?.(host, store);
+  if (isFullPageBinding || bindingScope === "final-path") {
+    const ensureRefEvidence = deps.ensureFinalPathReferenceEvidence || ensureFinalPathReferenceEvidence;
+    void ensureRefEvidence(host, rootStore, {
+      rerenderFinalPathCard,
+      ...(Object.prototype.hasOwnProperty.call(deps, "listFinalPathReferenceHits")
+        ? { listFinalPathReferenceHits: deps.listFinalPathReferenceHits }
+        : {}),
+    });
+  }
 
   if (isFullPageBinding && initialState.assembly.activeTab === "check-new-sequences") {
     void loadNewSequencesTab(host, store);
@@ -1474,6 +1533,14 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
       rerenderSubviewPanel(host, store);
     } else {
       rerenderAssemblyMainTab(host, store);
+      if (
+        (field === "alignmentLength" || field === "minIdentityPct")
+        && rerenderFinalPathCard !== rerenderAssemblyMainTab
+        && normalizeFinalPathViewMode(nextAssembly.finalPathViewMode) === "graph"
+        && resolveFinalPathReferenceEligibility(nextAssembly).enabled
+      ) {
+        rerenderFinalPathCard(host, store);
+      }
     }
     if (viewKey === "trackView") {
       void persistMainTrackViewState(host, store);

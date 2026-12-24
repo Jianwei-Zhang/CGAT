@@ -10,6 +10,8 @@ import {
   resolveFinalPathSegmentLengthBp,
 } from "./final-path-state.js";
 import { renderFinalPathCard } from "./final-path-card.js";
+import { resolveFinalPathReferenceEligibility } from "./final-path-reference.js";
+import { resolveFinalPathReferenceEvidenceForExport } from "./final-path-reference-runtime.js";
 import { pickDirectoryPath, pickSaveFilePath } from "../../../services/backend-api.js";
 import {
   exportDegapJobs,
@@ -57,6 +59,12 @@ function finalPathExportSvgStyleText() {
     `.track-ctg-label.is-outside{font-size:${getGraphFontSize() * 0.917}px;}`,
     ".final-path-gap-marker{fill:#ffffff;stroke:#1b1b1b;stroke-width:1;}",
     `.final-path-gap-label{fill:#1b1b1b;font-size:${getGraphFontSize()}px;font-weight:700;}`,
+    `.final-path-ref-bar{fill:${palette.ref.fill};stroke:${palette.ref.stroke};stroke-width:1;}`,
+    ".final-path-ref-ribbon{stroke-width:1;}",
+    `.final-path-ref-ribbon.is-direct-ref{fill:rgba(180,188,198,0.45);stroke:${palette.ref.stroke};stroke-dasharray:4,2;}`,
+    `.final-path-export-row-label{fill:#1e293b;font-size:${getGraphFontSize()}px;font-weight:700;}`,
+    ".final-path-export-row-label.is-ref{fill:#475569;}",
+    ".final-path-export-gutter-divider{stroke:#e2e8f0;stroke-width:1;}",
   ].join("");
 }
 
@@ -347,7 +355,31 @@ function resolveFallbackFinalPathCardWidthPx({ host, trackViewportPx = 0 }) {
   return 0;
 }
 
-function buildFallbackFinalPathGraphCardHtml({ state, finalPathEntry, trackViewportPx = 0 }) {
+function buildDualReferenceExportRowLabels(referenceView) {
+  if (!referenceView?.enabled) {
+    return null;
+  }
+  const graphScale = Math.max(1, getGraphFontSize() / 12);
+  const parentChrName = normalizeString(referenceView.parentChrName) || "Reference";
+  const targetChrName = normalizeString(referenceView.targetChrName);
+  const bottomLabel = targetChrName && targetChrName !== parentChrName
+    ? targetChrName
+    : "Final Path";
+  return {
+    gutterWidth: 136,
+    rows: [
+      { label: `${parentChrName} [R]`, y: (46 + 11) * graphScale, isRef: true },
+      { label: bottomLabel, y: (132 + 11) * graphScale, isRef: false },
+    ],
+  };
+}
+
+function buildFallbackFinalPathGraphCardHtml({
+  state,
+  finalPathEntry,
+  trackViewportPx = 0,
+  referenceView = null,
+}) {
   const assembly = state?.assembly || {};
   const currentProject = getCurrentProject(state);
   const primaryDatasetName = getDatasetNameById(
@@ -362,12 +394,15 @@ function buildFallbackFinalPathGraphCardHtml({ state, finalPathEntry, trackViewp
       viewMode: "graph",
       trackView: { ...assembly.finalPathTrackView, showTelomeres: assembly.trackView?.showTelomeres,
         showCentromeres: assembly.trackView?.showCentromeres },
+      alignmentTrackView: assembly.trackView,
+      referenceView,
       trackViewportPx,
       primaryDatasetName,
       ctgColorContext: { primaryDatasetId: currentProject?.primaryDatasetId,
         primaryCtgs: assembly.chrCtgs, supportCtgs: assembly.supportChrCtgs,
         supportMirroredCtgs: assembly.supportMirroredCtgs, sourceCtgs: collectFinalPathSourceCtgs(assembly),
         markerSources: assembly.finalPathMarkerSources },
+      controlledTooltips: false,
     },
     {
       escapeAttr,
@@ -377,25 +412,37 @@ function buildFallbackFinalPathGraphCardHtml({ state, finalPathEntry, trackViewp
   );
 }
 
-function resolveHtmlStringFinalPathViewportSnapshot(graphCardHtml, trackViewportPx = 0) {
+function resolveHtmlStringFinalPathViewportSnapshot(graphCardHtml, trackViewportPx = 0, exportRowLabels = null) {
   const svgMarkup = String(graphCardHtml.match(/<svg\b[^>]*data-final-path-graph-svg[^>]*>[\s\S]*?<\/svg>/i)?.[0] || "");
   const resolvedViewportWidth = normalizePositiveNumber(trackViewportPx, 0);
+  const defaultHeight = exportRowLabels ? Math.round(216 * Math.max(1, getGraphFontSize() / 12)) : 154;
   return {
     width: resolvedViewportWidth || normalizePositiveNumber(svgMarkup.match(/\bwidth="([^"]+)"/i)?.[1], 1200),
-    height: normalizePositiveNumber(svgMarkup.match(/\bheight="([^"]+)"/i)?.[1], 154),
+    height: normalizePositiveNumber(svgMarkup.match(/\bheight="([^"]+)"/i)?.[1], defaultHeight),
     scrollLeft: 0,
     scrollTop: 0,
     svgMarkup,
+    ...(exportRowLabels ? { exportRowLabels } : {}),
   };
 }
 
-function resolveFallbackFinalPathViewportSnapshot({ host, state, finalPathEntry, deps = {} }) {
-  const trackViewportPx = resolveFallbackFinalPathTrackViewportPx({ host, deps });
+function resolveFallbackFinalPathViewportSnapshot({
+  host,
+  state,
+  finalPathEntry,
+  deps = {},
+  referenceView = null,
+  viewportOverride = null,
+}) {
+  const trackViewportPx = normalizePositiveNumber(viewportOverride?.width, 0)
+    || resolveFallbackFinalPathTrackViewportPx({ host, deps });
   const fallbackCardWidthPx = resolveFallbackFinalPathCardWidthPx({ host, trackViewportPx });
+  const exportRowLabels = buildDualReferenceExportRowLabels(referenceView);
   const graphCardHtml = buildFallbackFinalPathGraphCardHtml({
     state,
     finalPathEntry,
     trackViewportPx,
+    referenceView,
   });
   const doc = globalThis.document;
   if (doc?.createElement && doc?.body?.appendChild) {
@@ -423,7 +470,15 @@ function resolveFallbackFinalPathViewportSnapshot({ host, state, finalPathEntry,
         && snapshot.height > 0
         && String(snapshot.svgMarkup || "").trim().startsWith("<svg")
       ) {
-        return snapshot;
+        const svgHeight = normalizePositiveNumber(snapshot.svgMarkup.match(/\bheight="([^"]+)"/i)?.[1], snapshot.height);
+        return {
+          ...snapshot,
+          width: normalizePositiveNumber(viewportOverride?.width, 0) || snapshot.width,
+          height: Math.max(svgHeight, normalizePositiveNumber(viewportOverride?.height, 0) || snapshot.height),
+          scrollLeft: Math.max(0, Number(viewportOverride?.scrollLeft ?? snapshot.scrollLeft ?? 0)),
+          scrollTop: Math.max(0, Number(viewportOverride?.scrollTop ?? snapshot.scrollTop ?? 0)),
+          ...(exportRowLabels ? { exportRowLabels } : {}),
+        };
       }
     } finally {
       if (typeof container.remove === "function") {
@@ -437,13 +492,23 @@ function resolveFallbackFinalPathViewportSnapshot({ host, state, finalPathEntry,
       }
     }
   }
-  return resolveHtmlStringFinalPathViewportSnapshot(graphCardHtml, trackViewportPx);
+  const htmlSnapshot = resolveHtmlStringFinalPathViewportSnapshot(graphCardHtml, trackViewportPx, exportRowLabels);
+  if (!viewportOverride) {
+    return htmlSnapshot;
+  }
+  return {
+    ...htmlSnapshot,
+    width: normalizePositiveNumber(viewportOverride.width, 0) || htmlSnapshot.width,
+    height: Math.max(htmlSnapshot.height, normalizePositiveNumber(viewportOverride.height, 0)),
+    scrollLeft: Math.max(0, Number(viewportOverride.scrollLeft || 0)),
+    scrollTop: Math.max(0, Number(viewportOverride.scrollTop || 0)),
+  };
 }
 
 function resolveEffectiveFinalPathViewportSnapshot({ host, state, finalPathEntry, deps = {} }) {
   const liveSnapshot = resolveFinalPathViewportSnapshot({
-    viewportNode: host.querySelector?.("[data-final-path-graph-viewport]"),
-    svgNode: host.querySelector?.("[data-final-path-graph-svg]"),
+    viewportNode: host?.querySelector?.("[data-final-path-graph-viewport]"),
+    svgNode: host?.querySelector?.("[data-final-path-graph-svg]"),
   });
   if (
     liveSnapshot.width > 0
@@ -457,6 +522,46 @@ function resolveEffectiveFinalPathViewportSnapshot({ host, state, finalPathEntry
     state,
     finalPathEntry,
     deps,
+  });
+}
+
+async function resolveEffectiveFinalPathViewportSnapshotAsync({
+  host,
+  state,
+  finalPathEntry,
+  store = null,
+  deps = {},
+}) {
+  const eligibility = resolveFinalPathReferenceEligibility(state?.assembly);
+  if (!eligibility.enabled) {
+    return resolveEffectiveFinalPathViewportSnapshot({ host, state, finalPathEntry, deps });
+  }
+  const resolvedReferenceView = await resolveFinalPathReferenceEvidenceForExport({
+    state,
+    finalPathEntry,
+    store,
+    deps,
+  });
+  const liveViewport = host?.querySelector?.("[data-final-path-graph-viewport]");
+  const liveWidth = normalizePositiveNumber(liveViewport?.clientWidth, 0);
+  const liveHeight = normalizePositiveNumber(liveViewport?.clientHeight, 0);
+  const viewportOverride = liveWidth > 0
+    ? {
+      width: liveWidth,
+      height: liveHeight,
+      scrollLeft: Math.max(0, Number(liveViewport?.scrollLeft || 0)),
+      scrollTop: Math.max(0, Number(liveViewport?.scrollTop || 0)),
+    }
+    : null;
+  // Share the scene builder across live Graph and Table-triggered exports so
+  // resolved reference evidence, light styles, and clean non-drag geometry match.
+  return resolveFallbackFinalPathViewportSnapshot({
+    host,
+    state,
+    finalPathEntry,
+    deps,
+    referenceView: resolvedReferenceView,
+    viewportOverride,
   });
 }
 
@@ -572,14 +677,33 @@ export function buildViewportScopedSvgMarkup(snapshot) {
   if (!svgMarkup.startsWith("<svg")) {
     throw new Error("final-path export snapshot is missing svg markup");
   }
-  let scopedMarkup = svgMarkup
-    .replace(/width="[^"]*"/i, `width="${width}"`)
-    .replace(/height="[^"]*"/i, `height="${height}"`);
+  let sanitizedMarkup = svgMarkup;
+  const openTagEnd = sanitizedMarkup.indexOf(">");
+  const openTag = openTagEnd >= 0 ? sanitizedMarkup.slice(0, openTagEnd + 1) : "";
   for (const [kind, attr] of [["tel", "telomeres"], ["cen", "centromeres"]]) {
-    if (scopedMarkup.slice(0, scopedMarkup.indexOf(">") + 1).includes(`data-show-${attr}="false"`)) {
-      scopedMarkup = scopedMarkup.replace(new RegExp(`<rect\\b[^>]*data-path-mark="${kind}"[^>]*(?:/>|></rect>)`, "g"), "");
+    if (openTag.includes(`data-show-${attr}="false"`)) {
+      sanitizedMarkup = sanitizedMarkup.replace(new RegExp(`<rect\\b[^>]*data-path-mark="${kind}"[^>]*(?:/>|></rect>)`, "g"), "");
     }
   }
+
+  const exportRowLabels = snapshot?.exportRowLabels;
+  const gutterWidth = Math.max(0, Math.round(Number(exportRowLabels?.gutterWidth || 0)));
+  const labelRows = Array.isArray(exportRowLabels?.rows) ? exportRowLabels.rows : [];
+  if (gutterWidth > 0 && labelRows.length > 0 && openTagEnd >= 0) {
+    const closingIndex = sanitizedMarkup.lastIndexOf("</svg>");
+    const innerContent = closingIndex > openTagEnd
+      ? sanitizedMarkup.slice(openTagEnd + 1, closingIndex)
+      : "";
+    const totalWidth = width + gutterWidth;
+    const gutterLabelNodes = labelRows
+      .map((row) => `<text class="final-path-export-row-label${row?.isRef ? " is-ref" : ""}" x="${Math.max(0, gutterWidth - 10)}" y="${Number(row?.y || 0).toFixed(2)}" text-anchor="end">${escapeHtml(String(row?.label || ""))}</text>`)
+      .join("");
+    return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" class="assembly-track-svg assembly-final-path-svg" width="${totalWidth}" height="${height}" viewBox="0 0 ${totalWidth} ${height}"><style>${finalPathExportSvgStyleText()}</style><defs><clipPath id="fp-export-gutter-clip"><rect x="0" y="0" width="${Math.max(1, gutterWidth - 6)}" height="${height}" /></clipPath><clipPath id="fp-export-plot-clip"><rect x="${gutterWidth}" y="0" width="${width}" height="${height}" /></clipPath></defs><rect x="0" y="0" width="${totalWidth}" height="${height}" fill="#fff" /><g class="final-path-export-gutter" clip-path="url(#fp-export-gutter-clip)">${gutterLabelNodes}</g><line class="final-path-export-gutter-divider" x1="${gutterWidth}" y1="0" x2="${gutterWidth}" y2="${height}" /><g class="final-path-export-plot" clip-path="url(#fp-export-plot-clip)"><g transform="translate(${(gutterWidth - scrollLeft).toFixed(2)} ${(-scrollTop).toFixed(2)})">${innerContent}</g></g></svg>`;
+  }
+
+  let scopedMarkup = sanitizedMarkup
+    .replace(/width="[^"]*"/i, `width="${width}"`)
+    .replace(/height="[^"]*"/i, `height="${height}"`);
   if (/viewBox="[^"]*"/i.test(scopedMarkup)) {
     scopedMarkup = scopedMarkup.replace(
       /viewBox="[^"]*"/i,
@@ -622,7 +746,8 @@ export async function renderFinalPathViewportPng(snapshot) {
       nextImage.src = objectUrl;
     });
     const canvas = document.createElement("canvas");
-    const exportWidth = Math.max(1, Math.round(Number(snapshot?.width || 0)));
+    const gutterWidth = Math.max(0, Math.round(Number(snapshot?.exportRowLabels?.gutterWidth || 0)));
+    const exportWidth = Math.max(1, Math.round(Number(snapshot?.width || 0)) + gutterWidth);
     const exportHeight = Math.max(1, Math.round(Number(snapshot?.height || 0)));
     const canvasScale = resolveFinalPathExportCanvasScale();
     canvas.width = Math.max(1, Math.round(exportWidth * canvasScale));
@@ -770,6 +895,7 @@ export async function runFinalPathExportStep({
   finalPathEntry,
   state,
   host,
+  store = null,
   deps = {},
   frozenRefinement = null,
 }) {
@@ -780,31 +906,35 @@ export async function runFinalPathExportStep({
   const exportDegapJobsImpl = deps.exportDegapJobs || exportDegapJobs;
   const exportManualRefinementImpl = deps.exportManualRefinement || exportManualRefinement;
   const renderPngImpl = deps.renderFinalPathViewportPng || renderFinalPathViewportPng;
-  const viewportSnapshot = () => resolveEffectiveFinalPathViewportSnapshot({
+  const viewportSnapshot = () => resolveEffectiveFinalPathViewportSnapshotAsync({
     host,
     state,
     finalPathEntry,
+    store,
     deps,
   });
 
   if (step?.kind === "svg") {
-    await writeTextFileImpl({ outputPath: step.outputPath, text: buildViewportScopedSvgMarkup(viewportSnapshot()), stateOrLocale: state });
+    const snapshot = await viewportSnapshot();
+    await writeTextFileImpl({ outputPath: step.outputPath, text: buildViewportScopedSvgMarkup(snapshot), stateOrLocale: state });
     return { outputPath: step.outputPath };
   }
   if (step?.kind === "pdf") {
-    const snapshot = viewportSnapshot();
+    const snapshot = await viewportSnapshot();
     const { PDFDocument } = await import("pdf-lib");
     const pdf = await PDFDocument.create();
     const image = await pdf.embedPng(await renderPngImpl(snapshot));
-    const width = snapshot.width * 0.75, height = snapshot.height * 0.75;
+    const gutterWidth = Math.max(0, Math.round(Number(snapshot?.exportRowLabels?.gutterWidth || 0)));
+    const width = (snapshot.width + gutterWidth) * 0.75, height = snapshot.height * 0.75;
     pdf.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height });
     await writeBinaryFileImpl({ outputPath: step.outputPath, bytesBase64: await pdf.saveAsBase64(), stateOrLocale: state });
     return { outputPath: step.outputPath };
   }
   if (step?.kind === "png") {
+    const snapshot = await viewportSnapshot();
     await writeBinaryFileImpl({
       outputPath: step.outputPath,
-      bytesBase64: await renderPngImpl(viewportSnapshot()),
+      bytesBase64: await renderPngImpl(snapshot),
       stateOrLocale: state,
     });
     return { outputPath: step.outputPath };
@@ -1031,6 +1161,7 @@ export async function launchFinalPathExportJob({
           finalPathEntry,
           state: step.kind === "agp" || step.kind === "fasta" ? state : store.getState(),
           host,
+          store,
           deps,
           frozenRefinement,
         });
@@ -1136,6 +1267,7 @@ export async function runFinalPathExportAction({
       finalPathEntry,
       state,
       host,
+      store,
       deps,
     }),
     onUpdate: async () => {},
