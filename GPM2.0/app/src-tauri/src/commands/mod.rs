@@ -933,7 +933,7 @@ mod tests {
         .unwrap();
         assert_eq!(result["outputPath"], single.display().to_string());
         let text = fs::read_to_string(&single).unwrap();
-        assert!(text.contains("Chr01A\t1\t6\t1\tW\ttig1\t3\t8\t-"));
+        assert!(text.contains("Chr01A\t1\t6\t1\tW\tds:tig1\t3\t8\t-"));
         assert!(text.contains("Chr01A\t7\t13\t2\tN\t7\tcontig\tno\tna"));
         let project = root.join("project.agp");
         tauri::async_runtime::block_on(export_project_final_path_agp(
@@ -969,14 +969,10 @@ mod tests {
             result["outputPaths"],
             json!([path_to_string(&paired), path_to_string(&companion)])
         );
-        assert!(
-            fs::read_to_string(paired)
-                .unwrap()
-                .contains("\tW\ttig1__ds\t3\t8\t-")
-        );
+        assert_eq!(fs::read_to_string(paired).unwrap(), text);
         assert_eq!(
             fs::read_to_string(companion).unwrap(),
-            ">tig1__ds\nACGTACGTACGTACGTACGT\n"
+            ">ds:tig1\nACGTACGTACGTACGTACGT\n"
         );
         fs::remove_dir_all(root).unwrap();
     }
