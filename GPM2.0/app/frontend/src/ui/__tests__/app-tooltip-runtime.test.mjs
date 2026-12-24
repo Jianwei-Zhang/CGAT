@@ -602,4 +602,12 @@ test("track dataset dropdown options and expanded picker trigger never bubble to
   picker.setAttribute("class", "assembly-track-select-shell assembly-track-combo is-support is-track-picker");
   assert.equal(findAppTooltipTarget(toggle), toggle);
   assert.equal(findAppTooltipTarget(roleMarker), null);
+
+  // When a role marker carries its own full-role tooltip, hovering it displays ONLY that role name (never the track name).
+  roleMarker.setAttribute("data-app-tooltip", "Auxiliary（辅助数据集）");
+  roleMarker.removeAttribute("aria-hidden");
+  assert.equal(findAppTooltipTarget(roleMarker), roleMarker);
+  h.fire("pointerover", roleMarker);
+  assert.equal(hidden(h), false);
+  assert.equal(h.panel.textContent, "Auxiliary（辅助数据集）");
 });

@@ -619,6 +619,14 @@ export function createAssemblyDomPatchController({
         const nextMarker = nextRow.querySelector?.(".assembly-track-role-marker") || null;
         if (liveMarker && nextMarker) {
           liveMarker.textContent = nextMarker.textContent;
+          for (const attr of ["data-app-tooltip", "aria-label", "aria-hidden"]) {
+            const nextValue = nextMarker.getAttribute?.(attr);
+            if (nextValue === null || nextValue === undefined) {
+              liveMarker.removeAttribute?.(attr);
+            } else {
+              liveMarker.setAttribute?.(attr, nextValue);
+            }
+          }
         }
         syncLiveTrackPickerInPlace(getPicker(currentKept), getPicker(nextRow));
         keptIndex += 1;

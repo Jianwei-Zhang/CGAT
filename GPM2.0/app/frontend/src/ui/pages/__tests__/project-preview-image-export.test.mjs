@@ -1,4 +1,4 @@
-import { togglePreviewMarkers, renderProjectPreviewPage, renderProjectPreviewCard } from "../project-preview-page.js";
+import { togglePreviewMarkers, renderProjectPreviewControls, renderProjectPreviewPage, renderProjectPreviewCard } from "../project-preview-page.js";
 import { getMessages } from "../../i18n/index.js";
 import { readProjectPreviewImageStyle } from "../project-preview-presentation.js";
 import { paginateProjectPreview, renderProjectPreviewPdf } from "../project-preview-pdf-export.js";
@@ -351,8 +351,14 @@ test("Home-only switches control both bars and every exported card without chang
   assert.match(initial, /data-preview-mark="cen" data-app-tooltip="着丝粒候选区域\n/);
   assert.match(initial, /data-preview-mark="tel" data-app-tooltip="端粒标记\nchr01: 1–7 \(7 bp\)/);
   assert.match(initial, /data-preview-mark="cen" data-app-tooltip="着丝粒候选区域\nchr01: 11–20 \(10 bp\)/);
-  assert.match(initial, /data-preview-mark="tel" data-app-tooltip="端粒标记\ndonor0: 90–106 \(17 bp\)"/);
-  assert.match(initial, /data-preview-mark="cen" data-app-tooltip="着丝粒候选区域\ndonor0: 110–119 \(10 bp\)"/);
+  assert.match(initial, /data-preview-mark="tel" data-app-tooltip="端粒标记\nassembly:donor0: 90–106 \(17 bp\)"/);
+  assert.match(initial, /data-preview-mark="cen" data-app-tooltip="着丝粒候选区域\nassembly:donor0: 110–119 \(10 bp\)"/);
+  const controlsMarkup = renderProjectPreviewControls(state);
+  assert.ok(
+    controlsMarkup.indexOf('data-preview-marker-toggle="showCentromeres"') <
+      controlsMarkup.indexOf('data-preview-marker-toggle="showTelomeres"'),
+    "Preview header controls must place Cen before Tel",
+  );
   const previewCss = readFileSync(new URL("../../../styles/project-preview.css", import.meta.url), "utf8");
   assert.match(previewCss, /\.project-preview-page \[data-preview-mark\]\s*\{[^}]*pointer-events:\s*auto;/);
   const page = {dataset:{}}, host = {querySelector:()=>page};

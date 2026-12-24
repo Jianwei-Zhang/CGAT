@@ -20,6 +20,7 @@ import { getGrtProjectView, getProjectAssemblyViewState, listChrViewCtgs,
 import { normalizeGrtProjectView } from "./assembly/grt-state.js";
 import { canonicalizeFinalPathOverallLengths, normalizeFinalPathByChr,
   resolveFinalPathSegmentDisplayName } from "./assembly/final-path-state.js";
+import { formatContigDisplayName } from "./assembly/contig-name.js";
 import { buildProjectPreviewModel, previewProjectKey, requestPreviewChromosome } from "./project-preview-state.js";
 
 const requests = new WeakMap();
@@ -40,8 +41,14 @@ const percent = value => Math.max(0, Math.min(100, value)).toFixed(5);
 function partTitle(part, labels) {
   if (part.gap) return `${labels.gap}: ${number(part.length)} bp`;
   const source = part.source;
-  return source ? `${source.datasetName || labels.unknown} / ${source.contigName}: ${number(source.start)}–${number(source.end)} (${source.orient})`
-    : resolveFinalPathSegmentDisplayName(part.segment);
+  if (source) {
+    const displayName = formatContigDisplayName({
+      datasetName: source.datasetName || labels.unknown,
+      ctgName: source.contigName,
+    });
+    return `${displayName}: ${number(source.start)}–${number(source.end)} (${source.orient})`;
+  }
+  return resolveFinalPathSegmentDisplayName(part.segment);
 }
 
 function renderHighlight(patch, length, labels) {
@@ -67,17 +74,25 @@ function previewMarkTooltip(mark, context, labels) {
       lines.push(`${axisName}: ${number(pathStart)}–${number(pathEnd)} (${number(markLength)} bp)`);
     }
     if (part.source?.contigName) {
-      lines.push(`${labels?.source || "Source"}: ${part.source.datasetName ? `${part.source.datasetName} / ` : ""}${part.source.contigName}`);
+      const sourceDisplayName = formatContigDisplayName({
+        datasetName: part.source.datasetName,
+        ctgName: part.source.contigName,
+      });
+      lines.push(`${labels?.source || "Source"}: ${sourceDisplayName}`);
     }
   } else if (context?.item) {
-    const { item } = context;
+    const { item, track } = context;
     const ctgStart = item.reverse
       ? Math.max(1, Number(item.length || 0) - Number(mark.end) + 1)
       : Math.max(1, Number(mark.start) + 1);
     const ctgEnd = item.reverse
       ? Math.max(ctgStart, Number(item.length || 0) - Number(mark.start))
       : Math.max(ctgStart, Number(mark.end));
-    lines.push(`${item.name}: ${number(ctgStart)}–${number(ctgEnd)} (${number(markLength)} bp)`);
+    const itemDisplayName = formatContigDisplayName({
+      datasetName: item.datasetName || track?.name,
+      ctgName: item.name,
+    });
+    lines.push(`${itemDisplayName}: ${number(ctgStart)}–${number(ctgEnd)} (${number(markLength)} bp)`);
   }
   return lines.filter(Boolean).join("\n");
 }
@@ -98,12 +113,16 @@ function renderContig(item, track, domain, labels) {
   const visibleLength = visibleEnd - visibleStart;
   const start = domain ? (visibleStart - domain.start) / (domain.end - domain.start) * 100 : 0;
   const width = domain ? visibleLength / (domain.end - domain.start) * 100 : 100;
-  const title = [item.name, `${labels.length}: ${number(item.length)} bp`,
+  const displayName = formatContigDisplayName({
+    datasetName: item.datasetName || track?.name,
+    ctgName: item.name,
+  });
+  const title = [displayName, `${labels.length}: ${number(item.length)} bp`,
     item.highlights.length ? `${labels.used}: ${item.highlights.map(patch => partTitle(patch.part, labels)).join("; ")}` : ""].filter(Boolean).join("\n");
   return `<span class="project-preview-contig${item.highlights.length ? " is-adopted" : " is-context"}" data-preview-source-length="${item.length}" style="left:${percent(start)}%;width:${percent(width)}%;top:2px;background:${contigColorToken(track.role)};border-color:${contigColorToken(track.role, "stroke")};--preview-source-stroke:${contigColorToken(track.role, "stroke")};color:${contigColorToken(track.role, "text")}" data-app-tooltip="${html(title)}">
-    ${previewMarkHtml(item.marks, visibleLength, clipped, { item }, labels)}
+    ${previewMarkHtml(item.marks, visibleLength, clipped, { item, track }, labels)}
     ${item.highlights.map(patch => renderHighlight({ ...patch, start: Math.max(0, patch.start - clipped), end: Math.min(visibleLength, patch.end - clipped) }, visibleLength, labels)).join("")}
-    ${item.highlights.length ? `<span class="project-preview-contig-label" data-preview-source-fit-label="1">${html(item.name)}${(item.displayOrient || (item.reverse ? "-" : "+")) === "-" ? " (−)" : ""}</span>` : ""}
+    ${item.highlights.length ? `<span class="project-preview-contig-label" data-preview-source-fit-label="1">${html(displayName)}${(item.displayOrient || (item.reverse ? "-" : "+")) === "-" ? " (−)" : ""}</span>` : ""}
   </span>`;
 }
 

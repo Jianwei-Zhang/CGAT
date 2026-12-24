@@ -90,7 +90,7 @@ test("project export stats aggregate primary usage and assignment without ref se
   assert.equal(model.assignment.unassignedCount, 1);
   assert.equal(model.assignment.unassignedBp, 500);
   assert.equal(model.supportRows.length, 1);
-  assert.match(buildProjectExportLogText(model), /support\tChr01\tflye\tcontig_10/);
+  assert.match(buildProjectExportLogText(model), /support\tChr01\tflye\tflye:contig_10\tcontig_10/);
 });
 
 test("project export stats count hidden primary contigs from per-chr main-track state", () => {

@@ -6,6 +6,7 @@ import { writeFinalPathExportBinaryFile } from "../../services/workflow-api.js";
 import { formatProjectPreviewBp as bp, readProjectPreviewImageStyle } from "./project-preview-presentation.js";
 import { projectPreviewDisplayCards, layoutProjectPreviewCard } from "./project-preview-layout.js";
 import { resolveFinalPathSegmentDisplayName } from "./assembly/final-path-state.js";
+import { formatContigDisplayName } from "./assembly/contig-name.js";
 import { previewProjectKey } from "./project-preview-state.js";
 import { previewStateIsApplicable } from "./project-preview-cache.js";
 
@@ -136,7 +137,11 @@ export function buildProjectPreviewSvgSnapshot(state, { width = 1440, style = re
         text(bodyLeft + 13, y + 14, ellipsis(track.name || labels.unknown, style.labelWidth - 13, style.labelSize)));
       track.positioned.forEach((item, index) => {
         const layout = geometry.tracks[trackIndex][index];
-        const name = item.highlights.length ? `${item.name}${(item.displayOrient || (item.reverse ? "-" : "+")) === "-" ? " (−)" : ""}` : "";
+        const displayName = formatContigDisplayName({
+          datasetName: item.datasetName || track?.name,
+          ctgName: item.name,
+        });
+        const name = item.highlights.length ? `${displayName}${(item.displayOrient || (item.reverse ? "-" : "+")) === "-" ? " (−)" : ""}` : "";
         bar(layout, y + 2, colors, name, 16, style.sourceRadius, `data-source-length="${item.length}"`);
         layout.highlights.forEach(patch => used(patch, y + 2, track.role, 16));
         endMarks(layout, y + 2);

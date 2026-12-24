@@ -215,7 +215,7 @@ test("preview shows the full donor with a separate small adopted interval withou
   assert.ok(source.includes(`width:${fullWidth}%`));
   assert.doesNotMatch(source, /data-final-path-aligned-source/);
   assert.match(output, /project-preview-used[^>]*width:0\.07052%/);
-  assert.match(source, /data-app-tooltip="donor\n长度: 31,678,158 bp\n采用区间: dsA \/ donor: 17,930,989–17,953,329 \(\+\)"/);
+  assert.match(source, /data-app-tooltip="dsA:donor\n长度: 31,678,158 bp\n采用区间: dsA:donor: 17,930,989–17,953,329 \(\+\)"/);
 });
 
 test("embedded Preview contains cards only and cannot overwrite the surrounding statistics/export owners", async () => {
@@ -330,7 +330,7 @@ test("unused source bodies retain complete tooltips but do not create CSS-hidden
   assert.equal((output.match(/data-preview-source-length=/g) || []).length, 2, "both complete bodies remain");
   assert.equal((output.match(/data-preview-source-fit-label=/g) || []).length, 1, "only the adopted source needs a visible label");
   const context = output.match(/<span class="project-preview-contig is-context"[\s\S]*?<\/span>/)?.[0];
-  assert.match(context, /data-app-tooltip="unused&lt;complete-name&gt;/);
+  assert.match(context, /data-app-tooltip="dsA:unused&lt;complete-name&gt;/);
   assert.match(context, /data-preview-source-length="800"/);
   assert.doesNotMatch(context, /project-preview-contig-label/);
   assert.equal(JSON.stringify(card), before);

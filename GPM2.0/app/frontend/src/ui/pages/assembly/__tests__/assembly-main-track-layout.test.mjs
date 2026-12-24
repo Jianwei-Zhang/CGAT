@@ -874,7 +874,7 @@ test("mirror track label is selectable and support mother selection does not aut
   );
   assert.match(
     selectedHtml,
-    /<div class="assembly-track-label-row[^"]*is-companion[^"]*"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-subview-track-selected[^"]*"[^>]*>flye<\/span>[\s\S]*?<span class="assembly-track-role-marker" aria-hidden="true">\[A\]<\/span>/,
+    /<div class="assembly-track-label-row[^"]*is-companion[^"]*"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-subview-track-selected[^"]*"[^>]*>flye<\/span>[\s\S]*?<span class="assembly-track-role-marker" data-app-tooltip="Auxiliary（辅助数据集）" aria-label="Auxiliary（辅助数据集）">\[A\]<\/span>/,
   );
   assert.doesNotMatch(
     selectedHtml,
@@ -933,7 +933,7 @@ test("subview support track selection highlights only the matching dataset/sourc
 
   assert.match(
     html,
-    /<div class="assembly-track-label-row[^"]*is-companion[^"]*"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-subview-track-selected[^"]*"[^>]*data-track-label-source="mother"[^>]*data-track-label-dataset-id="22"[^>]*>flye<\/span>[\s\S]*?<span class="assembly-track-role-marker" aria-hidden="true">\[A\]<\/span>/,
+    /<div class="assembly-track-label-row[^"]*is-companion[^"]*"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-subview-track-selected[^"]*"[^>]*data-track-label-source="mother"[^>]*data-track-label-dataset-id="22"[^>]*>flye<\/span>[\s\S]*?<span class="assembly-track-role-marker" data-app-tooltip="Auxiliary（辅助数据集）" aria-label="Auxiliary（辅助数据集）">\[A\]<\/span>/,
   );
   assert.doesNotMatch(
     html,
@@ -966,7 +966,7 @@ test("reference track label is selectable for subview-track and ref members expo
 
   assert.match(
     html,
-    /<div class="assembly-track-label-row[^"]*is-ref[^"]*"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-track-selectable[^"]*"[^>]*data-track-label-role="ref"[^>]*data-track-label-selectable="1"[^>]*data-track-label-is-mirror="0"[^>]*>[^<]*<\/span><span class="assembly-track-role-marker" aria-hidden="true">\[R\]<\/span>/,
+    /<div class="assembly-track-label-row[^"]*is-ref[^"]*"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-track-selectable[^"]*"[^>]*data-track-label-role="ref"[^>]*data-track-label-selectable="1"[^>]*data-track-label-is-mirror="0"[^>]*>[^<]*<\/span><span class="assembly-track-role-marker" data-app-tooltip="Reference（参考基因组）" aria-label="Reference（参考基因组）">\[R\]<\/span>/,
   );
   assert.match(
     html,
@@ -1120,10 +1120,10 @@ test("subview 2-contig hides labels that do not fit inside bars and keeps hover 
     }),
   );
 
-  assert.equal(html.includes(`data-subview-label-contig-id="2">${mainLabel} (+)</text>`), false);
-  assert.equal(html.includes(`data-subview-label-contig-id="30">${supportLabel} (+)</text>`), false);
-  assert.match(html, new RegExp(`<desc data-app-tooltip-source>${mainLabel} \\|`));
-  assert.match(html, new RegExp(`<desc data-app-tooltip-source>${supportLabel} \\|`));
+  assert.equal(html.includes(`data-subview-label-contig-id="2">hifiasm:${mainLabel} (+)</text>`), false);
+  assert.equal(html.includes(`data-subview-label-contig-id="30">flye:${supportLabel} (+)</text>`), false);
+  assert.match(html, new RegExp(`<desc data-app-tooltip-source>hifiasm:${mainLabel} \\|`));
+  assert.match(html, new RegExp(`<desc data-app-tooltip-source>flye:${supportLabel} \\|`));
 });
 
 test("subview 2-contig renders anchor fragments for ref members using ref-side hits", () => {
@@ -1399,7 +1399,7 @@ test("subview track-pair keeps ref track bars and labels on the ref gray palette
     }),
   );
 
-  assert.match(html, /<div class="assembly-track-label-row is-ref"[^>]*><span class="assembly-track-label-name">ref_chr1<\/span><span class="assembly-track-role-marker" aria-hidden="true">\[R\]<\/span><\/div>/);
+  assert.match(html, /<div class="assembly-track-label-row is-ref"[^>]*><span class="assembly-track-label-name">ref_chr1<\/span><span class="assembly-track-role-marker" data-app-tooltip="Reference（参考基因组）" aria-label="Reference（参考基因组）">\[R\]<\/span><\/div>/);
   assert.match(html, /data-subview-track-slot="top"[\s\S]*class="track-ctg subview-track-ctg is-ref"/);
   assert.match(html, /<text class="track-ctg-label[^"]*is-ref[^"]*"[^>]*data-subview-label-slot="top"/);
 });
@@ -1451,14 +1451,14 @@ test("subview track-pair hides labels that do not fit inside bars and keeps hove
 
   assert.doesNotMatch(
     html,
-    /data-subview-label-slot="bottom"[^>]*>primary-very-long-trackpair-label \(\+\)<\/text>/,
+    /data-subview-label-slot="bottom"[^>]*>hifiasm:primary-very-long-trackpair-label \(\+\)<\/text>/,
   );
   assert.doesNotMatch(
     html,
-    /data-subview-label-slot="top"[^>]*>support-very-long-trackpair-label \(\+\)<\/text>/,
+    /data-subview-label-slot="top"[^>]*>flye:support-very-long-trackpair-label \(\+\)<\/text>/,
   );
-  assert.match(html, /<desc data-app-tooltip-source>primary-very-long-trackpair-label \|/);
-  assert.match(html, /<desc data-app-tooltip-source>support-very-long-trackpair-label \|/);
+  assert.match(html, /<desc data-app-tooltip-source>hifiasm:primary-very-long-trackpair-label \|/);
+  assert.match(html, /<desc data-app-tooltip-source>flye:support-very-long-trackpair-label \|/);
 });
 
 test("subview track-pair renders anchor fragments for ref members using ref-side hits", () => {

@@ -40,12 +40,12 @@ export function trackMemberRows(state, scope, deleted = []) {
     const length = Math.max(0, Number(ctg.totalLength ?? ctg.lengthBp) || 0);
     const filtered = length < threshold;
     const isHidden = hidden.has(Number(ctg.assemblyCtgId));
-    return { key: `ctg:${ctg.assemblyCtgId}`, ctg, name: resolveTrackCtgDisplayName(ctg, ctg.assemblyCtgId),
+    return { key: `ctg:${ctg.assemblyCtgId}`, ctg, name: resolveTrackCtgDisplayName(ctg, ctg.assemblyCtgId, { datasetName: ctg.datasetName || scope.name }),
       length, threshold, filtered, hidden: isHidden, deleted: false, displayed: !filtered && !isHidden,
       // Co-assigned display instances are not independent editable entities.
       editable: !ctg.assignedChrName || ctg.assignedChrName === scope.chrName };
   }), ...deleted.map(ctg => ({ key: `deleted:${ctg.deletedCtgRecordId}`, ctg,
-    name: resolveTrackCtgDisplayName(ctg, ctg.assemblyCtgId), length: Number(ctg.totalLength) || 0,
+    name: resolveTrackCtgDisplayName(ctg, ctg.assemblyCtgId, { datasetName: ctg.datasetName || scope.name }), length: Number(ctg.totalLength) || 0,
     deleted: true, filtered: false, hidden: false, displayed: false, editable: true }))];
 }
 

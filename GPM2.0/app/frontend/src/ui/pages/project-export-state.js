@@ -1,3 +1,4 @@
+import { formatContigDisplayName } from "./assembly/contig-name.js";
 import {
   buildFinalPathLogModel,
   canUseFinalPathLog,
@@ -268,7 +269,12 @@ export function buildProjectExportLogText(model) {
       "support",
       row.chrName,
       row.datasetName,
-      row.ctgName,
+      formatContigDisplayName({
+        datasetName: row.datasetName,
+        ctgName: row.ctgName,
+        originId: row.originId,
+        fallbackId: row.assemblyCtgId,
+      }),
       row.originId,
       row.finalPathStart || "",
       row.finalPathEnd || "",
@@ -281,7 +287,12 @@ export function buildProjectExportLogText(model) {
       "other_chr_primary",
       row.chrName,
       row.datasetName,
-      row.ctgName,
+      formatContigDisplayName({
+        datasetName: row.datasetName,
+        ctgName: row.ctgName,
+        originId: row.originId,
+        fallbackId: row.assemblyCtgId,
+      }),
       row.originId,
       row.finalPathStart || "",
       row.finalPathEnd || "",

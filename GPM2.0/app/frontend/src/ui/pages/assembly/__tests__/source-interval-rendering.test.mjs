@@ -35,9 +35,9 @@ test("live Final Path has a complete localized controlled tooltip and no duplica
         overallLen: 10000, start: 5001, end: 10000 }] } } } }), locale });
     assert.ok(html.includes(`${adopted}: 5,000 bp`));
     assert.ok(html.includes(`${source}: 10,000 bp`));
-    assert.match(html, /data-final-path-tooltip="Data_ctg1\n/);
-    assert.doesNotMatch(html, /<title>Data_ctg1/);
-    assert.match(html, /<desc>Data_ctg1\n/);
+    assert.match(html, /data-final-path-tooltip="Data:ctg1\n/);
+    assert.doesNotMatch(html, /<title>Data:ctg1/);
+    assert.match(html, /<desc>Data:ctg1\n/);
   }
 });
 
@@ -64,7 +64,7 @@ test("synthetic graph exports retain mirrored source provenance and standalone t
     pickSaveFilePath: async () => "mock.png", getExportTimestamp: () => "20261028000000",
     renderFinalPathViewportPng: async snapshot => {
       snapshots++;
-      assert.match(snapshot.svgMarkup, /<title>Data_mirror\n/);
+      assert.match(snapshot.svgMarkup, /<title>Data:mirror\n/);
       assert.match(snapshot.svgMarkup, /Source contig length: 15,000 bp/);
       assert.match(snapshot.svgMarkup, /Source interval: 6,001–10,000 bp/);
       return "YWJj";

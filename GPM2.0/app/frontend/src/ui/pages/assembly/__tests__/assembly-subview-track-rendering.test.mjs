@@ -49,9 +49,9 @@ test("subview panel renders unified toolbar with parameter labels after entering
     html,
     /Ctrl\/Cmd 选择两个 Contig 或两个轨道进行比较；通过「工具」添加 Contig 进入组合模式。/,
   );
-  assert.doesNotMatch(html, /support-ctg \(\+\) vs ctg-alpha \(\+\)/);
-  assert.match(html, /class="subview-candidate-name">support-ctg \(\+\)<\/span>/);
-  assert.match(html, /class="subview-candidate-name">ctg-alpha \(\+\)<\/span>/);
+  assert.doesNotMatch(html, /flye:support-ctg \(\+\) vs hifiasm:ctg-alpha \(\+\)/);
+  assert.match(html, /class="subview-candidate-name">flye:support-ctg \(\+\)<\/span>/);
+  assert.match(html, /class="subview-candidate-name">hifiasm:ctg-alpha \(\+\)<\/span>/);
   assert.match(html, /data-subview-remove-type="candidate"/);
   assert.match(html, /data-subview-remove-role="support"/);
   assert.match(html, /data-subview-remove-contig-id="30"/);
@@ -449,8 +449,8 @@ test("subview labels expose runtime lookup metadata in both 2-contig and track-p
     }),
   );
 
-  assert.match(twoContigHtml, /data-subview-label-slot="top"[^>]*data-subview-label-role="support"[^>]*data-subview-label-contig-id="30"[^>]*>support-top \(\+\)<\/text>/);
-  assert.match(twoContigHtml, /data-subview-label-slot="bottom"[^>]*data-subview-label-role="primary"[^>]*data-subview-label-contig-id="2"[^>]*>primary-bottom \(-\)<\/text>/);
+  assert.match(twoContigHtml, /data-subview-label-slot="top"[^>]*data-subview-label-role="support"[^>]*data-subview-label-contig-id="30"[^>]*>flye:support-top \(\+\)<\/text>/);
+  assert.match(twoContigHtml, /data-subview-label-slot="bottom"[^>]*data-subview-label-role="primary"[^>]*data-subview-label-contig-id="2"[^>]*>hifiasm:primary-bottom \(-\)<\/text>/);
 
   const trackPairHtml = renderAssemblyPage(
     createState({
@@ -483,8 +483,8 @@ test("subview labels expose runtime lookup metadata in both 2-contig and track-p
     }),
   );
 
-  assert.match(trackPairHtml, /data-subview-label-slot="top"[^>]*data-subview-label-role="support"[^>]*data-subview-label-contig-id="30"[^>]*>support-track \(-\)<\/text>/);
-  assert.match(trackPairHtml, /data-subview-label-slot="bottom"[^>]*data-subview-label-role="primary"[^>]*data-subview-label-contig-id="2"[^>]*>primary-track \(\+\)<\/text>/);
+  assert.match(trackPairHtml, /data-subview-label-slot="top"[^>]*data-subview-label-role="support"[^>]*data-subview-label-contig-id="30"[^>]*>flye:support-track \(-\)<\/text>/);
+  assert.match(trackPairHtml, /data-subview-label-slot="bottom"[^>]*data-subview-label-role="primary"[^>]*data-subview-label-contig-id="2"[^>]*>hifiasm:primary-track \(\+\)<\/text>/);
 });
 
 test("subview track-pair strips chr suffix in labels and keeps full hover titles", () => {
@@ -519,12 +519,12 @@ test("subview track-pair strips chr suffix in labels and keeps full hover titles
     }),
   );
 
-  assert.match(html, /data-subview-label-slot="top"[^>]*data-subview-label-role="support"[^>]*data-subview-label-contig-id="30"[^>]*>Ctg1617 \(-\)<\/text>/);
-  assert.match(html, /data-subview-label-slot="bottom"[^>]*data-subview-label-role="primary"[^>]*data-subview-label-contig-id="2"[^>]*>ptg000009l \(\+\)<\/text>/);
-  assert.match(html, /<desc data-app-tooltip-source>Ctg1617@Chr22 \(-\) \| Start: /);
-  assert.match(html, /<desc data-app-tooltip-source>ptg000009l@Chr22 \(\+\) \| Start: /);
-  assert.doesNotMatch(html, /data-subview-label-slot="top"[^>]*>Ctg1617@Chr22 \(-\)<\/text>/);
-  assert.doesNotMatch(html, /data-subview-label-slot="bottom"[^>]*>ptg000009l@Chr22 \(\+\)<\/text>/);
+  assert.match(html, /data-subview-label-slot="top"[^>]*data-subview-label-role="support"[^>]*data-subview-label-contig-id="30"[^>]*>flye:Ctg1617 \(-\)<\/text>/);
+  assert.match(html, /data-subview-label-slot="bottom"[^>]*data-subview-label-role="primary"[^>]*data-subview-label-contig-id="2"[^>]*>hifiasm:ptg000009l \(\+\)<\/text>/);
+  assert.match(html, /<desc data-app-tooltip-source>flye:Ctg1617@Chr22 \(-\) \| Start: /);
+  assert.match(html, /<desc data-app-tooltip-source>hifiasm:ptg000009l@Chr22 \(\+\) \| Start: /);
+  assert.doesNotMatch(html, /data-subview-label-slot="top"[^>]*>flye:Ctg1617@Chr22 \(-\)<\/text>/);
+  assert.doesNotMatch(html, /data-subview-label-slot="bottom"[^>]*>hifiasm:ptg000009l@Chr22 \(\+\)<\/text>/);
 });
 
 test("subview local contig flips only affect subview labels and leave main-view labels unchanged", () => {

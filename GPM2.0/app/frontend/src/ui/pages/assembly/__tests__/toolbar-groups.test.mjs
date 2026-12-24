@@ -75,11 +75,11 @@ test("bilingual group captions explain purpose without adding headings or input 
   }
 });
 test("role suffixes are separate non-shrinking items; only escaped names truncate", () => {
-  for (const [role, marker] of [["primary", "P"], ["support", "A"], ["ref", "R"]]) {
+  for (const [role, marker, expectedTip] of [["primary", "P", "Primary"], ["support", "A", "Auxiliary"], ["ref", "R", "Reference"]]) {
     const name = `Long_<&>_${"dataset".repeat(20)}`;
     const html = renderTrackIdentity(role === "ref" ? name : `${name} [${marker}]`, role);
     assert.match(html, /class="assembly-track-label-name">Long_&lt;&amp;&gt;_/);
-    assert.ok(html.endsWith(`<span class="assembly-track-role-marker" aria-hidden="true">[${marker}]</span>`));
+    assert.ok(html.endsWith(`<span class="assembly-track-role-marker" data-app-tooltip="${expectedTip}" aria-label="${expectedTip}">[${marker}]</span>`));
     assert.equal(html.split(`[${marker}]`).length - 1, 1);
   }
   assert.match(renderTrackIdentity("user [P] [P]", "primary"), /label-name">user \[P\]<\/span>/);

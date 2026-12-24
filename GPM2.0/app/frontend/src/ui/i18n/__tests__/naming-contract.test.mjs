@@ -82,7 +82,7 @@ test("user identifiers and names remain verbatim inside the recased system copy"
   } });
   const html = renderAssemblyPage(state);
   assert.ok(html.includes(`${projectName}_${chrName} Final Path`));
-  assert.ok(html.includes(`${dataset}_ctgRaw_Len@NC_141021.1`));
+  assert.ok(html.includes(`${dataset}:ctgRaw_Len@NC_141021.1`));
   assert.ok(html.includes('data-final-path-segment-id="ctg_ds_1"'));
 });
 
@@ -117,7 +117,7 @@ for (const locale of ["en", "zh"]) {
     assert.doesNotMatch(html, /<th>(?:origin_id|start|end|length_bp|used_by_chr)<\/th>/);
     assert.ok(html.includes("MiXeD_ds")); assert.ok(html.includes("origin_ctg_RAW"));
     const tsv = exportTest.buildProjectFinalPathTsvText([{ chrName: entry.chrName, entry }]);
-    assert.ok(tsv.includes("MiXeD_ds_ctgRaw")); assert.ok(tsv.includes("origin_ctg_RAW"));
+    assert.ok(tsv.includes("MiXeD_ds:ctgRaw")); assert.ok(tsv.includes("origin_ctg_RAW"));
 
     const logModel = { primaryDatasetName: "Primary_RAW", primaryCount: { used: 0, total: 1, appended: 0, hidden: 0 },
       primaryLength: { usedBp: 0, totalBp: 100, appendedBp: 0, hiddenBp: 0 },
@@ -125,9 +125,11 @@ for (const locale of ["en", "zh"]) {
     const log = renderFinalPathCard({ projectName: "MiXeD_Project", chrName: entry.chrName, finalPathEntry: entry,
       viewMode: "log", finalPathLogModel: logModel }, { i18n: getMessages(locale, "assembly") });
     const copy = getMessages(locale, "assembly").page;
-    assert.ok(log.includes(`<th>${copy.finalPathDetailUsedBy}</th>`));
-    assert.ok(log.includes(`<th>${copy.finalPathDetailLength}</th>`));
+    assert.ok(log.includes(`>${copy.finalPathCtgCol}</th>`));
+    assert.ok(log.includes(`>${copy.finalPathDetailRange}</th>`));
+    assert.ok(log.includes(`>${copy.finalPathDetailLength}</th>`));
+    assert.ok(!log.includes(`>${copy.finalPathDetailUsedBy}</th>`));
     assert.doesNotMatch(log, /<th>(?:origin_id|start|end|length_bp|used_by_chr)<\/th>/);
-    assert.ok(log.includes("origin_ctg_RAW"));
+    assert.ok(log.includes("MiXeD_ds:origin_ctg_RAW"));
   });
 }

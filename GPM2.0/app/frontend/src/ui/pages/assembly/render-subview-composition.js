@@ -3,6 +3,7 @@ import {
   resolveSubviewCompositionCandidate,
 } from "./subview-composition-candidates.js";
 import { normalizeSubviewComposition } from "./subview-composition-state.js";
+import { formatDatasetContigName } from "./contig-name.js";
 import {
   formatTrackCtgOrientationLabel,
   resolveTrackCtgEffectiveOrientation,
@@ -15,8 +16,10 @@ function sourceLabel(source, labels) {
 }
 
 function displayLabel(member) {
+  const datasetName = member?.source?.role === "ref" ? "" : String(member?.source?.datasetName || "").trim();
+  const baseName = formatDatasetContigName(datasetName, member?.label);
   return formatTrackCtgOrientationLabel(
-    member?.localFragment ? `${member.label}: ${member.localFragment.sourceStart.toLocaleString()}-${member.localFragment.sourceEnd.toLocaleString()}` : member?.label,
+    member?.localFragment ? `${baseName}: ${member.localFragment.sourceStart.toLocaleString()}-${member.localFragment.sourceEnd.toLocaleString()}` : baseName,
     resolveTrackCtgEffectiveOrientation(member?.baseOrientation, member?.flipped),
   );
 }

@@ -177,7 +177,7 @@ test("buildFinalPathLogTsvText exports summary and non-primary detail sections",
   assert.match(text, /primary_ctg_length\thifiasm\t\t\t\t\t\t\t800\/3000/);
   assert.doesNotMatch(text, /primary_appended/);
   assert.doesNotMatch(text, /primary_hidden/);
-  assert.match(text, /support\tflye\tflye_ctg_3\tflye_ctg_3\t401\t700\t300\t\ttrue/);
+  assert.match(text, /support\tflye\tflye:ctg_3\tflye_ctg_3\t401\t700\t300\t\ttrue/);
 });
 
 test("buildFinalPathLogTsvText omits detail header when no detail rows exist", () => {

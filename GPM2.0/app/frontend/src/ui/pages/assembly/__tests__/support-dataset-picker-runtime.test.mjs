@@ -337,9 +337,10 @@ test("patchMainTrackLayoutForDatasetSwitch updates track rows and scroll in plac
         }, `ds-${optId}`));
       }
       picker.append(toggle, select, menu);
-      const markerSpan = el("span", { class: "assembly-track-role-marker", "aria-hidden": "true" }, marker);
+      const roleTip = marker === "[P]" ? "Primary" : "Auxiliary";
+      const markerSpan = el("span", { class: "assembly-track-role-marker", "data-app-tooltip": roleTip, "aria-label": roleTip }, marker);
       row.append(nameSpan, picker, markerSpan);
-      return { row, picker, toggle, select, menu };
+      return { row, picker, toggle, select, menu, markerSpan };
     };
     const support = makePickerRow("supportDatasetId", supportName, supportId, "[A]", 28, openSupport);
     const refRow = el("div", { class: "assembly-track-label-row is-ref", style: `top:${refTop}px` });
@@ -382,6 +383,9 @@ test("patchMainTrackLayoutForDatasetSwitch updates track rows and scroll in plac
   assert.equal(live.support.menu.children[2].classList.contains("is-active"), true);
   assert.equal(live.support.menu.children[0].classList.contains("is-active"), false);
   assert.equal(live.labels.children[0].querySelector(".assembly-track-label-name").textContent, "DS4");
+  assert.equal(live.support.markerSpan.getAttribute("data-app-tooltip"), "Auxiliary");
+  assert.equal(live.support.markerSpan.getAttribute("aria-label"), "Auxiliary");
+  assert.equal(live.primary.markerSpan.getAttribute("data-app-tooltip"), "Primary");
   assert.equal(live.labels.children[1].getAttribute("style"), "top:92px");
   assert.equal(live.labels.children[2], live.primary.row, "must keep the live primary row without detaching");
   assert.equal(live.primary.row.getAttribute("style"), "top:164px");

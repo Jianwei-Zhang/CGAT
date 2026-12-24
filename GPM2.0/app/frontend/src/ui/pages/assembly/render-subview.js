@@ -1,7 +1,7 @@
 import { markerCheckboxes, markerVisibilityAttrs } from "./end-marker-projection.js";
 import { renderEndMarkers } from "./end-markers.js";
 import { renderFilterField, renderToolbarGroup } from "./toolbar-groups.js";
-import { renderTrackIdentity } from "./track-identity.js";
+import { renderTrackIdentity, resolveTrackRoleTooltips } from "./track-identity.js";
 import { resolveReferenceHitDisplayReversed as resolveTrackHitDisplayReversed, resolveSubviewSegmentPairReversed } from "./subview-band-orientation.js";
 import { renderBlankSubviewLanes, renderSubviewEmptyGuide, renderSubviewWindowChrome } from "./render-subview-workspace.js";
 import { renderCompactSubviewAnchors } from "./subview-anchor-metadata.js";
@@ -410,9 +410,9 @@ function isSubviewRenderableContigLocallyFlipped(ctg) {
   return ctg?.subviewLocallyFlipped === true;
 }
 
-function resolveSubviewCtgLabelText(ctg, fallbackId) {
+function resolveSubviewCtgLabelText(ctg, fallbackId, options = {}) {
   return formatTrackCtgOrientationLabel(
-    resolveTrackCtgVisibleName(ctg, fallbackId),
+    resolveTrackCtgVisibleName(ctg, fallbackId, options),
     resolveTrackCtgOrient(ctg),
   );
 }
@@ -760,6 +760,19 @@ function resolveSubviewAnchorSourceDescriptor(selection, ctg, supportContext) {
   };
 }
 
+function resolveSubviewSelectionDatasetName(selection, ctg, supportContext) {
+  const role = normalizeSubviewRole(selection?.role);
+  if (role === "ref") return "";
+  const explicit = String(ctg?.datasetName || ctg?.datasetLabel || "").trim();
+  if (explicit) return explicit;
+  if (role === "primary") return String(supportContext?.primaryDatasetName || "").trim();
+  if (role === "support") {
+    const desc = resolveSubviewAnchorSourceDescriptor(selection, ctg, supportContext);
+    return String(desc?.sourceName || "").trim();
+  }
+  return "";
+}
+
 function renderSubviewSelectionPanel(assembly, supportContext, trackPrefs, i18n) {
   // Render transient drag geometry only; history and saved offsets change on release.
   const preview = getSubviewTrackDragPreview(assembly);
@@ -805,12 +818,13 @@ function renderSubviewSelectionPanel(assembly, supportContext, trackPrefs, i18n)
         summarySelection?.slot || "",
       );
       const orientation = resolveTrackCtgOrient(resolvedCtg);
+      const selectionDatasetName = resolveSubviewSelectionDatasetName(selection, resolvedCtg, supportContext);
       const ctgName = formatTrackCtgOrientationLabel(
-        resolveTrackCtgDisplayName(resolvedCtg, selection.contigId),
+        resolveTrackCtgDisplayName(resolvedCtg, selection.contigId, { datasetName: selectionDatasetName }),
         orientation,
       );
       const visibleCtgName = formatTrackCtgOrientationLabel(
-        resolveTrackCtgVisibleName(resolvedCtg, selection.contigId),
+        resolveTrackCtgVisibleName(resolvedCtg, selection.contigId, { datasetName: selectionDatasetName }),
         orientation,
       );
       const roleLabel = selection.role === "support"
@@ -1581,10 +1595,12 @@ function renderSubviewAlignmentCard(
         ? buildProjectedRefSubviewHits(bottomCtg, topHits)
         : bottomHits
       : bottomHits;
-  const topCtgName = resolveTrackCtgDisplayName(topCtg, topSelection.contigId);
-  const bottomCtgName = resolveTrackCtgDisplayName(bottomCtg, bottomSelection.contigId);
-  const topVisibleCtgName = resolveSubviewCtgLabelText(topCtg, topSelection.contigId);
-  const bottomVisibleCtgName = resolveSubviewCtgLabelText(bottomCtg, bottomSelection.contigId);
+  const topDatasetName = resolveSubviewSelectionDatasetName(topSelection, topCtg, supportContext);
+  const bottomDatasetName = resolveSubviewSelectionDatasetName(bottomSelection, bottomCtg, supportContext);
+  const topCtgName = resolveTrackCtgDisplayName(topCtg, topSelection.contigId, { datasetName: topDatasetName });
+  const bottomCtgName = resolveTrackCtgDisplayName(bottomCtg, bottomSelection.contigId, { datasetName: bottomDatasetName });
+  const topVisibleCtgName = resolveSubviewCtgLabelText(topCtg, topSelection.contigId, { datasetName: topDatasetName });
+  const bottomVisibleCtgName = resolveSubviewCtgLabelText(bottomCtg, bottomSelection.contigId, { datasetName: bottomDatasetName });
   const topDisplayCtgName = formatTrackCtgOrientationLabel(
     topCtgName,
     resolveTrackCtgOrient(topCtg),
@@ -1618,6 +1634,8 @@ function renderSubviewAlignmentCard(
   const svgModel = buildSubviewAlignmentSvgModel({
     topCtg,
     bottomCtg,
+    topDisplayName: topCtgName,
+    bottomDisplayName: bottomCtgName,
     topHits: resolvedTopHits,
     bottomHits: resolvedBottomHits,
     pairCacheKey: refPairCacheKey,
@@ -1683,8 +1701,8 @@ function renderSubviewAlignmentCard(
   const bottomRowClass = resolveTrackToneClass(bottomSelection.role, bottomDatasetInfo, supportContext) + selectionClass(bottomSelection);
   const connectorClass = topSelection.role === "support" ? " is-companion" : "";
   const bandTone = topSelection.role === "support" ? "companion" : "primary";
-  const topLabelText = resolveSubviewCtgLabelText(topCtg, topSelection.contigId);
-  const bottomLabelText = resolveSubviewCtgLabelText(bottomCtg, bottomSelection.contigId);
+  const topLabelText = resolveSubviewCtgLabelText(topCtg, topSelection.contigId, { datasetName: topDatasetName });
+  const bottomLabelText = resolveSubviewCtgLabelText(bottomCtg, bottomSelection.contigId, { datasetName: bottomDatasetName });
   const topSourceLabel = resolveSubviewTrackSelectionLabel(
     { ...topSelection, datasetId: topCtg?.datasetId }, supportContext, i18n,
   );
@@ -2243,7 +2261,10 @@ function renderSubviewTrackPairAlignmentCard(
   const bottomVisibleTrackLabel = resolveSubviewTrackSelectionLabel(bottomTrack, supportContext, i18n, { compact: true });
   const topSourceDescriptor = resolveSubviewAnchorSourceDescriptor(topTrack, null, supportContext);
   const bottomSourceDescriptor = resolveSubviewAnchorSourceDescriptor(bottomTrack, null, supportContext);
-  const rowLayouts = [topLayout, bottomLayout].map((layout) => ({
+  const rowLayouts = [
+    { ...topLayout, datasetName: topTrack.role === "ref" ? "" : String(topSourceDescriptor?.sourceName || "").trim() },
+    { ...bottomLayout, datasetName: bottomTrack.role === "ref" ? "" : String(bottomSourceDescriptor?.sourceName || "").trim() },
+  ].map((layout) => ({
     ...layout,
     laneCount: Math.max(1, Number(layout.trackModel?.laneCount || 1)),
   }));
@@ -2353,7 +2374,7 @@ function renderSubviewTrackPairAlignmentCard(
     return (layout.trackModel?.ctgs || []).reduce((ctgMax, ctg, index) => {
       const rect = resolveTrackPairDisplayRect(layout, ctg, index);
       const barY = layout.laneTop + ctg.laneIndex * TRACK_LANE_HEIGHT;
-      const labelText = resolveSubviewCtgLabelText(ctg, ctg.assemblyCtgId);
+      const labelText = resolveSubviewCtgLabelText(ctg, ctg.assemblyCtgId, { datasetName: layout.datasetName });
       const placement = resolveBoundedTrackCtgLabelPlacement({
         ctgName: labelText,
         role: layout.role,
@@ -2382,7 +2403,7 @@ function renderSubviewTrackPairAlignmentCard(
     return (layout.trackModel?.ctgs || []).reduce((ctgMin, ctg, index) => {
       const rect = resolveTrackPairDisplayRect(layout, ctg, index);
       const barY = layout.laneTop + ctg.laneIndex * TRACK_LANE_HEIGHT;
-      const labelText = resolveSubviewCtgLabelText(ctg, ctg.assemblyCtgId);
+      const labelText = resolveSubviewCtgLabelText(ctg, ctg.assemblyCtgId, { datasetName: layout.datasetName });
       const placement = resolveBoundedTrackCtgLabelPlacement({
         ctgName: labelText,
         role: layout.role,
@@ -2455,7 +2476,7 @@ function renderSubviewTrackPairAlignmentCard(
         });
         return {
           ctgId: normalizeSupportDatasetId(ctg?.assemblyCtgId),
-          ctgName: String(ctg?.name || ""),
+          ctgName: resolveTrackCtgDisplayName(ctg, ctg?.assemblyCtgId, { datasetName: layout.datasetName }),
           ctgLengthBp: Math.max(
             1,
             normalizePositiveInt(ctg?.lengthBp ?? ctg?.totalLength) ?? 1,
@@ -2551,7 +2572,7 @@ function renderSubviewTrackPairAlignmentCard(
       });
       topSegments.push({
         ctgId: normalizeSupportDatasetId(topEntry.ctg?.assemblyCtgId),
-        ctgName: String(topEntry.ctg?.name || ""),
+        ctgName: resolveTrackCtgDisplayName(topEntry.ctg, topEntry.ctg?.assemblyCtgId, { datasetName: resolvedTopLayout.datasetName }),
         ctgLengthBp: Math.max(
           1,
           normalizePositiveInt(topEntry.ctg?.lengthBp ?? topEntry.ctg?.totalLength) ?? 1,
@@ -2579,7 +2600,7 @@ function renderSubviewTrackPairAlignmentCard(
       });
       bottomSegments.push({
         ctgId: normalizeSupportDatasetId(bottomEntry.ctg?.assemblyCtgId),
-        ctgName: String(bottomEntry.ctg?.name || ""),
+        ctgName: resolveTrackCtgDisplayName(bottomEntry.ctg, bottomEntry.ctg?.assemblyCtgId, { datasetName: resolvedBottomLayout.datasetName }),
         ctgLengthBp: Math.max(
           1,
           normalizePositiveInt(bottomEntry.ctg?.lengthBp ?? bottomEntry.ctg?.totalLength) ?? 1,
@@ -3102,8 +3123,8 @@ function renderSubviewTrackPairAlignmentCard(
         }
         const rect = resolveTrackPairDisplayRect(layout, ctg, index);
         const y = layout.laneTop + Math.max(0, Number(ctg?.laneIndex || 0)) * TRACK_LANE_HEIGHT;
-        const displayName = resolveTrackCtgDisplayName(ctg, contigId);
-        const labelText = resolveSubviewCtgLabelText(ctg, contigId);
+        const displayName = resolveTrackCtgDisplayName(ctg, contigId, { datasetName: layout.datasetName });
+        const labelText = resolveSubviewCtgLabelText(ctg, contigId, { datasetName: layout.datasetName });
         const displayNameWithOrientation = formatTrackCtgOrientationLabel(
           displayName,
           resolveTrackCtgOrient(ctg),
@@ -3244,13 +3265,13 @@ function renderSubviewTrackPairAlignmentCard(
       <div class="assembly-track-layout subview-track-layout">
         ${renderAlignmentIdentityLegend(i18n.trackControls, escapeAttr)}
         <div class="assembly-track-label-column subview-track-label-column" style="width:${LABEL_COLUMN_WIDTH_PX}px;height:${contentBottom}px;--track-label-row-height:${TRACK_BAR_HEIGHT + 2 * TRACK_LABEL_OFFSET_Y}px">
-          <div class="assembly-track-label-row${topRoleClass}" style="top:${resolvedTopLayout.labelTop}px" data-app-tooltip="${escapeAttr(topTrackLabel)}" data-app-tooltip-overflow=".assembly-track-label-name" aria-label="${escapeAttr(topTrack.role === "ref" ? `${topTrackLabel} [R]` : topTrackLabel)}">${renderTrackIdentity(topVisibleTrackLabel, topTrack.role)}</div>
+          <div class="assembly-track-label-row${topRoleClass}" style="top:${resolvedTopLayout.labelTop}px" data-app-tooltip="${escapeAttr(topTrackLabel)}" data-app-tooltip-overflow=".assembly-track-label-name" aria-label="${escapeAttr(topTrack.role === "ref" ? `${topTrackLabel} [R]` : topTrackLabel)}">${renderTrackIdentity(topVisibleTrackLabel, topTrack.role, { roleTooltips: resolveTrackRoleTooltips(i18n.trackControls) })}</div>
           ${renderSubviewTrackOrderToggleButton({
             className: "is-in-label-column",
             style: `top:${trackOrderButtonTopPx}px`,
             swapTrackOrderLabel: i18n.subview.swapTrackOrderAria,
           })}
-          <div class="assembly-track-label-row${bottomRoleClass}" style="top:${resolvedBottomLayout.labelTop}px" data-app-tooltip="${escapeAttr(bottomTrackLabel)}" data-app-tooltip-overflow=".assembly-track-label-name" aria-label="${escapeAttr(bottomTrack.role === "ref" ? `${bottomTrackLabel} [R]` : bottomTrackLabel)}">${renderTrackIdentity(bottomVisibleTrackLabel, bottomTrack.role)}</div>
+          <div class="assembly-track-label-row${bottomRoleClass}" style="top:${resolvedBottomLayout.labelTop}px" data-app-tooltip="${escapeAttr(bottomTrackLabel)}" data-app-tooltip-overflow=".assembly-track-label-name" aria-label="${escapeAttr(bottomTrack.role === "ref" ? `${bottomTrackLabel} [R]` : bottomTrackLabel)}">${renderTrackIdentity(bottomVisibleTrackLabel, bottomTrack.role, { roleTooltips: resolveTrackRoleTooltips(i18n.trackControls) })}</div>
         </div>
         <div class="assembly-track-scroll subview-track-scroll" data-track-role="subview" data-view-navigation-start-bp="${domainStart + renderViewBoxMinX * domainSpanBp / baseInnerWidth}" data-view-navigation-end-bp="${domainStart + (renderViewBoxMinX + renderInnerWidth) * domainSpanBp / baseInnerWidth}" data-subview-domain-span-bp="${domainSpanBp}" data-subview-inner-width="${baseInnerWidth}" data-subview-viewbox-min-x="${renderViewBoxMinX}" data-subview-window-start-bp="${domainStart}" ${denseBandRendering ? 'data-subview-band-rendering="dense"' : ""}>
           ${renderTrackBandCanvasLayer({
@@ -3399,6 +3420,8 @@ function buildSubviewAlignmentSvgModel(args) {
   const {
     topCtg,
     bottomCtg,
+    topDisplayName = "",
+    bottomDisplayName = "",
     topHits,
     bottomHits,
     pairCacheKey = "",
@@ -3587,8 +3610,8 @@ function buildSubviewAlignmentSvgModel(args) {
       bottomContigId: normalizeSupportDatasetId(bottomCtg?.assemblyCtgId),
       tooltip: buildSubviewBandTooltipData({
         isDirectAlignment: pairingMode === "projection-key",
-        topName: String(topCtg?.name || ""),
-        bottomName: String(bottomCtg?.name || ""),
+        topName: String(topDisplayName || resolveTrackCtgDisplayName(topCtg, topCtg?.assemblyCtgId) || ""),
+        bottomName: String(bottomDisplayName || resolveTrackCtgDisplayName(bottomCtg, bottomCtg?.assemblyCtgId) || ""),
         topSegment,
         bottomSegment,
       }),

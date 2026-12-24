@@ -3,7 +3,7 @@ import { markerCheckboxes } from "./end-marker-projection.js";
 import { resolveDatasetColorRole } from "./contig-colors.js";
 import { renderEndMarkers } from "./end-markers.js";
 import { renderFilterField, renderToolbarGroup } from "./toolbar-groups.js";
-import { renderTrackIdentity } from "./track-identity.js";
+import { renderTrackIdentity, resolveTrackRoleTooltips } from "./track-identity.js";
 import { hiddenSupportCtgIds } from "./support-visibility-state.js";
 import { renderSubviewWorkspace } from "./render-subview-workspace.js";
 import { renderAssemblyLocalRestoreStatus } from "./assembly-detail-status.js";
@@ -1251,6 +1251,7 @@ function renderAssemblyTracks(args) {
       connectorDirection: "down",
       includeBands: true,
       datasetId: supportDatasetId,
+      datasetName: supportDatasetName,
     });
   } else if (hasSupportDatasetOptions) {
     trackRows.push({
@@ -1287,13 +1288,14 @@ function renderAssemblyTracks(args) {
     connectorDirection: "up",
     includeBands: String(activeHitsTrackKey) === "primary",
     datasetId: normalizeSupportDatasetId(primaryTrackDatasetId),
+    datasetName: primaryDatasetName,
   });
   const phasedRows = buildPhasedTrackRows({
     phasedChrTracks,
     primaryModel: model.primary,
     activeHitsTrackKey,
     i18n,
-  });
+  }).map((row) => ({ ...row, datasetName: primaryDatasetName }));
   trackRows.push(...phasedRows);
   const normalizedSupportDatasetId = normalizeSupportDatasetId(supportDatasetId);
   trackRows.push(
@@ -1709,7 +1711,7 @@ function renderAssemblyTracks(args) {
     return layout.trackModel.ctgs.reduce((ctgMax, ctg, index) => {
       const rect = resolveTrackCtgDisplayRect(layout, ctg, index);
       const barY = layout.laneTop + ctg.laneIndex * TRACK_LANE_HEIGHT;
-      const labelText = resolveTrackCtgLabelText(ctg, ctg.assemblyCtgId);
+      const labelText = resolveTrackCtgLabelText(ctg, ctg.assemblyCtgId, { datasetName: layout.datasetName });
       const placement = resolveBoundedTrackCtgLabelPlacement({
         ctgName: labelText,
         role: layout.role,
@@ -1738,7 +1740,7 @@ function renderAssemblyTracks(args) {
     return layout.trackModel.ctgs.reduce((ctgMin, ctg, index) => {
       const rect = resolveTrackCtgDisplayRect(layout, ctg, index);
       const barY = layout.laneTop + ctg.laneIndex * TRACK_LANE_HEIGHT;
-      const labelText = resolveTrackCtgLabelText(ctg, ctg.assemblyCtgId);
+      const labelText = resolveTrackCtgLabelText(ctg, ctg.assemblyCtgId, { datasetName: layout.datasetName });
       const placement = resolveBoundedTrackCtgLabelPlacement({
         ctgName: labelText,
         role: layout.role,
@@ -1923,8 +1925,9 @@ function renderAssemblyTracks(args) {
         : "";
       // Keep the picker and static role marker [A]/[P]/[R] outside the clickable comparison label.
       const picker = renderTrackDatasetSelect(layout, trackDatasetOptions, i18n.trackControls);
+      const roleTooltips = resolveTrackRoleTooltips(i18n.trackControls);
       return `<div class="assembly-track-label-row${roleClass}${picker ? " has-dataset-picker" : ""}" style="top:${labelTop}px" data-app-tooltip="${escapeAttr(layout.label)}" data-app-tooltip-overflow=".assembly-track-label-name" aria-label="${escapeAttr(layout.id === "ref" ? `${layout.label} [R]` : layout.label)}">
-        ${renderTrackIdentity(layout.displayLabel ?? layout.label, layout.id === "ref" ? "ref" : layout.role, { nameClass: nameStateClass, nameAttrs: trackLabelAttrs, between: picker })}
+        ${renderTrackIdentity(layout.displayLabel ?? layout.label, layout.id === "ref" ? "ref" : layout.role, { nameClass: nameStateClass, nameAttrs: trackLabelAttrs, between: picker, roleTooltips })}
       </div>`;
     })
     .join("");
@@ -2012,7 +2015,7 @@ function renderAssemblyTracks(args) {
                 && Number.isSafeInteger(Number(hit.queryEnd ?? hit.query_end))
                 ? mainAlignmentKey(selectedChrName, ctg, hit, trackRole, layout.datasetId ?? ctg.datasetId) : "",
               identityPct: readHitIdentityPct(hit),
-              tooltipText: `${ctg.name || ctg.assemblyCtgId}: ${Math.round(hitStartOffset)}–${Math.round(hitEndOffset)} | ${selectedChrName}: ${refStartBp}–${refEndBp} | ${alignmentBandTooltipMetrics({ identityPct: readHitIdentityPct(hit), alignLength: hitBlockLength })}${part.referenceProjectionApproximate ? ` | ${i18n.trackControls.approximateReferenceProjection}` : ""}`,
+              tooltipText: `${resolveTrackCtgDisplayName(ctg, ctg.assemblyCtgId, { datasetName: layout.datasetName }) || ctg.assemblyCtgId}: ${Math.round(hitStartOffset)}–${Math.round(hitEndOffset)} | ${selectedChrName}: ${refStartBp}–${refEndBp} | ${alignmentBandTooltipMetrics({ identityPct: readHitIdentityPct(hit), alignLength: hitBlockLength })}${part.referenceProjectionApproximate ? ` | ${i18n.trackControls.approximateReferenceProjection}` : ""}`,
               refStartBp,
               refEndBp,
               queryStart: Number(hit.queryStart ?? hit.query_start),
@@ -2070,7 +2073,8 @@ function renderAssemblyTracks(args) {
           const rect = resolveTrackCtgDisplayRect(layout, ctg, index);
           const ctgVerticalOffset = resolveTrackCtgVerticalOffset(layout, ctg.assemblyCtgId);
           const y = layout.laneTop + ctg.laneIndex * TRACK_LANE_HEIGHT + ctgVerticalOffset;
-          const baseLabelText = resolveTrackCtgLabelText(ctg, ctg.assemblyCtgId);
+          const ctgDisplayName = resolveTrackCtgDisplayName(ctg, ctg.assemblyCtgId, { datasetName: layout.datasetName });
+          const baseLabelText = resolveTrackCtgLabelText(ctg, ctg.assemblyCtgId, { datasetName: layout.datasetName });
           const grtPlacementMode = String(ctg?.grtPlacementMode || "").trim();
           const labelText = grtPlacementMode && grtPlacementMode !== "normal"
             ? `${baseLabelText} [${grtPlacementMode}]`
@@ -2142,7 +2146,8 @@ function renderAssemblyTracks(args) {
           const fragmentRole = layout.interactiveRole || layout.role;
           const anchorFragments = fragmentRole === "primary" && activeHitsTrackKey && activeHitsTrackKey !== "primary"
             ? "" : renderMainAnchorFragments({ ctg, chrName: selectedChrName, role: fragmentRole,
-              datasetId: layout.datasetId ?? ctg.datasetId, active: mainAnchorKeys, prefs: trackPrefs,
+              datasetId: layout.datasetId ?? ctg.datasetId, datasetName: layout.datasetName ?? ctg.datasetName,
+              active: mainAnchorKeys, prefs: trackPrefs,
               rect, y, height: TRACK_BAR_HEIGHT, escapeHtml });
           const grtOverlayKey = `${layout.id}:${ctg.assemblyCtgId}:${index}`;
           const grtOverlayMarkup = grtResultContext?.mainEnabled
@@ -2162,7 +2167,7 @@ function renderAssemblyTracks(args) {
               rx="${TRACK_HEIGHT_SCALE * 2}"
               ry="${TRACK_HEIGHT_SCALE * 2}"
             >
-              <desc data-app-tooltip-source>${escapeHtml(ctg.name)} | Start: ${ctg.startBp} bp | Length: ${ctg.lengthBp} bp</desc>
+              <desc data-app-tooltip-source>${escapeHtml(ctgDisplayName || ctg.name)} | Start: ${ctg.startBp} bp | Length: ${ctg.lengthBp} bp</desc>
             </rect>
             ${["primary", "support"].includes(fragmentRole) ? `<g data-main-anchor-fragments="1">${anchorFragments}</g>` : ""}
             ${renderGrtResultOverlayGroup({

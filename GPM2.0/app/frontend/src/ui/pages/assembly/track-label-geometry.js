@@ -1,31 +1,28 @@
 import { estimateGraphTextWidth } from "../../../services/app-settings.js";
 import { normalizePositiveInt } from "./track-prefs.js";
 import { normalizeSupportDatasetId } from "./selection-state.js";
+import {
+  formatDatasetContigName,
+  stripContigAssignmentSuffix,
+} from "./contig-name.js";
 
-export function resolveTrackCtgDisplayName(ctg, fallbackId) {
-  const resolvedName = String(ctg?.name || "").trim();
+export function resolveTrackCtgDisplayName(ctg, fallbackId, options = {}) {
+  const sourceKind = String(ctg?.sourceKind || "").trim().toLowerCase();
+  const role = String(ctg?.role ?? ctg?.source?.role ?? "").trim().toLowerCase();
+  const isRef = sourceKind === "ref_segment" || role === "ref";
+  const datasetName = isRef
+    ? ""
+    : String(options?.datasetName ?? ctg?.datasetName ?? ctg?.source?.datasetName ?? ctg?.source?.dataset ?? "").trim();
+  const resolvedName = String(ctg?.name || ctg?.ctgName || "").trim();
   if (resolvedName) {
-    return resolvedName;
+    return formatDatasetContigName(datasetName, resolvedName);
   }
   const contigId = normalizeSupportDatasetId(fallbackId ?? ctg?.assemblyCtgId);
-  return contigId ? `Ctg${contigId}` : "";
+  return contigId ? formatDatasetContigName(datasetName, `Ctg${contigId}`) : "";
 }
 
-function stripTrackCtgAssignmentSuffix(name) {
-  const text = String(name || "").trim();
-  const atIndex = text.lastIndexOf("@");
-  if (atIndex <= 0 || atIndex >= text.length - 1) {
-    return text;
-  }
-  const suffix = text.slice(atIndex + 1);
-  if (!suffix || /\s/.test(suffix)) {
-    return text;
-  }
-  return text.slice(0, atIndex);
-}
-
-export function resolveTrackCtgVisibleName(ctg, fallbackId) {
-  return stripTrackCtgAssignmentSuffix(resolveTrackCtgDisplayName(ctg, fallbackId));
+export function resolveTrackCtgVisibleName(ctg, fallbackId, options = {}) {
+  return stripContigAssignmentSuffix(resolveTrackCtgDisplayName(ctg, fallbackId, options));
 }
 
 export function resolveTrackCtgOrient(ctg) {
@@ -47,8 +44,8 @@ export function formatTrackCtgOrientationLabel(name, orientation) {
   return `${normalizedName} (${resolveTrackCtgEffectiveOrientation(orientation)})`;
 }
 
-export function resolveTrackCtgLabelText(ctg, fallbackId) {
-  const displayName = resolveTrackCtgVisibleName(ctg, fallbackId);
+export function resolveTrackCtgLabelText(ctg, fallbackId, options = {}) {
+  const displayName = resolveTrackCtgVisibleName(ctg, fallbackId, options);
   if (!displayName) {
     return "";
   }

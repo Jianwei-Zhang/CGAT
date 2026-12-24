@@ -581,7 +581,7 @@ test("renderFinalPathCard graph mode renders ctg + gap segments", () => {
   );
   assert.match(html, /projA_Chr01 Final Path/);
   assert.match(html, /data-final-path-view-mode="graph"/);
-  assert.match(html, /hifiasm_Ctg9/);
+  assert.match(html, /hifiasm:Ctg9/);
   assert.match(html, /class="assembly-track-svg assembly-final-path-svg"/);
   assert.match(html, /data-final-path-segment-id="seg-1"/);
   assert.match(html, /data-final-path-segment-id="seg-2"/);
@@ -591,15 +591,15 @@ test("renderFinalPathCard graph mode renders ctg + gap segments", () => {
   assert.match(html, />GAP</);
   assert.match(
     html,
-    /data-final-path-segment-id="seg-1"[\s\S]*?<text class="track-ctg-label[^"]*"[^>]*>hifiasm_Ctg9 \(\+\)<\/text>/,
+    /data-final-path-segment-id="seg-1"[\s\S]*?<text class="track-ctg-label[^"]*"[^>]*>hifiasm:Ctg9 \(\+\)<\/text>/,
   );
   assert.match(
     html,
-    /data-final-path-segment-id="seg-3"[\s\S]*?<text class="track-ctg-label[^"]*"[^>]*>flye_Ctg10 \(-\)<\/text>/,
+    /data-final-path-segment-id="seg-3"[\s\S]*?<text class="track-ctg-label[^"]*"[^>]*>flye:Ctg10 \(-\)<\/text>/,
   );
   assert.match(
     html,
-    /data-final-path-segment-id="seg-1"[\s\S]*?<title>hifiasm_Ctg9\nAdopted length: 1,200 bp\nSource contig length: 1,200 bp\nSource interval: 1–1,200 bp\nOrientation: \+<\/title>/,
+    /data-final-path-segment-id="seg-1"[\s\S]*?<title>hifiasm:Ctg9\nAdopted length: 1,200 bp\nSource contig length: 1,200 bp\nSource interval: 1–1,200 bp\nOrientation: \+<\/title>/,
   );
   assert.match(html, /data-final-path-segment-id="seg-1"[^>]*data-final-path-slot-left="[^"]+"/);
   assert.match(html, /data-final-path-segment-id="seg-1"[^>]*data-final-path-slot-right="[^"]+"/);
@@ -723,20 +723,79 @@ test("renderFinalPathCard shows log tab and renders compact log metrics when fin
   assert.match(html, /2,100\/5,000/);
   assert.match(html, /实际追加/);
   assert.match(html, /主图已隐藏/);
-  assert.match(html, /<th>Type<\/th>/);
-  assert.match(html, /<table class="final-path-log-table project-export-detail-table">/);
-  assert.doesNotMatch(html, /<th>ctg<\/th>/);
-  assert.match(html, /<th>Used by chromosomes<\/th>/);
-  assert.match(html, /<td class="final-path-log-type-cell" rowspan="2">辅助组装 Contig 使用情况<\/td>\s*<td>flye<\/td>/);
-  assert.doesNotMatch(html, /<td>Ctg10<\/td>/);
-  assert.doesNotMatch(html, /<td>Ctg11<\/td>/);
-  assert.match(html, /<td>contig_98<\/td>[\s\S]*?<td>Chr01<\/td>/);
-  assert.match(html, /<td>contig_99<\/td>[\s\S]*?<td>Chr01<\/td>/);
-  assert.match(html, /<td class="final-path-log-type-cell" rowspan="1">重复主组装 Contig 使用情况<\/td>\s*<td>hifiasm<\/td>/);
+  assert.match(html, /class="final-path-log-table-wrap final-path-log-detail-wrap"/);
+  assert.match(html, /<table class="final-path-log-detail-table">/);
+  assert.doesNotMatch(html, /rowspan=/);
+  assert.doesNotMatch(html, /<th>Type<\/th>/);
+  assert.match(html, /<th class="final-path-log-col-contig">Ctg<\/th>/);
+  assert.match(html, /<th class="final-path-log-col-range">路径区间 \(bp\)<\/th>/);
+  assert.match(html, /<th class="final-path-log-col-used-by">Used by chromosomes<\/th>/);
+  assert.match(html, /class="final-path-log-kind-badge is-support"[^>]*data-app-tooltip="辅助组装 Contig 使用情况">辅助<\/span>/);
+  assert.match(html, /class="final-path-log-contig-name"[^>]*data-app-tooltip="flye:contig_98"[^>]*>flye:contig_98<\/span>/);
+  assert.match(html, /class="final-path-log-contig-name"[^>]*data-app-tooltip="flye:contig_99"[^>]*>flye:contig_99<\/span>/);
+  assert.match(html, /class="final-path-log-kind-badge is-other-chr"[^>]*data-app-tooltip="重复主组装 Contig 使用情况（亦用于 Chr02）">主轨重复<\/span>/);
+  assert.match(html, /class="final-path-log-contig-name"[^>]*data-app-tooltip="hifiasm:utig4-001122l"[^>]*>hifiasm:utig4-001122l<\/span>/);
   assert.doesNotMatch(html, /<h5>辅助组装 Contig 使用情况<\/h5>/);
   assert.doesNotMatch(html, /<h5>重复主组装 Contig 使用情况<\/h5>/);
-  assert.match(html, /flye/);
+  assert.match(html, /flye:contig_98/);
   assert.match(html, /Chr02/);
+});
+
+test("renderFinalPathCard log mode uses compact contribution strip with info tooltip and omits redundant chromosomes column when only support rows exist", () => {
+  const html = renderFinalPathCard(
+    {
+      projectName: "projA",
+      chrName: "Chr01",
+      finalPathEntry: createEntry(),
+      viewMode: "log",
+      trackViewportPx: 800,
+      primaryDatasetName: "hifiasm",
+      finalPathLogModel: {
+        chrName: "Chr01",
+        primaryDatasetName: "hifiasm",
+        primaryCount: { used: 1, total: 2, appended: 1, hidden: 0, appendedRows: [], hiddenRows: [] },
+        primaryLength: { usedBp: 1200, totalBp: 3000, appendedBp: 1200, hiddenBp: 0, appendedRows: [], hiddenRows: [] },
+        supportRows: [
+          {
+            datasetName: "DS2",
+            ctgName: "ptg000010l",
+            originId: "ptg000010l",
+            finalPathStart: 1,
+            finalPathEnd: 5000,
+            lengthBp: 5000,
+          },
+        ],
+        otherChrPrimaryRows: [],
+        contribution: {
+          hasBaseline: true,
+          lgzRetainedBp: 48_109_146,
+          autoRefinementBp: 0,
+          autoTaskCount: 0,
+          manualRefinementBp: 0,
+          manualTaskCount: 0,
+          refinementTotalBp: 0,
+          refinementTaskCount: 0,
+          otherUnattributedBp: 0,
+          unresolvedGapCount: 0,
+          zeroBpManualTaskConfirmed: false,
+          zeroBpManualTaskCount: 0,
+        },
+      },
+    },
+    {
+      ...createDeps(),
+      i18n: createI18n(),
+    },
+  );
+
+  assert.match(html, /class="final-path-log-contrib-strip"/);
+  assert.match(html, /class="final-path-log-info-btn"[^>]*data-app-tooltip="仅统计当前 Final Path 中有实际序列保留或贡献的任务/);
+  assert.doesNotMatch(html, /<p class="muted final-path-log-note">/);
+  assert.match(html, /48,109,146 bp/);
+  assert.doesNotMatch(html, /<span class="final-path-log-contrib-chip-label">其他 \/ 未归因<\/span>/);
+  assert.doesNotMatch(html, /final-path-log-col-used-by/);
+  assert.match(html, /DS2:ptg000010l/);
+  assert.match(html, /1 – 5,000/);
 });
 
 test("renderFinalPathCard hides empty log detail sections", () => {
@@ -882,16 +941,16 @@ test("renderFinalPathCard strips chr suffix from visible ctg names while keeping
 
   assert.match(
     graphHtml,
-    /data-final-path-segment-id="seg-1"[\s\S]*?<text class="track-ctg-label[^"]*"[^>]*>hifiasm_ptg000009l \(\+\)<\/text>/,
+    /data-final-path-segment-id="seg-1"[\s\S]*?<text class="track-ctg-label[^"]*"[^>]*>hifiasm:ptg000009l \(\+\)<\/text>/,
   );
   assert.match(
     graphHtml,
-    /data-final-path-segment-id="seg-1"[\s\S]*?<title>hifiasm_ptg000009l@Chr22\nAdopted length: 1,200 bp\nSource contig length: 1,200 bp\nSource interval: 1–1,200 bp\nOrientation: \+<\/title>/,
+    /data-final-path-segment-id="seg-1"[\s\S]*?<title>hifiasm:ptg000009l@Chr22\nAdopted length: 1,200 bp\nSource contig length: 1,200 bp\nSource interval: 1–1,200 bp\nOrientation: \+<\/title>/,
   );
-  assert.doesNotMatch(graphHtml, />hifiasm_ptg000009l@Chr22 \(\+\)<\/text>/);
+  assert.doesNotMatch(graphHtml, />hifiasm:ptg000009l@Chr22 \(\+\)<\/text>/);
   assert.match(
     tableHtml,
-    /data-final-path-cell="ctg"[\s\S]*value="hifiasm_ptg000009l"[\s\S]*data-app-tooltip="hifiasm_ptg000009l@Chr22"/,
+    /data-final-path-cell="ctg"[\s\S]*value="hifiasm:ptg000009l"[\s\S]*data-app-tooltip="hifiasm:ptg000009l@Chr22"/,
   );
 });
 
@@ -937,7 +996,7 @@ test("renderFinalPathCard table mode renders a readonly Origin ID column after C
   );
   assert.match(
     html,
-    /data-final-path-cell="ctg"[\s\S]*value="hifiasm_Ctg9"[\s\S]*data-final-path-cell="origin-id"[\s\S]*value="utig4-001122l"[\s\S]*disabled/,
+    /data-final-path-cell="ctg"[\s\S]*value="hifiasm:Ctg9"[\s\S]*data-final-path-cell="origin-id"[\s\S]*value="utig4-001122l"[\s\S]*disabled/,
   );
   assert.match(
     html,
@@ -1164,7 +1223,7 @@ test("renderFinalPathCard graph mode hides overflowing ctg labels and keeps tool
   const segmentHtml = extractFinalPathSegmentHtml(html, "seg-1");
   assert.match(
     segmentHtml,
-    /<title>hifiasm_LongLongLongLongLongLongLongLongLongLongCtg2\nAdopted length: 100 bp\nSource contig length: 100 bp\nSource interval: 1–100 bp\nOrientation: \+<\/title>/,
+    /<title>hifiasm:LongLongLongLongLongLongLongLongLongLongCtg2\nAdopted length: 100 bp\nSource contig length: 100 bp\nSource interval: 1–100 bp\nOrientation: \+<\/title>/,
   );
   assert.doesNotMatch(
     segmentHtml,
@@ -1233,11 +1292,11 @@ test("renderFinalPathCard graph mode hides adjacent overflowing ctg labels", () 
   const secondSegmentHtml = extractFinalPathSegmentHtml(html, "seg-3");
   assert.match(
     firstSegmentHtml,
-    /<title>hifiasm_VeryLongVeryLongVeryLongVeryLongCtg1948\nAdopted length: 150,000 bp\nSource contig length: 150,000 bp\nSource interval: 1–150,000 bp\nOrientation: \+<\/title>/,
+    /<title>hifiasm:VeryLongVeryLongVeryLongVeryLongCtg1948\nAdopted length: 150,000 bp\nSource contig length: 150,000 bp\nSource interval: 1–150,000 bp\nOrientation: \+<\/title>/,
   );
   assert.match(
     secondSegmentHtml,
-    /<title>hifiasm_VeryLongVeryLongVeryLongVeryLongCtg1949\nAdopted length: 150,000 bp\nSource contig length: 150,000 bp\nSource interval: 1–150,000 bp\nOrientation: \+<\/title>/,
+    /<title>hifiasm:VeryLongVeryLongVeryLongVeryLongCtg1949\nAdopted length: 150,000 bp\nSource contig length: 150,000 bp\nSource interval: 1–150,000 bp\nOrientation: \+<\/title>/,
   );
   assert.doesNotMatch(firstSegmentHtml, /<text class="track-ctg-label/);
   assert.doesNotMatch(secondSegmentHtml, /<text class="track-ctg-label/);
@@ -1556,7 +1615,7 @@ test("renderFinalPathCard graph mode keeps a GAP label when the adjacent ctg lab
   assert.match(gapSegmentHtml, /<text class="final-path-gap-label"[\s\S]*?>GAP<\/text>/);
   assert.match(
     ctgSegmentHtml,
-    /<title>hifiasm_Ctg3\nAdopted length: 405,280 bp\nSource contig length: 405,280 bp\nSource interval: 1–405,280 bp\nOrientation: \+<\/title>/,
+    /<title>hifiasm:Ctg3\nAdopted length: 405,280 bp\nSource contig length: 405,280 bp\nSource interval: 1–405,280 bp\nOrientation: \+<\/title>/,
   );
   assert.doesNotMatch(ctgSegmentHtml, /<text class="track-ctg-label/);
 });
@@ -1667,7 +1726,7 @@ test("renderFinalPathCard table mode renders editable card rows and actions", ()
   assert.match(html, /data-final-path-cell="end"/);
   assert.match(html, /data-final-path-derived-cell="chr-start"/);
   assert.match(html, /data-final-path-derived-cell="chr-end"/);
-  assert.match(html, /value="hifiasm_Ctg9"/);
+  assert.match(html, /value="hifiasm:Ctg9"/);
   assert.match(html, /value="Gap"/);
   assert.match(
     html,
@@ -1725,7 +1784,7 @@ test("renderFinalPathCard table mode renders editable card rows and actions", ()
   assert.match(html, /data-final-path-add-row/);
   assert.match(
     html,
-    /data-final-path-card-body="seg-1"[\s\S]*data-final-path-row-drag-id="seg-1"[\s\S]*data-final-path-cell="ctg"[\s\S]*value="hifiasm_Ctg9"/,
+    /data-final-path-card-body="seg-1"[\s\S]*data-final-path-row-drag-id="seg-1"[\s\S]*data-final-path-cell="ctg"[\s\S]*value="hifiasm:Ctg9"/,
   );
   assert.match(
     html,

@@ -7,6 +7,7 @@ import {
   resolveFinalPathSegmentDisplayName,
   resolveFinalPathSegmentLengthBp,
 } from "./final-path-state.js";
+import { formatContigDisplayName } from "./contig-name.js";
 import { describeFinalPathRefinement } from "./final-path-presentation.js";
 
 function normalizeString(value) {
@@ -521,7 +522,12 @@ export function buildFinalPathLogTsvText(logModel) {
     detailRows.push([
       "support",
       row.datasetName,
-      row.ctgName,
+      formatContigDisplayName({
+        datasetName: row.datasetName,
+        ctgName: row.ctgName,
+        originId: row.originId,
+        fallbackId: row.assemblyCtgId,
+      }),
       row.originId,
       formatNullableNumber(row.finalPathStart),
       formatNullableNumber(row.finalPathEnd),
@@ -534,7 +540,12 @@ export function buildFinalPathLogTsvText(logModel) {
     detailRows.push([
       "other_chr_primary",
       row.datasetName,
-      row.ctgName,
+      formatContigDisplayName({
+        datasetName: row.datasetName,
+        ctgName: row.ctgName,
+        originId: row.originId,
+        fallbackId: row.assemblyCtgId,
+      }),
       row.originId,
       formatNullableNumber(row.finalPathStart),
       formatNullableNumber(row.finalPathEnd),
