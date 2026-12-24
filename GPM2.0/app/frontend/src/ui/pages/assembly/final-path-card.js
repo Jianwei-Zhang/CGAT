@@ -1,5 +1,4 @@
 import { createSegmentMarkerProjector, filterTerminalMarksOnSpan, markerBarRect, markerCheckboxes, markerColors, markerVisibilityAttrs } from "./end-marker-projection.js";
-import { formatContigDisplayName } from "./contig-name.js";
 import { buildFinalPathTooltip, describeFinalPathRefinement } from "./final-path-presentation.js";
 import { createContigColorResolver } from "./contig-colors.js";
 import { FINAL_PATH_SEGMENT_MIN_WIDTH_PX, resolveFinalPathVisualLayouts } from "./final-path-visual-layout.js";
@@ -27,12 +26,8 @@ import {
 import { buildFinalPathLogModel, canUseFinalPathLog } from "./final-path-log-state.js";
 import { formatFinalPathHistoryActionLabel } from "./final-path-history-state.js";
 
-function normalizeViewMode(viewMode, hasLog = false) {
-  const normalized = normalizeFinalPathViewMode(viewMode);
-  if (normalized === "log" && !hasLog) {
-    return "graph";
-  }
-  return normalized;
+function normalizeViewMode(viewMode) {
+  return normalizeFinalPathViewMode(viewMode);
 }
 
 function normalizeString(value) {
@@ -569,16 +564,11 @@ function renderFinalPathExportMenu({
   escapeHtml,
   labels,
   canExportFasta = true,
-  canExportLog = false,
   canExportManualRefinement = false,
 }) {
   const fastaItem = canExportFasta
     ? `
         <button type="button" class="final-path-export-item" data-final-path-export-action="fasta">${escapeHtml(labels.finalPathExportFasta || "序列(.fasta)")}</button>`
-    : "";
-  const logItem = canExportLog
-    ? `
-        <button type="button" class="final-path-export-item" data-final-path-export-action="log">${escapeHtml(labels.finalPathExportLog || "日志(.log)")}</button>`
     : "";
   const refinementItems = canExportManualRefinement
     ? `
@@ -601,7 +591,6 @@ function renderFinalPathExportMenu({
         <button type="button" class="final-path-export-item" data-final-path-export-action="svg">${escapeHtml(labels.finalPathExportSvg || "图(.svg)")}</button>
         <button type="button" class="final-path-export-item" data-final-path-export-action="pdf">${escapeHtml(labels.finalPathExportPdf || "图(.pdf)")}</button>
         <button type="button" class="final-path-export-item" data-final-path-export-action="tsv">${escapeHtml(labels.finalPathExportTsv || "表(.tsv)")}</button>
-        ${logItem}
         ${fastaItem}
         <button type="button" class="final-path-export-item" data-final-path-export-action="agp">${escapeHtml((canExportFasta ? labels.finalPathExportAgp : labels.finalPathExportAgpOnly) || "AGP")}</button>
         <button type="button" class="final-path-export-item" data-final-path-export-action="all">${escapeHtml(labels.finalPathExportAll || "All")}</button>
@@ -620,83 +609,18 @@ function formatLogNumber(value) {
   return Math.trunc(numeric).toLocaleString("en-US");
 }
 
-function renderFinalPathLogRows({
-  rows,
-  supportCount = 0,
-  otherChrCount = 0,
-  escapeHtml,
-  escapeAttr,
-  emptyText,
-  labels = {},
-}) {
-  const safeRows = Array.isArray(rows) ? rows : [];
-  if (!safeRows.length) {
-    return `<div class="muted final-path-log-empty">${escapeHtml(emptyText || "No data")}</div>`;
+function formatCompactBp(value) {
+  const numeric = Math.max(0, Number(value || 0));
+  if (!Number.isFinite(numeric)) {
+    return "0 bp";
   }
-  const isEn = labels?.locale === "en" || labels?.finalPathDetailType === "Type";
-  const showUsedByCol = otherChrCount > 0;
-  const detailTitle = labels.finalPathLogDetailTitle || (isEn ? "Contig usage" : "使用明细");
-  const supportShort = labels.finalPathLogSupportShort || (isEn ? "Aux" : "辅助");
-  const otherChrShort = labels.finalPathLogOtherChrShort || (isEn ? "Shared" : "主轨重复");
-  const supportFull = labels.finalPathLogSupportTitle || (isEn ? "Auxiliary contig usage" : "辅助组装 Contig 使用情况");
-  const otherChrFull = labels.finalPathLogOtherChrTitle || (isEn ? "Repeated primary contig usage" : "重复主组装 Contig 使用情况");
-  const countBadges = [
-    supportCount > 0
-      ? `<span class="final-path-log-count-pill is-support" data-app-tooltip="${escapeAttr(supportFull)}">${escapeHtml(supportShort)} ${escapeHtml(formatLogNumber(supportCount))}</span>`
-      : "",
-    otherChrCount > 0
-      ? `<span class="final-path-log-count-pill is-other-chr" data-app-tooltip="${escapeAttr(otherChrFull)}">${escapeHtml(otherChrShort)} ${escapeHtml(formatLogNumber(otherChrCount))}</span>`
-      : "",
-  ].filter(Boolean).join("");
-  const bodyRows = safeRows.map((row) => {
-    const isOtherChr = row.kind === "other_chr_primary";
-    const contigName = formatContigDisplayName({
-      datasetName: row.datasetName,
-      ctgName: row.originId || row.ctgName,
-      originId: row.originId,
-      fallbackId: row.assemblyCtgId,
-    });
-    const badgeLabel = isOtherChr ? otherChrShort : supportShort;
-    const usedByList = (row.usedByChrNames || []).filter(Boolean);
-    const badgeTooltip = isOtherChr && usedByList.length
-      ? `${row.typeLabel || otherChrFull}${isEn ? ` (${usedByList.join(", ")})` : `（亦用于 ${usedByList.join(", ")}）`}`
-      : (row.typeLabel || (isOtherChr ? otherChrFull : supportFull));
-    const rangeText = row.finalPathStart && row.finalPathEnd
-      ? `${formatLogNumber(row.finalPathStart)} – ${formatLogNumber(row.finalPathEnd)}`
-      : (row.finalPathStart ? formatLogNumber(row.finalPathStart) : "—");
-    return `
-      <tr>
-        <td class="final-path-log-col-contig">
-          <div class="final-path-log-contig-cell">
-            <span class="final-path-log-kind-badge ${isOtherChr ? "is-other-chr" : "is-support"}" data-app-tooltip="${escapeAttr(badgeTooltip)}">${escapeHtml(badgeLabel)}</span>
-            <span class="final-path-log-contig-name" data-app-tooltip="${escapeAttr(contigName)}" data-app-tooltip-overflow>${escapeHtml(contigName)}</span>
-          </div>
-        </td>
-        <td class="final-path-log-col-range">${escapeHtml(rangeText)}</td>
-        <td class="final-path-log-col-length">${escapeHtml(formatLogNumber(row.lengthBp))}</td>
-        ${showUsedByCol ? `<td class="final-path-log-col-used-by">${escapeHtml(isOtherChr && usedByList.length ? usedByList.join(", ") : "—")}</td>` : ""}
-      </tr>
-    `;
-  }).join("");
-  return `
-    <div class="final-path-log-detail-head">
-      <span class="final-path-log-detail-title">${escapeHtml(detailTitle)}</span>
-      <div class="final-path-log-detail-counts">${countBadges}</div>
-    </div>
-    <div class="final-path-log-table-wrap final-path-log-detail-wrap">
-      <table class="final-path-log-detail-table">
-        <thead>
-          <tr>
-            <th class="final-path-log-col-contig">${escapeHtml(labels.finalPathCtgCol || "Contig")}</th>
-            <th class="final-path-log-col-range">${escapeHtml(labels.finalPathDetailRange || (isEn ? "Path range (bp)" : "路径区间 (bp)"))}</th>
-            <th class="final-path-log-col-length">${escapeHtml(labels.finalPathDetailLength || "Length (bp)")}</th>
-            ${showUsedByCol ? `<th class="final-path-log-col-used-by">${escapeHtml(labels.finalPathDetailUsedBy || "Used by chromosomes")}</th>` : ""}
-          </tr>
-        </thead>
-        <tbody>${bodyRows}</tbody>
-      </table>
-    </div>
-  `;
+  if (numeric >= 1_000_000) {
+    return `${(numeric / 1_000_000).toFixed(1)} Mb`;
+  }
+  if (numeric >= 1_000) {
+    return `${(numeric / 1_000).toFixed(1)} kb`;
+  }
+  return `${Math.trunc(numeric).toLocaleString("en-US")} bp`;
 }
 
 function renderFinalPathLogRatioBar({
@@ -868,86 +792,77 @@ function renderFinalPathContributionStrip({ contribution, labels = {}, escapeHtm
   `;
 }
 
-function renderFinalPathLog({
+function renderFinalPathTableSummary({
   escapeHtml,
   escapeAttr,
   labels,
   logModel,
-  currentChrName = "",
 }) {
-  const model = logModel || buildFinalPathLogModel();
-  const normalizedCurrentChrName = normalizeString(model.chrName || currentChrName);
-  const supportTypeLabel = labels.finalPathLogSupportTitle || "Auxiliary contig usage";
-  const otherChrTypeLabel = labels.finalPathLogOtherChrTitle || "Repeated primary contig usage";
-  const supportRows = Array.isArray(model.supportRows) ? model.supportRows : [];
-  const otherChrPrimaryRows = Array.isArray(model.otherChrPrimaryRows) ? model.otherChrPrimaryRows : [];
-  const detailRows = [
-    ...supportRows.map((row) => ({
-      ...row,
-      kind: "support",
-      typeLabel: supportTypeLabel,
-      usedByChrNames: normalizedCurrentChrName ? [normalizedCurrentChrName] : [],
-    })),
-    ...otherChrPrimaryRows.map((row) => ({
-      ...row,
-      kind: "other_chr_primary",
-      typeLabel: otherChrTypeLabel,
-    })),
-  ];
+  if (!logModel) {
+    return "";
+  }
+  const isEn = labels?.locale === "en" || labels?.finalPathDetailType === "Type";
+  const summaryTitle = labels.finalPathTableSummaryTitle || (isEn ? "Usage & composition" : "统计与构成");
+  const primaryShort = labels.finalPathTableSummaryPrimary || (isEn ? "Primary" : "主组装");
+  const otherChrShort = labels.finalPathLogOtherChrShort || (isEn ? "Shared" : "主轨重复");
+  const otherChrRows = Array.isArray(logModel.otherChrPrimaryRows) ? logModel.otherChrPrimaryRows : [];
+  const contribution = logModel.contribution || null;
+  const inlinePills = [
+    `<span class="final-path-table-summary-pill">${escapeHtml(primaryShort)} <strong>${escapeHtml(`${formatLogNumber(logModel.primaryCount.used)}/${formatLogNumber(logModel.primaryCount.total)}`)}</strong></span>`,
+    ...(contribution && (contribution.hasBaseline || contribution.lgzRetainedBp > 0)
+      ? [`<span class="final-path-table-summary-pill">LGZ <strong>${escapeHtml(formatCompactBp(contribution.lgzRetainedBp))}</strong></span>`]
+      : []),
+    ...(contribution && (contribution.refinementTotalBp > 0 || contribution.refinementTaskCount > 0)
+      ? [`<span class="final-path-table-summary-pill is-refined">${escapeHtml(labels.finalPathLogContribRefinement || (isEn ? "Refinement" : "精修贡献"))} <strong>${escapeHtml(formatCompactBp(contribution.refinementTotalBp))}</strong></span>`]
+      : []),
+    ...(otherChrRows.length > 0
+      ? [`<span class="final-path-table-summary-pill is-shared">${escapeHtml(otherChrShort)} <strong>${escapeHtml(formatLogNumber(otherChrRows.length))}</strong></span>`]
+      : []),
+  ].join("");
   const contributionSection = renderFinalPathContributionStrip({
-    contribution: model.contribution,
+    contribution,
     labels,
     escapeHtml,
     escapeAttr,
   });
-  const detailSection = detailRows.length
-    ? `
-      <section class="final-path-log-section final-path-log-detail-section">
-        ${renderFinalPathLogRows({
-          rows: detailRows,
-          supportCount: supportRows.length,
-          otherChrCount: otherChrPrimaryRows.length,
-          labels,
-          escapeHtml,
-          escapeAttr,
-          emptyText: labels.finalPathLogNoRows || "No rows",
-        })}
-      </section>
-    `
-    : "";
   return `
-    <div class="final-path-log-body">
-      <div class="final-path-log-summary">
-        <div class="final-path-log-legend" aria-hidden="true">
-          <span><i class="final-path-log-swatch is-appended"></i>${escapeHtml(labels.finalPathLogAppended || "Appended")}</span>
-          <span><i class="final-path-log-swatch is-log-hidden"></i>${escapeHtml(labels.finalPathLogHidden || "Hidden")}</span>
+    <details class="final-path-table-summary">
+      <summary class="final-path-table-summary-toggle">
+        <span class="final-path-table-summary-label">${escapeHtml(summaryTitle)}</span>
+        <span class="final-path-table-summary-pills">${inlinePills}</span>
+      </summary>
+      <div class="final-path-table-summary-body">
+        <div class="final-path-log-summary">
+          <div class="final-path-log-legend" aria-hidden="true">
+            <span><i class="final-path-log-swatch is-appended"></i>${escapeHtml(labels.finalPathLogAppended || "Appended")}</span>
+            <span><i class="final-path-log-swatch is-log-hidden"></i>${escapeHtml(labels.finalPathLogHidden || "Hidden")}</span>
+          </div>
+          ${renderFinalPathLogStat({
+            escapeHtml,
+            escapeAttr,
+            title: labels.finalPathLogPrimaryCount || "Used primary contig count",
+            value: `${formatLogNumber(logModel.primaryCount.used)}/${formatLogNumber(logModel.primaryCount.total)}`,
+            appended: logModel.primaryCount.appended,
+            hidden: logModel.primaryCount.hidden,
+            total: logModel.primaryCount.total,
+            appendedTitle: `${labels.finalPathLogAppended || "Appended"}: ${formatLogNumber(logModel.primaryCount.appended)}/${formatLogNumber(logModel.primaryCount.total)}`,
+            hiddenTitle: `${labels.finalPathLogHidden || "Hidden"}: ${formatLogNumber(logModel.primaryCount.hidden)}/${formatLogNumber(logModel.primaryCount.total)}`,
+          })}
+          ${renderFinalPathLogStat({
+            escapeHtml,
+            escapeAttr,
+            title: labels.finalPathLogPrimaryLength || "Used primary contig length",
+            value: `${formatLogNumber(logModel.primaryLength.usedBp)}/${formatLogNumber(logModel.primaryLength.totalBp)}`,
+            appended: logModel.primaryLength.appendedBp,
+            hidden: logModel.primaryLength.hiddenBp,
+            total: logModel.primaryLength.totalBp,
+            appendedTitle: `${labels.finalPathLogAppended || "Appended"}: ${formatLogNumber(logModel.primaryLength.appendedBp)}/${formatLogNumber(logModel.primaryLength.totalBp)} bp`,
+            hiddenTitle: `${labels.finalPathLogHidden || "Hidden"}: ${formatLogNumber(logModel.primaryLength.hiddenBp)}/${formatLogNumber(logModel.primaryLength.totalBp)} bp`,
+          })}
         </div>
-        ${renderFinalPathLogStat({
-          escapeHtml,
-          escapeAttr,
-          title: labels.finalPathLogPrimaryCount || "Used primary contig count",
-          value: `${formatLogNumber(model.primaryCount.used)}/${formatLogNumber(model.primaryCount.total)}`,
-          appended: model.primaryCount.appended,
-          hidden: model.primaryCount.hidden,
-          total: model.primaryCount.total,
-          appendedTitle: `${labels.finalPathLogAppended || "Appended"}: ${formatLogNumber(model.primaryCount.appended)}/${formatLogNumber(model.primaryCount.total)}`,
-          hiddenTitle: `${labels.finalPathLogHidden || "Hidden"}: ${formatLogNumber(model.primaryCount.hidden)}/${formatLogNumber(model.primaryCount.total)}`,
-        })}
-        ${renderFinalPathLogStat({
-          escapeHtml,
-          escapeAttr,
-          title: labels.finalPathLogPrimaryLength || "Used primary contig length",
-          value: `${formatLogNumber(model.primaryLength.usedBp)}/${formatLogNumber(model.primaryLength.totalBp)}`,
-          appended: model.primaryLength.appendedBp,
-          hidden: model.primaryLength.hiddenBp,
-          total: model.primaryLength.totalBp,
-          appendedTitle: `${labels.finalPathLogAppended || "Appended"}: ${formatLogNumber(model.primaryLength.appendedBp)}/${formatLogNumber(model.primaryLength.totalBp)} bp`,
-          hiddenTitle: `${labels.finalPathLogHidden || "Hidden"}: ${formatLogNumber(model.primaryLength.hiddenBp)}/${formatLogNumber(model.primaryLength.totalBp)} bp`,
-        })}
+        ${contributionSection}
       </div>
-      ${contributionSection}
-      ${detailSection}
-    </div>
+    </details>
   `;
 }
 
@@ -1476,6 +1391,31 @@ export function renderFinalPathGraph({
   `;
 }
 
+function buildSharedPrimaryLookup(logModel) {
+  const byRowIndex = new Map();
+  const byCtgId = new Map();
+  const byOrigin = new Map();
+  const rows = Array.isArray(logModel?.otherChrPrimaryRows) ? logModel.otherChrPrimaryRows : [];
+  rows.forEach((row) => {
+    const chrNames = (Array.isArray(row?.usedByChrNames) ? row.usedByChrNames : [])
+      .map((name) => normalizeString(name))
+      .filter(Boolean);
+    const rowIndex = Number(row?.rowIndex);
+    if (Number.isInteger(rowIndex) && rowIndex > 0) {
+      byRowIndex.set(rowIndex, chrNames);
+    }
+    const assemblyCtgId = Number(row?.assemblyCtgId);
+    if (Number.isInteger(assemblyCtgId) && assemblyCtgId > 0) {
+      byCtgId.set(assemblyCtgId, chrNames);
+    }
+    const originId = normalizeString(row?.originId).toLowerCase();
+    if (originId) {
+      byOrigin.set(originId, chrNames);
+    }
+  });
+  return { byRowIndex, byCtgId, byOrigin };
+}
+
 function renderFinalPathTable({
   escapeAttr,
   escapeHtml,
@@ -1485,6 +1425,7 @@ function renderFinalPathTable({
   ctgColorContext = {},
   targetChrName = "",
   indexHeaderLabel = "",
+  logModel = null,
 }) {
   const resolveColorRole = createContigColorResolver({ ...ctgColorContext, primaryDatasetName });
   const segments = normalizeFinalPathSegments(finalPathEntry);
@@ -1494,6 +1435,17 @@ function renderFinalPathTable({
     : "";
   const firstHeaderLabel = normalizeString(indexHeaderLabel) || labels.finalPathIndexCol || "#";
   const rowMetrics = buildFinalPathTableRowMetrics(segments);
+  const isEn = labels?.locale === "en" || labels?.finalPathDetailType === "Type";
+  const sharedPrimaryLookup = buildSharedPrimaryLookup(logModel);
+  const sharedShortLabel = labels.finalPathLogOtherChrShort || (isEn ? "Shared" : "主轨重复");
+  const summaryMarkup = canUseFinalPathLog(finalPathEntry) && logModel
+    ? renderFinalPathTableSummary({
+      escapeHtml,
+      escapeAttr,
+      labels,
+      logModel,
+    })
+    : "";
   const rows = segments.length
     ? segments.map((segment, index) => {
       const segmentId = normalizeString(segment.segmentId) || `seg-${index + 1}`;
@@ -1537,6 +1489,25 @@ function renderFinalPathTable({
       const refinementBadge = refinementInfo
         ? `<span class="final-path-refinement-tag" data-app-tooltip="${escapeAttr(refinementInfo.detailLines.join("\n"))}">${escapeHtml(refinementInfo.shortLabel)}</span>`
         : "";
+      const sharedChrNames = !isGap && !isRefSegment
+        ? (sharedPrimaryLookup.byRowIndex.get(index + 1)
+          || sharedPrimaryLookup.byCtgId.get(Number(segment?.assemblyCtgId))
+          || (originIdText ? sharedPrimaryLookup.byOrigin.get(originIdText.toLowerCase()) : null)
+          || null)
+        : null;
+      const sharedTooltip = sharedChrNames
+        ? (isEn
+          ? (sharedChrNames.length
+            ? `Repeated primary contig (also used in ${sharedChrNames.join(", ")})`
+            : "Repeated primary contig")
+          : (sharedChrNames.length
+            ? `重复主组装 Contig（亦用于 ${sharedChrNames.join(", ")}）`
+            : "重复主组装 Contig"))
+        : "";
+      const sharedPrimaryBadge = sharedChrNames
+        ? `<span class="final-path-shared-tag" data-app-tooltip="${escapeAttr(sharedTooltip)}">${escapeHtml(sharedShortLabel)}</span>`
+        : "";
+      const ctgBadges = `${refinementBadge}${sharedPrimaryBadge}`;
       const rowTypeClass = isGap ? " is-gap" : `${roleClass}${refinementClass}`;
       return `
         <div data-final-path-row-id="${escapeAttr(segmentId)}" data-final-path-segment-id="${escapeAttr(segmentId)}" data-final-path-segment-type="${escapeAttr(segment.type)}"${targetChrAttr} class="final-path-sort-row${rowTypeClass}">
@@ -1548,7 +1519,7 @@ function renderFinalPathTable({
               <div class="final-path-card-cell final-path-card-drag-cell">
                 <button type="button" class="button ghost tiny final-path-row-drag-handle" data-final-path-row-drag-id="${escapeAttr(segmentId)}"${targetChrAttr} data-app-tooltip="drag">↕</button>
               </div>
-              <div class="final-path-card-cell${refinementBadge ? " final-path-ctg-cell" : ""}">
+              <div class="final-path-card-cell${ctgBadges ? " final-path-ctg-cell" : ""}">
                 <input
                   type="text"
                   data-final-path-cell="ctg"
@@ -1559,7 +1530,7 @@ function renderFinalPathTable({
                   autocomplete="off"
                   ${isRefSegment ? "disabled" : ""}
                 />
-                ${refinementBadge}
+                ${ctgBadges}
               </div>
               <div class="final-path-card-cell">
                 <input
@@ -1675,6 +1646,7 @@ function renderFinalPathTable({
       `;
   return `
     <div class="final-path-card-table-body">
+      ${summaryMarkup}
       <div class="final-path-card-list-shell">
         <div class="final-path-card-list-head" role="presentation">
           <div>${escapeHtml(firstHeaderLabel)}</div>
@@ -1812,24 +1784,10 @@ export function renderFinalPathCard(
       };
     })
     .filter(Boolean);
-  const canLog = displayEntries.length > 1
-    ? displayEntries.some((entry) => Array.isArray(entry.finalPathEntry?.segments) && entry.finalPathEntry.segments.length > 0)
-      && !displayEntries.some((entry) =>
-        (Array.isArray(entry.finalPathEntry?.segments) ? entry.finalPathEntry.segments : []).some((segment) =>
-          isFinalPathRefSegment(segment),
-        ),
-      )
-    : canUseFinalPathLog(finalPathEntry);
-  const logModel = finalPathLogModel || buildFinalPathLogModel({
-    chrName: normalizedChrName,
-    finalPathEntry,
-    primaryDatasetName,
-  });
-  const normalizedViewMode = normalizeViewMode(viewMode, canLog);
+  const normalizedViewMode = normalizeViewMode(viewMode);
   const title = `${normalizedProjectName}_${normalizedChrName} Final Path`;
   const graphLabel = String(labels.finalPathGraph || "Graph");
   const tableLabel = String(labels.finalPathTable || "Table");
-  const logLabel = String(labels.finalPathLog || "Log");
   const phasedSelector = renderPhasedFinalPathSelector({
     escapeAttr,
     escapeHtml,
@@ -1840,7 +1798,6 @@ export function renderFinalPathCard(
     escapeHtml,
     labels,
     canExportFasta,
-    canExportLog: canLog,
     canExportManualRefinement,
     canExportDegapJobs,
   });
@@ -1867,7 +1824,7 @@ export function renderFinalPathCard(
     label: normalizedChrName,
     chrName: normalizedChrName,
     finalPathEntry,
-    finalPathLogModel: logModel,
+    finalPathLogModel,
   };
   const canRestoreGrtBaseline = !isAllMode
     && grtBaselineRestore?.available === true
@@ -1906,44 +1863,39 @@ export function renderFinalPathCard(
     : `<div class="final-path-card-head-controls is-table-mode">${historyControls}${restoreAction}${exportMenu}</div>`;
 
   const renderSingleBody = (entry, { allMode = false } = {}) => {
-    const entryLogModel = entry.finalPathLogModel || buildFinalPathLogModel({
-      chrName: entry.chrName,
-      finalPathEntry: entry.finalPathEntry,
-      primaryDatasetName,
-    });
-    const bodyMarkup = normalizedViewMode === "log"
-      ? renderFinalPathLog({
-        escapeHtml,
+    const entryLogModel = normalizedViewMode === "table" && canUseFinalPathLog(entry.finalPathEntry)
+      ? (entry.finalPathLogModel || buildFinalPathLogModel({
+        chrName: entry.chrName,
+        finalPathEntry: entry.finalPathEntry,
+        primaryDatasetName,
+      }))
+      : null;
+    const bodyMarkup = normalizedViewMode === "table"
+      ? renderFinalPathTable({
         escapeAttr,
+        escapeHtml,
+        finalPathEntry: entry.finalPathEntry,
         labels,
+        primaryDatasetName,
+        ctgColorContext,
+        targetChrName: allMode ? entry.chrName : "",
+        indexHeaderLabel: allMode ? entry.label : "",
         logModel: entryLogModel,
-        currentChrName: entry.chrName,
       })
-      : normalizedViewMode === "table"
-        ? renderFinalPathTable({
-          escapeAttr,
-          escapeHtml,
-          finalPathEntry: entry.finalPathEntry,
-          labels,
-          primaryDatasetName,
-          ctgColorContext,
-          targetChrName: allMode ? entry.chrName : "",
-          indexHeaderLabel: allMode ? entry.label : "",
-        })
-        : renderFinalPathGraph({
-          escapeAttr,
-          escapeHtml,
-          finalPathEntry: entry.finalPathEntry,
-          trackControls,
-          trackViewportPx,
-          primaryDatasetName,
-          ctgColorContext,
-          previewSegmentOrder: allMode ? entry.graphPreviewSegmentOrder : graphPreviewSegmentOrder,
-          targetChrName: allMode ? entry.chrName : "",
-          allGraphLabel: allMode ? entry.label : "",
-          labels,
-          controlledTooltips,
-        });
+      : renderFinalPathGraph({
+        escapeAttr,
+        escapeHtml,
+        finalPathEntry: entry.finalPathEntry,
+        trackControls,
+        trackViewportPx,
+        primaryDatasetName,
+        ctgColorContext,
+        previewSegmentOrder: allMode ? entry.graphPreviewSegmentOrder : graphPreviewSegmentOrder,
+        targetChrName: allMode ? entry.chrName : "",
+        allGraphLabel: allMode ? entry.label : "",
+        labels,
+        controlledTooltips,
+      });
     const graphAddon = normalizedViewMode === "graph"
       && graphAddonByChr
       && typeof graphAddonByChr === "object"
@@ -1954,12 +1906,8 @@ export function renderFinalPathCard(
     if (!allMode) {
       return bodyWithAddon;
     }
-    const logTitle = normalizedViewMode === "log"
-      ? `<div class="final-path-all-card-head"><strong class="final-path-all-card-title">${escapeHtml(entry.label)}</strong></div>`
-      : "";
     return `
       <section class="final-path-all-card is-${escapeAttr(normalizedViewMode)}" data-final-path-all-card="${escapeAttr(entry.chrName)}" data-final-path-target-chr-name="${escapeAttr(entry.chrName)}">
-        ${logTitle}
         ${bodyWithAddon}
       </section>
     `;
@@ -1987,13 +1935,6 @@ export function renderFinalPathCard(
               class="button ghost tiny${normalizedViewMode === "table" ? " is-active" : ""} final-path-card-toggle-button"
               data-final-path-view-mode="table"
             >${escapeHtml(tableLabel)}</button>
-            ${canLog ? `
-              <button
-                type="button"
-                class="button ghost tiny${normalizedViewMode === "log" ? " is-active" : ""} final-path-card-toggle-button"
-                data-final-path-view-mode="log"
-              >${escapeHtml(logLabel)}</button>
-            ` : ""}
           </div>
         </div>
         ${headControls}

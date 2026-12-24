@@ -7,7 +7,6 @@ import {
   resolveFinalPathSegmentDisplayName,
   resolveFinalPathSegmentLengthBp,
 } from "./final-path-state.js";
-import { formatContigDisplayName } from "./contig-name.js";
 import { describeFinalPathRefinement } from "./final-path-presentation.js";
 
 function normalizeString(value) {
@@ -484,81 +483,4 @@ export function buildFinalPathLogModel({
     otherChrPrimaryRows,
     contribution,
   };
-}
-
-function formatNullableNumber(value) {
-  const numeric = Number(value);
-  return Number.isFinite(numeric) && numeric > 0 ? String(Math.trunc(numeric)) : "";
-}
-
-export function buildFinalPathLogTsvText(logModel) {
-  const model = logModel || buildFinalPathLogModel();
-  const rows = [
-    [
-      "primary_ctg_count",
-      model.primaryDatasetName,
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      `${model.primaryCount.used}/${model.primaryCount.total}`,
-    ].join("\t"),
-    [
-      "primary_ctg_length",
-      model.primaryDatasetName,
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      `${model.primaryLength.usedBp}/${model.primaryLength.totalBp}`,
-    ].join("\t"),
-  ];
-  const detailRows = [];
-  model.supportRows.forEach((row) => {
-    detailRows.push([
-      "support",
-      row.datasetName,
-      formatContigDisplayName({
-        datasetName: row.datasetName,
-        ctgName: row.ctgName,
-        originId: row.originId,
-        fallbackId: row.assemblyCtgId,
-      }),
-      row.originId,
-      formatNullableNumber(row.finalPathStart),
-      formatNullableNumber(row.finalPathEnd),
-      formatNullableNumber(row.lengthBp),
-      "",
-      "true",
-    ].join("\t"));
-  });
-  model.otherChrPrimaryRows.forEach((row) => {
-    detailRows.push([
-      "other_chr_primary",
-      row.datasetName,
-      formatContigDisplayName({
-        datasetName: row.datasetName,
-        ctgName: row.ctgName,
-        originId: row.originId,
-        fallbackId: row.assemblyCtgId,
-      }),
-      row.originId,
-      formatNullableNumber(row.finalPathStart),
-      formatNullableNumber(row.finalPathEnd),
-      formatNullableNumber(row.lengthBp),
-      (row.usedByChrNames || []).join(","),
-      "true",
-    ].join("\t"));
-  });
-  if (detailRows.length) {
-    rows.push(
-      ["section", "dataset", "ctg", "origin_id", "start", "end", "length_bp", "used_by_chr", "counted"].join("\t"),
-      ...detailRows,
-    );
-  }
-  return `${rows.join("\n")}\n`;
 }

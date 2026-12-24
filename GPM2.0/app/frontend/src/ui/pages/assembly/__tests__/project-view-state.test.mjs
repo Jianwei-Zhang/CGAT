@@ -474,3 +474,42 @@ test("project view round-trip preserves LGZ anchor origin and assembly coordinat
   assert.equal(sent.endpointB.baseOrientation, "-");
   assert.deepEqual(returned, sent);
 });
+
+test("loadProjectAssemblyViewState falls back legacy finalPathViewMode log to graph without mutating finalPathByChr", async () => {
+  const rawEntry = {
+    mode: "segments",
+    chrName: "Chr01",
+    totalLength: 1200,
+    segments: [
+      {
+        segmentId: "seg-1",
+        type: "ctg",
+        assemblyCtgId: 9,
+        datasetName: "hifiasm",
+        ctgName: "ptg000009l",
+        originId: "ptg000009l",
+        overallLen: 1200,
+        start: 1,
+        end: 1200,
+      },
+    ],
+    updatedAt: "1",
+  };
+  const result = await loadProjectAssemblyViewState(
+    {
+      workspaceRoot: "/tmp/ws",
+      projectId: 7,
+    },
+    {
+      async getProjectAssemblyViewState() {
+        return {
+          finalPathViewMode: "log",
+          finalPathByChr: { Chr01: rawEntry },
+        };
+      },
+    },
+  );
+
+  assert.equal(result.finalPathViewMode, "graph");
+  assert.deepEqual(result.finalPathByChr, { Chr01: rawEntry });
+});

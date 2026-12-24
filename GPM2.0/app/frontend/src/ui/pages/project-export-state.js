@@ -1,4 +1,3 @@
-import { formatContigDisplayName } from "./assembly/contig-name.js";
 import {
   buildFinalPathLogModel,
   canUseFinalPathLog,
@@ -217,7 +216,6 @@ export function buildProjectExportStatsModel({
     finalPathChrCount: finalPathEntries.length,
     statsDisabledByRef,
     refChrNames,
-    canExportLog: !statsDisabledByRef,
     primaryDatasetName: normalizeString(primaryDatasetName),
     primaryCount: {
       used: usedCount,
@@ -250,55 +248,4 @@ export function buildProjectExportStatsModel({
     supportRows,
     otherChrPrimaryRows,
   };
-}
-
-export function buildProjectExportLogText(model) {
-  if (!model || model.statsDisabledByRef) {
-    return "";
-  }
-  const rows = [
-    ["section", "metric", "count", "length_bp"].join("\t"),
-    ["primary", "used", model.primaryCount.used, model.primaryLength.usedBp].join("\t"),
-    ["primary", "assigned", model.assignment.assignedCount, model.assignment.assignedBp].join("\t"),
-    ["primary", "unassigned", model.assignment.unassignedCount, model.assignment.unassignedBp].join("\t"),
-    "",
-    ["section", "chr", "dataset", "ctg", "origin_id", "start", "end", "length_bp", "used_by_chr"].join("\t"),
-  ];
-  model.supportRows.forEach((row) => {
-    rows.push([
-      "support",
-      row.chrName,
-      row.datasetName,
-      formatContigDisplayName({
-        datasetName: row.datasetName,
-        ctgName: row.ctgName,
-        originId: row.originId,
-        fallbackId: row.assemblyCtgId,
-      }),
-      row.originId,
-      row.finalPathStart || "",
-      row.finalPathEnd || "",
-      row.lengthBp || "",
-      row.chrName,
-    ].join("\t"));
-  });
-  model.otherChrPrimaryRows.forEach((row) => {
-    rows.push([
-      "other_chr_primary",
-      row.chrName,
-      row.datasetName,
-      formatContigDisplayName({
-        datasetName: row.datasetName,
-        ctgName: row.ctgName,
-        originId: row.originId,
-        fallbackId: row.assemblyCtgId,
-      }),
-      row.originId,
-      row.finalPathStart || "",
-      row.finalPathEnd || "",
-      row.lengthBp || "",
-      (row.usedByChrNames || []).join(","),
-    ].join("\t"));
-  });
-  return `${rows.join("\n")}\n`;
 }

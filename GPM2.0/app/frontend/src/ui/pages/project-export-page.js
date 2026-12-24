@@ -52,7 +52,7 @@ import {
 } from "./assembly/final-path-state.js";
 import { normalizeGrtProjectView } from "./assembly/grt-state.js";
 import { normalizeHiddenPrimaryCtgIds } from "./assembly/selection-state.js";
-import { buildProjectExportLogText, buildProjectExportStatsModel } from "./project-export-state.js";
+import { buildProjectExportStatsModel } from "./project-export-state.js";
 import { buildEmptyProjectExportState } from "../shell/session-switchers.js";
 import { renderProjectRefinementCard } from "./project-refinement-view.js";
 import { flushAssemblyProjectState } from "./assembly-page.js";
@@ -467,9 +467,8 @@ function getLabels(state) {
       exportFasta: "Sequence",
       exportAgp: "Layout",
       exportAgpOnly: "Layout (AGP only)",
-      exportLog: "Contig Usage",
       exportRefinementAll: "Refinement Tasks",
-      refDisabled: "A Final Path in this assembly contains reference objects. Assembly statistics cannot be displayed, and Contig Usage cannot be exported. Other outputs remain available.",
+      refDisabled: "A Final Path in this assembly contains reference objects. Assembly statistics cannot be displayed. Other outputs remain available.",
       placedStats: "Placed statistics",
       countLabel: "Count",
       lengthLabel: "Length",
@@ -529,9 +528,8 @@ function getLabels(state) {
     exportFasta: "组装序列",
     exportAgp: "组装结构",
     exportAgpOnly: "组装结构（仅 AGP）",
-    exportLog: "Contig 使用统计",
     exportRefinementAll: "精修任务",
-    refDisabled: "当前组装的 Final Path 包含参考序列对象，无法显示装配统计，也不能导出 Contig 使用统计。其他结果仍可导出。",
+    refDisabled: "当前组装的 Final Path 包含参考序列对象，无法显示装配统计。其他结果仍可导出。",
     placedStats: "已放置统计",
     countLabel: "数目",
     lengthLabel: "长度",
@@ -1402,10 +1400,10 @@ function resolveProjectExportJumpTarget(state, target) {
   };
 }
 
-const exportLabelKeys = { agp: "exportAgp", fasta: "exportFasta", tsv: "exportTsv", log: "exportLog",
+const exportLabelKeys = { agp: "exportAgp", fasta: "exportFasta", tsv: "exportTsv",
   png: "exportImage", all: "exportAll", "refinement-all": "exportRefinementAll" };
 
-function renderProjectExportMenu({ labels, fresh, previewReady, canExportFasta, canExportLog }) {
+function renderProjectExportMenu({ labels, fresh, previewReady, canExportFasta }) {
   const item = (action, ext, attrs = "", caption = labels[exportLabelKeys[action]]) => `<button type="button" class="final-path-export-item" data-project-export-action="${action}"${attrs}>
     <span>${escapeHtml(caption)}</span>${ext ? `<span class="project-export-extension">.${ext}</span>` : ""}</button>`;
   const divider = '<div class="final-path-export-divider" role="separator"></div>';
@@ -1422,7 +1420,6 @@ function renderProjectExportMenu({ labels, fresh, previewReady, canExportFasta, 
         ${item("agp", canExportFasta ? "agp + .components.fa" : "agp", pending, canExportFasta ? labels.exportAgp : labels.exportAgpOnly)}
         ${canExportFasta ? item("fasta", "fasta") : ""}
         ${item("tsv", "tsv", pending)}
-        ${canExportLog ? item("log", "log") : ""}
         <div class="context-menu-submenu-group project-preview-formats" data-context-submenu-group>
           <button type="button" class="final-path-export-item context-menu-submenu-trigger" data-context-submenu-trigger aria-haspopup="menu" aria-expanded="false" data-preview-required${imagePending}>
             <span>${escapeHtml(labels.exportImage)}</span><span class="context-menu-submenu-indicator" aria-hidden="true">›</span></button>
@@ -1474,7 +1471,6 @@ export function renderProjectGlobalExportControl(state) {
   return renderProjectExportMenu({
     labels,
     canExportFasta: fresh && canProjectExportFasta(state),
-    canExportLog: fresh && buildProjectExportDataModel(state).canExportLog,
     fresh, previewReady: canExportPreviewImage(state),
   });
 }
@@ -1930,12 +1926,6 @@ async function resolveProjectExportTarget({ state, kind, baseName, deps = {} }) 
       filters: [{ name: "TSV", extensions: ["tsv"] }],
     }, state);
   }
-  if (normalizedKind === "log") {
-    return pickSaveFile({
-      defaultPath: `${baseName}.log`,
-      filters: [{ name: "LOG", extensions: ["log"] }],
-    }, state);
-  }
   if (normalizedKind === "agp") {
     return pickAgpExportPath(pickSaveFile, baseName, state);
   }
@@ -1956,10 +1946,9 @@ function planProjectExportSteps({
   baseName,
   targetPath,
   canExportFasta = true,
-  canExportLog = true,
 }) {
   // Keep the existing batch write order and cancellation / partial-output semantics.
-  const available = ["png", "tsv", ...(canExportLog ? ["log"] : []), ...(canExportFasta ? ["fasta"] : []), "agp"];
+  const available = ["png", "tsv", ...(canExportFasta ? ["fasta"] : []), "agp"];
   const action = normalizeString(kind).toLowerCase();
   const kinds = action === "all" ? available : available.filter(k => k !== "png" && k === action);
   return kinds.map(kind => ({ kind,
@@ -1980,9 +1969,8 @@ async function runProjectExport(host, store, kind, deps = {}) {
   }
   const state = store.getState();
   const currentProject = getCurrentProject(state);
-  const model = buildProjectExportDataModel(state);
   const normalizedKind = normalizeString(kind).toLowerCase();
-  if (!currentProject || !normalizedKind || (normalizedKind === "log" && !model.canExportLog)) {
+  if (!currentProject || !normalizedKind || normalizedKind === "log") {
     return false;
   }
   if (normalizedKind === "all" && !canExportPreviewImage(state)) return false;
@@ -2016,7 +2004,6 @@ async function runProjectExport(host, store, kind, deps = {}) {
     baseName,
     targetPath,
     canExportFasta: canProjectExportFasta(state),
-    canExportLog: model.canExportLog,
   });
   if (!steps.length) {
     return false;
@@ -2071,12 +2058,6 @@ async function runProjectExport(host, store, kind, deps = {}) {
         await writeText({
           outputPath: step.outputPath,
           text: buildProjectFinalPathTsvText(exportEntries),
-          stateOrLocale: state,
-        });
-      } else if (step.kind === "log") {
-        await writeText({
-          outputPath: step.outputPath,
-          text: buildProjectExportLogText(model),
           stateOrLocale: state,
         });
       } else if (step.kind === "fasta" || step.kind === "agp") {

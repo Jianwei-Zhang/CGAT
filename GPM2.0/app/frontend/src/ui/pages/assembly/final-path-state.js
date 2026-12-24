@@ -42,15 +42,8 @@ function normalizeStringList(value) {
     });
 }
 
-export function normalizeFinalPathViewMode(value, { allowLog = true } = {}) {
-  const normalized = normalizeString(value).toLowerCase();
-  if (allowLog && normalized === "log") {
-    return "log";
-  }
-  if (normalized === "table") {
-    return "table";
-  }
-  return "graph";
+export function normalizeFinalPathViewMode(value) {
+  return normalizeString(value).toLowerCase() === "table" ? "table" : "graph";
 }
 
 function normalizeSourceKind(value) {

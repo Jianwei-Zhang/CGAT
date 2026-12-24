@@ -483,65 +483,85 @@ test("phased all Graph view renders one DEGAP jobs card under each haplotype tha
   assert.match(html.slice(chrBStart), /data-final-path-segment-id="gap-b"[\s\S]*data-degap-job-card[\s\S]*data-degap-job-card-chr-name="Chr01B"[\s\S]*B-left_vs_B-right Left-job/);
 });
 
-test("phased all final path log renders one titled log card per haplotype", () => {
-  const html = renderAssemblyPage(
+test("phased all final path migrates legacy log mode to graph and renders collapsed summary in table mode", () => {
+  const phasedAssembly = {
+    isChrPhased: true,
+    phasedChrTracks: [
+      { phasedTrackId: 101, haplotypeKey: "A", label: "Chr01A", items: [] },
+      { phasedTrackId: 102, haplotypeKey: "B", label: "Chr01B", items: [] },
+    ],
+    finalPathByChr: {
+      Chr01A: {
+        mode: "segments",
+        chrName: "Chr01A",
+        segments: [
+          {
+            segmentId: "hap-a",
+            type: "ctg",
+            assemblyCtgId: 2,
+            datasetName: "hifiasm",
+            ctgName: "ctg-alpha",
+            overallLen: 1200,
+            start: 1,
+            end: 1200,
+          },
+        ],
+      },
+      Chr01B: {
+        mode: "segments",
+        chrName: "Chr01B",
+        segments: [
+          {
+            segmentId: "hap-b",
+            type: "ctg",
+            assemblyCtgId: 8,
+            datasetName: "hifiasm",
+            ctgName: "ctg-beta",
+            overallLen: 600,
+            start: 1,
+            end: 600,
+          },
+        ],
+      },
+    },
+  };
+  const shared = {
+    session: {
+      projectName: "projA",
+    },
+    initializer: {
+      existingProjects: [
+        { projectId: 7, primaryDatasetId: 11, supportDatasetIds: [], phasedAssemblyEnabled: true },
+      ],
+    },
+  };
+
+  const legacyLogHtml = renderAssemblyPage(
     createState({
-      session: {
-        projectName: "projA",
-      },
-      initializer: {
-        existingProjects: [
-          { projectId: 7, primaryDatasetId: 11, supportDatasetIds: [], phasedAssemblyEnabled: true },
-        ],
-      },
+      ...shared,
       assembly: {
-        isChrPhased: true,
-        phasedChrTracks: [
-          { phasedTrackId: 101, haplotypeKey: "A", label: "Chr01A", items: [] },
-          { phasedTrackId: 102, haplotypeKey: "B", label: "Chr01B", items: [] },
-        ],
-        finalPathByChr: {
-          Chr01A: {
-            mode: "segments",
-            chrName: "Chr01A",
-            segments: [
-              {
-                segmentId: "hap-a",
-                type: "ctg",
-                assemblyCtgId: 2,
-                datasetName: "hifiasm",
-                ctgName: "ctg-alpha",
-                overallLen: 1200,
-                start: 1,
-                end: 1200,
-              },
-            ],
-          },
-          Chr01B: {
-            mode: "segments",
-            chrName: "Chr01B",
-            segments: [
-              {
-                segmentId: "hap-b",
-                type: "ctg",
-                assemblyCtgId: 8,
-                datasetName: "hifiasm",
-                ctgName: "ctg-beta",
-                overallLen: 600,
-                start: 1,
-                end: 600,
-              },
-            ],
-          },
-        },
+        ...phasedAssembly,
         finalPathViewMode: "log",
       },
     }),
   );
 
-  assert.match(html, /data-final-path-all-card="Chr01A"[\s\S]*class="final-path-all-card-title">Chr01A<\/strong>/);
-  assert.match(html, /data-final-path-all-card="Chr01B"[\s\S]*class="final-path-all-card-title">Chr01B<\/strong>/);
-  assert.match(html, /data-final-path-all-card="Chr01A"[\s\S]*final-path-log-body[\s\S]*data-final-path-all-card="Chr01B"[\s\S]*final-path-log-body/);
+  assert.match(legacyLogHtml, /<article class="card final-path-card" data-final-path-view-mode="graph"/);
+  assert.doesNotMatch(legacyLogHtml, /data-final-path-view-mode="log"/);
+  assert.doesNotMatch(legacyLogHtml, /final-path-table-summary/);
+
+  const tableHtml = renderAssemblyPage(
+    createState({
+      ...shared,
+      assembly: {
+        ...phasedAssembly,
+        finalPathViewMode: "table",
+      },
+    }),
+  );
+
+  assert.match(tableHtml, /data-final-path-all-card="Chr01A"[\s\S]*final-path-table-summary[\s\S]*<div>Chr01A<\/div>/);
+  assert.match(tableHtml, /data-final-path-all-card="Chr01B"[\s\S]*final-path-table-summary[\s\S]*<div>Chr01B<\/div>/);
 });
 
 test("assembly main view renders a placeholder row for an empty final path in table mode", () => {
