@@ -126,7 +126,7 @@ test("project export page renders assignment bars before placed statistics with 
   assert.match(html, /class="final-path-export-menu is-hidden" data-project-export-menu/);
   assert.match(html, /data-preview-format="png"/);
   assert.match(html, /data-project-export-action="tsv"/);
-  assert.match(html, /data-project-export-action="log"/);
+  assert.doesNotMatch(html, /data-project-export-action="log"/);
   assert.match(html, /data-project-export-action="fasta"/);
   assert.match(html, /data-project-export-action="all"/);
   assert.doesNotMatch(html, /导出图|导出表|导出日志|导出序列|一键导出|导出全部精修任务/);
@@ -163,21 +163,21 @@ test("project export page renders assignment bars before placed statistics with 
 });
 
 for (const [locale, names] of Object.entries({
-  en: ["Layout", "Sequence", "Path Details", "Contig Usage", "Pseudomolecule Preview", "All Assembly Outputs", "Refinement Tasks"],
-  zh: ["组装结构", "组装序列", "路径明细", "Contig 使用统计", "假分子预览图", "全部组装结果", "精修任务"],
+  en: ["Layout", "Sequence", "Path Details", "Pseudomolecule Preview", "All Assembly Outputs", "Refinement Tasks"],
+  zh: ["组装结构", "组装序列", "路径明细", "假分子预览图", "全部组装结果", "精修任务"],
 })) test(`Home export groups named outputs, a side menu, batch and refinement (${locale})`, () => {
   const html = renderProjectExportPage(createState({ locale })).split("data-project-export-menu>")[1].split("</header>")[0];
-  const keys = ["agp", "fasta", "tsv", "log", "preview", "all", "refinement-all"];
+  const keys = ["agp", "fasta", "tsv", "preview", "all", "refinement-all"];
   assert.deepEqual([...html.matchAll(/data-project-export-action="([^"]+)"|data-context-submenu-trigger|role="separator"/g)]
-    .map(m => m[1] || (m[0] === "data-context-submenu-trigger" ? "preview" : "|")), [...keys.slice(0, 5), "|", "all", "|", "refinement-all"]);
+    .map(m => m[1] || (m[0] === "data-context-submenu-trigger" ? "preview" : "|")), [...keys.slice(0, 4), "|", "all", "|", "refinement-all"]);
   assert.deepEqual([...html.matchAll(/<span>([^<]+)<\/span>/g)].map(m => m[1]), names);
-  assert.deepEqual([...html.matchAll(/class="project-export-extension">([^<]+)/g)].map(m => m[1]), [".agp + .components.fa", ".fasta", ".tsv", ".log", ".zip"]);
+  assert.deepEqual([...html.matchAll(/class="project-export-extension">([^<]+)/g)].map(m => m[1]), [".agp + .components.fa", ".fasta", ".tsv", ".zip"]);
   assert.match(html, /data-context-submenu-trigger aria-haspopup="menu" aria-expanded="false"/);
   assert.match(html, /class="context-menu-submenu" data-context-submenu role="menu"/);
   assert.deepEqual([...html.matchAll(/data-preview-format="([^"]+)"/g)].map(m => m[1]), ["svg", "png", "pdf"]);
   assert.doesNotMatch(html, /<details|<summary/);
   const plan = __test.planProjectExportSteps({ kind: "all", baseName: "test", targetPath: "/out" });
-  for (const [index, name] of [names[4], names[2], names[3], names[1], names[0]].entries()) {
+  for (const [index, name] of [names[3], names[2], names[1], names[0]].entries()) {
     const job = { open: true, status: "running", steps: plan, currentStep: plan[index].kind, kind: "all" };
     const progress = renderProjectExportPage(createState({ locale, projectExport: { ...createState().projectExport, job } }));
     assert.ok(progress.includes(` · ${name}</p>`));
@@ -794,7 +794,7 @@ test("project export page hides log action and stats when any final path contain
   assert.match(html, /data-project-export-action="all"/);
   assert.doesNotMatch(html, /data-project-export-action="log"/);
   assert.doesNotMatch(html, /project-export-summary-line/);
-  assert.match(html, /不能导出 Contig 使用统计/);
+  assert.match(html, /无法显示装配统计/);
   assert.doesNotMatch(html, /已使用主组装 Contig 数量/);
 });
 
@@ -1614,12 +1614,44 @@ test("project export all writes one merged artifact per export type", async () =
   assert.deepEqual(binaryWrites.map((item) => item.outputPath), ["/exports/p1_project_path_20260430205930.png"]);
   assert.deepEqual(textWrites.map((item) => item.outputPath), [
     "/exports/p1_project_path_20260430205930.tsv",
-    "/exports/p1_project_path_20260430205930.log",
   ]);
   assert.deepEqual(fastaExports.map((item) => item.outputPath), ["/exports/p1_project_path_20260430205930.fasta"]);
   assert.deepEqual(Object.keys(fastaExports[0].finalPathByChr), ["Chr01", "Chr02"]);
   assert.match(textWrites[0].text, /Chr01\t1\thifiasm:ptg1/);
   assert.match(textWrites[0].text, /Chr02\t1\thifiasm:ptg2/);
+});
+
+test("project export rejects stale log action without prompting", async () => {
+  let state = createState();
+  let prompted = false;
+  const host = {
+    innerHTML: "",
+    addEventListener() {},
+    querySelectorAll() {
+      return [];
+    },
+  };
+  const store = {
+    getState() {
+      return state;
+    },
+    setState(nextState) {
+      state = nextState;
+    },
+  };
+
+  const result = await __test.runProjectExport(host, store, "log", {
+    pickSaveFilePath: async () => {
+      prompted = true;
+      return "/exports/should-not-run.log";
+    },
+    writeFinalPathExportTextFile: async () => {
+      prompted = true;
+    },
+  });
+
+  assert.equal(result, false);
+  assert.equal(prompted, false);
 });
 
 test("project export all sends phased haplotypes to fasta and omits phased parent chr", async () => {
@@ -2370,7 +2402,8 @@ test("Project details stay hidden as a whole even with saved expansion, without 
   const before = JSON.stringify(state), html = renderProjectExportPage(state);
   assert.match(html, /class="project-assembly-statistics" hidden/);
   assert.match(html, /class="project-export-detail-section" hidden aria-labelledby="project-export-detail-title"/);
-  for (const action of ["log", "tsv", "fasta", "all"]) assert.ok(html.includes(`data-project-export-action="${action}"`));
+  for (const action of ["agp", "tsv", "fasta", "all"]) assert.ok(html.includes(`data-project-export-action="${action}"`));
+  assert.doesNotMatch(html, /data-project-export-action="log"/);
   assert.equal(JSON.stringify(state), before);
 });
 

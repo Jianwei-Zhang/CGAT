@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 
 import {
   buildFinalPathLogModel,
-  buildFinalPathLogTsvText,
   canUseFinalPathLog,
 } from "../final-path-log-state.js";
 import { describeFinalPathRefinement } from "../final-path-presentation.js";
@@ -154,63 +153,6 @@ test("buildFinalPathLogModel counts primary appended segment length and hidden-o
     model.otherChrPrimaryRows.map((row) => [row.ctgName, row.finalPathStart, row.finalPathEnd, row.usedByChrNames]),
     [["ptg000002l", 701, 1200, ["Chr02"]]],
   );
-});
-
-test("buildFinalPathLogTsvText exports summary and non-primary detail sections", () => {
-  const model = buildFinalPathLogModel({
-    chrName: "Chr01",
-    finalPathEntry: createFinalPathEntry(),
-    primaryCtgs: [
-      { assemblyCtgId: 1, name: "ptg000001l", originId: "ptg000001l", totalLength: 1000 },
-      { assemblyCtgId: 2, name: "ptg000002l", originId: "ptg000002l", totalLength: 2000 },
-    ],
-    hiddenPrimaryCtgIds: [],
-    primaryDatasetName: "hifiasm",
-  });
-  const text = buildFinalPathLogTsvText(model);
-  const lines = text.trimEnd().split("\n");
-
-  assert.match(lines[0], /^primary_ctg_count\thifiasm\t\t\t\t\t\t\t2\/2$/);
-  assert.match(lines[1], /^primary_ctg_length\thifiasm\t\t\t\t\t\t\t800\/3000$/);
-  assert.equal(lines[2], "section\tdataset\tctg\torigin_id\tstart\tend\tlength_bp\tused_by_chr\tcounted");
-  assert.match(text, /primary_ctg_count\thifiasm\t\t\t\t\t\t\t2\/2/);
-  assert.match(text, /primary_ctg_length\thifiasm\t\t\t\t\t\t\t800\/3000/);
-  assert.doesNotMatch(text, /primary_appended/);
-  assert.doesNotMatch(text, /primary_hidden/);
-  assert.match(text, /support\tflye\tflye:ctg_3\tflye_ctg_3\t401\t700\t300\t\ttrue/);
-});
-
-test("buildFinalPathLogTsvText omits detail header when no detail rows exist", () => {
-  const text = buildFinalPathLogTsvText(buildFinalPathLogModel({
-    chrName: "Chr01",
-    finalPathEntry: {
-      mode: "segments",
-      chrName: "Chr01",
-      segments: [
-        {
-          segmentId: "seg-1",
-          type: "ctg",
-          assemblyCtgId: 1,
-          datasetName: "hifiasm",
-          ctgName: "ptg000001l",
-          originId: "ptg000001l",
-          overallLen: 1000,
-          start: 1,
-          end: 1000,
-        },
-      ],
-    },
-    primaryCtgs: [
-      { assemblyCtgId: 1, name: "ptg000001l", originId: "ptg000001l", totalLength: 1000 },
-    ],
-    hiddenPrimaryCtgIds: [],
-    primaryDatasetName: "hifiasm",
-  }));
-
-  assert.deepEqual(text.trimEnd().split("\n"), [
-    "primary_ctg_count\thifiasm\t\t\t\t\t\t\t1/1",
-    "primary_ctg_length\thifiasm\t\t\t\t\t\t\t1000/1000",
-  ]);
 });
 
 test("canUseFinalPathLog returns false when final path contains reference segments", () => {

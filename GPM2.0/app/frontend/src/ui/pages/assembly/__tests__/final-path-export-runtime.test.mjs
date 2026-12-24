@@ -1203,11 +1203,6 @@ test("runFinalPathExportAction writes sibling PNG TSV FASTA and AGP outputs for 
       "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.tsv",
       "#\tCtg\tOrigin ID\toverall_len\torient\tCtg_start\tCtg_end\tChr_start\tChr_end\n1\tcanu2:Ctg1914\ttig00000001\t43725274\t+\t1\t43725274\t1\t43725274\n2\tGap\tNA\t100\tNA\t1\t100\t43725275\t43725374\n",
     ],
-    [
-      "tsv",
-      "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.log",
-      "primary_ctg_count\t\t\t\t\t\t\t\t0/0\nprimary_ctg_length\t\t\t\t\t\t\t\t0/0\nsection\tdataset\tctg\torigin_id\tstart\tend\tlength_bp\tused_by_chr\tcounted\nsupport\tcanu2\tcanu2:Ctg1914\ttig00000001\t1\t43725274\t43725274\t\ttrue\n",
-    ],
     ["fasta", "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.fasta"],
     ["agp", "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.agp"],
   ]);
@@ -1301,10 +1296,6 @@ test("runFinalPathExportAction writes only sibling PNG and TSV outputs for all e
     [
       "tsv",
       "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.tsv",
-    ],
-    [
-      "tsv",
-      "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.log",
     ],
     ["agp", "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.agp"],
   ]);
@@ -1495,13 +1486,62 @@ test("runFinalPathExportAction keeps FASTA export for partitioned full packages 
   assert.deepEqual(calls, [
     ["png", "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.png"],
     ["tsv", "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.tsv"],
-    ["tsv", "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.log"],
     ["fasta", "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.fasta"],
     ["agp", "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.agp"],
   ]);
 });
 
-test("planFinalPathExportSteps expands all export into png tsv log fasta agp order", () => {
+test("runFinalPathExportAction rejects stale log export action without prompting", async () => {
+  let prompted = false;
+  const store = createStore({
+    session: {
+      workspacePath: "D:\\Desktop\\GPM\\ws1",
+      projectId: 7,
+      projectName: "project1",
+    },
+    assembly: {
+      selectedChrName: "Chr01",
+      finalPathByChr: {
+        Chr01: {
+          mode: "segments",
+          chrName: "Chr01",
+          segments: [
+            {
+              segmentId: "seg-1",
+              type: "ctg",
+              datasetName: "canu2",
+              ctgName: "Ctg1914",
+              originId: "tig00000001",
+              overallLen: 43725274,
+              start: 1,
+              end: 43725274,
+            },
+          ],
+        },
+      },
+    },
+  });
+
+  const result = await runFinalPathExportAction({
+    host: null,
+    store,
+    kind: "log",
+    deps: {
+      pickSaveFilePath: async () => {
+        prompted = true;
+        return "D:\\Desktop\\GPM\\exports\\should-not-run.log";
+      },
+      writeFinalPathExportTextFile: async () => {
+        prompted = true;
+      },
+    },
+  });
+
+  assert.equal(result, false);
+  assert.equal(prompted, false);
+});
+
+test("planFinalPathExportSteps expands all export into png tsv fasta agp order without log", () => {
   assert.deepEqual(
     planFinalPathExportSteps({
       kind: "all",
@@ -1516,10 +1556,6 @@ test("planFinalPathExportSteps expands all export into png tsv log fasta agp ord
       {
         kind: "tsv",
         outputPath: "D:\\Desktop\\GPM\\exports\\project1_Chr01_path.tsv",
-      },
-      {
-        kind: "log",
-        outputPath: "D:\\Desktop\\GPM\\exports\\project1_Chr01_path.log",
       },
       {
         kind: "fasta",
@@ -1547,23 +1583,18 @@ test("planFinalPathExportSteps retains AGP in all export when fasta is unavailab
         kind: "tsv",
         outputPath: "D:\\Desktop\\GPM\\exports\\project1_Chr01_path.tsv",
       },
-      {
-        kind: "log",
-        outputPath: "D:\\Desktop\\GPM\\exports\\project1_Chr01_path.log",
-      },
       { kind: "agp", includeComponents: false, outputPath: "D:\\Desktop\\GPM\\exports\\project1_Chr01_path.agp" },
     ],
   );
 });
 
-test("planFinalPathExportSteps omits log when log export is unavailable", () => {
+test("planFinalPathExportSteps returns no steps for removed log kind", () => {
   assert.deepEqual(
     planFinalPathExportSteps({
       kind: "all",
       baseName: "project1_Chr01_path",
       targetPath: "D:\\Desktop\\GPM\\exports",
       canExportFasta: false,
-      canExportLog: false,
     }),
     [
       {
@@ -1582,7 +1613,6 @@ test("planFinalPathExportSteps omits log when log export is unavailable", () => 
       kind: "log",
       baseName: "project1_Chr01_path",
       targetPath: "D:\\Desktop\\GPM\\exports\\project1_Chr01_path.log",
-      canExportLog: false,
     }),
     [],
   );

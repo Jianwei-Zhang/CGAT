@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  buildProjectExportLogText,
   buildProjectExportStatsModel,
 } from "../project-export-state.js";
 
@@ -90,7 +89,8 @@ test("project export stats aggregate primary usage and assignment without ref se
   assert.equal(model.assignment.unassignedCount, 1);
   assert.equal(model.assignment.unassignedBp, 500);
   assert.equal(model.supportRows.length, 1);
-  assert.match(buildProjectExportLogText(model), /support\tChr01\tflye\tflye:contig_10\tcontig_10/);
+  assert.equal(model.supportRows[0].datasetName, "flye");
+  assert.equal(model.supportRows[0].originId, "contig_10");
 });
 
 test("project export stats count hidden primary contigs from per-chr main-track state", () => {
@@ -183,9 +183,7 @@ test("project export stats disable all statistics when any final path contains r
   });
 
   assert.equal(model.statsDisabledByRef, true);
-  assert.equal(model.canExportLog, false);
   assert.deepEqual(model.refChrNames, ["Chr01"]);
   assert.equal(model.primaryCount.used, 0);
   assert.equal(model.supportRows.length, 0);
-  assert.equal(buildProjectExportLogText(model), "");
 });

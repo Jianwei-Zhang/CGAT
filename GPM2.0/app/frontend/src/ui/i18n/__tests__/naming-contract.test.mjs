@@ -122,14 +122,15 @@ for (const locale of ["en", "zh"]) {
     const logModel = { primaryDatasetName: "Primary_RAW", primaryCount: { used: 0, total: 1, appended: 0, hidden: 0 },
       primaryLength: { usedBp: 0, totalBp: 100, appendedBp: 0, hiddenBp: 0 },
       supportRows: [{ datasetName: "MiXeD_ds", originId: "origin_ctg_RAW", finalPathStart: 1, finalPathEnd: 100, lengthBp: 100 }], otherChrPrimaryRows: [] };
-    const log = renderFinalPathCard({ projectName: "MiXeD_Project", chrName: entry.chrName, finalPathEntry: entry,
-      viewMode: "log", finalPathLogModel: logModel }, { i18n: getMessages(locale, "assembly") });
+    const table = renderFinalPathCard({ projectName: "MiXeD_Project", chrName: entry.chrName, finalPathEntry: entry,
+      viewMode: "table", finalPathLogModel: logModel }, { i18n: getMessages(locale, "assembly") });
     const copy = getMessages(locale, "assembly").page;
-    assert.ok(log.includes(`>${copy.finalPathCtgCol}</th>`));
-    assert.ok(log.includes(`>${copy.finalPathDetailRange}</th>`));
-    assert.ok(log.includes(`>${copy.finalPathDetailLength}</th>`));
-    assert.ok(!log.includes(`>${copy.finalPathDetailUsedBy}</th>`));
-    assert.doesNotMatch(log, /<th>(?:origin_id|start|end|length_bp|used_by_chr)<\/th>/);
-    assert.ok(log.includes("MiXeD_ds:origin_ctg_RAW"));
+    assert.ok(table.includes(`class="final-path-table-summary"`));
+    assert.ok(table.includes(`>${copy.finalPathTableSummaryTitle}</span>`));
+    assert.ok(table.includes(copy.finalPathLogPrimaryCount));
+    assert.ok(table.includes(copy.finalPathLogPrimaryLength));
+    assert.doesNotMatch(table, /data-final-path-view-mode="log"/);
+    assert.doesNotMatch(table, /<th>(?:origin_id|start|end|length_bp|used_by_chr)<\/th>/);
+    assert.ok(table.includes("MiXeD_ds:ctgRaw"));
   });
 }

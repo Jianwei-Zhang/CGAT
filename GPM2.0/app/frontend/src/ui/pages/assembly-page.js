@@ -2278,7 +2278,7 @@ function rerenderBatchDeleteProgress(host, store) {
 
 function refreshFinalPathLogAfterPrimaryHiddenPatch(host, store) {
   const state = store.getState();
-  if (normalizeFinalPathViewMode(state.assembly?.finalPathViewMode) !== "log") {
+  if (normalizeFinalPathViewMode(state.assembly?.finalPathViewMode) !== "table") {
     return false;
   }
   rerenderAssemblyMainTab(host, store);

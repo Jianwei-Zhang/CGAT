@@ -12,6 +12,7 @@ import {
   FINAL_PATH_ALL_KEY,
   buildFinalPathEntry,
   getCurrentChrFinalPath,
+  normalizeFinalPathViewMode,
   resolveCurrentFinalPathChrName,
   resolveFinalPathSelectionKey,
 } from "./final-path-state.js";
@@ -187,43 +188,50 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
       })
       : null);
   const phasedFinalPathOptions = buildPhasedFinalPathOptions(assembly);
+  const normalizedViewMode = normalizeFinalPathViewMode(assembly.finalPathViewMode);
+  const needsTableSummary = normalizedViewMode === "table";
   const graphPreviewState = getFinalPathGraphPreviewState();
   const graphPreviewSegmentOrder =
-    String(assembly.finalPathViewMode || "").trim() === "graph"
+    normalizedViewMode === "graph"
     && String(graphPreviewState?.selectedChrName || "").trim() === currentFinalPathChrName
       ? graphPreviewState.previewSegmentOrder
       : null;
-  const manualRefinementResults = Array.isArray(state?.projectExport?.manualRefinementResults)
+  const manualRefinementResults = needsTableSummary
+    && Array.isArray(state?.projectExport?.manualRefinementResults)
     && Number(state?.projectExport?.projectId || 0) === Number(session.projectId || 0)
     ? state.projectExport.manualRefinementResults
     : null;
-  const finalPathLogModel = buildFinalPathLogModel({
-    chrName: currentFinalPathChrName,
-    finalPathEntry: currentFinalPath,
-    finalPathByChr: assembly.finalPathByChr,
-    primaryCtgs: assembly.chrCtgs,
-    hiddenPrimaryCtgIds: assembly.hiddenPrimaryCtgIds,
-    primaryDatasetName,
-    grtBaselineEntry: assembly.grtProjectView?.baselineFinalPathByChr?.[currentFinalPathChrName] || null,
-    manualRefinementResults,
-  });
-  const finalPathEntriesWithLog = finalPathDisplayEntries.map((entry) => ({
-    ...entry,
-    graphPreviewSegmentOrder:
-      String(assembly.finalPathViewMode || "").trim() === "graph"
-      && String(graphPreviewState?.selectedChrName || "").trim() === entry.chrName
-        ? graphPreviewState.previewSegmentOrder
-        : null,
-    finalPathLogModel: buildFinalPathLogModel({
-      chrName: entry.chrName,
-      finalPathEntry: entry.finalPathEntry,
+  const finalPathLogModel = needsTableSummary
+    ? buildFinalPathLogModel({
+      chrName: currentFinalPathChrName,
+      finalPathEntry: currentFinalPath,
       finalPathByChr: assembly.finalPathByChr,
       primaryCtgs: assembly.chrCtgs,
       hiddenPrimaryCtgIds: assembly.hiddenPrimaryCtgIds,
       primaryDatasetName,
-      grtBaselineEntry: assembly.grtProjectView?.baselineFinalPathByChr?.[entry.chrName] || null,
+      grtBaselineEntry: assembly.grtProjectView?.baselineFinalPathByChr?.[currentFinalPathChrName] || null,
       manualRefinementResults,
-    }),
+    })
+    : null;
+  const finalPathEntriesWithLog = finalPathDisplayEntries.map((entry) => ({
+    ...entry,
+    graphPreviewSegmentOrder:
+      normalizedViewMode === "graph"
+      && String(graphPreviewState?.selectedChrName || "").trim() === entry.chrName
+        ? graphPreviewState.previewSegmentOrder
+        : null,
+    finalPathLogModel: needsTableSummary
+      ? buildFinalPathLogModel({
+        chrName: entry.chrName,
+        finalPathEntry: entry.finalPathEntry,
+        finalPathByChr: assembly.finalPathByChr,
+        primaryCtgs: assembly.chrCtgs,
+        hiddenPrimaryCtgIds: assembly.hiddenPrimaryCtgIds,
+        primaryDatasetName,
+        grtBaselineEntry: assembly.grtProjectView?.baselineFinalPathByChr?.[entry.chrName] || null,
+        manualRefinementResults,
+      })
+      : null,
   }));
   const degapRenderDeps = { escapeAttr, escapeHtml, i18n };
   // Existing DEGAP jobs still belong to their own chromosome. Empty legacy

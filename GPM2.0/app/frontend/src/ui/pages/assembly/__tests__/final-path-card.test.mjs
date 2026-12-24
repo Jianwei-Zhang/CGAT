@@ -30,11 +30,9 @@ function createI18n() {
       finalPathTable: "表",
       finalPathDegap: "DEGAP",
       finalPathDegapControls: "DEGAP 图控件",
-      finalPathLog: "日志",
       finalPathExport: "导出",
       finalPathExportPng: "图(.png)",
       finalPathExportTsv: "表(.tsv)",
-      finalPathExportLog: "日志(.log)",
       finalPathExportFasta: "序列(.fasta)",
       finalPathExportDegapJobs: "DEGAP-JOBS",
       finalPathExportAll: "全部",
@@ -47,13 +45,14 @@ function createI18n() {
       finalPathCtgEndCol: "Ctg_end",
       finalPathChrStartCol: "路径起点",
       finalPathChrEndCol: "Chr_end",
+      finalPathTableSummaryTitle: "统计与构成",
+      finalPathTableSummaryPrimary: "主组装",
       finalPathLogPrimaryCount: "已使用主组装 Contig 数量",
       finalPathLogPrimaryLength: "已使用主组装 Contig 长度",
       finalPathLogAppended: "实际追加",
       finalPathLogHidden: "主图已隐藏",
       finalPathLogSupportTitle: "辅助组装 Contig 使用情况",
       finalPathLogOtherChrTitle: "重复主组装 Contig 使用情况",
-      finalPathLogNoRows: "暂无记录",
       finalPathRestoreGrtBaseline: "↺ 预计算路径",
       finalPathRestoreGrtBaselineHint: "恢复为 Linking Inter-assembly Units for Genome Zipping 算法生成的预计算路径",
       finalPathRestoreGrtBaselineCurrent: "当前已是 Linking Inter-assembly Units for Genome Zipping 算法生成的预计算路径",
@@ -141,8 +140,9 @@ test("renderFinalPathCard migrates the legacy DEGAP view to Graph and embeds DEG
     },
   );
 
-  assert.match(html, /data-final-path-view-mode="graph"[\s\S]*data-final-path-view-mode="table"[\s\S]*data-final-path-view-mode="log"/);
-  assert.doesNotMatch(html, /data-final-path-view-mode="degap"/);
+  assert.match(html, /data-final-path-view-mode="graph"[\s\S]*data-final-path-view-mode="table"/);
+  assert.doesNotMatch(html, /data-final-path-view-mode="(?:degap|log)"/);
+  assert.doesNotMatch(html, /data-final-path-export-action="log"/);
   assert.match(html, /<article class="card final-path-card" data-final-path-view-mode="graph"/);
   assert.match(html, /data-degap-runtime/);
   assert.match(html, /data-degap-settings-modal/);
@@ -607,13 +607,13 @@ test("renderFinalPathCard graph mode renders ctg + gap segments", () => {
   assert.match(html, /data-final-path-segment-id="seg-2"[^>]*data-final-path-slot-mid="[^"]+"/);
 });
 
-test("renderFinalPathCard shows log tab and renders compact log metrics when final path has segments", () => {
+test("renderFinalPathCard removes log tab and embeds collapsed summary with shared-primary row badge in table mode", () => {
   const html = renderFinalPathCard(
     {
       projectName: "projA",
       chrName: "Chr01",
       finalPathEntry: createEntry(),
-      viewMode: "log",
+      viewMode: "table",
       trackViewportPx: 800,
       primaryDatasetName: "hifiasm",
       finalPathLogModel: {
@@ -677,17 +677,11 @@ test("renderFinalPathCard shows log tab and renders compact log metrics when fin
             finalPathEnd: 1801,
             lengthBp: 501,
           },
-          {
-            datasetName: "flye",
-            ctgName: "Ctg11",
-            originId: "contig_99",
-            finalPathStart: 1802,
-            finalPathEnd: 2302,
-            lengthBp: 501,
-          },
         ],
         otherChrPrimaryRows: [
           {
+            segmentId: "seg-1",
+            assemblyCtgId: 9,
             datasetName: "hifiasm",
             ctgName: "Ctg9",
             originId: "utig4-001122l",
@@ -705,10 +699,14 @@ test("renderFinalPathCard shows log tab and renders compact log metrics when fin
     },
   );
 
-  assert.match(html, /data-final-path-view-mode="log"/);
-  assert.match(html, /data-final-path-export-action="log"/);
-  assert.match(html, />日志<\/button>/);
-  assert.doesNotMatch(html, /<details class="final-path-log-metric">/);
+  assert.doesNotMatch(html, /data-final-path-view-mode="log"/);
+  assert.doesNotMatch(html, /data-final-path-export-action="log"/);
+  assert.doesNotMatch(html, />日志<\/button>/);
+  assert.match(html, /<details class="final-path-table-summary">/);
+  assert.doesNotMatch(html, /<details class="final-path-table-summary" open/);
+  assert.match(html, /<span class="final-path-table-summary-label">统计与构成<\/span>/);
+  assert.match(html, /<span class="final-path-table-summary-pill">主组装 <strong>2\/3<\/strong><\/span>/);
+  assert.match(html, /<span class="final-path-table-summary-pill is-shared">主轨重复 <strong>1<\/strong><\/span>/);
   assert.match(html, /final-path-log-stat/);
   assert.match(html, /final-path-log-ratio-segment is-appended/);
   assert.match(html, /final-path-log-ratio-segment is-log-hidden/);
@@ -723,64 +721,52 @@ test("renderFinalPathCard shows log tab and renders compact log metrics when fin
   assert.match(html, /2,100\/5,000/);
   assert.match(html, /实际追加/);
   assert.match(html, /主图已隐藏/);
-  assert.match(html, /class="final-path-log-table-wrap final-path-log-detail-wrap"/);
-  assert.match(html, /<table class="final-path-log-detail-table">/);
-  assert.doesNotMatch(html, /rowspan=/);
-  assert.doesNotMatch(html, /<th>Type<\/th>/);
-  assert.match(html, /<th class="final-path-log-col-contig">Ctg<\/th>/);
-  assert.match(html, /<th class="final-path-log-col-range">路径区间 \(bp\)<\/th>/);
-  assert.match(html, /<th class="final-path-log-col-used-by">Used by chromosomes<\/th>/);
-  assert.match(html, /class="final-path-log-kind-badge is-support"[^>]*data-app-tooltip="辅助组装 Contig 使用情况">辅助<\/span>/);
-  assert.match(html, /class="final-path-log-contig-name"[^>]*data-app-tooltip="flye:contig_98"[^>]*>flye:contig_98<\/span>/);
-  assert.match(html, /class="final-path-log-contig-name"[^>]*data-app-tooltip="flye:contig_99"[^>]*>flye:contig_99<\/span>/);
-  assert.match(html, /class="final-path-log-kind-badge is-other-chr"[^>]*data-app-tooltip="重复主组装 Contig 使用情况（亦用于 Chr02）">主轨重复<\/span>/);
-  assert.match(html, /class="final-path-log-contig-name"[^>]*data-app-tooltip="hifiasm:utig4-001122l"[^>]*>hifiasm:utig4-001122l<\/span>/);
-  assert.doesNotMatch(html, /<h5>辅助组装 Contig 使用情况<\/h5>/);
-  assert.doesNotMatch(html, /<h5>重复主组装 Contig 使用情况<\/h5>/);
-  assert.match(html, /flye:contig_98/);
-  assert.match(html, /Chr02/);
+  assert.doesNotMatch(html, /final-path-log-detail-table/);
+  assert.doesNotMatch(html, /辅助组装 Contig 使用情况/);
+  assert.match(html, /class="final-path-shared-tag"[^>]*data-app-tooltip="重复主组装 Contig（亦用于 Chr02）">主轨重复<\/span>/);
 });
 
-test("renderFinalPathCard log mode uses compact contribution strip with info tooltip and omits redundant chromosomes column when only support rows exist", () => {
-  const html = renderFinalPathCard(
+test("renderFinalPathCard table summary uses compact contribution strip with info tooltip and stays absent in graph mode", () => {
+  const logModel = {
+    chrName: "Chr01",
+    primaryDatasetName: "hifiasm",
+    primaryCount: { used: 1, total: 2, appended: 1, hidden: 0, appendedRows: [], hiddenRows: [] },
+    primaryLength: { usedBp: 1200, totalBp: 3000, appendedBp: 1200, hiddenBp: 0, appendedRows: [], hiddenRows: [] },
+    supportRows: [
+      {
+        datasetName: "DS2",
+        ctgName: "ptg000010l",
+        originId: "ptg000010l",
+        finalPathStart: 1,
+        finalPathEnd: 5000,
+        lengthBp: 5000,
+      },
+    ],
+    otherChrPrimaryRows: [],
+    contribution: {
+      hasBaseline: true,
+      lgzRetainedBp: 48_109_146,
+      autoRefinementBp: 0,
+      autoTaskCount: 0,
+      manualRefinementBp: 0,
+      manualTaskCount: 0,
+      refinementTotalBp: 0,
+      refinementTaskCount: 0,
+      otherUnattributedBp: 0,
+      unresolvedGapCount: 0,
+      zeroBpManualTaskConfirmed: false,
+      zeroBpManualTaskCount: 0,
+    },
+  };
+  const tableHtml = renderFinalPathCard(
     {
       projectName: "projA",
       chrName: "Chr01",
       finalPathEntry: createEntry(),
-      viewMode: "log",
+      viewMode: "table",
       trackViewportPx: 800,
       primaryDatasetName: "hifiasm",
-      finalPathLogModel: {
-        chrName: "Chr01",
-        primaryDatasetName: "hifiasm",
-        primaryCount: { used: 1, total: 2, appended: 1, hidden: 0, appendedRows: [], hiddenRows: [] },
-        primaryLength: { usedBp: 1200, totalBp: 3000, appendedBp: 1200, hiddenBp: 0, appendedRows: [], hiddenRows: [] },
-        supportRows: [
-          {
-            datasetName: "DS2",
-            ctgName: "ptg000010l",
-            originId: "ptg000010l",
-            finalPathStart: 1,
-            finalPathEnd: 5000,
-            lengthBp: 5000,
-          },
-        ],
-        otherChrPrimaryRows: [],
-        contribution: {
-          hasBaseline: true,
-          lgzRetainedBp: 48_109_146,
-          autoRefinementBp: 0,
-          autoTaskCount: 0,
-          manualRefinementBp: 0,
-          manualTaskCount: 0,
-          refinementTotalBp: 0,
-          refinementTaskCount: 0,
-          otherUnattributedBp: 0,
-          unresolvedGapCount: 0,
-          zeroBpManualTaskConfirmed: false,
-          zeroBpManualTaskCount: 0,
-        },
-      },
+      finalPathLogModel: logModel,
     },
     {
       ...createDeps(),
@@ -788,17 +774,35 @@ test("renderFinalPathCard log mode uses compact contribution strip with info too
     },
   );
 
-  assert.match(html, /class="final-path-log-contrib-strip"/);
-  assert.match(html, /class="final-path-log-info-btn"[^>]*data-app-tooltip="仅统计当前 Final Path 中有实际序列保留或贡献的任务/);
-  assert.doesNotMatch(html, /<p class="muted final-path-log-note">/);
-  assert.match(html, /48,109,146 bp/);
-  assert.doesNotMatch(html, /<span class="final-path-log-contrib-chip-label">其他 \/ 未归因<\/span>/);
-  assert.doesNotMatch(html, /final-path-log-col-used-by/);
-  assert.match(html, /DS2:ptg000010l/);
-  assert.match(html, /1 – 5,000/);
+  assert.match(tableHtml, /<details class="final-path-table-summary">/);
+  assert.match(tableHtml, /<span class="final-path-table-summary-pill">LGZ <strong>48\.1 Mb<\/strong><\/span>/);
+  assert.match(tableHtml, /<span class="final-path-log-contrib-chip-label">精修贡献<\/span>\s*<strong class="final-path-log-contrib-chip-value">0 bp<\/strong>/);
+  assert.match(tableHtml, /class="final-path-log-contrib-strip"/);
+  assert.match(tableHtml, /class="final-path-log-info-btn"[^>]*data-app-tooltip="仅统计当前 Final Path 中有实际序列保留或贡献的任务/);
+  assert.doesNotMatch(tableHtml, /<p class="muted final-path-log-note">/);
+  assert.match(tableHtml, /48,109,146 bp/);
+  assert.doesNotMatch(tableHtml, /<span class="final-path-log-contrib-chip-label">其他 \/ 未归因<\/span>/);
+  assert.doesNotMatch(tableHtml, /final-path-shared-tag/);
+
+  const graphHtml = renderFinalPathCard(
+    {
+      projectName: "projA",
+      chrName: "Chr01",
+      finalPathEntry: createEntry(),
+      viewMode: "graph",
+      trackViewportPx: 800,
+      primaryDatasetName: "hifiasm",
+      finalPathLogModel: logModel,
+    },
+    {
+      ...createDeps(),
+      i18n: createI18n(),
+    },
+  );
+  assert.doesNotMatch(graphHtml, /final-path-table-summary/);
 });
 
-test("renderFinalPathCard hides empty log detail sections", () => {
+test("renderFinalPathCard falls back legacy log viewMode to graph even when final path has segments", () => {
   const html = renderFinalPathCard(
     {
       projectName: "projA",
@@ -833,10 +837,10 @@ test("renderFinalPathCard hides empty log detail sections", () => {
     },
   );
 
-  assert.match(html, /已使用主组装 Contig 数量/);
-  assert.doesNotMatch(html, /辅助组装 Contig 使用情况/);
-  assert.doesNotMatch(html, /重复主组装 Contig 使用情况/);
-  assert.doesNotMatch(html, /暂无记录/);
+  assert.match(html, /<article class="card final-path-card" data-final-path-view-mode="graph"/);
+  assert.doesNotMatch(html, /data-final-path-view-mode="log"/);
+  assert.doesNotMatch(html, /data-final-path-export-action="log"/);
+  assert.doesNotMatch(html, /final-path-table-summary/);
 });
 
 test("renderFinalPathCard falls back to graph and hides log controls when log mode is requested for an empty path", () => {

@@ -9,11 +9,6 @@ import {
   resolveFinalPathSegmentDisplayName,
   resolveFinalPathSegmentLengthBp,
 } from "./final-path-state.js";
-import {
-  buildFinalPathLogModel,
-  buildFinalPathLogTsvText,
-  canUseFinalPathLog,
-} from "./final-path-log-state.js";
 import { renderFinalPathCard } from "./final-path-card.js";
 import { pickDirectoryPath, pickSaveFilePath } from "../../../services/backend-api.js";
 import {
@@ -527,10 +522,9 @@ export function planFinalPathExportSteps({
   baseName,
   targetPath,
   canExportFasta = true,
-  canExportLog = true,
 }) {
   const normalizedKind = normalizeString(kind).toLowerCase();
-  const kinds = ["png", "tsv", ...(canExportLog ? ["log"] : []), ...(canExportFasta ? ["fasta"] : []), "agp"];
+  const kinds = ["png", "tsv", ...(canExportFasta ? ["fasta"] : []), "agp"];
   const planned = normalizedKind === "all" ? kinds
     : [...kinds, "svg", "pdf", "refinement-current-chr", "refine-jobs", "degap-jobs"].filter(kind => kind === normalizedKind);
   return planned.map(kind => ({ kind,
@@ -740,12 +734,6 @@ export async function resolveFinalPathExportTarget({ state, kind, baseName, deps
       filters: [{ name: "TSV", extensions: ["tsv"] }],
     }, state);
   }
-  if (normalizedKind === "log") {
-    return pickSaveFilePathImpl({
-      defaultPath: `${baseName}.log`,
-      filters: [{ name: "LOG", extensions: ["log"] }],
-    }, state);
-  }
   if (normalizedKind === "agp") {
     return pickAgpExportPath(pickSaveFilePathImpl, baseName, state);
   }
@@ -768,30 +756,6 @@ export async function resolveFinalPathExportTarget({ state, kind, baseName, deps
     return pickDirectoryPathImpl(state);
   }
   return "";
-}
-
-function buildFinalPathLogModelForState(state, finalPathEntry) {
-  const assembly = state?.assembly || {};
-  const currentProject = getCurrentProject(state);
-  const primaryDatasetName = getDatasetNameById(
-    state?.initializer?.datasets || [],
-    currentProject?.primaryDatasetId,
-  );
-  const chrName = resolveCurrentFinalPathChrName(assembly) || finalPathEntry?.chrName;
-  const manualRefinementResults = Array.isArray(state?.projectExport?.manualRefinementResults)
-    && Number(state?.projectExport?.projectId || 0) === Number(state?.session?.projectId || 0)
-    ? state.projectExport.manualRefinementResults
-    : null;
-  return buildFinalPathLogModel({
-    chrName,
-    finalPathEntry,
-    finalPathByChr: assembly.finalPathByChr,
-    primaryCtgs: assembly.chrCtgs,
-    hiddenPrimaryCtgIds: assembly.hiddenPrimaryCtgIds,
-    primaryDatasetName,
-    grtBaselineEntry: assembly.grtProjectView?.baselineFinalPathByChr?.[chrName] || null,
-    manualRefinementResults,
-  });
 }
 
 export function confirmedAgpOutputs(result, state) {
@@ -849,14 +813,6 @@ export async function runFinalPathExportStep({
     await writeTextFileImpl({
       outputPath: step.outputPath,
       text: buildFinalPathTsvText(finalPathEntry),
-      stateOrLocale: state,
-    });
-    return { outputPath: step.outputPath };
-  }
-  if (step?.kind === "log") {
-    await writeTextFileImpl({
-      outputPath: step.outputPath,
-      text: buildFinalPathLogTsvText(buildFinalPathLogModelForState(state, finalPathEntry)),
       stateOrLocale: state,
     });
     return { outputPath: step.outputPath };
@@ -957,16 +913,12 @@ export async function launchFinalPathExportJob({
     return false;
   }
   const normalizedKind = normalizeString(kind).toLowerCase();
-  if (!normalizedKind) {
+  if (!normalizedKind || normalizedKind === "log") {
     return false;
   }
   const refinementScope = resolveManualRefinementScopeFromKind(normalizedKind);
   const finalPathEntry = getCurrentChrFinalPath(assembly);
   if (!refinementScope && !finalPathEntry) {
-    return false;
-  }
-  const canExportLog = finalPathEntry ? canUseFinalPathLog(finalPathEntry) : false;
-  if (normalizedKind === "log" && !canExportLog) {
     return false;
   }
   const currentChrName = resolveCurrentFinalPathChrName(assembly);
@@ -1045,7 +997,6 @@ export async function launchFinalPathExportJob({
     baseName,
     targetPath,
     canExportFasta: canProjectExportFinalPathFasta(state),
-    canExportLog,
   });
   if (!steps.length) {
     return false;
@@ -1140,11 +1091,7 @@ export async function runFinalPathExportAction({
     return false;
   }
   const normalizedKind = normalizeString(kind).toLowerCase();
-  if (!normalizedKind) {
-    return false;
-  }
-  const canExportLog = canUseFinalPathLog(finalPathEntry);
-  if (normalizedKind === "log" && !canExportLog) {
+  if (!normalizedKind || normalizedKind === "log") {
     return false;
   }
   const exportTimestamp = resolveExportTimestamp(deps);
@@ -1176,7 +1123,6 @@ export async function runFinalPathExportAction({
       baseName,
       targetPath,
       canExportFasta: canProjectExportFinalPathFasta(state),
-      canExportLog,
     }),
     displaySteps: normalizedKind === "degap-jobs" ? buildDegapJobsDisplaySteps(state) : [],
   });

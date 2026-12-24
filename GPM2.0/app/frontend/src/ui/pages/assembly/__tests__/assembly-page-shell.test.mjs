@@ -1077,7 +1077,7 @@ test("batch hide patches member DOM without replacing the assembly tab body", as
   assert.deepEqual(patchedHiddenIds, [[2]]);
 });
 
-test("single hide refreshes final path log after local hidden patch", async () => {
+test("single hide refreshes final path summary after local hidden patch in table mode", async () => {
   const host = {
     closest() {
       return null;
@@ -1086,7 +1086,7 @@ test("single hide refreshes final path log after local hidden patch", async () =
   const store = createStore(
     createState({
       assembly: {
-        finalPathViewMode: "log",
+        finalPathViewMode: "table",
         hiddenPrimaryCtgIds: [],
       },
     }),
