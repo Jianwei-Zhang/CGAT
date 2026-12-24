@@ -35,10 +35,14 @@ export function restoreChromosomeView(store, chrName, state = store.getState()) 
     primaryDsCtgLen: _primaryLen,
     primaryDsCtgLenBp: _primaryLenBp,
     primaryTrackDatasetId: _primaryDatasetId,
+    showReference: _showReference,
     ...prefs
   } = snapshot.trackView;
   const liveTrackView = state.assembly?.trackView || {};
   const stickyPatch = {};
+  if (liveTrackView.showReference === false) {
+    stickyPatch.showReference = false;
+  }
   if (liveTrackView.hiddenSupportCtgs) {
     stickyPatch.hiddenSupportCtgs = liveTrackView.hiddenSupportCtgs;
   }

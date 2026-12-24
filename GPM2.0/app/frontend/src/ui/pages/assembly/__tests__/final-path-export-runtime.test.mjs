@@ -1860,3 +1860,100 @@ test("paired AGP uses the basename even if the native save picker omits the exte
   assert.deepEqual((await runFinalPathExportStep(args)).outputPaths, [step.outputPath,"/out/chr1.components.fa"]);
   await assert.rejects(runFinalPathExportStep({...args,deps:{exportFinalPathAgp:async()=>({})}}), /no confirmed file list/);
 });
+
+test("dual-track SVG export shares the scene builder between live Graph and Table fallback with embedded row labels and light styles", async () => {
+  const entry = {
+    mode: "segments",
+    chrName: "Chr01",
+    totalLength: 50000,
+    segments: [
+      {
+        segmentId: "seg-1",
+        type: "ctg",
+        assemblyCtgId: 11,
+        datasetName: "DS1",
+        ctgName: "ctg1",
+        overallLen: 50000,
+        start: 1,
+        end: 50000,
+        source: { dataset: "DS1", contig: "ctg1" },
+      },
+    ],
+  };
+  const makeState = (viewMode) => ({
+    locale: "en",
+    session: { workspacePath: "/ws/demo", projectId: 7, projectName: "Demo" },
+    initializer: { datasets: [{ datasetId: 1, name: "DS1" }], existingProjects: [{ projectId: 7, primaryDatasetId: 1 }] },
+    assembly: {
+      selectedChrName: "Chr01",
+      referenceGenomeId: 2,
+      chromosomes: [{ chrName: "Chr01", chrLength: 100000, referenceChrId: 4 }],
+      finalPathViewMode: viewMode,
+      trackView: { alignmentLength: 10000, minIdentityPct: 0 },
+      finalPathTrackView: {},
+      finalPathByChr: { Chr01: entry },
+      refTrackMembers: [{ referenceChrName: "Chr01", segmentStartBp: 1, segmentEndBp: 100000 }],
+      chrCtgs: [],
+      supportChrCtgs: [],
+      supportMirroredCtgs: [],
+    },
+  });
+  const listFinalPathReferenceHits = async () => ({
+    projectId: 7,
+    chrName: "Chr01",
+    referenceChrId: 4,
+    chrLength: 100000,
+    items: [{
+      sourceIndex: 0,
+      status: "resolved",
+      hits: [{
+        hitId: 5, sourceSeqId: 9, queryStart: 1, queryEnd: 50000, queryOffset: 0,
+        refStart: 1, refEnd: 50000, strand: "+", identityPct: 97, alignLength: 50000, approximate: false,
+      }],
+    }],
+  });
+  const outputs = {};
+  const liveHost = {
+    querySelector(selector) {
+      if (selector === "[data-final-path-graph-viewport]") {
+        return { clientWidth: 800, clientHeight: 216, scrollLeft: 0, scrollTop: 0 };
+      }
+      return null;
+    },
+  };
+  const tableHost = { querySelector: () => null };
+
+  await runFinalPathExportStep({
+    step: { kind: "svg", outputPath: "/out/live.svg" },
+    finalPathEntry: entry,
+    state: makeState("graph"),
+    host: liveHost,
+    deps: {
+      listFinalPathReferenceHits,
+      writeFinalPathExportTextFile: async ({ outputPath, text }) => { outputs[outputPath] = text; },
+    },
+  });
+  await runFinalPathExportStep({
+    step: { kind: "svg", outputPath: "/out/table.svg" },
+    finalPathEntry: entry,
+    state: makeState("table"),
+    host: tableHost,
+    deps: {
+      getMeasuredTrackViewportPx: () => 800,
+      listFinalPathReferenceHits,
+      writeFinalPathExportTextFile: async ({ outputPath, text }) => { outputs[outputPath] = text; },
+    },
+  });
+
+  const liveSvg = outputs["/out/live.svg"];
+  const tableSvg = outputs["/out/table.svg"];
+  assert.ok(liveSvg && tableSvg);
+  assert.equal(liveSvg, tableSvg, "live Graph and Table-triggered dual-track SVG exports must match identically");
+  // Width includes embedded 136px gutter (800 + 136 = 936) and height 216.
+  assert.match(liveSvg, /width="936" height="216" viewBox="0 0 936 216"/);
+  assert.match(liveSvg, /final-path-export-row-label is-ref[^>]*>Chr01 \[R\]<\/text>/);
+  assert.match(liveSvg, /final-path-export-row-label"[^>]*>Final Path<\/text>/);
+  assert.match(liveSvg, /final-path-ref-bar/);
+  assert.match(liveSvg, /final-path-ref-ribbon/);
+  assert.doesNotMatch(liveSvg, /data-final-path-selected|data-final-path-selection-overlay|data-final-path-ref-status/);
+});

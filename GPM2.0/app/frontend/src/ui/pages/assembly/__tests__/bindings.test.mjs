@@ -2098,3 +2098,85 @@ test("homepage chromosome navigation is repeatable without clearing live assembl
   assert.equal(state.assembly.error, "");
   assert.deepEqual(calls.at(-1), ["load", "Chr02", { keepCurrentChr: true, keepCurrentCtg: false }]);
 });
+
+test("bindings toggle showReference, persist preference, retry errors, and refresh Final Path on Main alignment filter edits", () => {
+  let state = createState();
+  state.assembly.referenceGenomeId = 2;
+  state.assembly.selectedChrName = "Chr01";
+  state.assembly.chromosomes = [{ chrName: "Chr01", chrLength: 90000 }];
+  state.assembly.finalPathViewMode = "graph";
+  state.assembly.trackView = { alignmentLength: 10000, minIdentityPct: 0 };
+  const store = createStore(state);
+
+  const toggleListeners = new Map();
+  const retryListeners = new Map();
+  const toggleBtn = {
+    dataset: { finalPathReferenceToggle: "1" },
+    addEventListener(type, fn) { toggleListeners.set(type, fn); },
+  };
+  const retryBtn = {
+    dataset: { finalPathReferenceRetry: "1" },
+    addEventListener(type, fn) { retryListeners.set(type, fn); },
+  };
+  const alignListeners = new Map();
+  const alignInput = {
+    value: "20000",
+    readOnly: false,
+    addEventListener(type, fn) { alignListeners.set(type, fn); },
+    closest() { return null; },
+  };
+  const host = {
+    querySelector(selector) {
+      if (selector === "#assembly-track-alignment-length") return alignInput;
+      return null;
+    },
+    querySelectorAll(selector) {
+      if (selector === "[data-final-path-reference-toggle='1']") return [toggleBtn];
+      if (selector === "[data-final-path-reference-retry='1']") return [retryBtn];
+      return [];
+    },
+    addEventListener() {},
+  };
+
+  let fpRerenders = 0;
+  let mainRerenders = 0;
+  let persists = 0;
+  const ensureCalls = [];
+  const deps = createBindingDeps({
+    rerenderAssemblyMainTab() { mainRerenders += 1; },
+    rerenderFinalPathCard() { fpRerenders += 1; },
+    persistMainTrackViewState() { persists += 1; },
+    ensureFinalPathReferenceEvidence(_host, _store, _deps, opts) {
+      ensureCalls.push(opts || {});
+    },
+  });
+
+  bindAssemblyPageImpl(host, store, deps);
+  assert.equal(ensureCalls.length, 1);
+  assert.equal(Boolean(ensureCalls[0].forceRetry), false);
+
+  // Clicking Ref toggle OFF sets showReference=false, rerenders Final Path, and persists.
+  toggleListeners.get("click")({ preventDefault() {} });
+  assert.equal(store.getState().assembly.trackView.showReference, false);
+  assert.equal(fpRerenders, 1);
+  assert.equal(persists, 1);
+
+  // Clicking Ref toggle ON removes false override.
+  toggleListeners.get("click")({ preventDefault() {} });
+  assert.equal(Object.hasOwn(store.getState().assembly.trackView, "showReference"), false);
+  assert.equal(fpRerenders, 2);
+  assert.equal(persists, 2);
+
+  // Clicking Retry calls ensureFinalPathReferenceEvidence with forceRetry: true.
+  retryListeners.get("click")({ preventDefault() {} });
+  assert.equal(ensureCalls.length, 2);
+  assert.equal(ensureCalls[1].forceRetry, true);
+
+  // Changing Main View alignmentLength refreshes both Main and Final Path without extra IPC.
+  alignInput.value = "25000";
+  alignListeners.get("keydown")?.({ key: "Enter", target: alignInput, preventDefault() {} });
+  assert.equal(store.getState().assembly.trackView.alignmentLength, 25000);
+  assert.equal(mainRerenders, 1);
+  assert.equal(fpRerenders, 3);
+  assert.equal(ensureCalls.length, 2, "Main filter change must not trigger new IPC");
+});

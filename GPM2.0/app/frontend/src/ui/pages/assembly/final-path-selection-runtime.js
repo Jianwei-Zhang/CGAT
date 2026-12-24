@@ -514,6 +514,22 @@ export function snapshotWithoutFinalPathSelection(svgNode) {
   for (const attr of ["data-final-path-selected", "data-final-path-correlated"]) {
     for (const node of clone.querySelectorAll(`[${attr}]`)) node.removeAttribute(attr);
   }
+  for (const node of clone.querySelectorAll(".is-drag-delete-source")) {
+    if (typeof node.classList?.remove === "function") {
+      node.classList.remove("is-drag-delete-source");
+    } else {
+      const nextClass = String(node.getAttribute?.("class") || "")
+        .split(/\s+/)
+        .filter(token => token && token !== "is-drag-delete-source")
+        .join(" ");
+      node.setAttribute?.("class", nextClass);
+    }
+  }
+  for (const node of clone.querySelectorAll(SEGMENT)) {
+    if (node.hasAttribute?.("transform") || node.getAttribute?.("transform")) {
+      node.removeAttribute?.("transform");
+    }
+  }
   restoreSvgTooltipTitles(clone);
   return String(clone.outerHTML || "");
 }

@@ -1128,3 +1128,113 @@
   color: var(--text-muted, #64748b);
   font-weight: 500;
 }
+
+/* Final Path dual-track Reference [R] synteny comparison */
+.end-marker-pill.is-ref-synteny.is-active .end-marker-pill-dot,
+.end-marker-pill.is-ref-synteny[aria-pressed="true"] .end-marker-pill-dot {
+  border-color: var(--ctg-ref-stroke, #8e8e8e);
+  background: var(--ctg-ref-fill, #cfcfcf);
+  opacity: 0.95;
+}
+
+.assembly-final-path-label-spacer.is-dual-reference {
+  position: relative;
+  display: block;
+  padding-right: 0;
+}
+
+.final-path-track-label-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding-right: 10px;
+  min-width: 0;
+  font-size: var(--font-body);
+  line-height: 1;
+}
+
+.final-path-track-label-row > strong,
+.final-path-track-label-row .assembly-track-label-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.final-path-track-label-row.is-ref {
+  color: var(--text-secondary, #475569);
+}
+
+.final-path-ref-bar {
+  fill: var(--ctg-ref-fill, #cfcfcf);
+  stroke: var(--ctg-ref-stroke, #8e8e8e);
+  stroke-width: 1;
+  pointer-events: none;
+}
+
+.final-path-ref-ribbon {
+  fill: var(--alignment-band-fill, rgba(222, 224, 227, 0.62));
+  stroke: var(--alignment-band-stroke, rgb(194, 198, 204));
+  stroke-width: 1;
+  pointer-events: visiblePainted;
+  transition: stroke-width 100ms ease, filter 100ms ease;
+}
+
+.final-path-ref-ribbon:hover {
+  stroke-width: 1.5;
+  filter: brightness(0.92);
+}
+
+.final-path-ref-ribbon.is-direct-ref {
+  fill: rgba(180, 188, 198, 0.45);
+  stroke: var(--ctg-ref-stroke, #8e8e8e);
+  stroke-dasharray: 4, 2;
+}
+
+.final-path-ref-ribbon-batch {
+  pointer-events: none;
+}
+
+:root[data-theme="dark"] .final-path-ref-ribbon {
+  fill: var(--alignment-band-dark-fill, var(--alignment-band-fill, rgba(38, 50, 66, 0.62)));
+  stroke: var(--alignment-band-dark-stroke, var(--alignment-band-stroke, rgb(56, 72, 92)));
+}
+
+:root[data-theme="dark"] .final-path-ref-ribbon:hover {
+  filter: brightness(1.18);
+}
+
+:root[data-theme="dark"] .final-path-ref-ribbon.is-direct-ref {
+  fill: rgba(100, 116, 139, 0.36);
+  stroke: var(--ctg-ref-stroke, #64748b);
+}
+
+.final-path-ref-status-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: 136px;
+  margin-top: 2px;
+  padding: 2px 4px;
+  font-size: var(--font-caption);
+  color: var(--text-muted, #64748b);
+}
+
+.final-path-ref-status-bar.is-error {
+  color: var(--theme-red-ink, #991b1b);
+}
+
+.final-path-ref-status-text {
+  min-width: 0;
+}
+
+.final-path-ref-retry {
+  padding: 1px 6px;
+  min-height: 20px;
+  font-size: var(--font-caption);
+}
