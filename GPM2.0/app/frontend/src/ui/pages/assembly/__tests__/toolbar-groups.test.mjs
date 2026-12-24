@@ -104,3 +104,36 @@ test("main render groups existing fields once and puts track creation with histo
     assert.equal(html.split(`id="${id}"`).length - 1, 1);
   }
 });
+
+test("local view toolbar groups Cen and Tel toggles inside the display group just like Main View", () => {
+  const html = renderAssemblyPage(createState({
+    assembly: {
+      chrCtgs: [{ assemblyCtgId: 11, datasetId: 1, datasetName: "DS1", name: "ctg1", totalLength: 10000, anchorStart: 1, hits: [] }],
+      supportDatasetId: 2,
+      supportChrCtgs: [{ assemblyCtgId: 12, datasetId: 2, datasetName: "DS2", name: "ctg2", totalLength: 10000, anchorStart: 1, hits: [] }],
+      subview: {
+        mode: "2-contig",
+        selectedAContigId: 11,
+        selectedARole: "primary",
+        selectedBContigId: 12,
+        selectedBRole: "support",
+        summary: {
+          mode: "2-contig",
+          top: { role: "primary", contigId: 11 },
+          bottom: { role: "support", contigId: 12 },
+        },
+      },
+    },
+  }));
+  const subviewStart = html.indexOf("data-subview-toolbar");
+  assert.ok(subviewStart >= 0, "expected subview toolbar");
+  const subviewToolbar = html.slice(subviewStart, subviewStart + 12000);
+  const display = subviewToolbar.indexOf('data-toolbar-group="display"');
+  const filter = subviewToolbar.indexOf('data-toolbar-group="filter"');
+  const edit = subviewToolbar.indexOf('data-toolbar-group="edit"');
+  const cen = subviewToolbar.indexOf('data-track-marker-visibility="showCentromeres"');
+  const tel = subviewToolbar.indexOf('data-track-marker-visibility="showTelomeres"');
+  assert.ok(display >= 0 && filter > display && edit > filter, "subview toolbar must render display, filter, and edit groups in order");
+  assert.ok(cen > display && cen < filter, "Cen toggle must sit inside the Local View display group");
+  assert.ok(tel > cen && tel < filter, "Tel toggle must follow Cen inside the Local View display group");
+});

@@ -908,8 +908,7 @@ function renderSubviewSelectionPanel(assembly, supportContext, trackPrefs, i18n)
         </div>
         <div class="subview-panel-title-row assembly-track-inline-controls${alignmentCard ? " subview-track-inline-controls" : ""}" data-subview-toolbar data-grt-result-card="subview" role="group" aria-label="${escapeAttr(i18n.subview.trackControlsAria)}">
           ${!alignmentCard && !blankWindow ? `<p class="muted subview-empty-guide" data-app-tooltip="${escapeAttr(i18n.subview.guide)}" data-app-tooltip-overflow>${escapeHtml(i18n.subview.guide)}</p>` : ""}
-          ${alignmentCard ? `<span class="end-marker-controls">${markerCheckboxes(assembly.trackView, i18n.trackControls, escapeHtml)}</span>` : ""}
-          ${alignmentCard ? renderSubviewTrackInlineControls(trackPrefs, i18n, grtResultContext, history, assembly.subviewWindowRendering) : ""}
+          ${alignmentCard ? renderSubviewTrackInlineControls(trackPrefs, i18n, grtResultContext, history, assembly.subviewWindowRendering, assembly.trackView) : ""}
         </div>
         ${renderSubviewWindowChrome(assembly, i18n.subview, true)}
       </div>
@@ -947,7 +946,7 @@ function renderSubviewHistoryControls(history, i18n) {
   `;
 }
 
-function renderSubviewTrackInlineControls(trackPrefs, i18n, grtResultContext = null, history = null, windowId = "") {
+function renderSubviewTrackInlineControls(trackPrefs, i18n, grtResultContext = null, history = null, windowId = "", markerPrefs = null) {
   const grtResultControls = renderGrtResultControls({
     scope: "subview",
     context: grtResultContext,
@@ -955,6 +954,10 @@ function renderSubviewTrackInlineControls(trackPrefs, i18n, grtResultContext = n
     escapeHtml,
     escapeAttr,
   });
+  const markerControls = `
+    <span class="end-marker-controls" role="group" aria-label="${escapeAttr(i18n.trackControls.markerDisplay)}">
+      ${markerCheckboxes(markerPrefs, i18n.trackControls, escapeHtml)}
+    </span>`;
   const prefix = `${windowId ? `${windowId}-` : ""}subview-track`;
   const alignmentInput = renderTrackNumberInput({
     field: "alignmentLength",
@@ -978,7 +981,7 @@ function renderSubviewTrackInlineControls(trackPrefs, i18n, grtResultContext = n
     renderFilterField(`${prefix}-alignment-length`, i18n.trackControls.alignmentLengthBp, i18n.trackControls.alignmentLengthHint, alignmentInput),
     renderFilterField(`${prefix}-identity-pct`, i18n.trackControls.identityPct, i18n.trackControls.identityHint, identityInput),
   ];
-  return renderToolbarGroup("display", grtResultControls, i18n, { local: true })
+  return renderToolbarGroup("display", [grtResultControls, markerControls], i18n, { local: true })
     + renderToolbarGroup("filter", filters, i18n, { local: true })
     + renderToolbarGroup("edit", renderSubviewHistoryControls(history, i18n), i18n, { local: true });
 }
