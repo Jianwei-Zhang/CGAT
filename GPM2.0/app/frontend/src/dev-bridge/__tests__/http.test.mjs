@@ -66,7 +66,7 @@ test("route registry exposes all dev bridge operations by functional domain", ()
   const routes = createBackendBridgeRoutes(createHandlers());
 
   assert.deepEqual(Object.keys(groups), ["imports", "workspace", "assembly", "audit", "runtime"]);
-  assert.equal(routes.size, 48);
+  assert.equal(routes.size, 49);
   assert.ok(groups.assembly.includes("/get-project-overview-sources"));
   assert.ok(groups.workspace.includes("/list-project-catalog"));
   assert.ok(groups.workspace.includes("/update-project-catalog"));
@@ -170,4 +170,26 @@ test("middleware distinguishes malformed JSON from handler failures", async () =
   assert.equal(failed.status, 500);
   assert.equal(failed.body.code, "RUNTIME_ERROR");
   assert.equal(failed.body.message, "backend unavailable");
+});
+
+test("Final Path reference POST preserves flat JSON and reports backend failures", async () => {
+  const payload = { workspaceRoot: "root", projectId: 1, chrName: "chr1", sources: [] };
+  const result = { projectId: 1, chrName: "chr1", referenceChrId: 2, chrLength: 10, items: [] };
+  const routes = createBackendBridgeRoutes(createHandlers({
+    async listFinalPathReferenceHits(input) {
+      if (input.sources.length) throw new Error("invalid CIGAR");
+      assert.deepEqual(input, payload);
+      return result;
+    },
+  }));
+  const middleware = createBackendBridgeMiddleware({ routes });
+  const url = "/list-final-path-reference-hits";
+  const ok = await invokeMiddleware(middleware, { url, body: JSON.stringify(payload) });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.body, result);
+  assert.equal((await invokeMiddleware(middleware, { url, method: "GET" })).status, 405);
+  payload.sources.push({ assemblyCtgId: 7, low: 1, high: 9 });
+  const error = await invokeMiddleware(middleware, { url, body: JSON.stringify(payload) });
+  assert.equal(error.status, 500);
+  assert.equal(error.body.message, "invalid CIGAR");
 });

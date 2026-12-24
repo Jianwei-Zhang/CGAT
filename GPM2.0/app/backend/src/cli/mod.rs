@@ -175,6 +175,10 @@ enum Commands {
         #[arg(long)]
         preview_only: bool,
     },
+    ListFinalPathReferenceHits {
+        workspace_root: PathBuf,
+        project_id: i64,
+    },
     ListReferenceTrackMembers {
         workspace_root: PathBuf,
         project_id: i64,

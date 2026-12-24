@@ -227,3 +227,16 @@ test("mock layout group drag persists each target and undoes the group once", as
   await backend.executeMainViewHistoryAction({ projectId, chrName, action: "redo" });
   assert.deepEqual((await backend.getProjectAssemblyViewState({ projectId })).trackDragOffsets, targets);
 });
+
+test("Final Path reference evidence uses the bridge contract and a flat native command", async () => {
+  const name = "listFinalPathReferenceHits";
+  assert.deepEqual(WORKFLOW_OPERATION_CONTRACTS.find((op) => op.name === name),
+    { domain: "assembly", name, preview: "bridge" });
+  const payload = { workspaceRoot: "root", projectId: 1, chrName: "chr1", sources: [] };
+  const tauri = createTauriTransport({ invoke: async (command, args) => {
+    assert.equal(command, "list_final_path_reference_hits");
+    assert.deepEqual(args, payload);
+    throw new Error("unknown command list_final_path_reference_hits");
+  }, listen: async () => () => {} });
+  await assert.rejects(tauri.listFinalPathReferenceHits(payload), /unknown command/);
+});

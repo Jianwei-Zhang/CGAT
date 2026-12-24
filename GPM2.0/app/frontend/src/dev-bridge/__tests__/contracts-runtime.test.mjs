@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import test from "node:test";
 
 import { createBackendOperations } from "../backend-operations.js";
-import { runBackendCommand } from "../backend-runtime.js";
+import { resolveBackendRuntime, runBackendCommand } from "../backend-runtime.js";
 import {
   applyListLimit,
   classifyBridgeErrorCode,
@@ -150,7 +150,7 @@ test("operation factory exposes every registered operation and maps exact CLI co
     },
   });
 
-  assert.equal(Object.keys(handlers).length, 48);
+  assert.equal(Object.keys(handlers).length, 49);
   assert.equal(typeof handlers.getProjectOverviewSources, "function");
   assert.equal(typeof handlers.listProjectCatalog, "function");
   assert.equal(typeof handlers.updateProjectCatalog, "function");
@@ -324,4 +324,52 @@ test("overview bridge uses one JSON source operation with provenance intact", as
   await assert.rejects(operations.getProjectOverviewSources({ projectId: 7 }), /workspaceRoot/);
   const invalid = createBackendOperations({ runBackend: async () => ({ stdout: "not JSON" }) });
   await assert.rejects(invalid.getProjectOverviewSources({ workspaceRoot: "D:/workspace", projectId: 7 }), SyntaxError);
+});
+
+test("Final Path reference hits pipe long UTF-8 inputs through the backend runtime, never argv", async () => {
+  const payload = {
+    workspaceRoot: "D:/workspace", projectId: 7, chrName: "染色体1",
+    sources: Array.from({ length: 3000 }, (_, i) => ({ datasetName: "DS3", contigName: `序列${i}`, low: 1, high: 10 })),
+  };
+  const result = {
+    projectId: 7, chrName: payload.chrName, referenceChrId: 4, chrLength: 90000,
+    items: payload.sources.map((_, sourceIndex) => ({ sourceIndex, status: "resolved", hits: [] })),
+  };
+  const handlers = createBackendOperations(resolveBackendRuntime({
+    backendExe: process.execPath,
+    spawnProcess(exe, args, { stdio }) {
+      assert.deepEqual(args, ["list-final-path-reference-hits", "D:/workspace", "7"]);
+      assert.deepEqual(stdio, ["pipe", "pipe", "pipe"]);
+      const child = createChildProcess();
+      child.stdout.setEncoding = child.stderr.setEncoding = (encoding) => assert.equal(encoding, "utf8");
+      child.stdin = new EventEmitter();
+      child.stdin.end = (input) => {
+        assert.deepEqual(JSON.parse(input), { chrName: payload.chrName, sources: payload.sources });
+        queueMicrotask(() => {
+          child.stdout.emit("data", JSON.stringify(result));
+          child.emit("close", 0);
+        });
+      };
+      return child;
+    },
+  }));
+  assert.deepEqual(await handlers.listFinalPathReferenceHits(payload), result);
+  for (const patch of [{ projectId: 0 }, { projectId: 1.5 }, { chrName: "" }, { sources: null }]) {
+    await assert.rejects(handlers.listFinalPathReferenceHits({ ...payload, ...patch }), { code: "INVALID_REQUEST" });
+  }
+});
+
+test("stdin EPIPE does not hide an older CLI's unknown command diagnostic", async () => {
+  const child = createChildProcess();
+  child.stdout.setEncoding = child.stderr.setEncoding = () => {};
+  child.stdin = new EventEmitter();
+  child.stdin.end = () => {
+    child.stdin.emit("error", Object.assign(new Error("pipe closed"), { code: "EPIPE" }));
+    child.stderr.emit("data", "unrecognized subcommand 'list-final-path-reference-hits'");
+    child.emit("close", 2);
+  };
+  await assert.rejects(runBackendCommand({
+    args: ["list-final-path-reference-hits", "root", "7"],
+    backendExe: "backend.exe", stdin: "{}", spawnProcess: () => child,
+  }), /unrecognized subcommand 'list-final-path-reference-hits'/);
 });

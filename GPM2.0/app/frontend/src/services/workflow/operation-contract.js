@@ -34,6 +34,7 @@ const DEFINITIONS = {
   assembly: [
     ["getProjectOverviewSources", "bridge"],
     ["listChrViewCtgs", "bridge"],
+    ["listFinalPathReferenceHits", "bridge"],
     ["listReferenceTrackMembers", "bridge"],
     ["listPhasedChrTracks", "bridge"],
     ["createPhasedChrTrack", "bridge"],

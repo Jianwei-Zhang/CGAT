@@ -57,6 +57,20 @@ async function listChrViewCtgs(payload) {
   return { items };
 }
 
+async function listFinalPathReferenceHits(payload) {
+  const { workspaceRoot, projectId, ...input } = payload || {};
+  requireString("workspaceRoot", workspaceRoot);
+  requireString("chrName", input.chrName);
+  if (!Number.isSafeInteger(projectId) || projectId < 1 || !Array.isArray(input.sources)) {
+    throw Object.assign(new Error("invalid projectId or sources"), { status: 400, code: "INVALID_REQUEST" });
+  }
+  const output = await runBackend(
+    ["list-final-path-reference-hits", workspaceRoot, String(projectId)],
+    { stdin: JSON.stringify(input) },
+  );
+  return JSON.parse(output.stdout);
+}
+
 async function listReferenceTrackMembers(payload) {
   const { workspaceRoot, projectId, chrName } = payload || {};
   requireString("workspaceRoot", workspaceRoot);
@@ -302,6 +316,7 @@ function parsePhasedChrTracks(stdout, fallbackProjectId, fallbackParentChrName) 
   return {
     getProjectOverviewSources,
     listChrViewCtgs,
+    listFinalPathReferenceHits,
     listReferenceTrackMembers,
     listPhasedChrTracks,
     createPhasedChrTrack,

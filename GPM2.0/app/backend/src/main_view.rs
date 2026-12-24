@@ -11,6 +11,7 @@ use crate::reference_segments::{
 };
 
 mod end_marks;
+pub mod final_path_reference;
 pub use end_marks::{project_marker_sources, project_telomere_motifs};
 pub mod overview;
 #[cfg(test)]
@@ -1348,45 +1349,61 @@ fn split_main_hit_at_reference_gaps(
     .with_context(|| format!("invalid CIGAR for main-view hit {}", row.hit_id))?;
     let mut result = Vec::new();
     for source in source_segments {
-        let mut parts: Vec<ChrViewHitSegment> = Vec::new();
-        for block in &blocks {
-            let start = source.query_start.max(block.query_start_bp);
-            let end = source.query_end.min(block.query_end_bp);
-            if start > end {
-                continue;
-            }
-            let (ref_start, ref_end) = if row.strand == "-" {
-                (
-                    block.ref_start_bp + block.query_end_bp - end,
-                    block.ref_start_bp + block.query_end_bp - start,
-                )
-            } else {
-                (
-                    block.ref_start_bp + start - block.query_start_bp,
-                    block.ref_start_bp + end - block.query_start_bp,
-                )
-            };
-            // Keep one band per gap-free reference span, not one per CIGAR op.
-            if let Some(last) = parts.last_mut()
-                && !gaps
-                    .iter()
-                    .any(|gap| gap.start_bp <= ref_start && gap.end_bp >= last.ref_end)
-            {
-                last.query_start = last.query_start.min(start);
-                last.query_end = last.query_end.max(end);
-                last.ref_end = ref_end;
-            } else {
-                parts.push(ChrViewHitSegment {
-                    query_start: start,
-                    query_end: end,
-                    ref_start,
-                    ref_end,
-                });
-            }
-        }
-        result.extend(parts);
+        result.extend(clip_aligned_blocks(
+            &blocks,
+            &row.strand,
+            source.query_start,
+            source.query_end,
+            gaps,
+        ));
     }
     Ok(result)
+}
+
+fn clip_aligned_blocks(
+    blocks: &[SplitReferenceBlock],
+    strand: &str,
+    query_start: i64,
+    query_end: i64,
+    gaps: &[ReferenceGapInterval],
+) -> Vec<ChrViewHitSegment> {
+    let mut parts: Vec<ChrViewHitSegment> = Vec::new();
+    for block in blocks {
+        let start = query_start.max(block.query_start_bp);
+        let end = query_end.min(block.query_end_bp);
+        if start > end {
+            continue;
+        }
+        let (ref_start, ref_end) = if strand == "-" {
+            (
+                block.ref_start_bp + block.query_end_bp - end,
+                block.ref_start_bp + block.query_end_bp - start,
+            )
+        } else {
+            (
+                block.ref_start_bp + start - block.query_start_bp,
+                block.ref_start_bp + end - block.query_start_bp,
+            )
+        };
+        // Keep one band per gap-free reference span, not one per CIGAR op.
+        if let Some(last) = parts.last_mut()
+            && !gaps
+                .iter()
+                .any(|gap| gap.start_bp <= ref_start && gap.end_bp >= last.ref_end)
+        {
+            last.query_start = last.query_start.min(start);
+            last.query_end = last.query_end.max(end);
+            last.ref_end = ref_end;
+        } else {
+            parts.push(ChrViewHitSegment {
+                query_start: start,
+                query_end: end,
+                ref_start,
+                ref_end,
+            });
+        }
+    }
+    parts
 }
 
 fn split_hit_around_n_regions(
@@ -1823,25 +1840,30 @@ fn load_reference_track_hit_rows(
              ORDER BY h.id",
         )
         .context("failed to prepare reference track hit query")?;
-    stmt.query_map(params![project_id, reference_chr_id], |row| {
-        Ok(ReferenceTrackHitRow {
-            hit_id: row.get(0)?,
-            dataset_id: row.get(1)?,
-            source_seq_id: row.get(2)?,
-            strand: row.get(3)?,
-            query_start: row.get(4)?,
-            query_end: row.get(5)?,
-            ref_start: row.get(6)?,
-            ref_end: row.get(7)?,
-            match_length: row.get(8)?,
-            block_length: row.get(9)?,
-            mapq: row.get(10)?,
-            cg_tag: row.get(11)?,
-        })
-    })
+    stmt.query_map(
+        params![project_id, reference_chr_id],
+        decode_reference_track_hit,
+    )
     .context("failed to query reference track hit rows")?
     .collect::<std::result::Result<Vec<_>, _>>()
     .context("failed to decode reference track hit rows")
+}
+
+fn decode_reference_track_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReferenceTrackHitRow> {
+    Ok(ReferenceTrackHitRow {
+        hit_id: row.get(0)?,
+        dataset_id: row.get(1)?,
+        source_seq_id: row.get(2)?,
+        strand: row.get(3)?,
+        query_start: row.get(4)?,
+        query_end: row.get(5)?,
+        ref_start: row.get(6)?,
+        ref_end: row.get(7)?,
+        match_length: row.get(8)?,
+        block_length: row.get(9)?,
+        mapq: row.get(10)?,
+        cg_tag: row.get(11)?,
+    })
 }
 
 fn split_reference_hit_row_into_blocks(

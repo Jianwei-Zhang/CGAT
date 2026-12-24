@@ -286,6 +286,7 @@ async function appendEditAuditLogTauri({ workspaceRoot, projectId, category, act
   return {
     getProjectOverviewSources,
     listChrViewCtgs: listChrViewCtgsTauri,
+    listFinalPathReferenceHits: (payload) => invokeCommand("list_final_path_reference_hits", payload),
     listReferenceTrackMembers: listReferenceTrackMembersTauri,
     listPhasedChrTracks: listPhasedChrTracksTauri,
     createPhasedChrTrack: createPhasedChrTrackTauri,

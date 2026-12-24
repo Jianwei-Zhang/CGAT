@@ -79,6 +79,35 @@ pub(super) fn dispatch(command: Commands) -> Result<Option<Commands>> {
                 );
             }
         }
+        Commands::ListFinalPathReferenceHits {
+            workspace_root,
+            project_id,
+        } => {
+            use gpm_next_backend::main_view::final_path_reference::{
+                FinalPathReferenceParams, FinalPathSource, list_final_path_reference_hits,
+            };
+            #[derive(serde::Deserialize)]
+            // An untagged struct variant accepts objects, not positional JSON arrays.
+            #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+            enum Input {
+                Request {
+                    chr_name: String,
+                    sources: Vec<FinalPathSource>,
+                },
+            }
+            let Input::Request { chr_name, sources } =
+                serde_json::from_reader(std::io::stdin().lock())?;
+            let result = list_final_path_reference_hits(
+                &workspace_root.join("project.sqlite"),
+                &workspace_root,
+                &FinalPathReferenceParams {
+                    project_id,
+                    chr_name,
+                    sources,
+                },
+            )?;
+            println!("{}", serde_json::to_string(&result)?);
+        }
         Commands::ListReferenceTrackMembers {
             workspace_root,
             project_id,
