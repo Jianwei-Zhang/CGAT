@@ -29,6 +29,7 @@ import { resolveSubviewCompositionCandidate, isSubviewCompositionSourceCompatibl
 import { buildSubviewCompositionLayout, resolveSubviewCompositionScaleViewport } from "./subview-composition-layout.js";
 import { getSubviewComposition } from "./subview-composition-state.js";
 import { normalizeSupportDatasetId } from "./selection-state.js";
+import { formatDatasetContigName } from "./contig-name.js";
 import {
   formatTrackCtgOrientationLabel,
   buildTrackCtgHoverTitle,
@@ -66,16 +67,26 @@ function memberOrientation(member) {
   return resolveTrackCtgEffectiveOrientation(member?.baseOrientation, member?.flipped);
 }
 
+function memberDatasetName(member) {
+  if (member?.source?.role === "ref") return "";
+  return String(member?.source?.datasetName || "").trim();
+}
+
+function memberBaseDisplayName(member) {
+  const baseLabel = String(member?.label || "").replace(/(?:\s*\([+-]\))+\s*$/, "").trim();
+  return formatDatasetContigName(memberDatasetName(member), baseLabel);
+}
+
 function memberDisplayLabel(member) {
   const baseLabel = String(member?.label || "").replace(/(?:\s*\([+-]\))+\s*$/, "").trim();
   return formatTrackCtgOrientationLabel(
-    resolveTrackCtgVisibleName({ name: baseLabel }, member?.assemblyCtgId),
+    resolveTrackCtgVisibleName({ name: baseLabel, role: member?.source?.role, datasetName: memberDatasetName(member) }, member?.assemblyCtgId),
     memberOrientation(member),
   );
 }
 
 function memberFullDisplayLabel(member) {
-  return formatTrackCtgOrientationLabel(member?.label, memberOrientation(member));
+  return formatTrackCtgOrientationLabel(memberBaseDisplayName(member), memberOrientation(member));
 }
 
 function endpointKey(member) {
@@ -585,7 +596,7 @@ export function renderSubviewCompositionAlignmentCard({
       `${bottomLeft.toFixed(2)},${BOTTOM_Y}`,
     ].join(" ");
     const tone = band.top.source?.role === "support" ? "companion" : "primary";
-    const tooltip = `${band.top.label}: ${band.topCuts.left}–${band.topCuts.right} | ${band.bottom.label}: ${band.bottomCuts.left}–${band.bottomCuts.right} | ${alignmentBandTooltipMetrics(band)}${band.projectionApproximate ? " | Approximate projection" : ""}`;
+    const tooltip = `${memberBaseDisplayName(band.top)}: ${band.topCuts.left}–${band.topCuts.right} | ${memberBaseDisplayName(band.bottom)}: ${band.bottomCuts.left}–${band.bottomCuts.right} | ${alignmentBandTooltipMetrics(band)}${band.projectionApproximate ? " | Approximate projection" : ""}`;
     return `<polygon class="track-collinearity-band${tone === "companion" ? " is-companion" : ""}" points="${points}" ${alignmentBandSvgAttrs(band, tone)} pointer-events="visibleFill"
       data-subview-band-tooltip="${escapeAttr(tooltip)}"
       data-track-band-proxy="1" data-subview-hit-key="${escapeAttr(band.hitKey)}"

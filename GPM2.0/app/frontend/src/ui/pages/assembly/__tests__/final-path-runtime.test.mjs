@@ -2032,3 +2032,46 @@ test("restoreFinalPathFromGrtBaseline preserves positive assemblyCtgId on non-se
   assert.equal(failed, null);
   assert.match(missingStore.getState().assembly.actionError, /不在当前主视图中/);
 });
+
+test("updateFinalPathRow accepts DS:ctg_id, legacy DS_ctg_id, and bare ctg_id and disambiguates with DS:ctg_id", async () => {
+  const store = createStore({
+    selectedChrName: "Chr01",
+    chrCtgs: [
+      { assemblyCtgId: 101, datasetId: 11, datasetName: "hifiasm", name: "ptg000001l", originId: "ptg000001l", totalLength: 1000 },
+    ],
+    supportChrCtgs: [
+      { assemblyCtgId: 202, datasetId: 22, datasetName: "flye", name: "ptg000001l", originId: "ptg000001l", totalLength: 2000 },
+      { assemblyCtgId: 203, datasetId: 22, datasetName: "flye", name: "unique_ctg", originId: "unique_ctg", totalLength: 3000 },
+    ],
+    finalPathByChr: {
+      Chr01: {
+        mode: "segments",
+        chrName: "Chr01",
+        segments: [
+          { segmentId: "seg-1", type: "ctg", assemblyCtgId: 101, datasetName: "hifiasm", ctgName: "ptg000001l", overallLen: 1000, start: 1, end: 1000 },
+        ],
+      },
+    },
+  });
+  const deps = createDeps();
+
+  // Ambiguous bare name rejects and suggests dsName:CtgName
+  const ambiguous = await updateFinalPathRow({}, store, { segmentId: "seg-1", field: "ctg", value: "ptg000001l" }, deps);
+  assert.equal(ambiguous, null);
+  assert.match(store.getState().assembly.actionError, /dsName:CtgName/);
+
+  // Canonical DS:ctg_id resolves cleanly
+  const colonRes = await updateFinalPathRow({}, store, { segmentId: "seg-1", field: "ctg", value: "flye:ptg000001l" }, deps);
+  assert.ok(colonRes);
+  assert.equal(store.getState().assembly.finalPathByChr.Chr01.segments[0].assemblyCtgId, 202);
+
+  // Legacy DS_ctg_id still resolves cleanly
+  const legacyRes = await updateFinalPathRow({}, store, { segmentId: "seg-1", field: "ctg", value: "hifiasm_ptg000001l" }, deps);
+  assert.ok(legacyRes);
+  assert.equal(store.getState().assembly.finalPathByChr.Chr01.segments[0].assemblyCtgId, 101);
+
+  // Unique bare ctg_id still resolves cleanly
+  const bareRes = await updateFinalPathRow({}, store, { segmentId: "seg-1", field: "ctg", value: "unique_ctg" }, deps);
+  assert.ok(bareRes);
+  assert.equal(store.getState().assembly.finalPathByChr.Chr01.segments[0].assemblyCtgId, 203);
+});

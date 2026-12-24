@@ -1,6 +1,10 @@
 import { resolveLocalFinalPathContexts } from "./subview-fragment-model.js";
 import { requestAppPrompt } from "../../shell/app-dialog.js";
 import {
+  formatDatasetContigName,
+  stripContigAssignmentSuffix,
+} from "./contig-name.js";
+import {
   FINAL_PATH_GAP_BP,
   buildFinalPathCtgSegment,
   buildFinalPathEntry,
@@ -170,19 +174,7 @@ function resolveDatasetNameForCandidate(state, ctg, poolType = "primary") {
 }
 
 function resolveDisplayCtgName(datasetName, ctgName) {
-  const normalizedDatasetName = normalizeString(datasetName);
-  const normalizedCtgName = normalizeString(ctgName);
-  if (!normalizedCtgName) {
-    return "";
-  }
-  if (!normalizedDatasetName) {
-    return normalizedCtgName;
-  }
-  const prefix = `${normalizedDatasetName}_`;
-  if (normalizedCtgName.toLowerCase().startsWith(prefix.toLowerCase())) {
-    return normalizedCtgName;
-  }
-  return `${prefix}${normalizedCtgName}`;
+  return formatDatasetContigName(datasetName, ctgName);
 }
 
 function resolveCtgNumericAlias(ctgName) {
@@ -195,13 +187,28 @@ function resolveCtgNumericAlias(ctgName) {
 
 function buildCandidateAliasSet(candidate) {
   const aliases = new Set();
-  const displayName = normalizeString(candidate?.displayName).toLowerCase();
-  const ctgName = normalizeString(candidate?.ctgName).toLowerCase();
-  if (displayName) {
-    aliases.add(displayName);
-  }
-  if (ctgName) {
-    aliases.add(ctgName);
+  const displayName = normalizeString(candidate?.displayName);
+  const ctgName = normalizeString(candidate?.ctgName);
+  const datasetName = normalizeString(candidate?.datasetName);
+  const addAlias = (value) => {
+    const text = normalizeString(value).toLowerCase();
+    if (text) aliases.add(text);
+    const stripped = stripContigAssignmentSuffix(value).toLowerCase();
+    if (stripped) aliases.add(stripped);
+  };
+  addAlias(displayName);
+  addAlias(ctgName);
+  if (datasetName && ctgName) {
+    const colonPrefix = `${datasetName.toLowerCase()}:`;
+    const legacyPrefix = `${datasetName.toLowerCase()}_`;
+    const bare = ctgName.toLowerCase().startsWith(colonPrefix) || ctgName.toLowerCase().startsWith(legacyPrefix)
+      ? ctgName.slice(datasetName.length + 1)
+      : ctgName;
+    if (bare) {
+      addAlias(`${datasetName}:${bare}`);
+      addAlias(`${datasetName}_${bare}`);
+      addAlias(bare);
+    }
   }
   const numericAlias = resolveCtgNumericAlias(candidate?.ctgName);
   if (numericAlias) {
@@ -285,7 +292,7 @@ function resolveCandidateByInput(state, rawValue) {
     return { kind: "ctg", candidate: matches[0] };
   }
   if (matches.length > 1) {
-    return { kind: "invalid", message: "Ctg 名称不唯一，请使用 dsName_CtgName。" };
+    return { kind: "invalid", message: "Ctg 名称不唯一，请使用 dsName:CtgName。" };
   }
   return { kind: "invalid", message: `未找到 Ctg：${normalizedValue}` };
 }

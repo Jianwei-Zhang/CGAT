@@ -497,7 +497,7 @@ test("Table Mode drop mounts an in-place live preview row with projected contig 
   const placeholder = listChildren[1];
   assert.equal(placeholder.getAttribute("data-final-path-drop-placeholder"), "1");
   assert.match(placeholder.innerHTML, /\+2/);
-  assert.match(placeholder.innerHTML, /ds1_Ctg9/);
+  assert.match(placeholder.innerHTML, /ds1:Ctg9/);
   assert.match(placeholder.innerHTML, /新增/);
 
   // Release -> commits insertIndex: 1 and cleans up placeholder cleanly

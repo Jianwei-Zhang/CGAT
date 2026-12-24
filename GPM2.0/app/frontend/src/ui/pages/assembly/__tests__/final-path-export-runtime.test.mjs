@@ -187,7 +187,7 @@ test("buildFinalPathTsvText emits fixed gap export semantics", () => {
   });
 
   assert.match(tsv, /#\tCtg\tOrigin ID\toverall_len\torient\tCtg_start\tCtg_end\tChr_start\tChr_end/);
-  assert.match(tsv, /1\tcanu2_Ctg1914\ttig00000001\t43725274\t\+\t1\t43725274\t1\t43725274/);
+  assert.match(tsv, /1\tcanu2:Ctg1914\ttig00000001\t43725274\t\+\t1\t43725274\t1\t43725274/);
   assert.match(tsv, /2\tGap\tNA\t100\tNA\t1\t100\t43725275\t43725374/);
 });
 
@@ -1201,12 +1201,12 @@ test("runFinalPathExportAction writes sibling PNG TSV FASTA and AGP outputs for 
     [
       "tsv",
       "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.tsv",
-      "#\tCtg\tOrigin ID\toverall_len\torient\tCtg_start\tCtg_end\tChr_start\tChr_end\n1\tcanu2_Ctg1914\ttig00000001\t43725274\t+\t1\t43725274\t1\t43725274\n2\tGap\tNA\t100\tNA\t1\t100\t43725275\t43725374\n",
+      "#\tCtg\tOrigin ID\toverall_len\torient\tCtg_start\tCtg_end\tChr_start\tChr_end\n1\tcanu2:Ctg1914\ttig00000001\t43725274\t+\t1\t43725274\t1\t43725274\n2\tGap\tNA\t100\tNA\t1\t100\t43725275\t43725374\n",
     ],
     [
       "tsv",
       "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.log",
-      "primary_ctg_count\t\t\t\t\t\t\t\t0/0\nprimary_ctg_length\t\t\t\t\t\t\t\t0/0\nsection\tdataset\tctg\torigin_id\tstart\tend\tlength_bp\tused_by_chr\tcounted\nsupport\tcanu2\tCtg1914\ttig00000001\t1\t43725274\t43725274\t\ttrue\n",
+      "primary_ctg_count\t\t\t\t\t\t\t\t0/0\nprimary_ctg_length\t\t\t\t\t\t\t\t0/0\nsection\tdataset\tctg\torigin_id\tstart\tend\tlength_bp\tused_by_chr\tcounted\nsupport\tcanu2\tcanu2:Ctg1914\ttig00000001\t1\t43725274\t43725274\t\ttrue\n",
     ],
     ["fasta", "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.fasta"],
     ["agp", "D:\\Desktop\\GPM\\exports\\project1_Chr01_path_20260430205930.agp"],

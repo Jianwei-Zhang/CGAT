@@ -608,7 +608,7 @@ test("main primary track label is selectable for track-level context menu action
 
   assert.match(
     html,
-    /<div class="assembly-track-label-row[^"]*"[^>]*data-app-tooltip="主数据集轨道（hifiasm）"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-track-selectable[^"]*"[^>]*data-track-label-role="primary"[^>]*data-track-label-selectable="1"[^>]*>hifiasm<\/span>[\s\S]*?<span class="assembly-track-role-marker" aria-hidden="true">\[P\]<\/span>/,
+    /<div class="assembly-track-label-row[^"]*"[^>]*data-app-tooltip="主数据集轨道（hifiasm）"[^>]*>\s*<span class="assembly-track-label-name[^"]*is-track-selectable[^"]*"[^>]*data-track-label-role="primary"[^>]*data-track-label-selectable="1"[^>]*>hifiasm<\/span>[\s\S]*?<span class="assembly-track-role-marker" data-app-tooltip="Primary（主数据集）" aria-label="Primary（主数据集）">\[P\]<\/span>/,
   );
   assert.doesNotMatch(html, /class="assembly-track-label-row[^"]*is-track-selectable/);
 });
@@ -635,8 +635,8 @@ test("main assembly ctg labels expose runtime lookup metadata", () => {
     }),
   );
 
-  assert.match(html, /<text class="track-ctg-label[^"]*"[^>]*data-track-label-for-contig-id="2"[^>]*data-track-label-role="primary"[^>]*>ctg-alpha \(-\)<\/text>/);
-  assert.match(html, /<text class="track-ctg-label[^"]*"[^>]*data-track-label-for-contig-id="30"[^>]*data-track-label-role="support"[^>]*>support-ctg \(\+\)<\/text>/);
+  assert.match(html, /<text class="track-ctg-label[^"]*"[^>]*data-track-label-for-contig-id="2"[^>]*data-track-label-role="primary"[^>]*>hifiasm:ctg-alpha \(-\)<\/text>/);
+  assert.match(html, /<text class="track-ctg-label[^"]*"[^>]*data-track-label-for-contig-id="30"[^>]*data-track-label-role="support"[^>]*>flye:support-ctg \(\+\)<\/text>/);
 });
 
 test("assembly rendering keeps a fixed 20px visual gap between adjacent support-track contigs", () => {
@@ -848,8 +848,8 @@ test("main track does not render outside tilted labels for narrow contigs", () =
   );
 
   assert.doesNotMatch(html, /<text class="track-ctg-label[^"]*is-outside/);
-  assert.match(html, /<desc data-app-tooltip-source>main-very-long-contig-label \|/);
-  assert.match(html, /<desc data-app-tooltip-source>support-very-long-contig-label \|/);
+  assert.match(html, /<desc data-app-tooltip-source>hifiasm:main-very-long-contig-label \|/);
+  assert.match(html, /<desc data-app-tooltip-source>flye:support-very-long-contig-label \|/);
 });
 
 test("track contig labels use assembly orient before reference orient", () => {
@@ -892,10 +892,10 @@ test("track contig labels use assembly orient before reference orient", () => {
     }),
   );
 
-  assert.match(html, />primary-flipped \(-\)<\/text>/);
-  assert.match(html, />support-flipped \(-\)<\/text>/);
-  assert.doesNotMatch(html, />primary-flipped \(\+\)<\/text>/);
-  assert.doesNotMatch(html, />support-flipped \(\+\)<\/text>/);
+  assert.match(html, />hifiasm:primary-flipped \(-\)<\/text>/);
+  assert.match(html, />flye:support-flipped \(-\)<\/text>/);
+  assert.doesNotMatch(html, />hifiasm:primary-flipped \(\+\)<\/text>/);
+  assert.doesNotMatch(html, />flye:support-flipped \(\+\)<\/text>/);
 });
 
 test("assembly visible ctg labels strip chr suffix while hover titles keep full names", () => {
@@ -949,18 +949,18 @@ test("assembly visible ctg labels strip chr suffix while hover titles keep full 
     }),
   );
 
-  assert.match(html, />ptg000009l \(\+\)<\/text>/);
-  assert.match(html, />Ctg1617 \(-\)<\/text>/);
-  assert.doesNotMatch(html, /<strong>Ctg1617 \(-\) vs ptg000009l \(\+\)<\/strong>/);
-  assert.match(html, /class="subview-candidate-badge" data-app-tooltip="ptg000009l@Chr22 \(\+\)" data-app-tooltip-overflow="\.subview-candidate-name"><strong class="subview-candidate-slot">A<\/strong><span class="subview-candidate-content"><span class="subview-candidate-name">ptg000009l \(\+\)<\/span><span class="subview-candidate-meta">/);
-  assert.match(html, /class="subview-candidate-badge" data-app-tooltip="Ctg1617@Chr22 \(-\)" data-app-tooltip-overflow="\.subview-candidate-name"><strong class="subview-candidate-slot">B<\/strong><span class="subview-candidate-content"><span class="subview-candidate-name">Ctg1617 \(-\)<\/span><span class="subview-candidate-meta">/);
+  assert.match(html, />hifiasm:ptg000009l \(\+\)<\/text>/);
+  assert.match(html, />flye:Ctg1617 \(-\)<\/text>/);
+  assert.doesNotMatch(html, /<strong>flye:Ctg1617 \(-\) vs hifiasm:ptg000009l \(\+\)<\/strong>/);
+  assert.match(html, /class="subview-candidate-badge" data-app-tooltip="hifiasm:ptg000009l@Chr22 \(\+\)" data-app-tooltip-overflow="\.subview-candidate-name"><strong class="subview-candidate-slot">A<\/strong><span class="subview-candidate-content"><span class="subview-candidate-name">hifiasm:ptg000009l \(\+\)<\/span><span class="subview-candidate-meta">/);
+  assert.match(html, /class="subview-candidate-badge" data-app-tooltip="flye:Ctg1617@Chr22 \(-\)" data-app-tooltip-overflow="\.subview-candidate-name"><strong class="subview-candidate-slot">B<\/strong><span class="subview-candidate-content"><span class="subview-candidate-name">flye:Ctg1617 \(-\)<\/span><span class="subview-candidate-meta">/);
   assert.match(html, /class="subview-candidate-remove"[^>]*aria-label="移除该候选"[^>]*><svg class="subview-candidate-remove-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">/);
-  assert.match(html, /<desc data-app-tooltip-source>ptg000009l@Chr22 \(\+\) \| Start: /);
-  assert.match(html, /<desc data-app-tooltip-source>Ctg1617@Chr22 \(-\) \| Start: /);
-  assert.doesNotMatch(html, />ptg000009l@Chr22 \(\+\)<\/text>/);
-  assert.doesNotMatch(html, />Ctg1617@Chr22 \(-\)<\/text>/);
-  assert.doesNotMatch(html, /<strong>ptg000009l@Chr22 \(\+\)<\/strong>/);
-  assert.doesNotMatch(html, /class="subview-candidate-name">ptg000009l@Chr22<\/span>/);
+  assert.match(html, /<desc data-app-tooltip-source>hifiasm:ptg000009l@Chr22 \(\+\) \| Start: /);
+  assert.match(html, /<desc data-app-tooltip-source>flye:Ctg1617@Chr22 \(-\) \| Start: /);
+  assert.doesNotMatch(html, />hifiasm:ptg000009l@Chr22 \(\+\)<\/text>/);
+  assert.doesNotMatch(html, />flye:Ctg1617@Chr22 \(-\)<\/text>/);
+  assert.doesNotMatch(html, /<strong>hifiasm:ptg000009l@Chr22 \(\+\)<\/strong>/);
+  assert.doesNotMatch(html, /class="subview-candidate-name">hifiasm:ptg000009l@Chr22<\/span>/);
 });
 
 test("main track hides labels that do not fit inside bars and keeps hover titles", () => {
@@ -999,10 +999,10 @@ test("main track hides labels that do not fit inside bars and keeps hover titles
     }),
   );
 
-  assert.doesNotMatch(html, />main-very-long-contig-label \(\+\)<\/text>/);
-  assert.doesNotMatch(html, />support-very-long-contig-label \(\+\)<\/text>/);
-  assert.match(html, /<desc data-app-tooltip-source>main-very-long-contig-label \|/);
-  assert.match(html, /<desc data-app-tooltip-source>support-very-long-contig-label \|/);
+  assert.doesNotMatch(html, />hifiasm:main-very-long-contig-label \(\+\)<\/text>/);
+  assert.doesNotMatch(html, />flye:support-very-long-contig-label \(\+\)<\/text>/);
+  assert.match(html, /<desc data-app-tooltip-source>hifiasm:main-very-long-contig-label \|/);
+  assert.match(html, /<desc data-app-tooltip-source>flye:support-very-long-contig-label \|/);
 });
 
 test("main track keeps narrow contig bars visible without outside labels", () => {
@@ -1051,8 +1051,8 @@ test("main track keeps narrow contig bars visible without outside labels", () =>
   );
   assert.ok(companionRectMatch, "expected a companion-track contig bar");
   assert.doesNotMatch(html, /<text class="track-ctg-label[^"]*is-outside/);
-  assert.match(html, /<desc data-app-tooltip-source>main-very-long-contig-label \|/);
-  assert.match(html, /<desc data-app-tooltip-source>support-very-long-contig-label \|/);
+  assert.match(html, /<desc data-app-tooltip-source>hifiasm:main-very-long-contig-label \|/);
+  assert.match(html, /<desc data-app-tooltip-source>flye:support-very-long-contig-label \|/);
 });
 
 test("main track hides right-edge overflow labels instead of widening the svg", () => {
@@ -1524,11 +1524,11 @@ test("four dataset Assembly renders all four project datasets on both top and bo
   assert.doesNotMatch(html.split('data-main-track-labels')[0], /data-support-dataset-option|data-support-dataset-label/);
   assert.match(
     html,
-    /<span class="assembly-track-label-name[^"]*"[^>]*data-track-label-role="support"[^>]*>nextdenovo_with_a_very_long_name<\/span><div[^>]*is-track-picker[^>]*data-track-combo-field="supportDatasetId"[\s\S]*?<\/div><span class="assembly-track-role-marker" aria-hidden="true">\[A\]<\/span>/,
+    /<span class="assembly-track-label-name[^"]*"[^>]*data-track-label-role="support"[^>]*>nextdenovo_with_a_very_long_name<\/span><div[^>]*is-track-picker[^>]*data-track-combo-field="supportDatasetId"[\s\S]*?<\/div><span class="assembly-track-role-marker" data-app-tooltip="Auxiliary（辅助数据集）" aria-label="Auxiliary（辅助数据集）">\[A\]<\/span>/,
   );
   assert.match(
     html,
-    /<span class="assembly-track-label-name[^"]*"[^>]*data-track-label-role="primary"[^>]*>ds-33<\/span><div[^>]*is-track-picker[^>]*data-track-combo-field="primaryTrackDatasetId"[\s\S]*?<\/div><span class="assembly-track-role-marker" aria-hidden="true">\[P\]<\/span>/,
+    /<span class="assembly-track-label-name[^"]*"[^>]*data-track-label-role="primary"[^>]*>ds-33<\/span><div[^>]*is-track-picker[^>]*data-track-combo-field="primaryTrackDatasetId"[\s\S]*?<\/div><span class="assembly-track-role-marker" data-app-tooltip="Primary（主数据集）" aria-label="Primary（主数据集）">\[P\]<\/span>/,
   );
   assert.match(css, /\.assembly-track-combo\.is-track-picker\s*\{[^}]*flex:\s*0 0 auto;[^}]*min-width:\s*18px;/);
   assert.match(css, /\.assembly-track-label-row\s*\{[^}]*height:\s*var\(--track-label-row-height,\s*18px\);[^}]*line-height:\s*1;/);

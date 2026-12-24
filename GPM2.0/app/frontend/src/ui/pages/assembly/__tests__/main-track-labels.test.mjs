@@ -13,10 +13,11 @@ function renderTracks(locale, { primaryName = "hifiasm", supportName = "flye", s
 }
 
 function labelRows(html) {
-  return [...html.matchAll(/<div class="assembly-track-label-row[^"]*"([^>]+)>\s*<span class="assembly-track-label-name[^"]*"([^>]*)>([^<]*)<\/span>(?:<div class="assembly-track-select-shell[\s\S]*?<\/div><\/div>)?(?:<span class="assembly-track-role-marker" aria-hidden="true">([^<]*)<\/span>)?/g)]
-    .map(([, rowAttrs, nameAttrs, name, marker]) => ({
+  return [...html.matchAll(/<div class="assembly-track-label-row[^"]*"([^>]+)>\s*<span class="assembly-track-label-name[^"]*"([^>]*)>([^<]*)<\/span>(?:<div class="assembly-track-select-shell[\s\S]*?<\/div><\/div>)?(?:<span class="assembly-track-role-marker"([^>]*)>([^<]*)<\/span>)?/g)]
+    .map(([, rowAttrs, nameAttrs, name, markerAttrs, marker]) => ({
       rowAttrs,
       nameAttrs,
+      markerAttrs: markerAttrs || "",
       attrs: `${rowAttrs}${nameAttrs}`,
       text: [name, marker].filter(Boolean).join(" "),
     }));
@@ -25,6 +26,10 @@ function labelRows(html) {
 for (const locale of ["zh", "en"]) {
   const primary = "P";
   const auxiliary = "A";
+  const expectedRoleTooltip = {
+    primary: locale === "zh" ? "Primary（主数据集）" : "Primary",
+    support: locale === "zh" ? "Auxiliary（辅助数据集）" : "Auxiliary",
+  };
   test(`main track names use compact role suffixes with full accessible labels (${locale})`, () => {
     const rows = labelRows(renderTracks(locale));
     for (const [role, prefix, name, title] of [
@@ -36,6 +41,8 @@ for (const locale of ["zh", "en"]) {
       assert.equal(row.text, `${name} [${prefix}]`);
       assert.ok(row.attrs.includes(`data-app-tooltip="${title}"`));
       assert.ok(row.attrs.includes(`aria-label="${title}"`));
+      assert.ok(row.markerAttrs.includes(`data-app-tooltip="${expectedRoleTooltip[role]}"`));
+      assert.ok(!row.markerAttrs.includes(name));
       assert.ok(row.attrs.includes('data-track-label-selectable="1"'));
       assert.ok(row.attrs.includes('data-track-label-source="mother"'));
     }

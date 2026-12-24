@@ -61,13 +61,27 @@ test("markerBarRect enforces a 6px minimum visible width bounded by bar width an
   const escape = (v) => String(v);
   const labels = { telomereMarkers: "端粒标记", centromereMarkers: "着丝粒候选区域" };
   const assemblyMarkup = markerCheckboxes({ showTelomeres: true, showCentromeres: false }, labels, escape);
-  assert.match(assemblyMarkup, /class="end-marker-pill is-tel is-active"[^>]*data-app-tooltip="端粒标记"/);
   assert.match(assemblyMarkup, /class="end-marker-pill is-cen"[^>]*data-app-tooltip="着丝粒候选区域"/);
+  assert.match(assemblyMarkup, /class="end-marker-pill is-tel is-active"[^>]*data-app-tooltip="端粒标记"/);
+  assert.ok(
+    assemblyMarkup.indexOf('data-track-marker-visibility="showCentromeres"') <
+      assemblyMarkup.indexOf('data-track-marker-visibility="showTelomeres"'),
+    "Cen checkbox must appear before Tel checkbox",
+  );
+  assert.ok(
+    assemblyMarkup.indexOf("is-cen") < assemblyMarkup.indexOf("is-tel"),
+    "Cen pill must appear before Tel pill",
+  );
   assert.match(assemblyMarkup, /end-marker-pill-dot/);
 
   const previewMarkup = renderPreviewMarkerToggleButtons({ showTelomeres: false, showCentromeres: true }, labels, escape);
-  assert.match(previewMarkup, /class="end-marker-pill is-tel"[^>]*data-preview-marker-toggle="showTelomeres" aria-pressed="false"/);
   assert.match(previewMarkup, /class="end-marker-pill is-cen is-active"[^>]*data-preview-marker-toggle="showCentromeres" aria-pressed="true"/);
+  assert.match(previewMarkup, /class="end-marker-pill is-tel"[^>]*data-preview-marker-toggle="showTelomeres" aria-pressed="false"/);
+  assert.ok(
+    previewMarkup.indexOf('data-preview-marker-toggle="showCentromeres"') <
+      previewMarkup.indexOf('data-preview-marker-toggle="showTelomeres"'),
+    "Cen toggle button must appear before Tel toggle button",
+  );
 
   const baseCss = readFileSync(new URL("../../../../styles/base.css", import.meta.url), "utf8");
   const assemblyCss = readFileSync(new URL("../../../../styles/assembly.css", import.meta.url), "utf8");

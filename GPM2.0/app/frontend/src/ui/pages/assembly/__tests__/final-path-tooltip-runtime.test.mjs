@@ -12,7 +12,7 @@ const segment = { type: "ctg", assemblyCtgId: 1, datasetName: "Data", ctgName: "
 
 test("tooltip leads with adopted length, not the full Contig length", () => {
   assert.equal(buildFinalPathTooltip(segment),
-    "Data_ctg1\nAdopted length: 5,000 bp\nSource contig length: 10,000 bp\nSource interval: 5,001–10,000 bp\nOrientation: +");
+    "Data:ctg1\nAdopted length: 5,000 bp\nSource contig length: 10,000 bp\nSource interval: 5,001–10,000 bp\nOrientation: +");
 });
 
 test("fragment source offset and source total remain distinct from adopted coordinates", () => {

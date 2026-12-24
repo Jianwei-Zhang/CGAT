@@ -137,10 +137,10 @@ export function createSegmentMarkerProjector(ctgs = []) {
 }
 
 export const DEFAULT_END_MARKER_MIN_WIDTH_PX = 6;
-export const markerFields = { tel: "showTelomeres", cen: "showCentromeres" };
+export const markerFields = { cen: "showCentromeres", tel: "showTelomeres" };
 export const markerColors = { tel: "#b33f4a", cen: "#0f766e" };
 export function markerVisibilityAttrs(prefs) {
-  return `data-show-telomeres="${prefs?.showTelomeres !== false}" data-show-centromeres="${prefs?.showCentromeres !== false}"`;
+  return `data-show-centromeres="${prefs?.showCentromeres !== false}" data-show-telomeres="${prefs?.showTelomeres !== false}"`;
 }
 export function markerCheckboxes(prefs, labels, escape) {
   return Object.entries(markerFields).map(([kind, field]) => {

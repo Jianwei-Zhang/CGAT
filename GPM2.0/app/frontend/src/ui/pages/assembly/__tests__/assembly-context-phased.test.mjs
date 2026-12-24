@@ -658,8 +658,8 @@ test("phased track item orientation is isolated from the main track ctg orientat
     html,
     /<g class="track-ctg-group[^"]*"[^>]*data-track-contig-id="92"[^>]*data-track-role="phased"[^>]*data-track-ref-orient="\+"[^>]*data-track-phased-track-item-id="9001"/,
   );
-  assert.match(html, />contig_92 \(-\)<\/text>/);
-  assert.match(html, />contig_92 \(\+\)<\/text>/);
+  assert.match(html, />hifiasm:contig_92 \(-\)<\/text>/);
+  assert.match(html, />hifiasm:contig_92 \(\+\)<\/text>/);
   assert.equal(extractPhasedBandPoints(html), extractPhasedBandPoints(plusHtml));
 });
 

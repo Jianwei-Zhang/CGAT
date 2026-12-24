@@ -1,4 +1,5 @@
 import { createSegmentMarkerProjector, filterTerminalMarksOnSpan, markerBarRect, markerCheckboxes, markerColors, markerVisibilityAttrs } from "./end-marker-projection.js";
+import { formatContigDisplayName } from "./contig-name.js";
 import { buildFinalPathTooltip, describeFinalPathRefinement } from "./final-path-presentation.js";
 import { createContigColorResolver } from "./contig-colors.js";
 import { FINAL_PATH_SEGMENT_MIN_WIDTH_PX, resolveFinalPathVisualLayouts } from "./final-path-visual-layout.js";
@@ -621,7 +622,10 @@ function formatLogNumber(value) {
 
 function renderFinalPathLogRows({
   rows,
+  supportCount = 0,
+  otherChrCount = 0,
   escapeHtml,
+  escapeAttr,
   emptyText,
   labels = {},
 }) {
@@ -629,49 +633,64 @@ function renderFinalPathLogRows({
   if (!safeRows.length) {
     return `<div class="muted final-path-log-empty">${escapeHtml(emptyText || "No data")}</div>`;
   }
-  const rowTypeSpans = safeRows.map((row, index) => {
-    const typeLabel = row.typeLabel || "";
-    if (index > 0 && (safeRows[index - 1]?.typeLabel || "") === typeLabel) {
-      return 0;
-    }
-    let span = 1;
-    for (let nextIndex = index + 1; nextIndex < safeRows.length; nextIndex += 1) {
-      if ((safeRows[nextIndex]?.typeLabel || "") !== typeLabel) {
-        break;
-      }
-      span += 1;
-    }
-    return span;
-  });
-  const bodyRows = safeRows.map((row, index) => {
-    const typeSpan = rowTypeSpans[index] || 0;
-    const typeCell = typeSpan > 0
-      ? `<td class="final-path-log-type-cell" rowspan="${typeSpan}">${escapeHtml(row.typeLabel || "")}</td>`
-      : "";
+  const isEn = labels?.locale === "en" || labels?.finalPathDetailType === "Type";
+  const showUsedByCol = otherChrCount > 0;
+  const detailTitle = labels.finalPathLogDetailTitle || (isEn ? "Contig usage" : "使用明细");
+  const supportShort = labels.finalPathLogSupportShort || (isEn ? "Aux" : "辅助");
+  const otherChrShort = labels.finalPathLogOtherChrShort || (isEn ? "Shared" : "主轨重复");
+  const supportFull = labels.finalPathLogSupportTitle || (isEn ? "Auxiliary contig usage" : "辅助组装 Contig 使用情况");
+  const otherChrFull = labels.finalPathLogOtherChrTitle || (isEn ? "Repeated primary contig usage" : "重复主组装 Contig 使用情况");
+  const countBadges = [
+    supportCount > 0
+      ? `<span class="final-path-log-count-pill is-support" data-app-tooltip="${escapeAttr(supportFull)}">${escapeHtml(supportShort)} ${escapeHtml(formatLogNumber(supportCount))}</span>`
+      : "",
+    otherChrCount > 0
+      ? `<span class="final-path-log-count-pill is-other-chr" data-app-tooltip="${escapeAttr(otherChrFull)}">${escapeHtml(otherChrShort)} ${escapeHtml(formatLogNumber(otherChrCount))}</span>`
+      : "",
+  ].filter(Boolean).join("");
+  const bodyRows = safeRows.map((row) => {
+    const isOtherChr = row.kind === "other_chr_primary";
+    const contigName = formatContigDisplayName({
+      datasetName: row.datasetName,
+      ctgName: row.originId || row.ctgName,
+      originId: row.originId,
+      fallbackId: row.assemblyCtgId,
+    });
+    const badgeLabel = isOtherChr ? otherChrShort : supportShort;
+    const usedByList = (row.usedByChrNames || []).filter(Boolean);
+    const badgeTooltip = isOtherChr && usedByList.length
+      ? `${row.typeLabel || otherChrFull}${isEn ? ` (${usedByList.join(", ")})` : `（亦用于 ${usedByList.join(", ")}）`}`
+      : (row.typeLabel || (isOtherChr ? otherChrFull : supportFull));
+    const rangeText = row.finalPathStart && row.finalPathEnd
+      ? `${formatLogNumber(row.finalPathStart)} – ${formatLogNumber(row.finalPathEnd)}`
+      : (row.finalPathStart ? formatLogNumber(row.finalPathStart) : "—");
     return `
       <tr>
-        ${typeCell}
-        <td>${escapeHtml(row.datasetName || "")}</td>
-        <td>${escapeHtml(row.originId || "")}</td>
-        <td>${escapeHtml(row.finalPathStart ? formatLogNumber(row.finalPathStart) : "")}</td>
-        <td>${escapeHtml(row.finalPathEnd ? formatLogNumber(row.finalPathEnd) : "")}</td>
-        <td>${escapeHtml(formatLogNumber(row.lengthBp))}</td>
-        <td>${escapeHtml((row.usedByChrNames || []).join(", "))}</td>
+        <td class="final-path-log-col-contig">
+          <div class="final-path-log-contig-cell">
+            <span class="final-path-log-kind-badge ${isOtherChr ? "is-other-chr" : "is-support"}" data-app-tooltip="${escapeAttr(badgeTooltip)}">${escapeHtml(badgeLabel)}</span>
+            <span class="final-path-log-contig-name" data-app-tooltip="${escapeAttr(contigName)}" data-app-tooltip-overflow>${escapeHtml(contigName)}</span>
+          </div>
+        </td>
+        <td class="final-path-log-col-range">${escapeHtml(rangeText)}</td>
+        <td class="final-path-log-col-length">${escapeHtml(formatLogNumber(row.lengthBp))}</td>
+        ${showUsedByCol ? `<td class="final-path-log-col-used-by">${escapeHtml(isOtherChr && usedByList.length ? usedByList.join(", ") : "—")}</td>` : ""}
       </tr>
     `;
   }).join("");
   return `
-    <div class="final-path-log-table-wrap">
-      <table class="final-path-log-table project-export-detail-table">
+    <div class="final-path-log-detail-head">
+      <span class="final-path-log-detail-title">${escapeHtml(detailTitle)}</span>
+      <div class="final-path-log-detail-counts">${countBadges}</div>
+    </div>
+    <div class="final-path-log-table-wrap final-path-log-detail-wrap">
+      <table class="final-path-log-detail-table">
         <thead>
           <tr>
-            <th>${escapeHtml(labels.finalPathDetailType || "Type")}</th>
-            <th>${escapeHtml(labels.finalPathDetailDataset || "Dataset")}</th>
-            <th>${escapeHtml(labels.finalPathDetailOrigin || "Origin ID")}</th>
-            <th>${escapeHtml(labels.finalPathDetailStart || "Path start")}</th>
-            <th>${escapeHtml(labels.finalPathDetailEnd || "Path end")}</th>
-            <th>${escapeHtml(labels.finalPathDetailLength || "Length (bp)")}</th>
-            <th>${escapeHtml(labels.finalPathDetailUsedBy || "Used by chromosomes")}</th>
+            <th class="final-path-log-col-contig">${escapeHtml(labels.finalPathCtgCol || "Contig")}</th>
+            <th class="final-path-log-col-range">${escapeHtml(labels.finalPathDetailRange || (isEn ? "Path range (bp)" : "路径区间 (bp)"))}</th>
+            <th class="final-path-log-col-length">${escapeHtml(labels.finalPathDetailLength || "Length (bp)")}</th>
+            ${showUsedByCol ? `<th class="final-path-log-col-used-by">${escapeHtml(labels.finalPathDetailUsedBy || "Used by chromosomes")}</th>` : ""}
           </tr>
         </thead>
         <tbody>${bodyRows}</tbody>
@@ -735,7 +754,7 @@ function renderFinalPathLogStat({
   `;
 }
 
-function renderFinalPathContributionTable({ contribution, labels = {}, escapeHtml }) {
+function renderFinalPathContributionStrip({ contribution, labels = {}, escapeHtml, escapeAttr }) {
   if (!contribution) {
     return "";
   }
@@ -748,93 +767,103 @@ function renderFinalPathContributionTable({ contribution, labels = {}, escapeHtm
     return "";
   }
   const isEn = labels?.locale === "en" || labels?.finalPathDetailType === "Type";
-  const sourceCol = labels.finalPathContributionSource || (isEn ? "Source" : "来源");
-  const bpCol = labels.finalPathContributionBp || (isEn ? "Retained / contributed bp" : "保留或贡献 bp");
-  const tasksCol = labels.finalPathContributionTasks || (isEn ? "Refinement tasks" : "精修任务数");
-  const rows = [];
-  if (contribution.hasBaseline || contribution.lgzRetainedBp > 0) {
-    rows.push({
-      source: labels.finalPathContributionLgz || (isEn ? "LGZ retained sequence" : "LGZ 保留序列"),
-      bp: `${formatLogNumber(contribution.lgzRetainedBp)} bp`,
-      tasks: "—",
-    });
-  }
+  const sectionTitle = labels.finalPathLogContribTitle || (isEn ? "Sequence composition" : "序列来源构成");
+  const infoAriaLabel = labels.finalPathLogContribInfoLabel || (isEn ? "Sequence composition calculation notes" : "序列来源统计说明");
+  const lgzLabel = labels.finalPathLogContribLgz || (isEn ? "LGZ retained" : "LGZ 保留");
+  const refinementLabel = labels.finalPathLogContribRefinement || (isEn ? "Refinement" : "精修贡献");
+  const otherLabel = labels.finalPathLogContribOther || (isEn ? "Other / unattributed" : "其他 / 未归因");
+  const unresolvedGapsLabel = labels.finalPathLogContribUnresolvedGaps || (isEn ? "Unresolved gaps" : "未解决 Gap");
+
   const hasAuto = contribution.autoRefinementBp > 0 || contribution.autoTaskCount > 0;
   const hasManual = contribution.manualRefinementBp > 0 || contribution.manualTaskCount > 0;
-  if (hasAuto && hasManual) {
-    rows.push({
-      source: isEn ? "Refinement tasks (Automatic)" : "精修任务（自动）",
-      bp: `${formatLogNumber(contribution.autoRefinementBp)} bp`,
-      tasks: formatLogNumber(contribution.autoTaskCount),
-    });
-    rows.push({
-      source: isEn ? "Refinement tasks (Manual)" : "精修任务（手动）",
-      bp: `${formatLogNumber(contribution.manualRefinementBp)} bp`,
-      tasks: formatLogNumber(contribution.manualTaskCount),
-    });
-  } else if (hasAuto) {
-    rows.push({
-      source: isEn ? "Refinement tasks (Automatic)" : "精修任务（自动）",
-      bp: `${formatLogNumber(contribution.autoRefinementBp)} bp`,
-      tasks: formatLogNumber(contribution.autoTaskCount),
-    });
-  } else if (hasManual) {
-    rows.push({
-      source: isEn ? "Refinement tasks (Manual)" : "精修任务（手动）",
-      bp: `${formatLogNumber(contribution.manualRefinementBp)} bp`,
-      tasks: formatLogNumber(contribution.manualTaskCount),
-    });
-  } else {
-    rows.push({
-      source: labels.finalPathContributionRefinement || (isEn ? "Refinement tasks" : "精修任务"),
-      bp: "0 bp",
-      tasks: "0",
+  const refinementDetailLines = [];
+  if (hasAuto) {
+    refinementDetailLines.push(
+      isEn
+        ? `Automatic: ${formatLogNumber(contribution.autoRefinementBp)} bp (${formatLogNumber(contribution.autoTaskCount)} task(s))`
+        : `自动精修：${formatLogNumber(contribution.autoRefinementBp)} bp（${formatLogNumber(contribution.autoTaskCount)} 项任务）`,
+    );
+  }
+  if (hasManual) {
+    refinementDetailLines.push(
+      isEn
+        ? `Manual: ${formatLogNumber(contribution.manualRefinementBp)} bp (${formatLogNumber(contribution.manualTaskCount)} task(s))`
+        : `手动精修：${formatLogNumber(contribution.manualRefinementBp)} bp（${formatLogNumber(contribution.manualTaskCount)} 项任务）`,
+    );
+  }
+  const refinementTooltip = refinementDetailLines.length ? refinementDetailLines.join("\n") : "";
+  const refinementValue = contribution.refinementTaskCount > 0
+    ? (isEn
+      ? `${formatLogNumber(contribution.refinementTotalBp)} bp · ${formatLogNumber(contribution.refinementTaskCount)} task${contribution.refinementTaskCount === 1 ? "" : "s"}`
+      : `${formatLogNumber(contribution.refinementTotalBp)} bp · ${formatLogNumber(contribution.refinementTaskCount)} 项`)
+    : `${formatLogNumber(contribution.refinementTotalBp)} bp`;
+
+  const chips = [];
+  if (contribution.hasBaseline || contribution.lgzRetainedBp > 0) {
+    chips.push({
+      label: lgzLabel,
+      value: `${formatLogNumber(contribution.lgzRetainedBp)} bp`,
+      tone: "is-lgz",
+      tooltip: "",
     });
   }
-  rows.push({
-    source: labels.finalPathContributionOther || (isEn ? "Other / unattributed" : "其他 / 未归因"),
-    bp: `${formatLogNumber(contribution.otherUnattributedBp)} bp`,
-    tasks: "—",
+  chips.push({
+    label: refinementLabel,
+    value: refinementValue,
+    tone: contribution.refinementTotalBp > 0 ? "is-refined" : "is-muted",
+    tooltip: refinementTooltip,
   });
-  if (contribution.unresolvedGapCount > 0) {
-    rows.push({
-      source: isEn
-        ? `Unresolved gaps (${formatLogNumber(contribution.unresolvedGapCount)}, excluded)`
-        : `未解决 Gap（${formatLogNumber(contribution.unresolvedGapCount)} 个，不计入有效贡献）`,
-      bp: "—",
-      tasks: "—",
+  if (contribution.otherUnattributedBp > 0) {
+    chips.push({
+      label: otherLabel,
+      value: `${formatLogNumber(contribution.otherUnattributedBp)} bp`,
+      tone: "is-other",
+      tooltip: "",
     });
   }
-  const noteText = contribution.zeroBpManualTaskConfirmed
+  if (contribution.unresolvedGapCount > 0) {
+    chips.push({
+      label: unresolvedGapsLabel,
+      value: formatLogNumber(contribution.unresolvedGapCount),
+      tone: "is-gap",
+      tooltip: isEn
+        ? "Excluded from effective bp contribution."
+        : "不计入有效序列 bp 贡献。",
+    });
+  }
+
+  const baseNote = contribution.zeroBpManualTaskConfirmed
     ? (isEn
       ? `Counts actual Final Path sequences (|end - start| + 1); excludes unresolved Gap Ns. Also includes ${formatLogNumber(contribution.zeroBpManualTaskCount)} active 0 bp gap-removal task(s) (0 bp contributed).`
       : `仅统计当前 Final Path 实际序列（|end - start| + 1），不含未解决 Gap 的 N；另有 ${formatLogNumber(contribution.zeroBpManualTaskCount)} 个当前生效的 0 bp 撤 Gap 任务（不计入 bp）。`)
     : (isEn
       ? "Counts actual Final Path sequences (|end - start| + 1) with sequence-bearing tasks; excludes unresolved Gap Ns and 0 bp gap-removal tasks."
       : "仅统计当前 Final Path 中有实际序列保留或贡献的任务（|end - start| + 1）；不含未解决 Gap 的 N 与 0 bp 撤 Gap 任务。");
+  const infoLines = [
+    baseNote,
+    ...(contribution.otherUnattributedBp === 0 ? [`${otherLabel}: 0 bp`] : []),
+  ];
+  const infoTooltip = infoLines.join("\n");
+
   return `
-    <section class="final-path-log-section">
-      <div class="final-path-log-table-wrap">
-        <table class="final-path-log-table">
-          <thead>
-            <tr>
-              <th>${escapeHtml(sourceCol)}</th>
-              <th>${escapeHtml(bpCol)}</th>
-              <th>${escapeHtml(tasksCol)}</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${rows.map((row) => `
-              <tr>
-                <td>${escapeHtml(row.source)}</td>
-                <td>${escapeHtml(row.bp)}</td>
-                <td>${escapeHtml(row.tasks)}</td>
-              </tr>
-            `).join("")}
-          </tbody>
-        </table>
+    <section class="final-path-log-contrib-strip" aria-label="${escapeAttr(sectionTitle)}">
+      <div class="final-path-log-contrib-head">
+        <span class="final-path-log-contrib-title">${escapeHtml(sectionTitle)}</span>
+        <button
+          type="button"
+          class="final-path-log-info-btn"
+          aria-label="${escapeAttr(infoAriaLabel)}"
+          data-app-tooltip="${escapeAttr(infoTooltip)}"
+        >i</button>
       </div>
-      <p class="muted final-path-log-note">${escapeHtml(noteText)}</p>
+      <div class="final-path-log-contrib-chips">
+        ${chips.map((chip) => `
+          <span class="final-path-log-contrib-chip ${chip.tone}"${chip.tooltip ? ` data-app-tooltip="${escapeAttr(chip.tooltip)}"` : ""}>
+            <span class="final-path-log-contrib-chip-label">${escapeHtml(chip.label)}</span>
+            <strong class="final-path-log-contrib-chip-value">${escapeHtml(chip.value)}</strong>
+          </span>
+        `).join("")}
+      </div>
     </section>
   `;
 }
@@ -850,29 +879,37 @@ function renderFinalPathLog({
   const normalizedCurrentChrName = normalizeString(model.chrName || currentChrName);
   const supportTypeLabel = labels.finalPathLogSupportTitle || "Auxiliary contig usage";
   const otherChrTypeLabel = labels.finalPathLogOtherChrTitle || "Repeated primary contig usage";
+  const supportRows = Array.isArray(model.supportRows) ? model.supportRows : [];
+  const otherChrPrimaryRows = Array.isArray(model.otherChrPrimaryRows) ? model.otherChrPrimaryRows : [];
   const detailRows = [
-    ...(Array.isArray(model.supportRows) ? model.supportRows : []).map((row) => ({
+    ...supportRows.map((row) => ({
       ...row,
+      kind: "support",
       typeLabel: supportTypeLabel,
       usedByChrNames: normalizedCurrentChrName ? [normalizedCurrentChrName] : [],
     })),
-    ...(Array.isArray(model.otherChrPrimaryRows) ? model.otherChrPrimaryRows : []).map((row) => ({
+    ...otherChrPrimaryRows.map((row) => ({
       ...row,
+      kind: "other_chr_primary",
       typeLabel: otherChrTypeLabel,
     })),
   ];
-  const contributionSection = renderFinalPathContributionTable({
+  const contributionSection = renderFinalPathContributionStrip({
     contribution: model.contribution,
     labels,
     escapeHtml,
+    escapeAttr,
   });
   const detailSection = detailRows.length
     ? `
-      <section class="final-path-log-section">
+      <section class="final-path-log-section final-path-log-detail-section">
         ${renderFinalPathLogRows({
           rows: detailRows,
+          supportCount: supportRows.length,
+          otherChrCount: otherChrPrimaryRows.length,
           labels,
           escapeHtml,
+          escapeAttr,
           emptyText: labels.finalPathLogNoRows || "No rows",
         })}
       </section>

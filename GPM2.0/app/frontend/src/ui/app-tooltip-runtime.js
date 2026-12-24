@@ -37,8 +37,11 @@ function payload(node) {
 
 export function findAppTooltipTarget(target) {
   for (let node = element(target); node?.getAttribute; node = node.parentElement) {
+    if (node.matches?.(".assembly-track-role-marker")) {
+      return payload(node) ? node : null;
+    }
     if (
-      node.matches?.(".app-tooltip, .settings-help.is-open, .assembly-track-role-marker, .assembly-track-combo-menu, .is-track-picker.is-open")
+      node.matches?.(".app-tooltip, .settings-help.is-open, .assembly-track-combo-menu, .is-track-picker.is-open")
       || (node.getAttribute("aria-expanded") === "true" && node.classList?.contains?.("assembly-support-dataset-toggle"))
     ) return null;
     if (payload(node)) return node;

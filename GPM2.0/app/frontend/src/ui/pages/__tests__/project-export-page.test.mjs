@@ -1390,8 +1390,8 @@ test("project export TSV contains all final path chromosomes in one file", async
   assert.equal(writes.length, 1);
   assert.equal(writes[0].outputPath, "/exports/p1_project_path_20260430205930.tsv");
   assert.match(writes[0].text, /^Chr\t#\tCtg\tOrigin ID/m);
-  assert.match(writes[0].text, /Chr01\t1\thifiasm_ptg1/);
-  assert.match(writes[0].text, /Chr02\t1\thifiasm_ptg2/);
+  assert.match(writes[0].text, /Chr01\t1\thifiasm:ptg1/);
+  assert.match(writes[0].text, /Chr02\t1\thifiasm:ptg2/);
   assert.doesNotMatch(writes[0].text, /p1_Chr01_path/);
 });
 
@@ -1457,7 +1457,7 @@ test("project export TSV fills missing origin id from loaded ctg data without gu
   });
 
   assert.equal(result, true);
-  assert.match(writes[0].text, /Chr01\t1\tdegap_gf_chr2_gap4@Chr2\tgf_chr2_gap4\t144525333\t\+\t1\t100\t1\t100/);
+  assert.match(writes[0].text, /Chr01\t1\tdegap:gf_chr2_gap4@Chr2\tgf_chr2_gap4\t144525333\t\+\t1\t100\t1\t100/);
 });
 
 test("project export TSV fails instead of guessing missing origin id from ctg name", async () => {
@@ -1618,8 +1618,8 @@ test("project export all writes one merged artifact per export type", async () =
   ]);
   assert.deepEqual(fastaExports.map((item) => item.outputPath), ["/exports/p1_project_path_20260430205930.fasta"]);
   assert.deepEqual(Object.keys(fastaExports[0].finalPathByChr), ["Chr01", "Chr02"]);
-  assert.match(textWrites[0].text, /Chr01\t1\thifiasm_ptg1/);
-  assert.match(textWrites[0].text, /Chr02\t1\thifiasm_ptg2/);
+  assert.match(textWrites[0].text, /Chr01\t1\thifiasm:ptg1/);
+  assert.match(textWrites[0].text, /Chr02\t1\thifiasm:ptg2/);
 });
 
 test("project export all sends phased haplotypes to fasta and omits phased parent chr", async () => {

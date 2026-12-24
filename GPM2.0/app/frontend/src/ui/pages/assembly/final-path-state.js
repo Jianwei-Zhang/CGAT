@@ -1,4 +1,5 @@
 import { normalizeRefinementTrace } from "./refinement-trace-state.js";
+import { formatContigDisplayName } from "./contig-name.js";
 
 export const FINAL_PATH_GAP_BP = 100;
 export const FINAL_PATH_ALL_KEY = "__all__";
@@ -126,16 +127,12 @@ export function resolveFinalPathSegmentDisplayName(segment) {
     }
     return `ref_${referenceChrName}:${absoluteRange.startBp}-${absoluteRange.endBp}`;
   }
-  const ctgName = normalizeString(segment?.ctgName) || `Ctg${normalizeString(segment?.assemblyCtgId)}`;
-  const datasetName = normalizeString(segment?.datasetName);
-  if (!datasetName) {
-    return ctgName;
-  }
-  const prefix = `${datasetName}_`;
-  if (ctgName.toLowerCase().startsWith(prefix.toLowerCase())) {
-    return ctgName;
-  }
-  return `${datasetName}_${ctgName}`;
+  return formatContigDisplayName({
+    datasetName: normalizeString(segment?.datasetName) || normalizeString(segment?.source?.dataset),
+    ctgName: normalizeString(segment?.ctgName),
+    originId: normalizeString(segment?.originId) || normalizeString(segment?.source?.contig),
+    fallbackId: segment?.assemblyCtgId,
+  });
 }
 
 export function buildFinalPathGapSegment({ segmentId = "", gapSizeBp = FINAL_PATH_GAP_BP, refinement = null } = {}, index = 0) {
