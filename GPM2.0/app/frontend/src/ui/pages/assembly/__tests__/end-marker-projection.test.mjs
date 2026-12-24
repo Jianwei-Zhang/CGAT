@@ -90,7 +90,9 @@ test("markerBarRect enforces a 6px minimum visible width bounded by bar width an
   assert.match(baseCss, /--end-marker-cen-color:\s*#0f766e;/);
   assert.doesNotMatch(assemblyCss, /\.track-telomere-marker\.is-rule-/);
   assert.match(assemblyCss, /\.track-telomere-marker\s*\{[^}]*fill:\s*var\(--end-marker-tel-color/);
+  assert.match(assemblyCss, /\.track-telomere-marker\s*\{[^}]*stroke:\s*none;/);
   assert.match(assemblyCss, /\.track-centromere-marker\s*\{[^}]*fill:\s*var\(--end-marker-cen-color/);
+  assert.match(assemblyCss, /\.track-centromere-marker\s*\{[^}]*stroke:\s*none;/);
   assert.match(previewCss, /\[data-preview-mark="tel"\]\s*\{[^}]*var\(--end-marker-tel-color/);
   assert.match(previewCss, /\[data-preview-mark="cen"\]\s*\{[^}]*var\(--end-marker-cen-color/);
 });

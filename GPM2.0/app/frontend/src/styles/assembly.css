@@ -1558,8 +1558,7 @@
 
 .track-telomere-marker {
   fill: var(--end-marker-tel-color, #b33f4a);
-  stroke: var(--theme-line, #ffffff);
-  stroke-width: 0.8;
+  stroke: none;
   opacity: 0.92;
   pointer-events: all;
   cursor: pointer;
@@ -1576,8 +1575,7 @@
 
 .track-centromere-marker {
   fill: var(--end-marker-cen-color, #0f766e);
-  stroke: var(--theme-line, #ffffff);
-  stroke-width: 0.9;
+  stroke: none;
   opacity: 0.92;
   pointer-events: all;
   cursor: pointer;
