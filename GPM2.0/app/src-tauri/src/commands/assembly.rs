@@ -18,6 +18,30 @@ pub async fn get_project_overview_sources(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+pub async fn list_final_path_reference_hits(
+    workspaceRoot: String,
+    projectId: i64,
+    chrName: String,
+    sources: Vec<gpm_next_backend::main_view::final_path_reference::FinalPathSource>,
+) -> CommandResult<gpm_next_backend::main_view::final_path_reference::FinalPathReferenceHits> {
+    use gpm_next_backend::main_view::final_path_reference as evidence;
+    run_blocking_command("list_final_path_reference_hits", move || {
+        evidence::list_final_path_reference_hits(
+            &project_db_path(&workspaceRoot),
+            Path::new(&workspaceRoot),
+            &evidence::FinalPathReferenceParams {
+                project_id: projectId,
+                chr_name: chrName,
+                sources,
+            },
+        )
+        .map_err(format_error)
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
 pub async fn list_chr_view_ctgs(
     workspaceRoot: String,
     projectId: i64,

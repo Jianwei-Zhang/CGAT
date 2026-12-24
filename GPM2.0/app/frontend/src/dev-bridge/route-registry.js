@@ -25,6 +25,7 @@ const ROUTE_GROUPS = Object.freeze({
   assembly: [
     ["/get-project-overview-sources", "getProjectOverviewSources"],
     ["/list-chr-view-ctgs", "listChrViewCtgs"],
+    ["/list-final-path-reference-hits", "listFinalPathReferenceHits"],
     ["/list-reference-track-members", "listReferenceTrackMembers"],
     ["/list-phased-chr-tracks", "listPhasedChrTracks"],
     ["/create-phased-chr-track", "createPhasedChrTrack"],

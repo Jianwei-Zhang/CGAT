@@ -18,6 +18,7 @@ import {
   getGrtProjectView,
   getProjectOverviewSources,
   initializeProject,
+  listFinalPathReferenceHits,
   listPhasedChrTracks,
   listProjectInitializerOptions,
   openWorkspace,
@@ -1173,4 +1174,40 @@ test("exportProjectFinalPathAgp routes the merged finalPathByChr through the tau
   assert.equal(calls[0].args.projectId, 7);
   assert.deepEqual(calls[0].args.finalPathByChr, finalPathByChr);
   assert.equal(calls[0].args.outputPath, "D:\\Desktop\\GPM\\exports\\project1_project_path.agp");
+});
+
+test("Final Path reference transports agree for both locator types and never invent evidence", async () => {
+  const previousWindow = globalThis.window;
+  const previousFetch = globalThis.fetch;
+  const payload = { workspaceRoot: "D:/work", projectId: 7, chrName: "Chr01", sources: [
+    { datasetName: "DS3", contigName: "ctg7", low: 101, high: 200 },
+    { assemblyCtgId: 42, low: 1, high: 80 },
+  ] };
+  const result = { projectId: 7, chrName: "Chr01", referenceChrId: 4, chrLength: 90000, items: [
+    { sourceIndex: 0, status: "resolved", hits: [] },
+    { sourceIndex: 1, status: "unresolved", hits: [] },
+  ] };
+  try {
+    globalThis.window = { __TAURI__: { core: { invoke: async (command, args) => {
+      assert.equal(command, "list_final_path_reference_hits");
+      assert.deepEqual(args, payload);
+      return result;
+    } } } };
+    assert.deepEqual(await listFinalPathReferenceHits(payload), result);
+    globalThis.window = {};
+    globalThis.fetch = async (url, options) => {
+      assert.equal(url, "/api/list-final-path-reference-hits");
+      assert.equal(options.method, "POST");
+      assert.deepEqual(JSON.parse(options.body), payload);
+      return { ok: true, json: async () => result };
+    };
+    assert.deepEqual(await listFinalPathReferenceHits(payload), result);
+    for (const code of ["DEV_BRIDGE_NOT_FOUND", "INVALID_CIGAR"]) {
+      globalThis.fetch = async () => ({ ok: false, json: async () => ({ code, message: code }) });
+      await assert.rejects(listFinalPathReferenceHits(payload), { code });
+    }
+  } finally {
+    globalThis.window = previousWindow;
+    globalThis.fetch = previousFetch;
+  }
 });

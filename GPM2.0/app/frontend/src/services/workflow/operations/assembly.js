@@ -82,6 +82,12 @@ export async function listChrViewCtgs({ workspaceRoot, projectId, chrName, datas
   return listChrViewCtgsMock({ workspaceRoot, projectId, chrName, datasetId });
 }
 
+// Only the graph can decide when a legacy evidence fallback is appropriate.
+export async function listFinalPathReferenceHits(payload) {
+  if (isTauriRuntime()) return tauri.listFinalPathReferenceHits(payload);
+  return callDevBridge("/api/list-final-path-reference-hits", payload);
+}
+
 export async function listReferenceTrackMembers({ workspaceRoot, projectId, chrName, deferHits = false, geometryOnly = false }) {
   if (isTauriRuntime()) {
     return listReferenceTrackMembersTauri({ workspaceRoot, projectId, chrName, deferHits, geometryOnly });
