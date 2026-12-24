@@ -127,7 +127,7 @@ function harness({ resetScrollOnReparent = false } = {}) {
     grip.closest = (selector) => selector === "[data-view-nav-grip]" ? grip : selector === "[data-view-navigation]" ? bar : null;
     const selection = node("data-view-nav-window");
     selection.closest = selector => selector === "[data-view-navigation]" ? bar : selector === "[data-view-nav-window]" ? selection : null;
-    views[role] = { scroll, bar, layout, panel, display, action, grip, selection, axis: node("data-view-nav-axis") };
+    views[role] = { scroll, bar, layout, panel, display, action, grip, selection, axis: node("data-view-nav-axis"), ticks: node("data-view-nav-ticks") };
     views[role].axis.closest = selector => selector === "[data-view-nav-axis]" ? views[role].axis : selector === "[data-view-navigation]" ? bar : null;
   }
   const ticks = {};
@@ -534,10 +534,21 @@ for (const role of ["primary", "subview"]) {
       assert.equal(view.selection.style.width, "1%");
       assert.equal(view.grip.style.width, "24px");
       assert.equal(view.grip.hidden, false);
+      assert.match(view.ticks.innerHTML, /view-nav-tick-label is-start/);
+      assert.match(view.ticks.innerHTML, /view-nav-tick-label is-end/);
       view.scroll.scrollLeft = 0; view.scroll.emit("scroll");
       assert.equal(view.grip.style.left, "0px");
+      assert.equal(view.display.getAttribute("data-view-nav-span-placement"), "outside-right");
+      assert.equal(view.display.style.left, "10.0px");
+      assert.equal(view.display.style.right, "");
       view.scroll.scrollLeft = 99000; view.scroll.emit("scroll");
       assert.equal(view.grip.style.left, "476px");
+      assert.equal(view.display.getAttribute("data-view-nav-span-placement"), "outside-left");
+      assert.equal(view.display.style.left, "");
+      assert.equal(view.display.style.right, "10.0px");
+      view.scroll.scrollWidth = 2000; view.scroll.scrollLeft = 200; h.bind();
+      assert.equal(view.display.getAttribute("data-view-nav-span-placement"), "inside");
+      assert.equal(view.display.style.left, "175.0px");
     } finally { h.dispose(); }
   });
   test(`${role} transparent compact target pans instead of resizing without a mode switch`, () => {

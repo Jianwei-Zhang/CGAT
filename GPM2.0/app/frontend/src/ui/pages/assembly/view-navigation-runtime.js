@@ -1,7 +1,17 @@
 import { bindDelegatedDelayedFloatingClose, cancelDelayedFloatingClose } from "../floating-menu-runtime.js";
 import { resolveTrackPrefs } from "./track-prefs.js";
 import { readTrackViewportMetrics } from "./track-viewport.js";
-import { clampViewRange, zoomViewRange, moveViewRange, parseViewSpan, formatViewSpan, readViewNavigationGeometry } from "./view-navigation-state.js";
+import {
+  buildViewNavTicks,
+  clampViewRange,
+  estimateViewNavTextWidth,
+  formatViewSpan,
+  moveViewRange,
+  parseViewSpan,
+  readViewNavigationGeometry,
+  resolveViewNavSpanPlacement,
+  zoomViewRange,
+} from "./view-navigation-state.js";
 import { renderViewNavigation, localizeViewNavigation, viewNavText, isViewNavigationContextMenuTarget } from "./view-navigation-ui.js";
 import { VIEW_CONTIG_TARGET, VIEW_CONTROL_TARGET } from "./view-interaction.js";
 import { assemblyPageSession } from "./page-session.js";
@@ -43,7 +53,29 @@ export function unbindAssemblyViewNavigation(host) {
 function createController(root, store, window) {
   const tickCloseTimer = Symbol("tickCloseTimer");
   const controller = { deps: {}, roles: {}, gesture: null, frame: null, pending: null, persistTimers: new Map(), suppressClickUntil: 0, applyingRange: false };
-  const listeners = [], scrollListeners = new Map();
+  const listeners = [], scrollListeners = new Map(), resizeObservers = new Map();
+  const escapeTickHtml = (value) => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const renderAxisTicks = (ticksEl, domain, axisWidth) => {
+    if (!ticksEl) return;
+    if (!domain || !(axisWidth > 0)) {
+      if (ticksEl.dataset?.tickSignature) {
+        ticksEl.innerHTML = "";
+        ticksEl.dataset.tickSignature = "";
+      }
+      return;
+    }
+    const signature = `${Math.round(domain.start)}:${Math.round(domain.end)}:${Math.round(axisWidth)}`;
+    if (ticksEl.dataset?.tickSignature === signature) return;
+    const ticks = buildViewNavTicks(domain, axisWidth);
+    ticksEl.innerHTML = ticks.map((tick) => {
+      const pct = tick.pct.toFixed(4);
+      const labelMarkup = tick.showLabel
+        ? `<span class="view-nav-tick-label is-${tick.anchor}">${escapeTickHtml(tick.label)}</span>`
+        : "";
+      return `<span class="view-nav-tick is-${tick.anchor}" style="left:${pct}%">${labelMarkup}</span>`;
+    }).join("");
+    if (ticksEl.dataset) ticksEl.dataset.tickSignature = signature;
+  };
   const listen = (target, type, callback, options) => {
     target?.addEventListener(type, callback, options);
     listeners.push(() => target?.removeEventListener(type, callback, options));
@@ -90,9 +122,14 @@ function createController(root, store, window) {
     scroll.classList.toggle("is-view-panning", controller.gesture?.role === role && controller.gesture?.kind === "pan");
     const selection = bar.querySelector("[data-view-nav-window]");
     const spanDisplay = bar.querySelector("[data-view-nav-span]");
+    const ticksEl = bar.querySelector("[data-view-nav-ticks]");
     if (!geometry) {
+      renderAxisTicks(ticksEl, null, 0);
       spanDisplay.textContent = "—";
       spanDisplay.setAttribute("data-app-tooltip", "—");
+      spanDisplay.setAttribute("data-view-nav-span-placement", "inside");
+      spanDisplay.style.left = "50%";
+      spanDisplay.style.right = "";
       bar.querySelector("[data-view-nav-grip]").hidden = true;
       bar.querySelectorAll("button,input,select").forEach((node) => { node.disabled = true; });
       selection.setAttribute("aria-disabled", "true");
@@ -103,16 +140,20 @@ function createController(root, store, window) {
     bar.querySelectorAll("button,input,select").forEach((node) => { node.disabled = false; });
     selection.setAttribute("aria-disabled", "false");
     selection.setAttribute("tabindex", "0");
-    selection.style.left = `${100 * (range.start - domain.start) / (domain.end - domain.start)}%`;
-    selection.style.width = `${100 * range.span / (domain.end - domain.start)}%`;
+    const domainSpan = domain.end - domain.start;
+    selection.style.left = `${100 * (range.start - domain.start) / domainSpan}%`;
+    selection.style.width = `${100 * range.span / domainSpan}%`;
     // Preserve the true selected width; enlarge only the transparent pan target.
-    const axisWidth = Math.max(0, bar.querySelector("[data-view-nav-axis]").clientWidth);
-    const windowWidth = axisWidth * range.span / (domain.end - domain.start);
+    const axis = bar.querySelector("[data-view-nav-axis]");
+    const axisWidth = Math.max(0, Number(axis?.clientWidth) || 0);
+    renderAxisTicks(ticksEl, domain, axisWidth);
+    const windowLeft = axisWidth * (range.start - domain.start) / domainSpan;
+    const windowWidth = axisWidth * range.span / domainSpan;
     const compact = windowWidth < COMPACT_WINDOW_PX;
     selection.setAttribute("data-view-nav-compact", String(compact));
     const grip = bar.querySelector("[data-view-nav-grip]");
     const gripWidth = Math.min(axisWidth, Math.max(MIN_WINDOW_GRIP_PX, windowWidth));
-    const center = axisWidth * (range.start + range.span / 2 - domain.start) / (domain.end - domain.start);
+    const center = axisWidth * (range.start + range.span / 2 - domain.start) / domainSpan;
     grip.hidden = !compact;
     grip.style.width = `${gripWidth}px`;
     grip.style.left = `${Math.max(0, Math.min(axisWidth - gripWidth, center - gripWidth / 2))}px`;
@@ -127,6 +168,26 @@ function createController(root, store, window) {
     const spanText = `${formatted.value} ${formatted.unit}`;
     spanDisplay.textContent = spanText;
     spanDisplay.setAttribute("data-app-tooltip", `${Math.round(range.span).toLocaleString("en-US")} bp`);
+    const measuredLabelWidth = Math.max(Number(spanDisplay.scrollWidth) || 0, Number(spanDisplay.offsetWidth) || 0);
+    const labelWidthPx = measuredLabelWidth > 0 ? measuredLabelWidth : estimateViewNavTextWidth(spanText, 6.8) + 8;
+    const labelLayout = resolveViewNavSpanPlacement({
+      axisWidth,
+      windowLeftPx: windowLeft,
+      windowWidthPx: windowWidth,
+      labelWidthPx,
+      compact,
+    });
+    spanDisplay.setAttribute("data-view-nav-span-placement", labelLayout.placement);
+    if (labelLayout.leftPx !== null) {
+      spanDisplay.style.left = `${labelLayout.leftPx.toFixed(1)}px`;
+      spanDisplay.style.right = "";
+    } else if (labelLayout.rightPx !== null) {
+      spanDisplay.style.left = "";
+      spanDisplay.style.right = `${labelLayout.rightPx.toFixed(1)}px`;
+    } else {
+      spanDisplay.style.left = "50%";
+      spanDisplay.style.right = "";
+    }
     const t = viewNavText(locale());
     bar.setAttribute("data-app-tooltip", `${t.group}: ${Math.round(range.start).toLocaleString("en-US")}–${Math.round(range.start + range.span).toLocaleString("en-US")} bp`);
   }
@@ -440,7 +501,9 @@ function createController(root, store, window) {
     controller.persistTimers.clear();
     for (const remove of listeners) remove();
     for (const [scroll, listener] of scrollListeners) scroll.removeEventListener("scroll", listener);
-    scrollListeners.clear(); controller.roles = {};
+    scrollListeners.clear();
+    for (const observer of resizeObservers.values()) observer.disconnect();
+    resizeObservers.clear(); controller.roles = {};
   };
   controller.mount = () => {
     for (const control of root.querySelectorAll("[data-view-tick-control]")) closeTickOptions(control);
@@ -498,6 +561,12 @@ function createController(root, store, window) {
         const listener = () => sync(role);
         scroll.addEventListener("scroll", listener, { passive: true }); scrollListeners.set(scroll, listener);
       }
+      const axisEl = bar.querySelector("[data-view-nav-axis]");
+      if (axisEl && window?.ResizeObserver && !resizeObservers.has(axisEl)) {
+        const observer = new window.ResizeObserver(() => sync(role));
+        observer.observe(axisEl);
+        resizeObservers.set(axisEl, observer);
+      }
       // Keep the fitted range in view preferences for subsequent gestures and
       // persistence; content bounds are re-derived by the renderer every time.
       const state = store.getState(), viewKey = viewKeyFor(role), prefs = state.assembly?.[viewKey];
@@ -517,6 +586,9 @@ function createController(root, store, window) {
     }
     for (const [scroll, listener] of scrollListeners) {
       if (!root.contains(scroll)) { scroll.removeEventListener("scroll", listener); scrollListeners.delete(scroll); }
+    }
+    for (const [axisEl, observer] of resizeObservers) {
+      if (!root.contains(axisEl)) { observer.disconnect(); resizeObservers.delete(axisEl); }
     }
   };
   return controller;

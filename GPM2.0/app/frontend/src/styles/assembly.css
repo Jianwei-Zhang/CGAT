@@ -2076,16 +2076,59 @@
   position: relative;
   flex: 1 1 auto;
   min-width: 90px;
-  height: 22px;
+  height: 32px;
+  overflow: hidden;
   border: 1px solid var(--theme-line, #ddd);
   border-radius: 4px;
-  background: repeating-linear-gradient(90deg, transparent 0, transparent calc(10% - 1px), var(--view-nav-grid, #eee) calc(10% - 1px), var(--view-nav-grid, #eee) 10%), var(--view-nav-trough, #fafafa);
+  background: var(--view-nav-trough, #fafafa);
   touch-action: none;
 }
+.view-nav-ticks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.view-nav-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 0;
+  border-left: 1px solid var(--view-nav-grid, #eee);
+}
+.view-nav-tick.is-start,
+.view-nav-tick.is-end {
+  border-left-color: transparent;
+}
+.view-nav-tick::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -1px;
+  width: 1px;
+  height: 4px;
+  background: var(--border-strong, #94a3b8);
+}
+.view-nav-tick.is-start::before,
+.view-nav-tick.is-end::before {
+  display: none;
+}
+.view-nav-tick-label {
+  position: absolute;
+  top: 1px;
+  font-size: 10px;
+  line-height: 11px;
+  color: var(--text-muted, #64748b);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  user-select: none;
+}
+.view-nav-tick-label.is-start { left: 3px; }
+.view-nav-tick-label.is-middle { left: 0; transform: translateX(-50%); }
+.view-nav-tick-label.is-end { left: 0; transform: translateX(calc(-100% - 3px)); }
 .view-nav-window {
   position: absolute;
-  top: 4px;
-  bottom: 4px;
+  top: 13px;
+  bottom: 2px;
   border: 1px solid var(--view-nav-window-border, #999);
   border-radius: 2px;
   background: var(--view-nav-window-fill, #d6d6d6);
@@ -2094,10 +2137,34 @@
 }
 .view-nav-axis:hover .view-nav-window { border-color: var(--view-nav-window-hover-border, #808080); background: var(--view-nav-window-hover-fill, #c9c9c9); }
 .view-nav-window:focus-visible, .view-nav-button:focus-visible, .view-nav-fit:focus-visible { outline: 2px solid var(--theme-blue-line, #2563eb); outline-offset: 2px; }
+.view-nav-window-label {
+  position: absolute;
+  top: 21px;
+  z-index: 2;
+  transform: translateY(-50%);
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+  font-size: var(--font-caption, 11px);
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary, #1e293b);
+}
+.view-nav-window-label[data-view-nav-span-placement="inside"] {
+  transform: translate(-50%, -50%);
+}
+.view-nav-window-label[data-view-nav-span-placement="outside-right"],
+.view-nav-window-label[data-view-nav-span-placement="outside-left"] {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--view-nav-trough, #fafafa) 88%, transparent);
+  color: var(--text-secondary, #334155);
+}
 .view-nav-edge {
   position: absolute;
-  top: -5px;
-  bottom: -5px;
+  top: -4px;
+  bottom: -4px;
   width: 14px;
   padding: 0;
   border: 0;
@@ -2106,34 +2173,13 @@
   touch-action: none;
 }
 .view-nav-window[data-view-nav-compact="true"] .view-nav-edge { display: none; }
-.view-nav-grip { position: absolute; top: 0; bottom: 0; cursor: grab; touch-action: none; }
+.view-nav-grip { position: absolute; top: 12px; bottom: 0; cursor: grab; touch-action: none; }
 .view-nav-grip[hidden] { display: none; }
-.view-nav-edge::after { content: ""; position: absolute; top: 5px; bottom: 5px; width: 3px; border-radius: 2px; background: var(--view-nav-window-edge, #666); }
+.view-nav-edge::after { content: ""; position: absolute; top: 4px; bottom: 4px; width: 3px; border-radius: 2px; background: var(--view-nav-window-edge, #666); }
 .view-nav-edge.is-left { left: 0; }
 .view-nav-edge.is-right { right: 0; }
 .view-nav-edge.is-left::after { left: 2px; }
 .view-nav-edge.is-right::after { right: 2px; }
-.view-nav-span {
-  display: inline-flex;
-  /* Reserve the same space as the span text changes during navigation. */
-  flex: 0 0 18ch;
-  min-width: 0;
-  max-width: 100%;
-  gap: 4px;
-  align-items: center;
-  justify-content: flex-end;
-  white-space: nowrap;
-  margin-inline-start: auto;
-}
-.view-nav-span [data-view-nav-span] {
-  display: inline-block;
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  text-align: end;
-  font-variant-numeric: tabular-nums;
-}
 .view-tick-control input {
   height: 28px; border: 1px solid var(--border-default, #cbd5e1); border-radius: 4px; padding: 2px 5px; color: inherit; background: var(--surface-panel, #fff); font: inherit;
 }

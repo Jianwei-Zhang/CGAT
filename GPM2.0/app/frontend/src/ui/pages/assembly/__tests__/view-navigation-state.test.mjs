@@ -1,7 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { clampViewRange, zoomViewRange, moveViewRange, parseViewSpan, formatViewSpan, readViewNavigationGeometry } from "../view-navigation-state.js";
+import {
+  buildViewNavTicks,
+  clampViewRange,
+  formatViewNavTickLabel,
+  formatViewSpan,
+  moveViewRange,
+  parseViewSpan,
+  readViewNavigationGeometry,
+  resolveViewNavSpanPlacement,
+  zoomViewRange,
+} from "../view-navigation-state.js";
 import { resolveTrackPrefs, resolveTrackInnerWidthFromScale, resolveTickBpFromScale, MAX_TRACK_RENDER_PX } from "../track-prefs.js";
 import { renderViewNavigation, renderViewTickControl } from "../view-navigation-ui.js";
 import { buildMainTrackViewportKey } from "../scroll-position-state.js";
@@ -90,22 +100,72 @@ test("ruler-only preferences do not invalidate main viewport scroll identity", (
   const next = structuredClone(state); next.assembly.trackView.tickIntervalBp = 10; next.assembly.trackView.tickMode = "manual";
   assert.equal(buildMainTrackViewportKey(next), buildMainTrackViewportKey(state));
 });
-test("localized navigation groups movement and places Full range after its axis and shows only a read-only window", () => {
+test("localized navigation places the read-only span label and ticks inside the overview axis before Full range", () => {
   const zh = renderViewNavigation("primary", "zh"), en = renderViewNavigation("subview", "en");
   for (const action of ["left", "right", "fit"]) assert.match(zh, new RegExp(`data-view-nav-action="${action}"`));
   assert.match(zh, /左移半屏/); assert.match(en, /Move right half a window/);
   assert.ok(zh.indexOf('data-view-nav-action="left"') < zh.indexOf("data-view-nav-axis"));
   assert.ok(zh.indexOf('data-view-nav-action="right"') < zh.indexOf("data-view-nav-axis"));
-  assert.ok(zh.indexOf("data-view-nav-axis") < zh.indexOf('data-view-nav-action="fit"'));
-  assert.ok(zh.indexOf('data-view-nav-action="fit"') < zh.indexOf('data-view-nav-span'));
+  assert.ok(zh.indexOf("data-view-nav-axis") < zh.indexOf("data-view-nav-ticks"));
+  assert.ok(zh.indexOf("data-view-nav-ticks") < zh.indexOf("data-view-nav-window"));
+  assert.ok(zh.indexOf("data-view-nav-window") < zh.indexOf("data-view-nav-span"));
+  assert.ok(zh.indexOf("data-view-nav-span") < zh.indexOf('data-view-nav-action="fit"'));
   assert.doesNotMatch(zh, /toggle-mode|role="switch"|aria-checked|view-nav-mode/);
   assert.match(zh, /aria-description="[^"\n]*Ctrl \/ ⌘/);
   assert.doesNotMatch(zh, /data-view-nav-action="(?:mouse|hand)"|aria-pressed/);
-  assert.match(zh, /窗口/); assert.match(zh, />全览<\/button>/); assert.match(en, /Full range/);
+  assert.doesNotMatch(zh, /窗口：/); assert.doesNotMatch(en, /Window:/);
+  assert.match(zh, />全览<\/button>/); assert.match(en, /Full range/);
   assert.match(en, /data-view-nav-grip aria-hidden="true" hidden/);
-  assert.match(en, /<span data-view-nav-span/); assert.match(en, /role="slider"/);
+  assert.match(en, /<span class="view-nav-window-label" data-view-nav-span/); assert.match(en, /role="slider"/);
   assert.doesNotMatch(zh, /<input|<select|data-view-nav-unit|data-view-nav-action="(?:minus|plus)"|跨度|适应全部/);
   assert.doesNotMatch(zh, /Space|最小刻度|最多可展示数/);
+});
+
+test("overview axis ticks format genomic units cleanly and suppress overlapping interior labels", () => {
+  assert.equal(formatViewNavTickLabel(0), "0");
+  assert.equal(formatViewNavTickLabel(500), "500");
+  assert.equal(formatViewNavTickLabel(12_500), "12.5k");
+  assert.equal(formatViewNavTickLabel(45_000_000), "45M");
+  assert.equal(formatViewNavTickLabel(-2_500_000), "-2.5M");
+
+  const ticks = buildViewNavTicks({ start: 0, end: 45_000_000 }, 500);
+  assert.ok(ticks.length >= 4);
+  assert.equal(ticks[0].anchor, "start");
+  assert.equal(ticks[0].label, "0");
+  assert.equal(ticks[ticks.length - 1].anchor, "end");
+  assert.equal(ticks[ticks.length - 1].label, "45M");
+  assert.ok(ticks.some((tick) => tick.anchor === "middle" && tick.showLabel));
+  assert.deepEqual(buildViewNavTicks({ start: 0, end: 0 }, 500), []);
+});
+
+test("window span placement prefers inside bar, falls back to right, and flips to left near right edge", () => {
+  const inside = resolveViewNavSpanPlacement({
+    axisWidth: 500, windowLeftPx: 100, windowWidthPx: 200, labelWidthPx: 54, compact: false,
+  });
+  assert.equal(inside.placement, "inside");
+  assert.equal(inside.leftPx, 200);
+  assert.equal(inside.rightPx, null);
+
+  const outsideRight = resolveViewNavSpanPlacement({
+    axisWidth: 500, windowLeftPx: 100, windowWidthPx: 20, labelWidthPx: 54, compact: true,
+  });
+  assert.equal(outsideRight.placement, "outside-right");
+  assert.equal(outsideRight.leftPx, 125);
+  assert.equal(outsideRight.rightPx, null);
+
+  const outsideLeftAtRightEdge = resolveViewNavSpanPlacement({
+    axisWidth: 500, windowLeftPx: 480, windowWidthPx: 20, labelWidthPx: 54, compact: true,
+  });
+  assert.equal(outsideLeftAtRightEdge.placement, "outside-left");
+  assert.equal(outsideLeftAtRightEdge.leftPx, null);
+  assert.equal(outsideLeftAtRightEdge.rightPx, 25);
+
+  const outsideLeftNearRightEdge = resolveViewNavSpanPlacement({
+    axisWidth: 500, windowLeftPx: 445, windowWidthPx: 20, labelWidthPx: 54, compact: true,
+  });
+  assert.equal(outsideLeftNearRightEdge.placement, "outside-left");
+  assert.equal(outsideLeftNearRightEdge.leftPx, null);
+  assert.equal(outsideLeftNearRightEdge.rightPx, 60);
 });
 test("tick settings stay hidden in all assembly views and locales, including legacy manual preferences", () => {
   for (const viewKey of ["trackView", "subviewTrackView", "finalPathTrackView"]) {

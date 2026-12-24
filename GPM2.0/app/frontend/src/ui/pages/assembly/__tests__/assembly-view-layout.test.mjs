@@ -13,34 +13,27 @@ const ruleBody = (css, selector) => {
 
 for (const role of ["primary", "subview"]) {
   for (const locale of ["zh", "en"]) {
-    test(`${role} ${locale} navigation groups the window label and value after fit`, () => {
+    test(`${role} ${locale} navigation renders axis ticks and window span label inside the overview axis before fit`, () => {
       const html = renderViewNavigation(role, locale);
-      const label = locale === "zh" ? "窗口：" : "Window:";
       assert.match(html, /data-view-nav-action="fit"/);
-      assert.ok(html.indexOf('data-view-nav-action="fit"') < html.indexOf('class="view-nav-span"'));
-      assert.ok(html.includes(`<span class="view-nav-span">${label}<span data-view-nav-span`));
-      assert.match(html, /data-view-nav-span[^>]*>—<\/span><\/span>/);
+      assert.ok(html.indexOf("data-view-nav-ticks") < html.indexOf("data-view-nav-span"));
+      assert.ok(html.indexOf("data-view-nav-span") < html.indexOf('data-view-nav-action="fit"'));
+      assert.doesNotMatch(html, /窗口：|Window:/);
+      assert.match(html, /class="view-nav-window-label" data-view-nav-span[^>]*>—<\/span>/);
     });
   }
 }
 
-test("shared window summary stays compact and right aligned without resizing left navigation controls", () => {
-  const group = ruleBody(assemblyCss, ".view-nav-span");
-  assert.match(group, /display:\s*inline-flex/);
-  assert.match(group, /flex:\s*0 0 18ch/);
-  assert.match(group, /min-width:\s*0/);
-  assert.match(group, /max-width:\s*100%/);
-  assert.match(group, /white-space:\s*nowrap/);
-  assert.match(group, /gap:\s*4px/);
-  assert.match(group, /justify-content:\s*flex-end/);
-  assert.match(group, /margin-inline-start:\s*auto/);
-  const value = ruleBody(assemblyCss, ".view-nav-span [data-view-nav-span]");
-  assert.match(value, /flex:\s*0 1 auto/);
-  assert.match(value, /min-width:\s*0/);
-  assert.match(value, /overflow:\s*hidden/);
-  assert.match(value, /text-overflow:\s*ellipsis/);
-  assert.match(value, /text-align:\s*end/);
-  assert.match(value, /font-variant-numeric:\s*tabular-nums/);
+test("overview axis shows genomic ticks and positions the window span label inside or outside without shifting controls", () => {
+  const label = ruleBody(assemblyCss, ".view-nav-window-label");
+  assert.match(label, /position:\s*absolute/);
+  assert.match(label, /pointer-events:\s*none/);
+  assert.match(label, /white-space:\s*nowrap/);
+  assert.match(label, /font-variant-numeric:\s*tabular-nums/);
+  const ticks = ruleBody(assemblyCss, ".view-nav-ticks");
+  assert.match(ticks, /position:\s*absolute/);
+  assert.match(ticks, /pointer-events:\s*none/);
+  assert.match(ruleBody(assemblyCss, ".view-nav-axis"), /overflow:\s*hidden/);
   assert.match(ruleBody(assemblyCss, ".assembly-view-navigation"), /flex-wrap:\s*wrap/);
   assert.match(ruleBody(assemblyCss, ".view-nav-range"), /flex:\s*1 1 240px/);
   assert.match(assemblyCss, /@media \(max-width: 520px\)\s*\{[^}]*\}\s*\.view-nav-range\s*\{[^}]*flex-basis:\s*100%/);

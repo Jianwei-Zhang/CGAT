@@ -32,15 +32,16 @@ export function renderViewNavigation(role, locale) {
     <div class="view-nav-moves">${button("left", t.left)}${button("right", t.right)}</div>
     <div class="view-nav-range">
       <div class="view-nav-axis" data-view-nav-axis data-app-tooltip="${t.axis}" aria-label="${t.axis}">
+        <div class="view-nav-ticks" data-view-nav-ticks aria-hidden="true"></div>
         <div class="view-nav-window" data-view-nav-window tabindex="0" role="slider" aria-label="${t.window}" aria-orientation="horizontal">
           <button type="button" class="view-nav-edge is-left" data-view-nav-edge="left" aria-label="${t.edgeLeft}"></button>
           <button type="button" class="view-nav-edge is-right" data-view-nav-edge="right" aria-label="${t.edgeRight}"></button>
         </div>
+        <span class="view-nav-window-label" data-view-nav-span data-view-nav-span-placement="inside" aria-label="${t.window}">—</span>
         <div class="view-nav-grip" data-view-nav-grip aria-hidden="true" hidden></div>
       </div>
       <button type="button" class="view-nav-fit" data-view-nav-action="fit">${t.fit}</button>
     </div>
-    <span class="view-nav-span">${t.span}${locale === "en" ? ":" : "："}<span data-view-nav-span aria-label="${t.window}">—</span></span>
   </div>`;
 }
 
@@ -61,5 +62,4 @@ export function localizeViewNavigation(bar, locale) {
   if (fit) { attrs(fit, { title: t.fitHint }); fit.textContent = t.fit; }
   const span = bar.querySelector("[data-view-nav-span]");
   attrs(span, { "aria-label": t.window });
-  if (span?.previousSibling?.nodeType === 3) span.previousSibling.nodeValue = `${t.span}${locale === "en" ? ":" : "："}`;
 }

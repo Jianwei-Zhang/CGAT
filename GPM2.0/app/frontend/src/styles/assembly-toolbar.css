@@ -413,11 +413,6 @@
   border-radius: var(--control-radius, 5px);
   font-size: var(--font-small);
 }
-.assembly-view-navigation .view-nav-span {
-  font-size: var(--font-small);
-  color: var(--text-secondary, #475569);
-  font-variant-numeric: tabular-nums;
-}
 .assembly-view-navigation .view-nav-range { flex: 1 1 240px; min-width: 100px; }
 /* Only the name shrinks. Roles remain visible at the right edge in both views. */
 .assembly-track-label-row > .assembly-track-label-name {
