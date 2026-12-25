@@ -16,7 +16,7 @@ function fixture({ view = "graph", transfer = false, nativePoint = null, referen
     requestAnimationFrame: () => 1, cancelAnimationFrame() {} };
   let hit = null;
   const doc = { defaultView: win, elementFromPoint: () => hit,
-    body: { appendChild: node => added.push(node) }, createElement: () => ({ style: {}, classList: classes(),
+    body: { appendChild: node => added.push(node) }, createElement: () => ({ ownerDocument: doc, style: {}, classList: classes(),
       offsetWidth: 180, offsetHeight: 30, setAttribute() {}, remove() { this.removed = true; } }) };
   const root = { ownerDocument: doc, isConnected: true, style: {}, dataset: {}, closest: () => null,
     addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: name => listeners.delete(name),
@@ -241,6 +241,54 @@ function useLocalSource(f, id = "local-source", slot = "top") {
   f.source.closest = selector => selector === "[data-local-view-window]" ? owner
     : selector.includes("data-subview-fragment") && !selector.includes("data-track-contig-id") ? null
     : selector.includes("data-subview-track-pair") || selector.includes("data-track-contig-id") ? f.source : null;
+}
+
+for (const view of ["Main", "Local"]) {
+  test(`${view} horizontal positioning survives vertical wobble without stealing the pointer`, () => {
+    const f = fixture({ transfer: true });
+    if (view === "Local") {
+      useLocalSource(f);
+      f.setHit(localDestination(f.doc, "local-source").target);
+    }
+    f.listeners.get("pointerdown")(f.event(100, 100));
+    for (const [x, y] of [[102, 114], [116, 102], [127, 125], [120, 75], [101, 130]]) {
+      const event = f.event(x, y);
+      f.windowListeners.get("pointermove")(event);
+      assert.equal(event.stopped, undefined);
+      assert.equal(f.added.length, 0);
+    }
+    f.windowListeners.get("pointerup")(f.event(101, 130));
+    assert.deepEqual(f.cancelled, []);
+    assert.deepEqual(f.localCalls, []);
+    assert.deepEqual(f.calls, []);
+  });
+  test(`${view} only a deliberate vertical breakout lifts after horizontal lock`, () => {
+    const f = fixture({ transfer: true });
+    if (view === "Local") useLocalSource(f);
+    f.listeners.get("pointerdown")(f.event(100, 100));
+    f.windowListeners.get("pointermove")(f.event(180, 100));
+    f.windowListeners.get("pointermove")(f.event(320, 143));
+    assert.equal(f.cancelled.length, 0);
+    f.windowListeners.get("pointermove")(f.event(320, 144));
+    assert.equal(f.added.length, 1);
+    f.windowListeners.get("keydown")(f.event(320, 144, { key: "Escape" }));
+    assert.equal(f.cancelled.length, 1);
+    assert.equal(f.added[0].removed, true);
+    assert.equal(f.windowListeners.size, 0);
+  });
+  test(`${view} horizontal lock hands off exactly once upon reaching Final Path`, () => {
+    const f = fixture({ transfer: true });
+    if (view === "Local") useLocalSource(f);
+    f.listeners.get("pointerdown")(f.event(100, 100));
+    f.windowListeners.get("pointermove")(f.event(130, 100));
+    assert.equal(f.cancelled.length, 0);
+    f.setHit(f.target);
+    f.windowListeners.get("pointermove")(f.event(280, 102));
+    f.windowListeners.get("pointermove")(f.event(281, 104));
+    f.windowListeners.get("pointerup")(f.event(281, 104));
+    assert.equal(f.cancelled.length, 1);
+    assert.equal(f.calls.length, 1);
+  });
 }
 
 for (const lane of ["top", "bottom"]) test(`Local ctg transfer into ${lane} ${lane === "top" ? "is a no-op" : "moves its source-owned member"}`, () => {

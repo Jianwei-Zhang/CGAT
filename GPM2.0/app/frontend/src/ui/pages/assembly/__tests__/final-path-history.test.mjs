@@ -16,6 +16,7 @@ import {
   removeFinalPathRow,
   runFinalPathHistoryAction,
 } from "../final-path-runtime.js";
+import { graphOffsetsByChr } from "../final-path-graph-offsets.js";
 import { buildFinalPathEntry } from "../final-path-state.js";
 import { renderFinalPathCard } from "../final-path-card.js";
 import { renderAssemblyFinalPathCard } from "../render-final-path.js";
@@ -213,7 +214,10 @@ test("final-path-runtime records positional insert, reorder, remove and supports
 
   // Remove Ctg3
   const ctg3Id = state.assembly.finalPathByChr.Chr01.segments[1].segmentId;
+  const offsets = graphOffsetsByChr(state);
+  offsets.set("Chr01", new Map([[ctg3Id, 120], ["seg-1", 50]]));
   await removeFinalPathRow({}, store, { segmentId: ctg3Id, targetChrName: "Chr01" }, deps);
+  assert.deepEqual([...offsets.get("Chr01")], [["seg-1", 50]]);
   assert.deepEqual(
     state.assembly.finalPathByChr.Chr01.segments.map((s) => s.ctgName),
     ["Ctg1", "Ctg2"],
@@ -255,7 +259,9 @@ test("final-path-runtime records positional insert, reorder, remove and supports
 
   // Undo back to ["Ctg1", "Ctg3", "Ctg2"] and then Reset -> initial ["Ctg1", "Ctg2"]
   await runFinalPathHistoryAction({}, store, { action: "undo", chrNames: ["Chr01"] }, deps);
+  assert.deepEqual([...offsets.get("Chr01")], [["seg-1", 50]], "undo must not resurrect removed offsets");
   await runFinalPathHistoryAction({}, store, { action: "reset", chrNames: ["Chr01"] }, deps);
+  assert.equal(offsets.size, 0, "reset also clears offsets of retained segments");
   assert.deepEqual(
     state.assembly.finalPathByChr.Chr01.segments.map((s) => s.ctgName),
     ["Ctg1", "Ctg2"],

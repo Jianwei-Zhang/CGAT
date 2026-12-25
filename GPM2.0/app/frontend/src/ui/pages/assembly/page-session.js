@@ -69,6 +69,7 @@ export function createAssemblyPageSession() {
       draggedEntityKey: "",
     },
     finalPathGraphPreviewState: null,
+    finalPathGraphOffsets: null,
     grtResultToastTimer: null,
     projectViewMutationCoordinator: createProjectViewMutationCoordinator(),
   };
@@ -77,6 +78,7 @@ export function createAssemblyPageSession() {
 export const assemblyPageSession = createAssemblyPageSession();
 
 export function resetAssemblyPageSession(nextWidths = null, { timerApi = globalThis } = {}) {
+  assemblyPageSession.finalPathGraphPreviewState?.cancel?.();
   assemblyPageSession.trackNumberInputBindings.forEach(binding => binding.destroy());
   assemblyPageSession.subviewTools?.destroy();
   if (assemblyPageSession.pendingAssemblyScrollStatePersistTimer !== null) {

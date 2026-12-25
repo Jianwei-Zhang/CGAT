@@ -145,6 +145,36 @@ test("bindFinalPathGraphDrag removes a segment when dragged outside the Final Pa
       rerender: () => {},
     });
 
+    // Wobble after horizontal lock never creates a ghost. A deliberate breakout
+    // restores the bar and re-entering near it cancels without moving the path.
+    const down = () => hostListeners.get("pointerdown")({
+      button: 0, clientX: 160, clientY: 480, preventDefault() {}, target: { closest: () => seg1 },
+    });
+    const move = (clientX, clientY) => win.listeners.get("pointermove")({ clientX, clientY });
+    down();
+    move(180, 480);
+    move(184, 505);
+    move(190, 455);
+    assert.equal(bodyChildren.length, 0);
+    move(350, 436);
+    assert.equal(bodyChildren.length, 1);
+    move(370, 350);
+    assert.equal(cardNode.classList.contains("is-drag-delete-outside"), true);
+    move(370, 475);
+    assert.equal(bodyChildren.length, 0);
+    assert.equal(seg1.classList.contains("is-drag-delete-source"), false);
+    assert.equal(cardNode.classList.contains("is-drag-delete-outside"), false);
+    assert.equal(win.listeners.size, 0);
+    assert.equal(removed.length, 0);
+    assert.equal(moved.length, 0);
+
+    // A final pointerup inside the card supersedes a stale outside hover.
+    down();
+    move(160, 350);
+    await win.listeners.get("pointerup")({ clientX: 160, clientY: 420 });
+    assert.equal(removed.length, 0);
+    assert.equal(bodyChildren.length, 0);
+
     // 1. Lift seg-1 vertically inside card -> spawns pure floating bar while original stays unmoved
     hostListeners.get("pointerdown")({
       button: 0, ctrlKey: false, metaKey: false, clientX: 160, clientY: 480,

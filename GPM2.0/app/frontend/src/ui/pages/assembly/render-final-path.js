@@ -18,7 +18,7 @@ import {
 } from "./final-path-state.js";
 import { buildFinalPathLogModel } from "./final-path-log-state.js";
 import { resolveFinalPathHistoryStatus } from "./final-path-history-state.js";
-import { getFinalPathGraphPreviewState } from "./final-path-graph-drag-runtime.js";
+import { syncGraphOffsets } from "./final-path-graph-offsets.js";
 import { readFinalPathReferenceView } from "./final-path-reference-runtime.js";
 
 const DEFAULT_TRACK_VIEWPORT_PX = 1200;
@@ -166,6 +166,7 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
     return Number.isFinite(value) && value > 0 ? value : DEFAULT_TRACK_VIEWPORT_PX;
   };
   const assembly = state.assembly;
+  const graphOffsetsByChr = syncGraphOffsets(state);
   if (assembly.loading) {
     return "";
   }
@@ -191,12 +192,6 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
   const phasedFinalPathOptions = buildPhasedFinalPathOptions(assembly);
   const normalizedViewMode = normalizeFinalPathViewMode(assembly.finalPathViewMode);
   const needsTableSummary = normalizedViewMode === "table";
-  const graphPreviewState = getFinalPathGraphPreviewState();
-  const graphPreviewSegmentOrder =
-    normalizedViewMode === "graph"
-    && String(graphPreviewState?.selectedChrName || "").trim() === currentFinalPathChrName
-      ? graphPreviewState.previewSegmentOrder
-      : null;
   const manualRefinementResults = needsTableSummary
     && Array.isArray(state?.projectExport?.manualRefinementResults)
     && Number(state?.projectExport?.projectId || 0) === Number(session.projectId || 0)
@@ -216,11 +211,6 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
     : null;
   const finalPathEntriesWithLog = finalPathDisplayEntries.map((entry) => ({
     ...entry,
-    graphPreviewSegmentOrder:
-      normalizedViewMode === "graph"
-      && String(graphPreviewState?.selectedChrName || "").trim() === entry.chrName
-        ? graphPreviewState.previewSegmentOrder
-        : null,
     finalPathLogModel: needsTableSummary
       ? buildFinalPathLogModel({
         chrName: entry.chrName,
@@ -294,7 +284,7 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
         primaryCtgs: assembly.chrCtgs, supportCtgs: assembly.supportChrCtgs,
         supportMirroredCtgs: assembly.supportMirroredCtgs, sourceCtgs: collectFinalPathSourceCtgs(assembly),
         markerSources: assembly.finalPathMarkerSources },
-      graphPreviewSegmentOrder,
+      graphOffsetsByChr,
       graphAddonByChr,
       degapRuntimeBody: renderDegapRuntime({ degap: assembly.degap }, degapRenderDeps),
       finalPathToastBody: renderManualRefinementToast(

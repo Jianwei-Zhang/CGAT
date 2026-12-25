@@ -587,6 +587,14 @@
   background: var(--theme-surface-subtle, #e4e4e4);
 }
 
+.final-path-card .assembly-final-path-svg [data-final-path-segment-id] > * {
+  cursor: grab;
+}
+
+.final-path-card .assembly-final-path-svg [data-final-path-segment-id]:active > * {
+  cursor: grabbing;
+}
+
 .assembly-final-path-svg .track-ctg-label {
   font-weight: 700;
 }

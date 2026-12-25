@@ -1,3 +1,4 @@
+import { syncGraphOffsets } from "./final-path-graph-offsets.js";
 import { resolveLocalFinalPathContexts } from "./subview-fragment-model.js";
 import { requestAppPrompt } from "../../shell/app-dialog.js";
 import {
@@ -454,6 +455,7 @@ async function persistCurrentFinalPathByChr(host, store, nextFinalPathByChr, dep
     actionError: normalizeString(statusPatch.actionError),
   };
   const nextGrtResultAvailable = resolveGrtResultContext(nextAssembly).available;
+  syncGraphOffsets({ ...latest, assembly: nextAssembly }, statusPatch.resetGraphChrNames);
   store.setState({ assembly: nextAssembly });
   getRerender(deps)(host, store);
   if (
@@ -709,6 +711,7 @@ export async function restoreFinalPathFromGrtBaseline(host, store, payload = {},
       },
       deps,
       {
+        resetGraphChrNames: [chrName],
         actionStatus: tAssembly(state, "runtime.finalPathGrtBaselineRestored", { chrName }),
         actionError: "",
         historyRecord: {
@@ -1373,6 +1376,7 @@ export async function runFinalPathHistoryAction(host, store, payload = {}, deps 
     return persistCurrentFinalPathByChr(host, store, nextFinalPathByChr, deps, {
       actionStatus: "",
       actionError: "",
+      resetGraphChrNames: chrNames,
       nextFinalPathHistoryByChr: result.historyByChr,
     });
   }

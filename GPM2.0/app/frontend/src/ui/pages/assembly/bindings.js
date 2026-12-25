@@ -1242,7 +1242,6 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
     removeFinalPathRow,
   });
   (deps.bindFinalPathGraphDrag || bindFinalPathGraphDrag)(host, store, {
-    moveFinalPathRow,
     removeFinalPathRow,
     rerender: rerenderFinalPathCard,
   });
