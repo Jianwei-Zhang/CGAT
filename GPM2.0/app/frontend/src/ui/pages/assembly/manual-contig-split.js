@@ -1,3 +1,4 @@
+import { contigDatasetSlotAttr } from "./contig-colors.js";
 const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const bp = (value) => Number(value).toLocaleString("en-US");
 const X = 64, WIDTH = 632, REF_Y = 44, CTG_Y = 116, BAR_HEIGHT = 16;
@@ -47,7 +48,8 @@ export function renderManualSplitPreview(model, labels = copy.zh) {
       <polyline class="manual-split-edge-focus" points="${points}"/><circle cx="${x}" cy="${CTG_Y}" r="4"/>
     </g>`;
   }).join("");
-  return `<svg class="manual-split-svg" viewBox="0 0 720 166" role="group" aria-label="${escape(labels.title)}">
+  const dsSlotAttr = contigDatasetSlotAttr(model.datasetSlot, { role: model.colorRole || "primary" });
+  return `<svg class="manual-split-svg"${dsSlotAttr} viewBox="0 0 720 166" role="group" aria-label="${escape(labels.title)}">
     <text x="${X}" y="30">${escape(model.chrName)}</text><text x="${X+WIDTH}" y="30" text-anchor="end">${model.refLength ? bp(model.refLength)+" bp" : ""}</text>
     <rect x="${X}" y="${REF_Y}" width="${WIDTH}" height="12" class="manual-split-ref"/>
     ${bands}<text x="${X}" y="105">${escape(model.name)}</text>

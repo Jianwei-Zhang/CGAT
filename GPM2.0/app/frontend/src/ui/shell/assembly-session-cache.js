@@ -1,5 +1,5 @@
 import { hideImmediateTooltips } from "../pages/assembly/immediate-tooltip-runtime.js";
-import { getGraphFontSize } from "../../services/app-settings.js";
+import { getDenovoColorMode, getGraphFontSize } from "../../services/app-settings.js";
 const DEFAULT_MAX_CACHE_ENTRIES = 3;
 
 const assemblyStateCache = new Map();
@@ -138,13 +138,14 @@ export function rememberAssemblyDom(host, state, options = {}) {
     return false;
   }
   return touchEntry(assemblyDomCache, key, { nodes, graphFontSize: getGraphFontSize(),
+    denovoColorMode: getDenovoColorMode(),
     identity: assemblyDomIdentity(state), scroll: captureAssemblyScroll(host) }, options.maxEntries);
 }
 
 export function restoreAssemblyDom(host, state) {
   const key = buildAssemblyDomCacheKey(state);
   const cached = key ? assemblyDomCache.get(key) : null;
-  if (!host || cached?.graphFontSize !== getGraphFontSize() || !cached?.nodes?.length || typeof host.replaceChildren !== "function") {
+  if (!host || cached?.graphFontSize !== getGraphFontSize() || cached?.denovoColorMode !== getDenovoColorMode() || !cached?.nodes?.length || typeof host.replaceChildren !== "function") {
     return false;
   }
   // Do not expose cached Chr/object DOM when an off-route mutation changed its

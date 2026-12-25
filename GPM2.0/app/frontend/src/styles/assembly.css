@@ -1739,6 +1739,51 @@
   color: var(--ctg-ref-text);
 }
 
+/* Per-dataset colorblind-safe coloring slots (emitted only when perDataset mode is active). */
+[data-ctg-ds-slot="0"] { --ctg-slot-fill: var(--ctg-ds-0-fill); --ctg-slot-stroke: var(--ctg-ds-0-stroke); --ctg-slot-text: var(--ctg-ds-0-text); }
+[data-ctg-ds-slot="1"] { --ctg-slot-fill: var(--ctg-ds-1-fill); --ctg-slot-stroke: var(--ctg-ds-1-stroke); --ctg-slot-text: var(--ctg-ds-1-text); }
+[data-ctg-ds-slot="2"] { --ctg-slot-fill: var(--ctg-ds-2-fill); --ctg-slot-stroke: var(--ctg-ds-2-stroke); --ctg-slot-text: var(--ctg-ds-2-text); }
+[data-ctg-ds-slot="3"] { --ctg-slot-fill: var(--ctg-ds-3-fill); --ctg-slot-stroke: var(--ctg-ds-3-stroke); --ctg-slot-text: var(--ctg-ds-3-text); }
+[data-ctg-ds-slot="4"] { --ctg-slot-fill: var(--ctg-ds-4-fill); --ctg-slot-stroke: var(--ctg-ds-4-stroke); --ctg-slot-text: var(--ctg-ds-4-text); }
+[data-ctg-ds-slot="5"] { --ctg-slot-fill: var(--ctg-ds-5-fill); --ctg-slot-stroke: var(--ctg-ds-5-stroke); --ctg-slot-text: var(--ctg-ds-5-text); }
+[data-ctg-ds-slot="6"] { --ctg-slot-fill: var(--ctg-ds-6-fill); --ctg-slot-stroke: var(--ctg-ds-6-stroke); --ctg-slot-text: var(--ctg-ds-6-text); }
+[data-ctg-ds-slot="7"] { --ctg-slot-fill: var(--ctg-ds-7-fill); --ctg-slot-stroke: var(--ctg-ds-7-stroke); --ctg-slot-text: var(--ctg-ds-7-text); }
+[data-ctg-ds-slot="8"] { --ctg-slot-fill: var(--ctg-ds-8-fill); --ctg-slot-stroke: var(--ctg-ds-8-stroke); --ctg-slot-text: var(--ctg-ds-8-text); }
+[data-ctg-ds-slot="9"] { --ctg-slot-fill: var(--ctg-ds-9-fill); --ctg-slot-stroke: var(--ctg-ds-9-stroke); --ctg-slot-text: var(--ctg-ds-9-text); }
+
+.track-ctg[data-ctg-ds-slot]:not(.is-ref):not(.is-hidden-contig),
+.track-ctg.is-companion[data-ctg-ds-slot]:not(.is-ref):not(.is-hidden-contig) {
+  fill: var(--ctg-slot-fill);
+  stroke: var(--ctg-slot-stroke);
+}
+
+.track-ctg[data-ctg-ds-slot].is-active:not(.is-ref):not(.is-hidden-contig),
+.track-ctg.is-companion[data-ctg-ds-slot].is-active:not(.is-ref):not(.is-hidden-contig) {
+  fill: var(--ctg-slot-fill);
+  stroke: var(--ctg-slot-stroke);
+  stroke-width: 1.8;
+}
+
+.track-ctg[data-ctg-ds-slot].is-multi-selected:not(.is-ref):not(.is-hidden-contig),
+.track-ctg.is-companion[data-ctg-ds-slot].is-multi-selected:not(.is-ref):not(.is-hidden-contig) {
+  stroke: var(--ctg-slot-stroke);
+  stroke-width: 1.8;
+}
+
+.track-ctg-label[data-ctg-ds-slot]:not(.is-ref):not(.is-outside),
+.track-ctg-label.is-companion[data-ctg-ds-slot]:not(.is-ref):not(.is-outside),
+.track-ctg-group.is-active .track-ctg-label[data-ctg-ds-slot]:not(.is-ref):not(.is-outside),
+.track-ctg-group.is-companion.is-active .track-ctg-label[data-ctg-ds-slot]:not(.is-ref):not(.is-outside) {
+  fill: var(--ctg-slot-text);
+}
+
+.track-sticky-label[data-ctg-ds-slot]:not(.is-ref),
+.track-sticky-label.is-companion[data-ctg-ds-slot]:not(.is-ref),
+.track-sticky-label.is-active[data-ctg-ds-slot]:not(.is-ref),
+.track-sticky-label.is-companion.is-active[data-ctg-ds-slot]:not(.is-ref) {
+  color: var(--ctg-slot-text);
+}
+
 .track-slot-badge {
   fill: var(--theme-ink, #111);
   font-size: var(--font-graph-label);
@@ -2240,6 +2285,12 @@
 }
 .manual-split-left { fill: var(--ctg-primary-fill); pointer-events: none; }
 .manual-split-right { fill: var(--ctg-primary-fill); pointer-events: none; }
+.manual-split-svg[data-ctg-ds-slot] .manual-split-contig,
+.manual-split-svg[data-ctg-ds-slot] .manual-split-left,
+.manual-split-svg[data-ctg-ds-slot] .manual-split-right {
+  fill: var(--ctg-slot-fill);
+  stroke: var(--ctg-slot-stroke);
+}
 .manual-split-cut-line { stroke: var(--theme-purple-line, #7a1fff); stroke-width: 3; stroke-dasharray: 4 2; vector-effect: non-scaling-stroke; pointer-events: none; }
 .manual-split-edge { cursor: pointer; }
 .manual-split-edge-hit { fill: none; stroke: transparent; stroke-width: 12; pointer-events: stroke; vector-effect: non-scaling-stroke; }

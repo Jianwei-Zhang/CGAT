@@ -1,6 +1,6 @@
 import { collectFinalPathSourceCtgs } from "./final-path-presentation.js";
 import { snapshotWithoutFinalPathSelection } from "./final-path-selection-runtime.js";
-import { getContigPalette } from "./contig-colors.js";
+import { buildDatasetSlotExportCss, getContigPalette } from "./contig-colors.js";
 import { getGraphFontSize } from "../../../services/app-settings.js";
 import {
   getCurrentChrFinalPath,
@@ -39,8 +39,11 @@ const FINAL_PATH_EXPORT_BOUND = Symbol("finalPathExportBound");
 const FINAL_PATH_EXPORT_CLOSE_TIMER = "__finalPathExportCloseTimer";
 const FINAL_PATH_FALLBACK_CARD_CONTENT_INSET_PX = 22;
 const FINAL_PATH_FALLBACK_CARD_LAYOUT_OFFSET_PX = 138;
-function finalPathExportSvgStyleText() {
+function finalPathExportSvgStyleText(svgMarkup = "") {
   const palette = getContigPalette();
+  const observedSlots = [...String(svgMarkup || "").matchAll(/data-ctg-ds-slot="(\d+)"/g)]
+    .map((match) => Number(match[1]));
+  const datasetSlotCss = buildDatasetSlotExportCss({ slots: observedSlots, palette });
   return [
     ".assembly-track-svg{display:block;background:#fff;font-family:system-ui,Segoe UI,Microsoft YaHei,sans-serif;}",
     ".track-ruler-line{stroke:#5f5f5f;stroke-width:1;}",
@@ -56,6 +59,8 @@ function finalPathExportSvgStyleText() {
     `.track-ctg-label{fill:${palette.primary.text};font-size:${getGraphFontSize()}px;font-weight:700;}`,
     `.track-ctg-label.is-ref{fill:${palette.ref.text};}`,
     `.track-ctg-label.is-companion{fill:${palette.companion.text};}`,
+    datasetSlotCss,
+    ".track-ctg.is-refined,.track-ctg.is-refined[data-ctg-ds-slot]{stroke:#2b6cb0;stroke-width:1.5;}",
     `.track-ctg-label.is-outside{font-size:${getGraphFontSize() * 0.917}px;}`,
     ".final-path-gap-marker{fill:#ffffff;stroke:#1b1b1b;stroke-width:1;}",
     `.final-path-gap-label{fill:#1b1b1b;font-size:${getGraphFontSize()}px;font-weight:700;}`,
@@ -65,7 +70,7 @@ function finalPathExportSvgStyleText() {
     `.final-path-export-row-label{fill:#1e293b;font-size:${getGraphFontSize()}px;font-weight:700;}`,
     ".final-path-export-row-label.is-ref{fill:#475569;}",
     ".final-path-export-gutter-divider{stroke:#e2e8f0;stroke-width:1;}",
-  ].join("");
+  ].filter(Boolean).join("");
 }
 
 function hasBoundFinalPathExportAncestor(host) {
@@ -399,6 +404,8 @@ function buildFallbackFinalPathGraphCardHtml({
       trackViewportPx,
       primaryDatasetName,
       ctgColorContext: { primaryDatasetId: currentProject?.primaryDatasetId,
+        supportDatasetIds: currentProject?.supportDatasetIds || [],
+        datasets: state?.initializer?.datasets || [],
         primaryCtgs: assembly.chrCtgs, supportCtgs: assembly.supportChrCtgs,
         supportMirroredCtgs: assembly.supportMirroredCtgs, sourceCtgs: collectFinalPathSourceCtgs(assembly),
         markerSources: assembly.finalPathMarkerSources },
@@ -698,7 +705,7 @@ export function buildViewportScopedSvgMarkup(snapshot) {
     const gutterLabelNodes = labelRows
       .map((row) => `<text class="final-path-export-row-label${row?.isRef ? " is-ref" : ""}" x="${Math.max(0, gutterWidth - 10)}" y="${Number(row?.y || 0).toFixed(2)}" text-anchor="end">${escapeHtml(String(row?.label || ""))}</text>`)
       .join("");
-    return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" class="assembly-track-svg assembly-final-path-svg" width="${totalWidth}" height="${height}" viewBox="0 0 ${totalWidth} ${height}"><style>${finalPathExportSvgStyleText()}</style><defs><clipPath id="fp-export-gutter-clip"><rect x="0" y="0" width="${Math.max(1, gutterWidth - 6)}" height="${height}" /></clipPath><clipPath id="fp-export-plot-clip"><rect x="${gutterWidth}" y="0" width="${width}" height="${height}" /></clipPath></defs><rect x="0" y="0" width="${totalWidth}" height="${height}" fill="#fff" /><g class="final-path-export-gutter" clip-path="url(#fp-export-gutter-clip)">${gutterLabelNodes}</g><line class="final-path-export-gutter-divider" x1="${gutterWidth}" y1="0" x2="${gutterWidth}" y2="${height}" /><g class="final-path-export-plot" clip-path="url(#fp-export-plot-clip)"><g transform="translate(${(gutterWidth - scrollLeft).toFixed(2)} ${(-scrollTop).toFixed(2)})">${innerContent}</g></g></svg>`;
+    return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" class="assembly-track-svg assembly-final-path-svg" width="${totalWidth}" height="${height}" viewBox="0 0 ${totalWidth} ${height}"><style>${finalPathExportSvgStyleText(sanitizedMarkup)}</style><defs><clipPath id="fp-export-gutter-clip"><rect x="0" y="0" width="${Math.max(1, gutterWidth - 6)}" height="${height}" /></clipPath><clipPath id="fp-export-plot-clip"><rect x="${gutterWidth}" y="0" width="${width}" height="${height}" /></clipPath></defs><rect x="0" y="0" width="${totalWidth}" height="${height}" fill="#fff" /><g class="final-path-export-gutter" clip-path="url(#fp-export-gutter-clip)">${gutterLabelNodes}</g><line class="final-path-export-gutter-divider" x1="${gutterWidth}" y1="0" x2="${gutterWidth}" y2="${height}" /><g class="final-path-export-plot" clip-path="url(#fp-export-plot-clip)"><g transform="translate(${(gutterWidth - scrollLeft).toFixed(2)} ${(-scrollTop).toFixed(2)})">${innerContent}</g></g></svg>`;
   }
 
   let scopedMarkup = sanitizedMarkup
@@ -729,7 +736,7 @@ export function buildViewportScopedSvgMarkup(snapshot) {
   }
   scopedMarkup = scopedMarkup.replace(
     /(>)([\s\S]*)$/m,
-    `><style>${finalPathExportSvgStyleText()}</style><rect x="${scrollLeft}" y="${scrollTop}" width="${width}" height="${height}" fill="#fff" />$2`,
+    `><style>${finalPathExportSvgStyleText(sanitizedMarkup)}</style><rect x="${scrollLeft}" y="${scrollTop}" width="${width}" height="${height}" fill="#fff" />$2`,
   );
   return scopedMarkup;
 }

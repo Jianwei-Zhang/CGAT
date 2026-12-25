@@ -289,6 +289,8 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
       trackViewportPx: getMeasuredTrackViewportPx("final-path"),
       primaryDatasetName,
       ctgColorContext: { primaryDatasetId: currentProject?.primaryDatasetId,
+        supportDatasetIds: currentProject?.supportDatasetIds || [],
+        datasets: state.initializer?.datasets || [],
         primaryCtgs: assembly.chrCtgs, supportCtgs: assembly.supportChrCtgs,
         supportMirroredCtgs: assembly.supportMirroredCtgs, sourceCtgs: collectFinalPathSourceCtgs(assembly),
         markerSources: assembly.finalPathMarkerSources },

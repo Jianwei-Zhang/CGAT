@@ -186,6 +186,18 @@ function updateStickyLabelNode(labelNode, target, decision, viewportLeft) {
   labelNode.textContent = target.labelText;
   labelNode.setAttribute("class", buildStickyLabelClassName(target.originalLabelNode, target.groupNode));
   labelNode.setAttribute("data-sticky-label-key", target.key);
+  const dsSlot = readTrimmedAttribute(target.originalLabelNode, "data-ctg-ds-slot")
+    || readTrimmedAttribute(target.groupNode, "data-ctg-ds-slot");
+  if (dsSlot) {
+    labelNode.setAttribute("data-ctg-ds-slot", dsSlot);
+    const customText = target.originalLabelNode?.style?.getPropertyValue?.("--ctg-slot-text")
+      || target.groupNode?.style?.getPropertyValue?.("--ctg-slot-text");
+    if (customText) labelNode.style.setProperty?.("--ctg-slot-text", customText);
+    else labelNode.style.removeProperty?.("--ctg-slot-text");
+  } else {
+    labelNode.removeAttribute?.("data-ctg-ds-slot");
+    labelNode.style.removeProperty?.("--ctg-slot-text");
+  }
   labelNode.style.left = `${overlayLeft}px`;
   labelNode.style.top = `${rectY}px`;
   labelNode.style.height = `${rectHeight}px`;

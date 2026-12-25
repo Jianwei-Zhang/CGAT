@@ -1,6 +1,6 @@
 import { createSegmentMarkerProjector, filterTerminalMarksOnSpan, markerBarRect, markerCheckboxes, markerColors, markerVisibilityAttrs } from "./end-marker-projection.js";
 import { buildFinalPathTooltip, describeFinalPathRefinement } from "./final-path-presentation.js";
-import { createContigColorResolver } from "./contig-colors.js";
+import { contigDatasetSlotAttr, createDatasetColorCatalog } from "./contig-colors.js";
 import { FINAL_PATH_SEGMENT_MIN_WIDTH_PX, resolveFinalPathVisualLayouts } from "./final-path-visual-layout.js";
 import { renderViewTickControl } from "./view-navigation-ui.js";
 import { renderTrackIdentity, resolveTrackRoleTooltips } from "./track-identity.js";
@@ -1098,9 +1098,10 @@ export function renderFinalPathGraph({
   alignmentTrackView = null,
   controlledTooltips = false,
 }) {
-  const resolveColorRole = createContigColorResolver({ ...ctgColorContext, primaryDatasetName });
-  const projectMarks = createSegmentMarkerProjector([...(ctgColorContext.sourceCtgs || []), ...(ctgColorContext.markerSources || [])]);
   const segments = resolveGraphSegmentsForRender(finalPathEntry, previewSegmentOrder);
+  const datasetColorCatalog = createDatasetColorCatalog({ ...ctgColorContext, primaryDatasetName, segments });
+  const resolveColorRole = (segment) => datasetColorCatalog.resolveRole(segment);
+  const projectMarks = createSegmentMarkerProjector([...(ctgColorContext.sourceCtgs || []), ...(ctgColorContext.markerSources || [])]);
   const actualSpanBp = Math.max(1, normalizePositiveInt(resolveFinalPathTotalLengthBp(finalPathEntry)) ?? 1);
   const isDualReferenceMode = !compact
     && referenceView?.enabled === true
@@ -1344,8 +1345,10 @@ export function renderFinalPathGraph({
       });
       const refinementInfo = describeFinalPathRefinement(segment, labels?.locale || (labels?.finalPathDetailType === "Type" ? "en" : "zh"));
       const refinementClass = refinementInfo ? " is-refined" : "";
-      const colorRole = resolveColorRole(segment);
+      const resolvedColor = datasetColorCatalog.resolve(segment);
+      const colorRole = resolvedColor.role;
       const toneClass = colorRole === "ref" ? " is-ref" : (colorRole === "companion" ? " is-companion" : "");
+      const dsSlotAttr = contigDatasetSlotAttr(resolvedColor.slot, { role: colorRole });
       const groupClass = `track-ctg-group${toneClass}${refinementClass}`;
       const ctgClass = `track-ctg${toneClass}${refinementClass}`;
       const { visualStartX, barWidth } = resolveFinalPathCtgVisualLayout(
@@ -1362,7 +1365,7 @@ export function renderFinalPathGraph({
       const labelPlacement = ctgLabelPlacements[index];
       return `
         <g
-          class="${groupClass}"
+          class="${groupClass}"${dsSlotAttr}
           data-final-path-segment-id="${escapeAttr(segmentId)}"
           data-final-path-segment-type="ctg"
           aria-label="${escapeAttr(tooltipText)}"
@@ -1375,7 +1378,7 @@ export function renderFinalPathGraph({
           data-final-path-slot-mid="${escapeAttr(slotMid.toFixed(2))}"
         >
           <rect
-            class="${ctgClass}"
+            class="${ctgClass}"${dsSlotAttr}
             x="${visualStartX.toFixed(2)}"
             y="${graphMetrics.barY}"
             width="${barWidth.toFixed(2)}"
@@ -1390,7 +1393,7 @@ export function renderFinalPathGraph({
             return `<rect data-path-mark="${mark.kind}" x="${ink.x.toFixed(2)}" y="${graphMetrics.barY + 1}" width="${ink.width.toFixed(2)}" height="${graphMetrics.barHeight - 2}" rx="1.5" ry="1.5" fill="${markerColors[mark.kind]}" fill-opacity="0.92" pointer-events="none"/>`;
           }).join("")}
           ${labelPlacement && !labelPlacement.hidden
-            ? `<text class="track-ctg-label${toneClass}${labelPlacement.classSuffix}" x="${labelPlacement.x.toFixed(2)}" y="${labelPlacement.y.toFixed(2)}"${labelPlacement.transformAttr} text-anchor="${labelPlacement.textAnchor}">${escapeHtml(graphLabelText)}</text>`
+            ? `<text class="track-ctg-label${toneClass}${labelPlacement.classSuffix}"${dsSlotAttr} x="${labelPlacement.x.toFixed(2)}" y="${labelPlacement.y.toFixed(2)}"${labelPlacement.transformAttr} text-anchor="${labelPlacement.textAnchor}">${escapeHtml(graphLabelText)}</text>`
             : ""}
         </g>
       `;
@@ -1628,8 +1631,8 @@ function renderFinalPathTable({
   indexHeaderLabel = "",
   logModel = null,
 }) {
-  const resolveColorRole = createContigColorResolver({ ...ctgColorContext, primaryDatasetName });
   const segments = normalizeFinalPathSegments(finalPathEntry);
+  const datasetColorCatalog = createDatasetColorCatalog({ ...ctgColorContext, primaryDatasetName, segments });
   const normalizedTargetChrName = normalizeString(targetChrName);
   const targetChrAttr = normalizedTargetChrName
     ? ` data-final-path-target-chr-name="${escapeAttr(normalizedTargetChrName)}"`
@@ -1652,7 +1655,9 @@ function renderFinalPathTable({
       const segmentId = normalizeString(segment.segmentId) || `seg-${index + 1}`;
       const isGap = isFinalPathGapSegment(segment);
       const isRefSegment = isFinalPathRefSegment(segment);
-      const colorRole = isGap ? "" : resolveColorRole(segment);
+      const resolvedColor = isGap ? null : datasetColorCatalog.resolve(segment);
+      const colorRole = resolvedColor ? resolvedColor.role : "";
+      const dsSlotAttr = resolvedColor ? contigDatasetSlotAttr(resolvedColor.slot, { role: colorRole }) : "";
       const roleClass = colorRole === "ref" ? " is-ref" : (colorRole === "companion" ? " is-companion" : "");
       const metrics = rowMetrics[index] || {};
       const displayName = isGap ? "Gap" : resolveFinalPathVisibleCtgName(segment);
@@ -1711,7 +1716,7 @@ function renderFinalPathTable({
       const ctgBadges = `${refinementBadge}${sharedPrimaryBadge}`;
       const rowTypeClass = isGap ? " is-gap" : `${roleClass}${refinementClass}`;
       return `
-        <div data-final-path-row-id="${escapeAttr(segmentId)}" data-final-path-segment-id="${escapeAttr(segmentId)}" data-final-path-segment-type="${escapeAttr(segment.type)}"${targetChrAttr} class="final-path-sort-row${rowTypeClass}">
+        <div data-final-path-row-id="${escapeAttr(segmentId)}" data-final-path-segment-id="${escapeAttr(segmentId)}" data-final-path-segment-type="${escapeAttr(segment.type)}"${targetChrAttr}${dsSlotAttr} class="final-path-sort-row${rowTypeClass}">
           <div class="final-path-row-index-cell">
             <span class="final-path-card-index">${index + 1}</span>
           </div>

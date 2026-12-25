@@ -9,6 +9,7 @@ import { resolveFinalPathSegmentDisplayName } from "./assembly/final-path-state.
 import { formatContigDisplayName } from "./assembly/contig-name.js";
 import { previewProjectKey } from "./project-preview-state.js";
 import { previewStateIsApplicable } from "./project-preview-cache.js";
+import { resolveContigExportColors } from "./assembly/contig-colors.js";
 
 const running = new WeakSet();
 const xml = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
@@ -78,6 +79,34 @@ export function buildProjectPreviewSvgSnapshot(state, { width = 1440, style = re
   const label = (yy, value, color = style.text, bold = false) => text(bodyLeft, yy + 14,
     ellipsis(value, style.labelWidth, style.labelSize), `fill="${xml(color)}"${bold ? ' font-weight="600"' : ""}`);
   const roleColors = role => palette[role] || palette.companion;
+  const resolveTrackSlot = (track, trackIndex) => Number.isSafeInteger(track?.datasetSlot) && track.datasetSlot >= 0
+    ? track.datasetSlot
+    : (track?.role === "primary" ? 0 : Math.max(1, trackIndex));
+  const resolvePartSlot = (part, card) => {
+    if (!part || part.gap || part.role === "ref") return null;
+    if (Number.isSafeInteger(part.datasetSlot) && part.datasetSlot >= 0) return part.datasetSlot;
+    const dsId = Number(part.datasetId || part.segment?.datasetId || 0);
+    if (dsId > 0) {
+      const idx = (card.tracks || []).findIndex(track => Number(track?.datasetId || 0) === dsId);
+      if (idx >= 0) return resolveTrackSlot(card.tracks[idx], idx);
+    }
+    const dsName = String(part.source?.datasetName || part.segment?.datasetName || "").trim().toLowerCase();
+    if (dsName) {
+      const idx = (card.tracks || []).findIndex(track => String(track?.name || "").trim().toLowerCase() === dsName);
+      if (idx >= 0) return resolveTrackSlot(card.tracks[idx], idx);
+    }
+    return part.role === "primary" ? 0 : 1;
+  };
+  const trackColors = (track, trackIndex) => resolveContigExportColors({
+    role: track.role,
+    datasetSlot: resolveTrackSlot(track, trackIndex),
+    palette,
+  });
+  const partColors = (part, card) => resolveContigExportColors({
+    role: part.role,
+    datasetSlot: resolvePartSlot(part, card),
+    palette,
+  });
   for (const [cardIndex, card] of projectPreviewDisplayCards(state.projectPreview.cards).entries()) {
     const top = y, clipId = `preview-card-${cardIndex}`;
     const paths = card.paths.filter(path => path.parts.length);
@@ -119,7 +148,7 @@ export function buildProjectPreviewSvgSnapshot(state, { width = 1440, style = re
       const layouts = geometry.paths.get(path.name);
       path.parts.forEach((part, index) => {
         const name = part.gap ? "" : `${resolveFinalPathSegmentDisplayName(part.segment)}${(part.source?.orient || part.segment.orient) === "-" ? " (−)" : ""}`;
-        bar(layouts[index], y + 2, part.gap ? style.gap : roleColors(part.role), name, 16, style.finalRadius);
+        bar(layouts[index], y + 2, part.gap ? style.gap : partColors(part, card), name, 16, style.finalRadius);
         if (!part.gap) used(layouts[index], y + 2, part.role, 16);
         endMarks(layouts[index], y + 2);
       });
@@ -132,7 +161,7 @@ export function buildProjectPreviewSvgSnapshot(state, { width = 1440, style = re
       y += rowHeight;
     }
     card.tracks.forEach((track, trackIndex) => {
-      const colors = roleColors(track.role);
+      const colors = trackColors(track, trackIndex);
       content.push(`<circle cx="${bodyLeft + 3.5}" cy="${y + 10}" r="3.5" fill="${xml(colors.stroke)}"/>`,
         text(bodyLeft + 13, y + 14, ellipsis(track.name || labels.unknown, style.labelWidth - 13, style.labelSize)));
       track.positioned.forEach((item, index) => {

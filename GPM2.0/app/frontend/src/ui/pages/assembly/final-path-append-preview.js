@@ -1,5 +1,12 @@
 import { buildFinalPathAppendPreview } from "./final-path-runtime.js";
 import {
+  createDatasetColorCatalog,
+  getDatasetSlotColors,
+  isPerDatasetDenovoColorMode,
+} from "./contig-colors.js";
+import { DENOVO_DATASET_SLOT_COUNT } from "../../../services/track-colors.js";
+import { getAppliedAppTheme } from "../../../services/app-settings.js";
+import {
   isFinalPathGapSegment,
   isFinalPathRefSegment,
   resolveFinalPathSegmentDisplayName,
@@ -44,6 +51,27 @@ function resolvePreviewVisibleName(segment) {
   if (atIndex <= 0 || atIndex >= fullName.length - 1) return fullName;
   const suffix = fullName.slice(atIndex + 1);
   return !suffix || /\s/.test(suffix) ? fullName : fullName.slice(0, atIndex);
+}
+
+function resolvePreviewDatasetSlot(segment, state) {
+  if (!isPerDatasetDenovoColorMode() || isFinalPathGapSegment(segment) || isFinalPathRefSegment(segment)) {
+    return null;
+  }
+  const projectId = Number(state?.session?.projectId || 0);
+  const currentProject = Array.isArray(state?.initializer?.existingProjects)
+    ? state.initializer.existingProjects.find((item) => Number(item?.projectId || 0) === projectId) || null
+    : null;
+  const catalog = createDatasetColorCatalog({
+    primaryDatasetId: currentProject?.primaryDatasetId ?? state?.assembly?.primaryDatasetId,
+    supportDatasetIds: currentProject?.supportDatasetIds || [],
+    datasets: state?.initializer?.datasets || [],
+    primaryCtgs: state?.assembly?.chrCtgs || [],
+    supportCtgs: state?.assembly?.supportChrCtgs || [],
+    supportMirroredCtgs: state?.assembly?.supportMirroredCtgs || [],
+    segments: [segment],
+  });
+  const resolved = catalog.resolve(segment);
+  return resolved.role === "ref" ? null : resolved.slot;
 }
 
 function resolvePreviewRoleClass(segment, state) {
@@ -192,6 +220,15 @@ export function createFinalPathTableDropPlaceholder(doc, state, context, target,
   row.className = `final-path-sort-row final-path-drop-placeholder-row${roleClass}`;
   row.setAttribute("data-final-path-drop-placeholder", "1");
   row.setAttribute("aria-hidden", "true");
+  const previewDatasetSlot = resolvePreviewDatasetSlot(firstSegment, state);
+  if (Number.isSafeInteger(previewDatasetSlot) && previewDatasetSlot >= 0) {
+    row.setAttribute("data-ctg-ds-slot", String(previewDatasetSlot));
+    if (previewDatasetSlot >= DENOVO_DATASET_SLOT_COUNT) {
+      const dark = doc?.documentElement?.dataset?.theme === "dark" || getAppliedAppTheme() === "dark";
+      const colors = getDatasetSlotColors(previewDatasetSlot, { dark });
+      row.style?.setProperty?.("--ctg-slot-stroke", colors.stroke);
+    }
+  }
   row.innerHTML = `
     <div class="final-path-row-index-cell">
       <span class="final-path-card-index is-drop-preview">+${insertIndex + 1}</span>

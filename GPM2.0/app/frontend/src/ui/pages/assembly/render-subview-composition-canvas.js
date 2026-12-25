@@ -419,6 +419,7 @@ function renderMember(member, candidate, candidatesLoaded, cuts, y, labels, {
   escapeHtml,
   escapeAttr,
   resolveTrackToneClass,
+  resolveTrackDatasetSlotAttr = () => "",
   supportContext = null,
   grtOverlay = "",
   splitSourceCuts = [],
@@ -428,10 +429,13 @@ function renderMember(member, candidate, candidatesLoaded, cuts, y, labels, {
 }) {
   const { BAR_HEIGHT } = getCompositionVerticalMetrics();
   const role = member.source?.role || "support";
-  const tone = resolveTrackToneClass(role, {
+  const memberDatasetInfo = {
+    assemblyCtgId: member.assemblyCtgId,
     datasetId: member.source?.datasetId ?? candidate?.ctg?.datasetId ?? (role === "primary" ? supportContext?.primaryDatasetId : supportContext?.supportDatasetId),
     datasetName: member.source?.datasetName ?? candidate?.ctg?.datasetName,
-  }, supportContext);
+  };
+  const tone = resolveTrackToneClass(role, memberDatasetInfo, supportContext);
+  const dsSlotAttr = resolveTrackDatasetSlotAttr(role, memberDatasetInfo, supportContext);
   const source = sourceName(member, labels);
   const label = memberDisplayLabel(member);
   const worldStartBp = resolveSubviewWorldStartBp({ startBp: member.xBp });
@@ -456,10 +460,10 @@ function renderMember(member, candidate, candidatesLoaded, cuts, y, labels, {
     maxVisibleX,
   });
   const labelMarkup = placement.hidden ? ""
-    : `<text class="track-ctg-label${tone}${placement.classSuffix}" x="${placement.x.toFixed(2)}" y="${placement.y.toFixed(2)}"${placement.transformAttr} text-anchor="${placement.textAnchor}"
+    : `<text class="track-ctg-label${tone}${placement.classSuffix}"${dsSlotAttr} x="${placement.x.toFixed(2)}" y="${placement.y.toFixed(2)}"${placement.transformAttr} text-anchor="${placement.textAnchor}"
         data-subview-label-slot="${member.lane}" data-subview-label-role="${escapeAttr(role)}"
         data-subview-label-contig-id="${member.assemblyCtgId || 0}">${escapeHtml(label)}</text>`;
-  return `<g class="track-ctg-group${tone}${unavailable}" data-subview-composition-entity-key="${escapeAttr(member.entityKey)}"
+  return `<g class="track-ctg-group${tone}${unavailable}"${dsSlotAttr} data-subview-composition-entity-key="${escapeAttr(member.entityKey)}"
       data-grt-result-entry-key="${escapeAttr(member.entityKey)}"
       data-subview-track-pair-role="${escapeAttr(role)}" data-subview-track-pair-contig-id="${member.assemblyCtgId || 0}"
       data-subview-track-pair-dataset-id="${member.source?.datasetId || 0}" data-subview-track-pair-is-mirror="${member.source?.mirrored ? "1" : "0"}"
@@ -471,7 +475,7 @@ function renderMember(member, candidate, candidatesLoaded, cuts, y, labels, {
       data-subview-rect-x="${member.x.toFixed(2)}" data-subview-rect-y="${y}"
       data-subview-rect-width="${member.width.toFixed(2)}" data-subview-rect-height="${BAR_HEIGHT}"
       data-subview-world-start-bp="${worldStartBp}">
-    <rect class="track-ctg subview-track-ctg${tone}${selected ? " is-multi-selected" : ""}" x="${member.x.toFixed(2)}" y="${y}"
+    <rect class="track-ctg subview-track-ctg${tone}${selected ? " is-multi-selected" : ""}"${dsSlotAttr} x="${member.x.toFixed(2)}" y="${y}"
       width="${member.width.toFixed(2)}" height="${BAR_HEIGHT}" rx="4" ry="4" pointer-events="all"><desc data-app-tooltip-source>${escapeHtml(title)}</desc></rect>
     ${renderGrtResultOverlayGroup({ entryKey: member.entityKey, markup: grtOverlay, escapeAttr })}
     ${renderNRegionMarkersForTrackCtg({
@@ -519,6 +523,7 @@ export function renderSubviewCompositionAlignmentCard({
   grtAnchorPlan,
   renderTrackOrderToggleButton = () => "",
   resolveTrackToneClass,
+  resolveTrackDatasetSlotAttr = () => "",
   escapeHtml,
   escapeAttr,
 }) {
@@ -641,7 +646,7 @@ export function renderSubviewCompositionAlignmentCard({
       member.lane === "top" ? TOP_Y : BOTTOM_Y,
       i18n,
       {
-        escapeHtml, escapeAttr, resolveTrackToneClass, supportContext,
+        escapeHtml, escapeAttr, resolveTrackToneClass, resolveTrackDatasetSlotAttr, supportContext,
         splitSourceCuts: splitCuts(member),
         selected: (subview.trackPairSelectedCtgs || []).some((entry) => entry.compositionEntityKey
           ? entry.compositionEntityKey === member.entityKey

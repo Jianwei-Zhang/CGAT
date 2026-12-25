@@ -114,6 +114,7 @@ export function createNativeSubviewWindows(root, store, deps) {
       toggle.setAttribute("aria-label", labels.window.dock); toggle.setAttribute("data-app-tooltip", labels.window.dock);
     }
     entry.win.document.documentElement.dataset.theme = root.ownerDocument.documentElement.dataset.theme || "light";
+    entry.win.document.documentElement.dataset.denovoColorMode = root.ownerDocument.documentElement.dataset.denovoColorMode || getAppSettings().denovoColorMode;
     entry.win.document.documentElement.lang = state.locale || "zh";
     for (const name of ["--app-font-size", "--graph-font-size", ...TRACK_COLOR_CSS_VARS]) {
       const value = root.ownerDocument.documentElement.style.getPropertyValue(name);
@@ -291,7 +292,7 @@ export function createNativeSubviewWindows(root, store, deps) {
     }
   }).then(dispose => { if (destroyed) dispose(); else unlistenDestroyed = dispose; });
   const observer = new win.MutationObserver(() => manager.refresh());
-  observer.observe(root.ownerDocument.documentElement, { attributes: true, attributeFilter: ["data-theme", "style"] });
+  observer.observe(root.ownerDocument.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-denovo-color-mode", "style"] });
   const manager = {
     sync, node: id => entries.get(id)?.node || null,
     async dragPoint() {

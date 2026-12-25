@@ -1,18 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  DEFAULT_DENOVO_COLOR_MODE,
   DEFAULT_TRACK_BASE_COLORS,
   DEFAULT_TRACK_COLOR_OVERRIDES,
+  DENOVO_DATASET_BASE_COLORS,
+  DENOVO_DATASET_CSS_VARS,
+  DENOVO_DATASET_SLOT_COUNT,
   TRACK_COLOR_KEYS,
   TRACK_COLOR_PRESETS,
   applyTrackColorVariables,
   buildTrackColorCssVariables,
   deriveAlignmentBandBaseRgb,
   deriveContigRoleColors,
+  deriveDenovoDatasetSlotColors,
   detectTrackColorPreset,
   hasCustomTrackColors,
+  normalizeDenovoColorMode,
   normalizeHexColor,
   normalizeTrackColors,
+  resolveDenovoDatasetBaseColor,
 } from "../track-colors.js";
 import { DEFAULT_APP_SETTINGS, setAppSettings, subscribeAppTheme } from "../app-settings.js";
 import { getContigPalette } from "../../ui/pages/assembly/contig-colors.js";
@@ -78,11 +85,62 @@ test("applyTrackColorVariables sets custom CSS tokens and removes cleared defaul
   assert.ok(props.get("--alignment-legend-primary-high")?.startsWith("rgba("));
   assert.ok(props.get("--grt-result-fill")?.startsWith("rgba("));
 
-  // Clearing back to default removes all inline overrides so base.css/theme.css govern.
+  // Clearing back to default removes all role overrides so base.css/theme.css govern,
+  // while keeping all per-dataset slot CSS variables (--ctg-ds-0..9-*) emitted and in sync.
   applyTrackColorVariables(root, DEFAULT_TRACK_COLOR_OVERRIDES, { dark: false });
-  assert.equal(props.size, 0);
+  assert.equal(props.size, DENOVO_DATASET_CSS_VARS.length);
+  for (const name of DENOVO_DATASET_CSS_VARS) {
+    assert.match(props.get(name), /^#[0-9a-f]{6}$/, name);
+  }
+  assert.equal(props.get("--ctg-primary-fill"), undefined);
+  assert.equal(props.get("--ctg-ds-0-fill"), DEFAULT_TRACK_BASE_COLORS.primary);
+
   const vars = buildTrackColorCssVariables(DEFAULT_TRACK_COLOR_OVERRIDES, { dark: true });
-  assert.ok(Object.values(vars).every((value) => value === null));
+  for (const [name, value] of Object.entries(vars)) {
+    if (name.startsWith("--ctg-ds-")) {
+      assert.match(value, /^#[0-9a-f]{6}$/, name);
+    } else {
+      assert.equal(value, null, name);
+    }
+  }
+});
+
+test("denovoColorMode normalization, >10 dataset wraparound, and slot 0 primary sync", () => {
+  assert.equal(DEFAULT_DENOVO_COLOR_MODE, "role");
+  assert.equal(normalizeDenovoColorMode(undefined), "role");
+  assert.equal(normalizeDenovoColorMode("invalid"), "role");
+  assert.equal(normalizeDenovoColorMode("perDataset"), "perDataset");
+  assert.equal(DENOVO_DATASET_SLOT_COUNT, 10);
+  assert.equal(DENOVO_DATASET_BASE_COLORS.length, 10);
+
+  // Slot 0 tracks custom primary override; default matches classic primary fill/stroke/text.
+  assert.equal(resolveDenovoDatasetBaseColor(0, DEFAULT_TRACK_COLOR_OVERRIDES), DEFAULT_TRACK_BASE_COLORS.primary);
+  assert.equal(resolveDenovoDatasetBaseColor(0, { primary: "#56b4e9" }), "#56b4e9");
+  const customVars = buildTrackColorCssVariables({ primary: "#56b4e9" }, { dark: false });
+  assert.equal(customVars["--ctg-ds-0-fill"], "#56b4e9");
+  assert.equal(customVars["--ctg-ds-0-stroke"], customVars["--ctg-primary-stroke"]);
+  assert.equal(customVars["--ctg-ds-0-text"], customVars["--ctg-primary-text"]);
+
+  // Wraparound for slots >= 10 cycles auxiliary slots deterministically without colliding with Slot 0.
+  const primaryHex = resolveDenovoDatasetBaseColor(0);
+  const seenWrap = new Set();
+  for (let slot = 10; slot < 24; slot += 1) {
+    const hex = resolveDenovoDatasetBaseColor(slot);
+    assert.match(hex, /^#[0-9a-f]{6}$/);
+    assert.notEqual(hex, primaryHex);
+    assert.equal(hex, resolveDenovoDatasetBaseColor(slot), "deterministic");
+    seenWrap.add(hex);
+    const light = deriveDenovoDatasetSlotColors(slot, { dark: false });
+    const dark = deriveDenovoDatasetSlotColors(slot, { dark: true });
+    assert.match(light.fill, /^#[0-9a-f]{6}$/);
+    assert.match(light.stroke, /^#[0-9a-f]{6}$/);
+    assert.match(light.text, /^#[0-9a-f]{6}$/);
+    assert.match(dark.fill, /^#[0-9a-f]{6}$/);
+    assert.match(dark.stroke, /^#[0-9a-f]{6}$/);
+    assert.match(dark.text, /^#[0-9a-f]{6}$/);
+    assert.notEqual(light.fill, dark.fill);
+  }
+  assert.ok(seenWrap.size >= 9, "wrapped auxiliary slots remain visually distinct");
 });
 
 test("custom track colors update publication exports, alignment bands, and notify theme subscribers", () => {

@@ -10,13 +10,16 @@ import {
   setAppSettings,
 } from "../../services/app-settings.js";
 import {
+  DEFAULT_DENOVO_COLOR_MODE,
   DEFAULT_TRACK_BASE_COLORS,
   DEFAULT_TRACK_COLOR_OVERRIDES,
+  DENOVO_DATASET_BASE_COLORS,
   TRACK_COLOR_KEYS,
   TRACK_COLOR_PRESETS,
   applyTrackColorVariables,
   detectTrackColorPreset,
   hasCustomTrackColors,
+  normalizeDenovoColorMode,
   normalizeHexColor,
   normalizeTrackColors,
   resolveEffectiveTrackBaseColors,
@@ -58,6 +61,11 @@ export const APP_SETTINGS_COPY = {
     dark: "深色",
     trackColorsGroup: "轨道与条带配色",
     trackColorsDesc: "选择各条带主色，系统自动派生描边、高对比文字与深色模式适配色；共线性比对带自动跟随轨道色相，图表导出同步生效。",
+    denovoColorMode: "De novo 配色模式",
+    denovoColorModeDesc: "按角色配色时 [P] 使用主色、所有 [A] 共用辅助色；按 De novo 独立分色时 [P] 保持主色，每个 [A] 辅助数据集自动分配独立的红绿色盲友好色。",
+    denovoColorModeRole: "按角色配色（默认）",
+    denovoColorModePerDataset: "按 De novo 独立分色",
+    denovoPaletteSwatchesLabel: "独立分色色盲友好色板",
     trackColorsResetAll: "恢复默认配色",
     trackColorsResetOne: "恢复此项默认颜色",
     trackPresetDefault: "默认经典",
@@ -153,6 +161,11 @@ export const APP_SETTINGS_COPY = {
     dark: "Dark",
     trackColorsGroup: "Track & Strip Colors",
     trackColorsDesc: "Pick one base color per role; borders, high-contrast ink, and dark-mode tones derive automatically. Collinearity ribbons follow track hues and apply to figure exports.",
+    denovoColorMode: "De novo coloring mode",
+    denovoColorModeDesc: "By role uses the primary color for [P] and one auxiliary color for all [A] datasets. Per de novo dataset keeps the primary color for [P] and automatically assigns a distinct red-green colorblind-safe color to each [A] auxiliary dataset.",
+    denovoColorModeRole: "By role (Default)",
+    denovoColorModePerDataset: "Per de novo dataset",
+    denovoPaletteSwatchesLabel: "Colorblind-safe per-dataset palette",
     trackColorsResetAll: "Reset colors",
     trackColorsResetOne: "Reset to default color",
     trackPresetDefault: "Classic",
@@ -262,11 +275,57 @@ function renderThemeCards(c, selectedTheme) {
   }).join("")}</div>`;
 }
 
-function renderTrackColorsGroup(copy, trackColors) {
+function renderTrackPreviewSvg(copy, denovoColorMode = DEFAULT_DENOVO_COLOR_MODE) {
+  const mode = normalizeDenovoColorMode(denovoColorMode);
+  if (mode === "perDataset") {
+    return `<svg viewBox="0 0 420 92" role="img" aria-label="${escapeHtml(copy.trackPreviewLabel)}" data-settings-track-preview-mode="perDataset">
+        <rect x="6" y="6" width="408" height="10" rx="3" fill="var(--ctg-ref-fill)" stroke="var(--ctg-ref-stroke)" stroke-width="1"/>
+        <text x="12" y="13.5" font-size="8.5" font-weight="600" fill="var(--ctg-ref-text)">Ref · Chr01</text>
+        <path d="M 16 16 L 110 16 L 106 34 L 12 34 Z" fill="var(--alignment-legend-primary-high)"/>
+        <path d="M 118 16 L 208 16 L 204 34 L 114 34 Z" fill="var(--alignment-legend-companion-high)"/>
+        <path d="M 216 16 L 308 16 L 304 34 L 212 34 Z" fill="var(--alignment-legend-companion-high)"/>
+        <path d="M 316 16 L 408 16 L 404 34 L 312 34 Z" fill="var(--alignment-legend-companion-high)"/>
+        <rect x="12" y="34" width="94" height="15" rx="2.5" fill="var(--ctg-ds-0-fill)" stroke="var(--ctg-ds-0-stroke)" stroke-width="1"/>
+        <text x="18" y="44.5" font-size="9" font-weight="600" fill="var(--ctg-ds-0-text)">[P] DS1</text>
+        <rect x="114" y="34" width="90" height="15" rx="2.5" fill="var(--ctg-ds-1-fill)" stroke="var(--ctg-ds-1-stroke)" stroke-width="1"/>
+        <text x="120" y="44.5" font-size="9" font-weight="600" fill="var(--ctg-ds-1-text)">[A] DS2</text>
+        <rect x="212" y="34" width="92" height="15" rx="2.5" fill="var(--ctg-ds-2-fill)" stroke="var(--ctg-ds-2-stroke)" stroke-width="1"/>
+        <text x="218" y="44.5" font-size="9" font-weight="600" fill="var(--ctg-ds-2-text)">[A] DS3</text>
+        <rect x="312" y="34" width="96" height="15" rx="2.5" fill="var(--ctg-ds-3-fill)" stroke="var(--ctg-ds-3-stroke)" stroke-width="1"/>
+        <text x="318" y="44.5" font-size="9" font-weight="600" fill="var(--ctg-ds-3-text)">[A] DS4</text>
+        <rect x="12" y="56" width="94" height="12" rx="2" fill="var(--ctg-ds-0-fill)" stroke="var(--final-path-selection-stroke)" stroke-width="2"/>
+        <rect x="112" y="56" width="84" height="12" rx="2" fill="var(--ctg-ds-1-fill)" stroke="var(--ctg-ds-1-stroke)" stroke-width="1"/>
+        <rect x="202" y="56" width="80" height="12" rx="2" fill="var(--ctg-ds-2-fill)" stroke="var(--ctg-ds-2-stroke)" stroke-width="1"/>
+        <rect x="288" y="56" width="70" height="12" rx="2" fill="var(--ctg-ds-3-fill)" stroke="var(--ctg-ds-3-stroke)" stroke-width="1"/>
+        <rect x="364" y="56" width="44" height="12" rx="2" fill="var(--ctg-ref-fill)" stroke="var(--ctg-ref-stroke)" stroke-width="1"/>
+        <text x="12" y="82" font-size="8" font-weight="500" fill="var(--text-muted)">Final Path · [P] DS1 + [A] DS2 / DS3 / DS4 + Ref</text>
+      </svg>`;
+  }
+  return `<svg viewBox="0 0 420 76" role="img" aria-label="${escapeHtml(copy.trackPreviewLabel)}" data-settings-track-preview-mode="role">
+        <rect x="6" y="6" width="408" height="10" rx="3" fill="var(--ctg-ref-fill)" stroke="var(--ctg-ref-stroke)" stroke-width="1"/>
+        <text x="12" y="13.5" font-size="8.5" font-weight="600" fill="var(--ctg-ref-text)">Ref · Chr01</text>
+        <path d="M 18 16 L 196 16 L 188 38 L 12 38 Z" fill="var(--alignment-legend-primary-high)"/>
+        <path d="M 214 16 L 368 16 L 358 38 L 206 38 Z" fill="var(--alignment-legend-companion-high)"/>
+        <rect x="12" y="38" width="176" height="15" rx="2.5" fill="var(--ctg-primary-fill)" stroke="var(--ctg-primary-stroke)" stroke-width="1"/>
+        <text x="18" y="48.5" font-size="9.5" font-weight="600" fill="var(--ctg-primary-text)">primary_ctg1</text>
+        <rect x="206" y="38" width="152" height="15" rx="2.5" fill="var(--ctg-companion-fill)" stroke="var(--ctg-companion-stroke)" stroke-width="1"/>
+        <text x="212" y="48.5" font-size="9.5" font-weight="600" fill="var(--ctg-companion-text)">aux_ctg2</text>
+        <rect x="12" y="38" width="176" height="15" rx="2.5" fill="var(--final-path-selection-fill)" stroke="var(--final-path-selection-stroke)" stroke-width="2"/>
+        <rect x="366" y="38" width="46" height="15" rx="2.5" fill="var(--grt-result-fill, rgba(16, 185, 129, 0.44))" stroke="var(--grt-result-stroke, #047857)" stroke-width="2"/>
+        <text x="374" y="48.5" font-size="8.5" font-weight="600" fill="var(--text-primary)">GRT</text>
+        <rect x="12" y="60" width="176" height="10" rx="2" fill="var(--ctg-primary-fill)" stroke="var(--final-path-selection-stroke)" stroke-width="2"/>
+        <rect x="194" y="60" width="164" height="10" rx="2" fill="var(--ctg-companion-fill)" stroke="var(--ctg-companion-stroke)" stroke-width="1"/>
+        <rect x="364" y="60" width="48" height="10" rx="2" fill="var(--ctg-ref-fill)" stroke="var(--ctg-ref-stroke)" stroke-width="1"/>
+      </svg>`;
+}
+
+function renderTrackColorsGroup(copy, trackColors, denovoColorMode = DEFAULT_DENOVO_COLOR_MODE) {
   const normalized = normalizeTrackColors(trackColors);
+  const mode = normalizeDenovoColorMode(denovoColorMode);
+  const isPerDataset = mode === "perDataset";
   const effective = resolveEffectiveTrackBaseColors(normalized);
   const activePreset = detectTrackColorPreset(normalized);
-  const hasCustom = hasCustomTrackColors(normalized);
+  const hasCustom = hasCustomTrackColors(normalized) || isPerDataset;
   const presetLabels = {
     default: copy.trackPresetDefault,
     okabe: copy.trackPresetOkabe,
@@ -293,7 +352,8 @@ function renderTrackColorsGroup(copy, trackColors) {
     const label = roleLabels[key] || key;
     const hex = effective[key];
     const isCustom = normalized[key] !== null;
-    return `<div class="settings-color-item${isCustom ? " is-custom" : ""}" data-settings-color-item="${key}">
+    const isAutoOverridden = isPerDataset && key === "companion";
+    return `<div class="settings-color-item${isCustom ? " is-custom" : ""}${isAutoOverridden ? " is-mode-muted" : ""}" data-settings-color-item="${key}">
       <label class="settings-color-swatch-wrap" for="settings-track-color-${key}">
         <input id="settings-track-color-${key}" class="settings-color-input" type="color" name="trackColor:${key}" data-settings-track-color="${key}" value="${hex}" aria-label="${escapeHtml(label)}">
         <span class="settings-color-meta">
@@ -305,31 +365,34 @@ function renderTrackColorsGroup(copy, trackColors) {
     </div>`;
   }).join("");
 
+  const paletteSwatchesHtml = DENOVO_DATASET_BASE_COLORS.map((_, index) => {
+    const label = index === 0 ? "P" : `A${index}`;
+    return `<span class="settings-denovo-swatch" style="background:var(--ctg-ds-${index}-fill);border-color:var(--ctg-ds-${index}-stroke);color:var(--ctg-ds-${index}-text)" data-app-tooltip="${escapeHtml(label)}">${label}</span>`;
+  }).join("");
+
   return `<div class="settings-group">
     <div class="settings-group-head">
       <h4 class="settings-group-title">${copy.trackColorsGroup}</h4>
       <button type="button" class="settings-group-action" data-settings-reset-track-colors${hasCustom ? "" : " disabled"}>${copy.trackColorsResetAll}</button>
     </div>
     <p class="settings-group-desc">${copy.trackColorsDesc}</p>
+    <div class="settings-row settings-row-stacked settings-denovo-mode-row">
+      <div class="settings-row-info">
+        <span class="settings-row-title">${copy.denovoColorMode}</span>
+        <p class="settings-row-desc">${copy.denovoColorModeDesc}</p>
+      </div>
+      <div class="settings-row-control">
+        ${renderSegmented("denovoColorMode", copy.denovoColorMode, [
+          { value: "role", label: copy.denovoColorModeRole, selected: !isPerDataset },
+          { value: "perDataset", label: copy.denovoColorModePerDataset, selected: isPerDataset },
+        ])}
+      </div>
+      <div class="settings-denovo-palette-swatches" data-settings-denovo-swatches aria-label="${escapeHtml(copy.denovoPaletteSwatchesLabel)}"${isPerDataset ? "" : " hidden"}>${paletteSwatchesHtml}</div>
+    </div>
     <div class="settings-palette-presets" role="group" aria-label="${escapeHtml(copy.trackColorsGroup)}">${presetsHtml}</div>
     <div class="settings-color-grid">${pickersHtml}</div>
-    <div class="settings-track-preview" aria-label="${escapeHtml(copy.trackPreviewLabel)}">
-      <svg viewBox="0 0 420 76" role="img" aria-label="${escapeHtml(copy.trackPreviewLabel)}">
-        <rect x="6" y="6" width="408" height="10" rx="3" fill="var(--ctg-ref-fill)" stroke="var(--ctg-ref-stroke)" stroke-width="1"/>
-        <text x="12" y="13.5" font-size="8.5" font-weight="600" fill="var(--ctg-ref-text)">Ref · Chr01</text>
-        <path d="M 18 16 L 196 16 L 188 38 L 12 38 Z" fill="var(--alignment-legend-primary-high)"/>
-        <path d="M 214 16 L 368 16 L 358 38 L 206 38 Z" fill="var(--alignment-legend-companion-high)"/>
-        <rect x="12" y="38" width="176" height="15" rx="2.5" fill="var(--ctg-primary-fill)" stroke="var(--ctg-primary-stroke)" stroke-width="1"/>
-        <text x="18" y="48.5" font-size="9.5" font-weight="600" fill="var(--ctg-primary-text)">primary_ctg1</text>
-        <rect x="206" y="38" width="152" height="15" rx="2.5" fill="var(--ctg-companion-fill)" stroke="var(--ctg-companion-stroke)" stroke-width="1"/>
-        <text x="212" y="48.5" font-size="9.5" font-weight="600" fill="var(--ctg-companion-text)">aux_ctg2</text>
-        <rect x="12" y="38" width="176" height="15" rx="2.5" fill="var(--final-path-selection-fill)" stroke="var(--final-path-selection-stroke)" stroke-width="2"/>
-        <rect x="366" y="38" width="46" height="15" rx="2.5" fill="var(--grt-result-fill, rgba(16, 185, 129, 0.44))" stroke="var(--grt-result-stroke, #047857)" stroke-width="2"/>
-        <text x="374" y="48.5" font-size="8.5" font-weight="600" fill="var(--text-primary)">GRT</text>
-        <rect x="12" y="60" width="176" height="10" rx="2" fill="var(--ctg-primary-fill)" stroke="var(--final-path-selection-stroke)" stroke-width="2"/>
-        <rect x="194" y="60" width="164" height="10" rx="2" fill="var(--ctg-companion-fill)" stroke="var(--ctg-companion-stroke)" stroke-width="1"/>
-        <rect x="364" y="60" width="48" height="10" rx="2" fill="var(--ctg-ref-fill)" stroke="var(--ctg-ref-stroke)" stroke-width="1"/>
-      </svg>
+    <div class="settings-track-preview" data-settings-track-preview aria-label="${escapeHtml(copy.trackPreviewLabel)}">
+      ${renderTrackPreviewSvg(copy, mode)}
     </div>
   </div>`;
 }
@@ -426,7 +489,7 @@ export function renderSettingsContent(locale, settings = getAppSettings(), activ
             <p class="settings-group-desc">${c.themeDesc}</p>
             ${renderThemeCards(c, settings.theme)}
           </div>
-          ${renderTrackColorsGroup(c, settings.trackColors)}
+          ${renderTrackColorsGroup(c, settings.trackColors, settings.denovoColorMode)}
           <div class="settings-group">
             <h4 class="settings-group-title">${c.typography}</h4>
             <div class="settings-row">
@@ -743,12 +806,14 @@ export function bindAppSettings(root, {
       }
       let patch = null;
       if (name === "theme") patch = { theme: value };
+      else if (name === "denovoColorMode") patch = { denovoColorMode: normalizeDenovoColorMode(value) };
       else if (name === "fontSize") patch = { fontSize: Number(value) };
       else if (name === "graphFontSize") patch = { graphFontSize: value === "" ? null : Number(value) };
       else if (name === "localViewDefaultMode") patch = { localViewDefaultMode: value === "floating" ? "floating" : "docked" };
       if (!patch) return;
       if (save(patch)) {
         syncRadioGroup(name, value);
+        if (name === "denovoColorMode") syncTrackColorsUI(getAppSettings().trackColors, patch.denovoColorMode);
         if (focus) dialog.querySelector(`[data-settings-radio="${name}"][data-settings-value="${value}"]`)?.focus();
       }
     };
@@ -765,13 +830,23 @@ export function bindAppSettings(root, {
       if (button) button.disabled = count === 0;
     };
 
-    const syncTrackColorsUI = (trackColors = getAppSettings().trackColors) => {
+    const syncTrackColorsUI = (
+      trackColors = getAppSettings().trackColors,
+      denovoColorMode = getAppSettings().denovoColorMode,
+    ) => {
       const normalized = normalizeTrackColors(trackColors);
+      const mode = normalizeDenovoColorMode(denovoColorMode);
+      const isPerDataset = mode === "perDataset";
       const effective = resolveEffectiveTrackBaseColors(normalized);
       const activePreset = detectTrackColorPreset(normalized);
-      const hasCustom = hasCustomTrackColors(normalized);
+      const hasCustom = hasCustomTrackColors(normalized) || isPerDataset;
       const resetAllBtn = dialog.querySelector("[data-settings-reset-track-colors]");
       if (resetAllBtn) resetAllBtn.disabled = !hasCustom;
+      syncRadioGroup("denovoColorMode", mode);
+      const swatches = dialog.querySelector("[data-settings-denovo-swatches]");
+      if (swatches) swatches.hidden = !isPerDataset;
+      const previewBox = dialog.querySelector("[data-settings-track-preview]");
+      if (previewBox) previewBox.innerHTML = renderTrackPreviewSvg(labels(), mode);
       dialog.querySelectorAll("[data-settings-track-preset]").forEach(button => {
         const active = button.dataset.settingsTrackPreset === activePreset;
         button.classList.toggle("is-active", active);
@@ -782,6 +857,7 @@ export function bindAppSettings(root, {
         const isCustom = normalized[key] !== null;
         const item = dialog.querySelector(`[data-settings-color-item="${key}"]`);
         item?.classList?.toggle("is-custom", isCustom);
+        item?.classList?.toggle("is-mode-muted", isPerDataset && key === "companion");
         const input = dialog.querySelector(`[data-settings-track-color="${key}"]`);
         if (input && input.value.toLowerCase() !== hex) input.value = hex;
         const hexEl = dialog.querySelector(`[data-settings-track-color-hex="${key}"]`);
@@ -791,16 +867,22 @@ export function bindAppSettings(root, {
       }
     };
 
-    const updateTrackColors = (nextColors, { commit = true } = {}) => {
+    const updateTrackColors = (nextColors, { commit = true, denovoColorMode } = {}) => {
       const normalized = normalizeTrackColors(nextColors);
+      const nextMode = denovoColorMode !== undefined
+        ? normalizeDenovoColorMode(denovoColorMode)
+        : getAppSettings().denovoColorMode;
       if (commit) {
-        if (save({ trackColors: normalized })) syncTrackColorsUI(normalized);
+        const patch = denovoColorMode !== undefined
+          ? { trackColors: normalized, denovoColorMode: nextMode }
+          : { trackColors: normalized };
+        if (save(patch)) syncTrackColorsUI(normalized, nextMode);
         return;
       }
       const rootEl = dialog.ownerDocument?.documentElement || globalThis.document?.documentElement;
       const isDark = rootEl?.dataset?.theme === "dark" || getAppliedAppTheme() === "dark";
       applyTrackColorVariables(rootEl, normalized, { dark: isDark });
-      syncTrackColorsUI(normalized);
+      syncTrackColorsUI(normalized, nextMode);
     };
 
     render();
@@ -954,7 +1036,10 @@ export function bindAppSettings(root, {
       }
 
       if (event.target.closest?.("[data-settings-reset-track-colors]")) {
-        updateTrackColors(DEFAULT_TRACK_COLOR_OVERRIDES, { commit: true });
+        updateTrackColors(DEFAULT_TRACK_COLOR_OVERRIDES, {
+          commit: true,
+          denovoColorMode: DEFAULT_DENOVO_COLOR_MODE,
+        });
         return;
       }
 

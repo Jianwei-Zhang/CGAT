@@ -1,6 +1,6 @@
 import { subviewSourceAssembly } from "./subview-source-tracks.js";
 import { markerCheckboxes } from "./end-marker-projection.js";
-import { resolveDatasetColorRole } from "./contig-colors.js";
+import { contigDatasetSlotAttr, createDatasetColorCatalog, resolveDatasetColorRole } from "./contig-colors.js";
 import { renderEndMarkers } from "./end-markers.js";
 import { renderFilterField, renderToolbarGroup } from "./toolbar-groups.js";
 import { renderTrackIdentity, resolveTrackRoleTooltips } from "./track-identity.js";
@@ -224,6 +224,7 @@ function createRenderTracksRenderer(deps = {}) {
     resolveSubviewTrackDragOffsetPx,
     resolveSubviewTrackSelectionLabel,
     resolveTrackToneClass,
+    resolveTrackDatasetSlotAttr,
   });
 
   function getSelectedChromosome(assembly) {
@@ -450,6 +451,28 @@ function createRenderTracksRenderer(deps = {}) {
       role: normalizedRole,
     });
     return colorRole === "companion" ? " is-companion" : "";
+  }
+
+  function resolveTrackDatasetSlotAttr(role, datasetInfo = null, supportContext = null) {
+    const normalizedRole = normalizeTrackRole(role);
+    if (normalizedRole === "ref") {
+      return "";
+    }
+    const catalog = supportContext?.datasetColorCatalog || createDatasetColorCatalog({
+      primaryDatasetId: supportContext?.projectPrimaryDatasetId ?? supportContext?.primaryDatasetId,
+      primaryDatasetName: supportContext?.projectPrimaryDatasetName ?? supportContext?.primaryDatasetName,
+      supportDatasetIds: supportContext?.supportDatasetIds || [],
+      datasets: supportContext?.datasets || supportContext?.supportDatasetOptions || [],
+      primaryCtgs: supportContext?.primaryCtgs || [],
+      supportCtgs: supportContext?.supportCtgs || [],
+      supportMirroredCtgs: supportContext?.supportMirrorCtgs || [],
+    });
+    const resolved = catalog.resolve(datasetInfo || {}, {
+      datasetId: datasetInfo?.datasetId,
+      datasetName: datasetInfo?.datasetName,
+      role: normalizedRole,
+    });
+    return contigDatasetSlotAttr(resolved.slot, { role: resolved.role });
   }
 
   function getSubviewState(assembly) {
@@ -698,6 +721,8 @@ function createRenderTracksRenderer(deps = {}) {
             supportDatasetName,
             mainTrackDatasetOptions,
             supportDatasetOptions,
+            supportDatasetIds: currentProject?.supportDatasetIds || [],
+            datasets: state.initializer?.datasets || [],
             supportDatasetId,
             hasSupportDatasetOptions: supportDatasetOptions.length > 0,
             selectedChrName: assembly.selectedChrName,
@@ -814,9 +839,28 @@ function createRenderTracksRenderer(deps = {}) {
     const projectPrimaryDatasetName =
       allTrackDatasetOptions.find((item) => item.datasetId === projectPrimaryDatasetId)?.label
       || getDatasetNameById(state.initializer?.datasets || [], projectPrimaryDatasetId);
+    const supportMirrorCtgsNormalized = normalizeSupportMirroredCtgs(supportMirroredCtgs);
+    const projectDatasets = Array.isArray(state.initializer?.datasets) && state.initializer.datasets.length
+      ? state.initializer.datasets
+      : allTrackDatasetOptions;
+    const supportDatasetIds = Array.isArray(currentProject?.supportDatasetIds)
+      ? currentProject.supportDatasetIds
+      : [];
+    const datasetColorCatalog = createDatasetColorCatalog({
+      primaryDatasetId: projectPrimaryDatasetId ?? primaryTrackDatasetId,
+      primaryDatasetName: projectPrimaryDatasetName || primaryDatasetName,
+      supportDatasetIds,
+      datasets: projectDatasets,
+      primaryCtgs: primaryTrackCtgs,
+      supportCtgs: supportSubviewCtgs,
+      supportMirroredCtgs: supportMirrorCtgsNormalized,
+    });
     const supportContext = {
       supportDatasetId,
       supportDatasetOptions: allTrackDatasetOptions,
+      supportDatasetIds,
+      datasets: projectDatasets,
+      datasetColorCatalog,
       supportDatasetName: selectedSupportDataset?.label || "",
       primaryDatasetId: primaryTrackDatasetId,
       primaryDatasetName,
@@ -824,7 +868,7 @@ function createRenderTracksRenderer(deps = {}) {
       projectPrimaryDatasetName,
       primaryCtgs: primaryTrackCtgs,
       supportCtgs: supportSubviewCtgs,
-      supportMirrorCtgs: normalizeSupportMirroredCtgs(supportMirroredCtgs),
+      supportMirrorCtgs: supportMirrorCtgsNormalized,
       phasedCtgs: phasedSubviewCtgs,
       phasedChrTracks: assembly.phasedChrTracks || [],
       refCtgs: getCachedFilteredRefSubviewCtgs({
@@ -1132,6 +1176,8 @@ function renderAssemblyTracks(args) {
     supportDatasetName,
     mainTrackDatasetOptions = [],
     supportDatasetOptions,
+    supportDatasetIds = [],
+    datasets = [],
     supportDatasetId,
     hasSupportDatasetOptions,
     selectedChrName,
@@ -1224,6 +1270,15 @@ function renderAssemblyTracks(args) {
     fallbackTickBp: trackPrefs?.tickBp,
   });
   const visualWindowEnd = visualWindowStart + visualDomainSpanBp;
+  const datasetColorCatalog = createDatasetColorCatalog({
+    primaryDatasetId: projectPrimaryDatasetId ?? primaryTrackDatasetId,
+    primaryDatasetName: projectPrimaryDatasetName || primaryDatasetName,
+    supportDatasetIds,
+    datasets: Array.isArray(datasets) && datasets.length ? datasets : mainTrackDatasetOptions,
+    primaryCtgs: model?.primary?.ctgs || [],
+    supportCtgs: model?.companion?.ctgs || [],
+    supportMirroredCtgs,
+  });
   const isCompanionTrackDataset = (datasetId, datasetName, fallbackRole) => resolveDatasetColorRole({
     datasetId,
     datasetName,
@@ -2106,6 +2161,12 @@ function renderAssemblyTracks(args) {
             ? " is-history-highlighted"
             : "";
           const groupClass = `track-ctg-group${activeClass}${slotClass}${multiSelectedClass}${hiddenClass}${mirrorClass}${rowBgClass}${historyHighlightClass}`;
+          const resolvedColor = datasetColorCatalog.resolve(ctg, {
+            datasetId: ctg?.datasetId ?? layout.datasetId,
+            datasetName: ctg?.datasetName || layout.datasetName,
+            role: layout.interactiveRole || layout.role,
+          });
+          const dsSlotAttr = contigDatasetSlotAttr(resolvedColor.slot, { role: resolvedColor.role });
           const originAttr = rect.referenceAnchorBp && layout.role !== "phased"
             ? ` data-track-reference-anchor-bp="${rect.referenceAnchorBp}"` : "";
           const shiftAttr = rect.autoShiftBp > 0 && layout.role !== "phased"
@@ -2129,7 +2190,7 @@ function renderAssemblyTracks(args) {
           const sourceTagMarkup = renderDerivedSourceSvgTag(ctg);
           const labelMarkup = labelPlacement.hidden
             ? ""
-            : `<text class="track-ctg-label${mirrorClass}${rowBgClass}${labelPlacement.classSuffix}" x="${labelPlacement.x.toFixed(2)}" y="${labelPlacement.y.toFixed(2)}"${labelPlacement.transformAttr} text-anchor="${labelPlacement.textAnchor}"${labelAttrs}>${escapeHtml(
+            : `<text class="track-ctg-label${mirrorClass}${rowBgClass}${labelPlacement.classSuffix}"${dsSlotAttr} x="${labelPlacement.x.toFixed(2)}" y="${labelPlacement.y.toFixed(2)}"${labelPlacement.transformAttr} text-anchor="${labelPlacement.textAnchor}"${labelAttrs}>${escapeHtml(
               labelText,
             )}${sourceTagMarkup}</text>`;
           const endMarkers = renderEndMarkers({ ctg, rect, y, barHeight: TRACK_BAR_HEIGHT,
@@ -2156,9 +2217,9 @@ function renderAssemblyTracks(args) {
           return {
             ctg,
             rect,
-            markup: `<g class="${groupClass}" ${groupAttrs} data-grt-result-entry-key="${escapeAttr(grtOverlayKey)}"${anchorFragments ? ' data-main-anchor-segmented="1"' : ""}>
+            markup: `<g class="${groupClass}"${dsSlotAttr} ${groupAttrs} data-grt-result-entry-key="${escapeAttr(grtOverlayKey)}"${anchorFragments ? ' data-main-anchor-segmented="1"' : ""}>
             <rect
-              class="track-ctg${activeClass}${slotClass}${multiSelectedClass}${hiddenClass}${mirrorClass}${rowBgClass}"
+              class="track-ctg${activeClass}${slotClass}${multiSelectedClass}${hiddenClass}${mirrorClass}${rowBgClass}"${dsSlotAttr}
               data-track-focus="${ctg.isSelected ? "true" : "false"}"
               x="${rect.x.toFixed(2)}"
               y="${y.toFixed(2)}"

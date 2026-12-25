@@ -5,6 +5,37 @@
 
 export const TRACK_COLOR_KEYS = Object.freeze(["primary", "companion", "ref", "selection", "grt"]);
 
+export const DENOVO_COLOR_MODES = Object.freeze(["role", "perDataset"]);
+export const DEFAULT_DENOVO_COLOR_MODE = "role";
+
+export const DENOVO_DATASET_BASE_COLORS = Object.freeze([
+  "#d2dfef", // Slot 0 ([P] Primary — respects trackColors.primary override)
+  "#f2dfb6", // Slot 1 (Warm Sand / Amber)
+  "#dfcde8", // Slot 2 (Soft Lavender / Mauve)
+  "#c5e7df", // Slot 3 (Soft Mint Teal)
+  "#f2cbb8", // Slot 4 (Soft Apricot Peach)
+  "#cbe8f6", // Slot 5 (Pale Sky Cyan)
+  "#e8e4b0", // Slot 6 (Soft Pale Lemon)
+  "#e9c8d8", // Slot 7 (Soft Dusty Rose)
+  "#cdd5f0", // Slot 8 (Periwinkle Indigo)
+  "#d7e3c4", // Slot 9 (Soft Sage)
+]);
+
+export const DENOVO_DATASET_SLOT_COUNT = DENOVO_DATASET_BASE_COLORS.length;
+
+export const DEFAULT_PRIMARY_DERIVED_COLORS = Object.freeze({
+  light: Object.freeze({ fill: "#d2dfef", stroke: "#6d85a1", text: "#243a54" }),
+  dark: Object.freeze({ fill: "#28486e", stroke: "#6899d1", text: "#e8f2ff" }),
+});
+
+export const DENOVO_DATASET_CSS_VARS = Object.freeze(
+  Array.from({ length: DENOVO_DATASET_SLOT_COUNT }, (_, slot) => [
+    `--ctg-ds-${slot}-fill`,
+    `--ctg-ds-${slot}-stroke`,
+    `--ctg-ds-${slot}-text`,
+  ]).flat(),
+);
+
 export const DEFAULT_TRACK_COLOR_OVERRIDES = Object.freeze({
   primary: null,
   companion: null,
@@ -82,9 +113,14 @@ export const TRACK_COLOR_CSS_VARS = Object.freeze([
   "--grt-result-mask",
   "--grt-result-fill",
   "--grt-result-stroke",
+  ...DENOVO_DATASET_CSS_VARS,
 ]);
 
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
+
+export function normalizeDenovoColorMode(value) {
+  return String(value ?? "").trim() === "perDataset" ? "perDataset" : DEFAULT_DENOVO_COLOR_MODE;
+}
 
 export function normalizeHexColor(value) {
   const text = String(value ?? "").trim();
@@ -248,6 +284,50 @@ export function deriveContigRoleColors(hex, { dark = false } = {}) {
   };
 }
 
+export function resolveDenovoDatasetBaseColor(slotIndex, trackColors = DEFAULT_TRACK_COLOR_OVERRIDES) {
+  const numeric = Number(slotIndex);
+  const slot = Number.isFinite(numeric) && numeric > 0 ? Math.trunc(numeric) : 0;
+  if (slot === 0) {
+    const customPrimary = normalizeTrackColors(trackColors).primary;
+    return customPrimary || DEFAULT_TRACK_BASE_COLORS.primary;
+  }
+  const total = DENOVO_DATASET_BASE_COLORS.length;
+  if (slot < total) {
+    return DENOVO_DATASET_BASE_COLORS[slot];
+  }
+  // Cycle auxiliary slots 1..(N-1) with deterministic HSL step so >10 datasets stay distinct without colliding with [P].
+  const auxSpan = Math.max(1, total - 1);
+  const auxOffset = slot - 1;
+  const cycle = Math.floor(auxOffset / auxSpan);
+  const baseHex = DENOVO_DATASET_BASE_COLORS[1 + (auxOffset % auxSpan)];
+  const [h, s, l] = rgbToHsl(...hexToRgb(baseHex));
+  const tier = Math.floor((cycle - 1) / 2) + 1;
+  const lDelta = cycle % 2 === 1 ? -0.06 * tier : 0.045 * tier;
+  const sDelta = cycle % 2 === 1 ? 0.08 : -0.05;
+  const hDelta = ((cycle % 4) - 1.5) * 4;
+  return rgbToHex(
+    ...hslToRgb(
+      h + hDelta,
+      clamp(s + sDelta, 0.24, 0.74),
+      clamp(l + lDelta, 0.70, 0.90),
+    ),
+  );
+}
+
+export function deriveDenovoDatasetSlotColors(
+  slotIndex,
+  { dark = false, trackColors = DEFAULT_TRACK_COLOR_OVERRIDES } = {},
+) {
+  const numeric = Number(slotIndex);
+  const slot = Number.isFinite(numeric) && numeric > 0 ? Math.trunc(numeric) : 0;
+  const normalized = normalizeTrackColors(trackColors);
+  if (slot === 0 && !normalized.primary) {
+    const preset = dark ? DEFAULT_PRIMARY_DERIVED_COLORS.dark : DEFAULT_PRIMARY_DERIVED_COLORS.light;
+    return { ...preset };
+  }
+  return deriveContigRoleColors(resolveDenovoDatasetBaseColor(slot, normalized), { dark });
+}
+
 export function deriveAlignmentBandBaseRgb(hex, { dark = false } = {}) {
   const normalized = normalizeHexColor(hex);
   if (!normalized) return null;
@@ -347,6 +427,13 @@ export function buildTrackColorCssVariables(trackColors, { dark = false } = {}) 
   vars["--grt-result-mask"] = grt ? grt.mask : null;
   vars["--grt-result-fill"] = grt ? grt.fill : null;
   vars["--grt-result-stroke"] = grt ? grt.stroke : null;
+
+  for (let slot = 0; slot < DENOVO_DATASET_SLOT_COUNT; slot += 1) {
+    const slotColors = deriveDenovoDatasetSlotColors(slot, { dark, trackColors: normalized });
+    vars[`--ctg-ds-${slot}-fill`] = slotColors.fill;
+    vars[`--ctg-ds-${slot}-stroke`] = slotColors.stroke;
+    vars[`--ctg-ds-${slot}-text`] = slotColors.text;
+  }
 
   return vars;
 }

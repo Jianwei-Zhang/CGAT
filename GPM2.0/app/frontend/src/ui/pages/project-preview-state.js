@@ -11,7 +11,7 @@ import {
   resolveFinalPathSegmentLengthBp,
 } from "./assembly/final-path-state.js";
 
-import { DEFAULT_CONTIG_PALETTE, createContigColorResolver } from "./assembly/contig-colors.js";
+import { DEFAULT_CONTIG_PALETTE, createDatasetColorCatalog } from "./assembly/contig-colors.js";
 const text = value => String(value ?? "").trim();
 const positive = value => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : 0;
 
@@ -135,16 +135,37 @@ export function buildProjectPreviewModel({ chromosomes = [], referenceGenomeId =
   const primaryDataset = datasets.find(ds => positive(ds.datasetId) === positive(project.primaryDatasetId));
   const primaryName = text(primaryDataset?.name || primaryDataset?.label
     || ctgs.find(ctg => positive(ctg.datasetId) === positive(project.primaryDatasetId))?.datasetName);
-  const resolveRole = createContigColorResolver({ primaryDatasetName: primaryName,
+  const allSegments = Object.values(finalPathByChr).flatMap(entry => Array.isArray(entry?.segments) ? entry.segments : []);
+  const datasetCatalog = createDatasetColorCatalog({
+    primaryDatasetId: project.primaryDatasetId,
+    primaryDatasetName: primaryName,
+    supportDatasetIds: project.supportDatasetIds,
+    datasets,
     primaryCtgs: ctgs.filter(ctg => positive(ctg.datasetId) === positive(project.primaryDatasetId)),
-    supportCtgs: ctgs.filter(ctg => positive(ctg.datasetId) !== positive(project.primaryDatasetId)) });
+    supportCtgs: ctgs.filter(ctg => positive(ctg.datasetId) !== positive(project.primaryDatasetId)),
+    sourceCtgs: ctgs,
+    segments: allSegments,
+  });
   const catalog = new Map();
   const registerDataset = (name, id = 0) => {
     const key = text(name) || `ds:${positive(id) || "unknown"}`;
     const role = positive(id) && positive(id) === positive(project.primaryDatasetId)
       || primaryName && text(name).toLowerCase() === primaryName.toLowerCase() ? "primary" : "companion";
-    if (!catalog.has(key)) catalog.set(key, { key, name: text(name) || (id ? `ds ${id}` : ""),
-      role, color: DEFAULT_CONTIG_PALETTE[role].fill });
+    const resolved = datasetCatalog.resolve({ datasetId: positive(id) || null, datasetName: text(name), role });
+    if (!catalog.has(key)) {
+      catalog.set(key, {
+        key,
+        name: text(name) || (id ? `ds ${id}` : ""),
+        datasetId: positive(id),
+        datasetSlot: resolved.slot,
+        role,
+        color: DEFAULT_CONTIG_PALETTE[role].fill,
+      });
+    } else if (positive(id) && !catalog.get(key).datasetId) {
+      const existing = catalog.get(key);
+      existing.datasetId = positive(id);
+      existing.datasetSlot = resolved.slot;
+    }
     return catalog.get(key);
   };
   const projectIds = new Set([project.primaryDatasetId, ...(project.supportDatasetIds || [])].map(positive).filter(Boolean));
@@ -202,10 +223,15 @@ export function buildProjectPreviewModel({ chromosomes = [], referenceGenomeId =
           }
         } else if (!part.gap) {
           const source = previewSourceRange(segment);
-          const ds = registerDataset(source.datasetName);
-          part.role = resolveRole(segment);
+          const ds = registerDataset(source.datasetName, segment.datasetId ?? segment.source?.datasetId);
+          const resolvedPart = datasetCatalog.resolve(segment, { datasetName: source.datasetName });
+          part.role = resolvedPart.role;
           // Unknown dataset names are support, not an accidental extra primary track.
           if (!primaryName && !positive(segment.assemblyCtgId)) part.role = ds.role;
+          part.datasetId = positive(resolvedPart.datasetId) || ds.datasetId || 0;
+          part.datasetSlot = part.role === "primary" && !primaryName && !positive(segment.assemblyCtgId)
+            ? ds.datasetSlot
+            : resolvedPart.slot;
           part.color = DEFAULT_CONTIG_PALETTE[part.role].fill; part.source = source;
           const covered = [];
           if (source.valid) {
@@ -216,7 +242,10 @@ export function buildProjectPreviewModel({ chromosomes = [], referenceGenomeId =
               if (interval) {
                 item.highlights.push({ ...interval, part });
                 covered.push([interval.coveredStart, interval.coveredEnd]);
-                part.color = trackFor(registerDataset(item.datasetName, ctg.datasetId)).color;
+                const matchedTrack = trackFor(registerDataset(item.datasetName, ctg.datasetId));
+                part.color = matchedTrack.color;
+                part.datasetId = matchedTrack.datasetId;
+                part.datasetSlot = matchedTrack.datasetSlot;
               }
             }
           }

@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { resolveAppTheme, resolveNativeWindowTheme, syncNativeWindowTheme, initializeAppTheme, applyAppTheme, resetAppLayoutPreferences, PROJECT_SIDEBAR_WIDTH_KEY, PROJECT_SIDEBAR_COLLAPSED_KEY, SUBVIEW_TOOLS_PREFS_KEY } from "../app-settings.js";
+import { resolveAppTheme, resolveNativeWindowTheme, syncNativeWindowTheme, initializeAppTheme, applyAppTheme, resetAppLayoutPreferences, subscribeAppTheme, getDenovoColorMode, PROJECT_SIDEBAR_WIDTH_KEY, PROJECT_SIDEBAR_COLLAPSED_KEY, SUBVIEW_TOOLS_PREFS_KEY } from "../app-settings.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { normalizeAppSettings, setAppSettings, getAppSettings, DEFAULT_APP_SETTINGS, getGraphFontSize, estimateGraphTextWidth, APP_SETTINGS_KEY } from "../app-settings.js";
@@ -147,5 +147,50 @@ test("native window frame theme follows explicit light/dark preference and clear
   for (const file of ["default.json", "local-view.json"]) {
     const cap = JSON.parse(readFileSync(new URL(`../../../../src-tauri/capabilities/${file}`, import.meta.url), "utf8"));
     assert.ok(cap.permissions.includes("core:window:allow-set-theme"), `${file} should allow set-theme`);
+  }
+});
+
+test("denovoColorMode defaults to role, persists cleanly, updates root dataset, and triggers forceNotify on change", () => {
+  const originalDocument = globalThis.document;
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const stored = new Map();
+  const root = {
+    dataset: {},
+    style: { setProperty() {}, removeProperty() {} },
+  };
+  let notifications = 0;
+  const unsubscribe = subscribeAppTheme(() => { notifications += 1; });
+  try {
+    globalThis.document = { documentElement: root };
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (key) => stored.get(key) ?? null,
+        setItem: (key, value) => stored.set(key, value),
+      },
+    });
+    assert.equal(DEFAULT_APP_SETTINGS.denovoColorMode, "role");
+    assert.equal(normalizeAppSettings({ denovoColorMode: "bogus" }).denovoColorMode, "role");
+    assert.equal(normalizeAppSettings({ denovoColorMode: "perDataset" }).denovoColorMode, "perDataset");
+
+    setAppSettings(DEFAULT_APP_SETTINGS);
+    const before = notifications;
+    setAppSettings({ ...getAppSettings(), denovoColorMode: "perDataset" });
+    assert.equal(getDenovoColorMode(), "perDataset");
+    assert.equal(root.dataset.denovoColorMode, "perDataset");
+    assert.equal(JSON.parse(stored.get(APP_SETTINGS_KEY)).denovoColorMode, "perDataset");
+    assert.equal(notifications, before + 1, "changing denovoColorMode notifies theme subscribers to repaint views");
+
+    setAppSettings(DEFAULT_APP_SETTINGS);
+    assert.equal(getDenovoColorMode(), "role");
+    assert.equal(root.dataset.denovoColorMode, "role");
+    assert.equal(notifications, before + 2, "resetting to default notifies subscribers again");
+  } finally {
+    unsubscribe();
+    if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
+    else delete globalThis.localStorage;
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
+    setAppSettings(DEFAULT_APP_SETTINGS, { persist: false });
   }
 });

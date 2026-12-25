@@ -261,6 +261,25 @@
 .settings-group-action:disabled { opacity: 0.45; cursor: default; }
 
 /* Track & strip color presets and custom pickers */
+.settings-denovo-mode-row {
+  margin-bottom: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle, #dbe3ec);
+}
+.settings-denovo-palette-swatches {
+  display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px;
+}
+.settings-denovo-palette-swatches[hidden] { display: none; }
+.settings-denovo-swatch {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 26px; height: 20px; padding: 0 5px;
+  border: 1px solid transparent; border-radius: 4px;
+  font-size: 10px; font-weight: 700; line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.settings-color-item.is-mode-muted {
+  opacity: 0.62;
+}
 .settings-palette-presets {
   display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px;
 }

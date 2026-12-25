@@ -341,6 +341,11 @@
   border-left-color: var(--ctg-ref-stroke, #8e8e8e);
 }
 
+.final-path-sort-row[data-ctg-ds-slot]:not(.is-ref):not(.is-gap):not(.is-refined) .final-path-sort-card,
+.final-path-sort-row.is-companion[data-ctg-ds-slot]:not(.is-ref):not(.is-gap):not(.is-refined) .final-path-sort-card {
+  border-left-color: var(--ctg-slot-stroke);
+}
+
 .final-path-sort-row.is-gap .final-path-sort-card {
   border-style: dashed;
   border-left: 4px solid var(--border-strong, #94a3b8);
@@ -908,7 +913,8 @@
 }
 
 /* Lightweight unified provenance accent for segments with actual accepted refinement. */
-.track-ctg.is-refined {
+.track-ctg.is-refined,
+.track-ctg.is-refined[data-ctg-ds-slot] {
   stroke: var(--theme-blue-ink, #2b6cb0);
   stroke-width: 1.5;
 }

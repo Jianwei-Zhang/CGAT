@@ -11,6 +11,28 @@ import { preserveSubviewRemovalViewport } from "./subview-removal-viewport.js";
 import { isolateLocalMemberInterval, deleteLocalMember, mergeLocalMember,
   resolveLocalMergeNeighbor, memberSourceInterval, memberEffectiveOrientation, memberActiveBackingParts } from "./subview-fragment-model.js";
 import { localFragmentCopy } from "./subview-fragment-copy.js";
+import { createDatasetColorCatalog } from "./contig-colors.js";
+
+function resolveLocalMemberColor(state, member) {
+  const projectId = Number(state?.session?.projectId || 0);
+  const currentProject = Array.isArray(state?.initializer?.existingProjects)
+    ? state.initializer.existingProjects.find((item) => Number(item?.projectId || 0) === projectId) || null
+    : null;
+  const catalog = createDatasetColorCatalog({
+    primaryDatasetId: currentProject?.primaryDatasetId,
+    supportDatasetIds: currentProject?.supportDatasetIds || [],
+    datasets: state?.initializer?.datasets || [],
+    primaryCtgs: state?.assembly?.chrCtgs || [],
+    supportCtgs: state?.assembly?.supportChrCtgs || [],
+    supportMirroredCtgs: state?.assembly?.supportMirroredCtgs || [],
+  });
+  return catalog.resolve({
+    assemblyCtgId: member?.assemblyCtgId,
+    datasetId: member?.source?.datasetId,
+    datasetName: member?.source?.datasetName,
+    role: member?.source?.role,
+  });
+}
 
 export function resolveLocalFragmentContext(state, host, context) {
   if (state?.assembly?.loading || state?.assembly?.sourceEditingReloadRequired || state?.assembly?.mainViewHistory?.inFlight) return null;
@@ -148,7 +170,9 @@ export function createSubviewFragmentController(deps) {
     const chromosome = state.assembly.chromosomes?.find((chr) => chr.chrName === state.assembly.selectedChrName);
     const refLength = Number(chromosome?.chrLength ?? chromosome?.lengthBp ?? chromosome?.length)
       || Math.max(0, ...hits.map((hit) => Number.isFinite(hit.refEnd) ? hit.refEnd : 0));
+    const memberColor = resolveLocalMemberColor(state, member);
     return deps.openManualContigSplit(host, { ...range, assemblyCtgId: member.assemblyCtgId, name: member.label,
+      colorRole: memberColor.role, datasetSlot: memberColor.slot,
       chrName: state.assembly.selectedChrName, refLength, hits, orient: memberEffectiveOrientation(member) }, {
       locale: state.locale, isCurrent, commit: ({ cutAfter }) => applyCut(cutAfter),
     });
@@ -162,7 +186,9 @@ export function createSubviewFragmentController(deps) {
     const { member, composition } = resolved, range = memberSourceInterval(member);
     const cuts = localAnchorCuts(composition, member);
     if (!cuts.length) return false;
+    const memberColor = resolveLocalMemberColor(state, member);
     return deps.openAnchorContigSplit(host, { ...range, name: member.label,
+      colorRole: memberColor.role, datasetSlot: memberColor.slot,
       orient: memberEffectiveOrientation(member), cuts, readOnlyAnchors: true }, { locale: state.locale,
       isCurrent: () => sameContext(store, state),
       commit: async ({ cuts: selected }) => {

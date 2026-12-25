@@ -1,7 +1,9 @@
 import { MAX_IMPORT_PARSER_WORKERS, MIN_IMPORT_PARSER_WORKERS } from "./import-parallelism.js";
 import {
+  DEFAULT_DENOVO_COLOR_MODE,
   DEFAULT_TRACK_COLOR_OVERRIDES,
   applyTrackColorVariables,
+  normalizeDenovoColorMode,
   normalizeTrackColors,
   trackColorsEqual,
 } from "./track-colors.js";
@@ -16,6 +18,7 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
   fontSize: 14,
   graphFontSize: null,
   trackColors: DEFAULT_TRACK_COLOR_OVERRIDES,
+  denovoColorMode: DEFAULT_DENOVO_COLOR_MODE,
   historyCapacity: 0,
   restoreLastWorkspace: true,
   defaultWorkspaceRoot: "",
@@ -44,6 +47,7 @@ export function normalizeAppSettings(value = {}) {
     fontSize: [12, 14, 16, 18].includes(value?.fontSize) ? value.fontSize : 14,
     graphFontSize: [10, 12, 14, 16].includes(value?.graphFontSize) ? value.graphFontSize : null,
     trackColors: normalizeTrackColors(value?.trackColors),
+    denovoColorMode: normalizeDenovoColorMode(value?.denovoColorMode),
     historyCapacity: Number.isSafeInteger(value?.historyCapacity) && value.historyCapacity >= 0
       && value.historyCapacity <= 1000000 ? value.historyCapacity : 0,
     restoreLastWorkspace: typeof value?.restoreLastWorkspace === "boolean" ? value.restoreLastWorkspace : true,
@@ -68,14 +72,18 @@ function readSettings() {
 }
 let current = readSettings();
 export function getAppSettings() { return { ...current, trackColors: { ...current.trackColors } }; }
+export function getDenovoColorMode() { return current.denovoColorMode; }
 export function setAppSettings(value, { persist = true } = {}) {
   const next = normalizeAppSettings(value);
   const trackColorsChanged = !trackColorsEqual(current.trackColors, next.trackColors);
+  const denovoColorModeChanged = current.denovoColorMode !== next.denovoColorMode;
   // Persist before changing runtime state: storage failures must remain visible to the user.
   if (persist) globalThis.localStorage?.setItem(APP_SETTINGS_KEY, JSON.stringify(next));
   current = next;
   applyAppTypography();
-  applyAppTheme(globalThis.document?.documentElement, undefined, { forceNotify: trackColorsChanged });
+  applyAppTheme(globalThis.document?.documentElement, undefined, {
+    forceNotify: trackColorsChanged || denovoColorModeChanged,
+  });
   return getAppSettings();
 }
 export function getHistoryCapacity() { return current.historyCapacity; }
@@ -134,7 +142,10 @@ export function applyAppTrackColors(root = globalThis.document?.documentElement,
 export function applyAppTheme(root = globalThis.document?.documentElement, systemDark, { forceNotify = false } = {}) {
   const dark = systemDark ?? globalThis.matchMedia?.("(prefers-color-scheme: dark)")?.matches ?? false;
   const theme = resolveAppTheme(current.theme, dark);
-  if (root) root.dataset.theme = theme;
+  if (root) {
+    root.dataset.theme = theme;
+    root.dataset.denovoColorMode = current.denovoColorMode;
+  }
   applyAppTrackColors(root, theme);
   syncNativeWindowTheme(current.theme);
   if (theme !== appliedTheme || forceNotify) {

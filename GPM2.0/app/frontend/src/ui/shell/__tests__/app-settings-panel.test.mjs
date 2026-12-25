@@ -57,6 +57,10 @@ for (const locale of ["zh", "en"]) {
     assert.match(generalPanel, /id="settings-import-parallelism" name="importParallelism"/);
 
     assert.match(appearancePanel, /data-settings-radio="theme"/);
+    assert.match(appearancePanel, /data-settings-radio="denovoColorMode" data-settings-value="role" aria-checked="true"/);
+    assert.match(appearancePanel, /data-settings-radio="denovoColorMode" data-settings-value="perDataset" aria-checked="false"/);
+    assert.match(appearancePanel, /data-settings-denovo-swatches[^>]+hidden>/);
+    assert.match(appearancePanel, /data-settings-track-preview-mode="role"/);
     assert.match(appearancePanel, /data-settings-track-preset="default"/);
     assert.match(appearancePanel, /data-settings-track-preset="okabe"/);
     assert.match(appearancePanel, /data-settings-track-color="primary"/);
@@ -85,6 +89,18 @@ for (const locale of ["zh", "en"]) {
     assert.match(html, /id="settings-tab-editing"[^>]+aria-selected="true"/);
     assert.doesNotMatch(html, /id="settings-panel-editing"[^>]+hidden>/);
     assert.match(html, /id="settings-panel-general"[^>]+hidden>/);
+  });
+
+  test(`perDataset denovoColorMode updates settings preview, reveals palette swatches, and enables color reset in ${locale}`, () => {
+    const html = renderSettingsContent(locale, { ...DEFAULT_APP_SETTINGS, denovoColorMode: "perDataset" }, "appearance");
+    assert.match(html, /data-settings-radio="denovoColorMode" data-settings-value="perDataset" aria-checked="true"/);
+    assert.match(html, /data-settings-track-preview-mode="perDataset"/);
+    assert.match(html, /\[P\] DS1/);
+    assert.match(html, /\[A\] DS2/);
+    assert.match(html, /\[A\] DS3/);
+    assert.match(html, /\[A\] DS4/);
+    assert.doesNotMatch(html, /data-settings-denovo-swatches[^>]+hidden>/);
+    assert.doesNotMatch(html, /data-settings-reset-track-colors disabled/);
   });
 }
 
@@ -167,8 +183,12 @@ test("saving settings updates switches, radios, confirmations, layout reset, and
     assert.equal(getAppSettings().trackColors.primary, null);
     assert.equal(getAppSettings().trackColors.companion, "#e69f00");
 
+    handlers.get("click")({ target: { closest: selector => selector === "[data-settings-radio]" ? { dataset: { settingsRadio: "denovoColorMode", settingsValue: "perDataset" } } : null } });
+    assert.equal(getAppSettings().denovoColorMode, "perDataset");
+
     handlers.get("click")({ target: { closest: selector => selector === "[data-settings-reset-track-colors]" ? {} : null } });
     assert.equal(getAppSettings().trackColors.companion, null);
+    assert.equal(getAppSettings().denovoColorMode, "role");
 
     await handlers.get("click")({ target: { closest: selector => selector === "[data-settings-reset-layout]" ? {} : null } });
     assert.equal(layoutResets, 1);

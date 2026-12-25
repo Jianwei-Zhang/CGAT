@@ -74,6 +74,7 @@ import { renderSubviewToolsToggle } from "./render-subview-tools.js";
 import { buildSubviewAnchorObjectId } from "./subview-anchor-objects.js";
 import { buildSubviewGrtAnchorScene } from "./subview-grt-anchor-state.js";
 import { renderSubviewCompositionAlignmentCard } from "./render-subview-composition-canvas.js";
+import { contigDatasetSlotAttr, createDatasetColorCatalog } from "./contig-colors.js";
 import { getSubviewComposition, createSubviewCompositionSummary } from "./subview-composition-state.js";
 import {
   buildTrackCtgHoverTitle,
@@ -704,7 +705,29 @@ export function createAssemblySubviewRenderer(deps = {}) {
     resolveSubviewTrackDragOffsetPx,
     resolveSubviewTrackSelectionLabel,
     resolveTrackToneClass,
+    resolveTrackDatasetSlotAttr: resolveTrackDatasetSlotAttrImpl,
   } = deps;
+  const resolveTrackDatasetSlotAttr = typeof resolveTrackDatasetSlotAttrImpl === "function"
+    ? resolveTrackDatasetSlotAttrImpl
+    : (role, datasetInfo = null, supportContext = null) => {
+      const normalizedRole = String(role || "").trim().toLowerCase();
+      if (normalizedRole === "ref") return "";
+      const catalog = supportContext?.datasetColorCatalog || createDatasetColorCatalog({
+        primaryDatasetId: supportContext?.projectPrimaryDatasetId ?? supportContext?.primaryDatasetId,
+        primaryDatasetName: supportContext?.projectPrimaryDatasetName ?? supportContext?.primaryDatasetName,
+        supportDatasetIds: supportContext?.supportDatasetIds || [],
+        datasets: supportContext?.datasets || supportContext?.supportDatasetOptions || [],
+        primaryCtgs: supportContext?.primaryCtgs || [],
+        supportCtgs: supportContext?.supportCtgs || [],
+        supportMirroredCtgs: supportContext?.supportMirrorCtgs || [],
+      });
+      const resolved = catalog.resolve(datasetInfo || {}, {
+        datasetId: datasetInfo?.datasetId,
+        datasetName: datasetInfo?.datasetName,
+        role: normalizedRole,
+      });
+      return contigDatasetSlotAttr(resolved.slot, { role: resolved.role });
+    };
   if (
     typeof escapeAttr !== "function"
     || typeof escapeHtml !== "function"
@@ -1508,6 +1531,7 @@ function renderSubviewAlignmentCard(
       grtAnchorPlan: grtResult.anchorPlan,
       renderTrackOrderToggleButton: renderSubviewTrackOrderToggleButton,
       resolveTrackToneClass,
+      resolveTrackDatasetSlotAttr,
       escapeHtml,
       escapeAttr,
     });
@@ -1702,6 +1726,8 @@ function renderSubviewAlignmentCard(
   };
   const topRowClass = resolveTrackToneClass(topSelection.role, topDatasetInfo, supportContext) + selectionClass(topSelection);
   const bottomRowClass = resolveTrackToneClass(bottomSelection.role, bottomDatasetInfo, supportContext) + selectionClass(bottomSelection);
+  const topSlotAttr = resolveTrackDatasetSlotAttr(topSelection.role, { ...topDatasetInfo, assemblyCtgId: topSelection.contigId }, supportContext);
+  const bottomSlotAttr = resolveTrackDatasetSlotAttr(bottomSelection.role, { ...bottomDatasetInfo, assemblyCtgId: bottomSelection.contigId }, supportContext);
   const connectorClass = topSelection.role === "support" ? " is-companion" : "";
   const bandTone = topSelection.role === "support" ? "companion" : "primary";
   const topLabelText = resolveSubviewCtgLabelText(topCtg, topSelection.contigId, { datasetName: topDatasetName });
@@ -1978,7 +2004,7 @@ function renderSubviewAlignmentCard(
             })}
             ${grtAnchorScene.markup}
             <g
-              class="subview-track-ctg-group${topRowClass}"
+              class="subview-track-ctg-group${topRowClass}"${topSlotAttr}
               data-subview-track-pair-role="${escapeAttr(topSelection.role)}"
               data-subview-track-pair-contig-id="${topSelection.contigId}"
               data-subview-track-pair-dataset-id="${Number(topCtg?.datasetId || 0)}"
@@ -1997,7 +2023,7 @@ function renderSubviewAlignmentCard(
               data-subview-rect-height="${svgModel.barHeight}"
               data-subview-world-start-bp="${svgModel.topWorldStartBp}"
             >
-              <rect class="track-ctg subview-track-ctg${topRowClass}" x="${svgModel.topBarX.toFixed(2)}" y="${svgModel.topBarY.toFixed(2)}" width="${svgModel.topBarWidth.toFixed(2)}" height="${svgModel.barHeight}" rx="4" ry="4" pointer-events="all">
+              <rect class="track-ctg subview-track-ctg${topRowClass}"${topSlotAttr} x="${svgModel.topBarX.toFixed(2)}" y="${svgModel.topBarY.toFixed(2)}" width="${svgModel.topBarWidth.toFixed(2)}" height="${svgModel.barHeight}" rx="4" ry="4" pointer-events="all">
                 <desc data-app-tooltip-source>${escapeHtml(topCtgTitle)}</desc>
               </rect>
               ${renderGrtResultOverlayGroup({
@@ -2048,7 +2074,7 @@ function renderSubviewAlignmentCard(
               })}
             </g>
             <g
-              class="subview-track-ctg-group${bottomRowClass}"
+              class="subview-track-ctg-group${bottomRowClass}"${bottomSlotAttr}
               data-subview-track-pair-role="${escapeAttr(bottomSelection.role)}"
               data-subview-track-pair-contig-id="${bottomSelection.contigId}"
               data-subview-track-pair-dataset-id="${Number(bottomCtg?.datasetId || 0)}"
@@ -2067,7 +2093,7 @@ function renderSubviewAlignmentCard(
               data-subview-rect-height="${svgModel.barHeight}"
               data-subview-world-start-bp="${svgModel.bottomWorldStartBp}"
             >
-              <rect class="track-ctg subview-track-ctg${bottomRowClass}" x="${svgModel.bottomBarX.toFixed(2)}" y="${svgModel.bottomBarY.toFixed(2)}" width="${svgModel.bottomBarWidth.toFixed(2)}" height="${svgModel.barHeight}" rx="4" ry="4" pointer-events="all">
+              <rect class="track-ctg subview-track-ctg${bottomRowClass}"${bottomSlotAttr} x="${svgModel.bottomBarX.toFixed(2)}" y="${svgModel.bottomBarY.toFixed(2)}" width="${svgModel.bottomBarWidth.toFixed(2)}" height="${svgModel.barHeight}" rx="4" ry="4" pointer-events="all">
                 <desc data-app-tooltip-source>${escapeHtml(bottomCtgTitle)}</desc>
               </rect>
               ${renderGrtResultOverlayGroup({
@@ -2123,10 +2149,10 @@ function renderSubviewAlignmentCard(
             })}
             ${topLabelPlacement?.hidden
               ? ""
-              : `<text class="track-ctg-label${topRowClass}${topLabelPlacement.classSuffix}" x="${topLabelPlacement.x.toFixed(2)}" y="${topLabelPlacement.y.toFixed(2)}"${topLabelPlacement.transformAttr} text-anchor="${topLabelPlacement.textAnchor}" data-subview-label-slot="top" data-subview-label-role="${escapeAttr(topSelection.role)}" data-subview-label-contig-id="${topSelection.contigId}">${escapeHtml(topLabelText)}</text>`}
+              : `<text class="track-ctg-label${topRowClass}${topLabelPlacement.classSuffix}"${topSlotAttr} x="${topLabelPlacement.x.toFixed(2)}" y="${topLabelPlacement.y.toFixed(2)}"${topLabelPlacement.transformAttr} text-anchor="${topLabelPlacement.textAnchor}" data-subview-label-slot="top" data-subview-label-role="${escapeAttr(topSelection.role)}" data-subview-label-contig-id="${topSelection.contigId}">${escapeHtml(topLabelText)}</text>`}
             ${bottomLabelPlacement?.hidden
               ? ""
-              : `<text class="track-ctg-label${bottomRowClass}${bottomLabelPlacement.classSuffix}" x="${bottomLabelPlacement.x.toFixed(2)}" y="${bottomLabelPlacement.y.toFixed(2)}"${bottomLabelPlacement.transformAttr} text-anchor="${bottomLabelPlacement.textAnchor}" data-subview-label-slot="bottom" data-subview-label-role="${escapeAttr(bottomSelection.role)}" data-subview-label-contig-id="${bottomSelection.contigId}">${escapeHtml(bottomLabelText)}</text>`}
+              : `<text class="track-ctg-label${bottomRowClass}${bottomLabelPlacement.classSuffix}"${bottomSlotAttr} x="${bottomLabelPlacement.x.toFixed(2)}" y="${bottomLabelPlacement.y.toFixed(2)}"${bottomLabelPlacement.transformAttr} text-anchor="${bottomLabelPlacement.textAnchor}" data-subview-label-slot="bottom" data-subview-label-role="${escapeAttr(bottomSelection.role)}" data-subview-label-contig-id="${bottomSelection.contigId}">${escapeHtml(bottomLabelText)}</text>`}
             ${renderGrtResultOverlayGroup({
               layer: "junction",
               markup: grtResult.context?.subviewEnabled ? grtResultScene.junctionMarkup : "",
@@ -3173,15 +3199,20 @@ function renderSubviewTrackPairAlignmentCard(
         const phasedTrackId = normalizeSupportDatasetId(ctg?.phasedTrackId);
         const phasedTrackItemId = normalizeSupportDatasetId(ctg?.phasedTrackItemId);
         const phasedHaplotypeKey = String(ctg?.phasedHaplotypeKey || "").trim();
+        const ctgSlotAttr = resolveTrackDatasetSlotAttr(layout.role, {
+          assemblyCtgId: contigId,
+          datasetId: ctg?.datasetId ?? layout.datasetId ?? (layout.role === "primary" ? supportContext?.primaryDatasetId : supportContext?.supportDatasetId),
+          datasetName: ctg?.datasetName || layout.datasetName,
+        }, supportContext);
         const labelMarkup = placement.hidden
           ? ""
-          : `<text class="track-ctg-label${roleClass}${placement.classSuffix}" x="${placement.x.toFixed(2)}" y="${placement.y.toFixed(2)}"${placement.transformAttr} text-anchor="${placement.textAnchor}" data-subview-label-slot="${escapeAttr(resolveLayoutSlot(layout.id))}" data-subview-label-role="${escapeAttr(layout.role)}" data-subview-label-contig-id="${contigId}">${escapeHtml(labelText)}</text>`;
+          : `<text class="track-ctg-label${roleClass}${placement.classSuffix}"${ctgSlotAttr} x="${placement.x.toFixed(2)}" y="${placement.y.toFixed(2)}"${placement.transformAttr} text-anchor="${placement.textAnchor}" data-subview-label-slot="${escapeAttr(resolveLayoutSlot(layout.id))}" data-subview-label-role="${escapeAttr(layout.role)}" data-subview-label-contig-id="${contigId}">${escapeHtml(labelText)}</text>`;
         const grtOverlayKey = `${layout.id}:${ctg.assemblyCtgId}:${index}`;
         return {
           ctg,
           rect,
           markup: `<g
-              class="track-ctg-group${roleClass}${selectedClass}"
+              class="track-ctg-group${roleClass}${selectedClass}"${ctgSlotAttr}
               data-subview-track-pair-role="${escapeAttr(layout.role)}"
               data-subview-track-pair-contig-id="${contigId}"
               data-subview-track-pair-dataset-id="${trackPairDatasetId}"
@@ -3202,7 +3233,7 @@ function renderSubviewTrackPairAlignmentCard(
               data-subview-world-start-bp="${resolveTrackPairWorldStartBp(layout, ctg)}"
             >
               <rect
-                class="track-ctg subview-track-ctg${roleClass}${selectedClass}"
+                class="track-ctg subview-track-ctg${roleClass}${selectedClass}"${ctgSlotAttr}
                 x="${rect.x.toFixed(2)}"
                 y="${y.toFixed(2)}"
                 width="${rect.width.toFixed(2)}"

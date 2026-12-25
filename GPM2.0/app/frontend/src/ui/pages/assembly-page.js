@@ -24,6 +24,7 @@ import { patchMainAnchorFragments } from "./assembly/main-anchor-fragments.js";
 import { toggleMainAlignmentAnchorState, patchMainAlignmentAnchors } from "./assembly/main-alignment-anchors.js";
 import { openManualContigSplit } from "./assembly/manual-contig-split.js";
 import { openAnchorContigSplit } from "./assembly/anchor-contig-split-dialog.js";
+import { createDatasetColorCatalog } from "./assembly/contig-colors.js";
 import { createMainMemberAnnotationRefresh } from "./assembly/main-member-local-state.js";
 import { createSubviewFragmentSyncRuntime } from "./assembly/subview-fragment-sync-runtime.js";
 import { projectRenderedSubviewToComposition, resolveCurrentSubviewCompositionViewport } from "./assembly/subview-composition-controller.js";
@@ -3515,11 +3516,30 @@ async function undoAssemblyContigSplit(host, store, options) {
   return commitAssemblyContigSplit(host, store, "undo-contig-split", options, labels.undoDone);
 }
 
+function resolveAssemblyContigDatasetSlot(state, target = {}) {
+  const currentProject = getCurrentProject(state);
+  const assembly = state?.assembly || {};
+  const catalog = createDatasetColorCatalog({
+    primaryDatasetId: currentProject?.primaryDatasetId,
+    supportDatasetIds: currentProject?.supportDatasetIds || [],
+    datasets: state?.initializer?.datasets || [],
+    primaryCtgs: assembly.chrCtgs || [],
+    supportCtgs: assembly.supportChrCtgs || [],
+    supportMirroredCtgs: assembly.supportMirroredCtgs || [],
+  });
+  return catalog.resolve(target, {
+    datasetId: target.datasetId,
+    datasetName: target.datasetName,
+    role: target.role,
+  });
+}
+
 async function openAssemblyManualContigSplit(host, store, { assemblyCtgId }) {
   const state = store.getState();
   if (state.assembly?.mainViewHistory?.inFlight || state.assembly?.loading || state.assembly?.sourceEditingReloadRequired) return false;
   const model = resolveContigSplitModel(state.assembly, assemblyCtgId);
   if (!model) return false;
+  const resolvedColor = resolveAssemblyContigDatasetSlot(state, { assemblyCtgId, role: "primary" });
   const isCurrent = () => {
     const latest = store.getState(), live = resolveContigSplitModel(latest.assembly, assemblyCtgId);
     return latest.session.workspacePath === state.session.workspacePath && latest.session.projectId === state.session.projectId
@@ -3527,7 +3547,7 @@ async function openAssemblyManualContigSplit(host, store, { assemblyCtgId }) {
       && live?.sourceEnd === model.sourceEnd && live?.orient === model.orient
       && !latest.assembly?.loading && !latest.assembly?.sourceEditingReloadRequired && !latest.assembly?.mainViewHistory?.inFlight;
   };
-  return openManualContigSplit(host, model, { locale: state.locale, isCurrent,
+  return openManualContigSplit(host, { ...model, colorRole: resolvedColor.role, datasetSlot: resolvedColor.slot }, { locale: state.locale, isCurrent,
     commit: async (args) => {
       if (!isCurrent()) throw new Error(splitCopy[state.locale === "en" ? "en" : "zh"].stale);
       const result = await commitAssemblyContigSplit(host, store, "split-manual-contig", args);
@@ -3578,7 +3598,13 @@ async function openAssemblyContigChrAlignments(host,store,context) {
       && live?.sourceEnd===model.sourceEnd && live?.orient===model.orient && liveId===sourceId
       && live?.sourceChrName===model.sourceChrName;
   };
-  return openContigChrAlignments(host,{locale:state.locale,sourceRole:model.colorRole,isCurrent,
+  const resolvedColor = resolveAssemblyContigDatasetSlot(state, {
+    assemblyCtgId,
+    datasetId: model.datasetId,
+    datasetName: model.datasetName,
+    role: model.colorRole,
+  });
+  return openContigChrAlignments(host,{locale:state.locale,sourceRole:model.colorRole,datasetSlot:resolvedColor.slot,isCurrent,
     load:async()=>{
       const result=await getContigChrAlignments(payload),source=result.source;
       if(!isCurrent() || (source.assignedChrName || "unplaced")!==model.sourceChrName || source.sourceStart!==model.sourceStart

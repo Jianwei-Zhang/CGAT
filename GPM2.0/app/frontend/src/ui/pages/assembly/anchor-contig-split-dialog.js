@@ -1,4 +1,5 @@
 import { normalizeAnchorCuts, anchorSplitRanges } from "./anchor-contig-split.js";
+import { resolveContigColorTokens } from "./contig-colors.js";
 const escape = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" })[c]);
 const copy = {
   zh: { title: "锚定分割 Contig", hint: "点击 Contig 或比对边界设置／取消锚点。红线仅预览切口，确认后才分割。", fixed: "使用当前 Contig 已激活的锚点；不会分割锚线另一端的 Contig。", confirm: "确认分割", cancel: "取消", empty: "没有有效内部锚点", stale: "目标已变化，请重新打开。", failed: "分割未完成", count: "结果片段（源区间）" },
@@ -9,10 +10,14 @@ export function renderAnchorSplitPreview(model, cuts) {
     : (cut-model.sourceStart+1)/(model.sourceEnd-model.sourceStart+1));
   const anchors = normalizeAnchorCuts(cuts, model), selected = new Set(anchors);
   const candidates = normalizeAnchorCuts([...(model.hits || []).flatMap((h) => [h.queryStart-1,h.queryEnd]), ...anchors],model);
+  const barTokens = resolveContigColorTokens({
+    role: model.colorRole || "primary",
+    datasetSlot: model.datasetSlot,
+  });
   return `<svg data-anchor-split-svg viewBox="0 0 720 160" style="width:100%;display:block" aria-label="${escape(model.name)}">
     <text x="40" y="20">${escape(model.name)} (${model.orient})</text>
     ${(model.hits || []).map((h) => `<polygon fill="var(--ctg-support-fill,#d8c9a6)" opacity=".5" points="${40+640*(h.refStart-1)/Math.max(1,model.refLength)},40 ${40+640*h.refEnd/Math.max(1,model.refLength)},40 ${x(h.strand === "-" ? h.queryStart-1 : h.queryEnd)},100 ${x(h.strand === "-" ? h.queryEnd : h.queryStart-1)},100"/>`).join("")}
-    <rect data-anchor-split-bar x="40" y="100" width="640" height="16" rx="3" fill="var(--ctg-primary-fill,#bbd0e8)"/>
+    <rect data-anchor-split-bar x="40" y="100" width="640" height="16" rx="3" fill="${barTokens.fill}" stroke="${barTokens.stroke}" stroke-width="1"/>
     ${candidates.map((cut) => `<g data-anchor-cut="${cut}" role="button" tabindex="0" aria-pressed="${selected.has(cut)}" aria-label="${cut} bp">
       <desc data-app-tooltip-source>${cut} bp</desc><line x1="${x(cut)}" x2="${x(cut)}" y1="80" y2="125" stroke="${selected.has(cut)?"red":"#8996a5"}" stroke-width="${selected.has(cut)?3:1}"/>
       <line x1="${x(cut)}" x2="${x(cut)}" y1="80" y2="125" stroke="transparent" stroke-width="12"/></g>`).join("")}

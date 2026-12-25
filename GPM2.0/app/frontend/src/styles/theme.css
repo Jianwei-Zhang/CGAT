@@ -110,6 +110,36 @@ textarea { background: var(--surface-panel); color: var(--text-primary); }
   --ctg-ref-fill: #384352;
   --ctg-ref-stroke: #8292a6;
   --ctg-ref-text: #e2e8f0;
+  --ctg-ds-0-fill: #28486e;
+  --ctg-ds-0-stroke: #6899d1;
+  --ctg-ds-0-text: #e8f2ff;
+  --ctg-ds-1-fill: #93722b;
+  --ctg-ds-1-stroke: #ddba70;
+  --ctg-ds-1-text: #f1f5f9;
+  --ctg-ds-2-fill: #69447c;
+  --ctg-ds-2-stroke: #b18bc4;
+  --ctg-ds-2-text: #efe7f4;
+  --ctg-ds-3-fill: #417e70;
+  --ctg-ds-3-stroke: #87c7b8;
+  --ctg-ds-3-text: #f1f5f9;
+  --ctg-ds-4-fill: #934e2c;
+  --ctg-ds-4-stroke: #dc9471;
+  --ctg-ds-4-text: #f5ebe6;
+  --ctg-ds-5-fill: #2c7396;
+  --ctg-ds-5-stroke: #73bbde;
+  --ctg-ds-5-text: #e6f0f5;
+  --ctg-ds-6-fill: #868036;
+  --ctg-ds-6-stroke: #d1ca7a;
+  --ctg-ds-6-text: #f1f5f9;
+  --ctg-ds-7-fill: #80405f;
+  --ctg-ds-7-stroke: #c886a6;
+  --ctg-ds-7-text: #f5e6ed;
+  --ctg-ds-8-fill: #384b89;
+  --ctg-ds-8-stroke: #7f92d1;
+  --ctg-ds-8-text: #e6e9f5;
+  --ctg-ds-9-fill: #657945;
+  --ctg-ds-9-stroke: #adc38a;
+  --ctg-ds-9-text: #f1f5f9;
   --final-path-selection-stroke: #fde047;
   --final-path-selection-fill: rgba(250, 204, 21, 0.30);
   --preview-selection-fill: rgba(250, 204, 21, 0.14);
@@ -137,6 +167,17 @@ textarea { background: var(--surface-panel); color: var(--text-primary); }
 }
 :root[data-theme="dark"] .track-ctg.is-companion.is-multi-selected {
   stroke: #d7b47c;
+}
+:root[data-theme="dark"] .track-ctg[data-ctg-ds-slot].is-active:not(.is-ref):not(.is-hidden-contig),
+:root[data-theme="dark"] .track-ctg.is-companion[data-ctg-ds-slot].is-active:not(.is-ref):not(.is-hidden-contig) {
+  fill: var(--ctg-slot-fill);
+  stroke: var(--ctg-slot-stroke);
+  stroke-width: 1.8;
+}
+:root[data-theme="dark"] .track-ctg[data-ctg-ds-slot].is-multi-selected:not(.is-ref):not(.is-hidden-contig),
+:root[data-theme="dark"] .track-ctg.is-companion[data-ctg-ds-slot].is-multi-selected:not(.is-ref):not(.is-hidden-contig) {
+  stroke: var(--ctg-slot-stroke);
+  stroke-width: 1.8;
 }
 :root[data-theme="dark"] .track-reference-member {
   fill: var(--ctg-ref-fill);

@@ -1,8 +1,9 @@
 import { previewSemanticSignature, previewMutationStamp } from "../../services/preview-content-events.js";
+import { getDenovoColorMode } from "../../services/app-settings.js";
 import { normalizeFinalPathByChr } from "./assembly/final-path-state.js";
 import { previewProjectKey, previewSourceRange } from "./project-preview-state.js";
 
-export const PREVIEW_MODEL_VERSION = 12;
+export const PREVIEW_MODEL_VERSION = 13;
 const sessions = new WeakMap();
 const domEntries = new Map();
 const DOM = Symbol("previewDom");
@@ -43,7 +44,12 @@ export function compactPreviewInputs({ chromosomes, ctgs, datasets, project, ...
     "assignedChrName", "coAssignedChrNames", "anchorStart", "orient", "refOrient", "sourceFragment", "memberCount", "previewMarks"];
   return { ...rest, chromosomes, project: { primaryDatasetId: project.primaryDatasetId,
     supportDatasetIds: project.supportDatasetIds, phasedAssemblyEnabled: project.phasedAssemblyEnabled },
-    datasets: (datasets || []).map(ds => ({ datasetId: ds.datasetId, name: ds.name, label: ds.label })),
+    datasets: (datasets || []).map(ds => ({
+      datasetId: ds.datasetId,
+      name: ds.name,
+      label: ds.label,
+      ...(ds.displayOrder !== undefined ? { displayOrder: ds.displayOrder } : {}),
+    })),
     ctgs: (ctgs || []).map(ctg => Object.fromEntries(fields.filter(key => ctg[key] !== undefined).map(key => [key, ctg[key]]))) };
 }
 
@@ -153,7 +159,7 @@ export function isPreviewSnapshot(snapshot) {
 
 export function markPreviewDom(host, state) {
   if (!state.projectPreview?.loaded || state.projectPreview.key !== previewProjectKey(state)) return;
-  host[DOM] = { key: previewProjectKey(state), locale: state.locale,
+  host[DOM] = { key: previewProjectKey(state), locale: state.locale, denovoColorMode: getDenovoColorMode(),
     identity: state.projectPreview.identity, cards: state.projectPreview.cards, localSignature: state.projectPreview.localSignature,
     mutationStamp: state.projectPreview.mutationStamp };
 }
@@ -167,7 +173,7 @@ export function rememberProjectPreviewDom(host) {
 
 export function restoreProjectPreviewDom(host, state, options = {}) {
   const key = previewProjectKey(state), entry = domEntries.get(key);
-  if (!entry || entry.locale !== state.locale || !previewStateIsApplicable(state)
+  if (!entry || entry.locale !== state.locale || entry.denovoColorMode !== getDenovoColorMode() || !previewStateIsApplicable(state)
     || entry.identity !== state.projectPreview.identity
     || (!options.allowModelMismatch && entry.cards !== state.projectPreview.cards) || !host?.replaceChildren) return false;
   host.replaceChildren(...entry.nodes); host[DOM] = entry;
