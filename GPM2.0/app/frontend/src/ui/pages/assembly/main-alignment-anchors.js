@@ -1,3 +1,4 @@
+import { alignmentBandProxyStyleAttrs } from "./alignment-band-style.js";
 import { normalizeSubviewAnchorStateByKey, toggleSubviewAnchorEdge } from "./subview-anchor-state.js";
 import { resolveTrackCtgOrient } from "./track-label-geometry.js";
 import { resolveTrackPrefs } from "./track-prefs.js";
@@ -30,7 +31,7 @@ export function mainActiveAnchorKeys(assembly) {
 
 export function resolveMainAlignmentContextTarget(target) {
   const node = target?.closest?.("[data-main-alignment-key]");
-  if (!node) return null;
+  if (!node?.getAttribute) return null;
   const hitKey = node.getAttribute("data-main-alignment-key");
   const edge = node.getAttribute("data-main-anchor-edge");
   if (!hitKey) return null;
@@ -73,18 +74,110 @@ export function toggleMainAlignmentAnchorState(assembly, context) {
   return { ...assembly, subviewAnchorStateByKey: states };
 }
 
-export function renderMainAlignmentAnchors(band, active, escapeAttr) {
+export function bandBoundaryAnchors(points, direction, reversed) {
+  const p = points.split(" ");
+  if (direction === "down") return { left: `${p[0]} ${p[3]}`, right: `${p[1]} ${p[2]}` };
+  return reversed ? { left: `${p[2]} ${p[1]}`, right: `${p[3]} ${p[0]}` }
+    : { left: `${p[3]} ${p[0]}`, right: `${p[2]} ${p[1]}` };
+}
+
+export function formatBandPointsAttr(points) {
+  if (typeof points === "string") return points;
+  if (!Array.isArray(points) || points.length < 4) return "";
+  return points
+    .map((point) => `${Number(point[0] || 0).toFixed(2)},${Number(point[1] || 0).toFixed(2)}`)
+    .join(" ");
+}
+
+export function resolveMainBandAnchors(record) {
+  if (record?.anchors?.left && record?.anchors?.right) return record.anchors;
+  record.anchors = bandBoundaryAnchors(formatBandPointsAttr(record.points), record.direction, record.reversed);
+  return record.anchors;
+}
+
+export function resolveMainBandHitKey(record) {
+  if (!record) return "";
+  if (typeof record.mainHitKey === "string") return record.mainHitKey;
+  const key = record.canAnchor && record.ctg && record.hit
+    ? mainAlignmentKey(
+        record.selectedChrName,
+        record.ctg,
+        record.hit,
+        record.trackRole,
+        record.datasetId ?? record.ctg.datasetId,
+      )
+    : "";
+  record.mainHitKey = key;
+  return key;
+}
+
+export function resolveMainBandEndpointKey(record, edge) {
+  if (!record || (edge !== "left" && edge !== "right")) return "";
+  if (record.mainEndpointKeys && typeof record.mainEndpointKeys[edge] === "string") {
+    return record.mainEndpointKeys[edge];
+  }
+  const key = record.ctg && record.hit
+    ? mainAlignmentEndpointKey(
+        record.selectedChrName,
+        record.ctg,
+        record.hit,
+        edge,
+        record.trackRole,
+        record.datasetId ?? record.ctg.datasetId,
+      )
+    : "";
+  if (!record.mainEndpointKeys) record.mainEndpointKeys = {};
+  record.mainEndpointKeys[edge] = key;
+  return key;
+}
+
+export function renderMainBandAnchorLines(collinearityBandItems, mainAnchorKeys, escapeAttr, denseMain) {
+  return denseMain && !mainAnchorKeys.size ? "" : collinearityBandItems.map((band) => {
+    if (band.hiddenByPrimaryCtg || !band.canAnchor) return "";
+    const left = resolveMainBandEndpointKey(band, "left");
+    const right = resolveMainBandEndpointKey(band, "right");
+    if (denseMain && !mainAnchorKeys.has(left) && !mainAnchorKeys.has(right)) return "";
+    resolveMainBandHitKey(band);
+    resolveMainBandAnchors(band);
+    return renderMainAlignmentAnchors(band, mainAnchorKeys, escapeAttr, { activeOnly: denseMain });
+  }).join("");
+}
+
+function resolveAnchorHitStrokeWidth(band) {
+  const pts = Array.isArray(band?.points)
+    ? band.points
+    : String(band?.points || "")
+        .trim()
+        .split(/\s+/)
+        .map((pair) => pair.split(",").map(Number));
+  if (pts.length < 4) return "6";
+  const topSpan = Math.abs(Number(pts[1]?.[0]) - Number(pts[0]?.[0]));
+  const bottomSpan = Math.abs(Number(pts[2]?.[0]) - Number(pts[3]?.[0]));
+  const maxSpan = Math.max(topSpan, bottomSpan);
+  if (!Number.isFinite(maxSpan) || maxSpan >= 14) return "6";
+  return Math.max(1.25, Math.min(6, maxSpan * 0.42)).toFixed(2);
+}
+
+export function renderMainAlignmentAnchors(band, active, escapeAttr, { activeOnly = false } = {}) {
   if (!band.mainHitKey) return "";
+  const hitStrokeWidth = activeOnly ? "6" : resolveAnchorHitStrokeWidth(band);
+  const proxyAttrs = activeOnly
+    ? ""
+    : ` data-band-left-anchor="${band.anchors.left}" data-band-right-anchor="${band.anchors.right}" data-band-query-start="${band.queryStart}" data-band-query-end="${band.queryEnd}" ${alignmentBandProxyStyleAttrs(band)}${band.tooltipText ? ` data-subview-band-tooltip="${escapeAttr(band.tooltipText)}"` : ""}`;
   return ["left", "right"].map((edge) => {
-    const enabled = active.has(band.mainEndpointKeys[edge]);
+    const endpointKey = band.mainEndpointKeys?.[edge] || "";
+    const enabled = active.has(endpointKey);
+    if (activeOnly && !enabled) return "";
     const points = band.anchors[edge];
     const attrs = `data-band-track-role="${band.trackRole}" data-band-contig-id="${band.contigId}"
       data-main-alignment-key="${escapeAttr(band.mainHitKey)}" data-main-anchor-edge="${edge}"
-      data-main-anchor-key="${escapeAttr(band.mainEndpointKeys[edge])}"`;
-    return `<polyline class="subview-anchor-line${enabled ? " is-active" : ""}" points="${points}"
-      fill="none" stroke="${enabled ? "red" : "transparent"}" stroke-width="3" pointer-events="none" data-main-anchor-line="1" ${attrs} />
+      data-main-anchor-key="${escapeAttr(endpointKey)}"`;
+    const activeLine = `<polyline class="subview-anchor-line${enabled ? " is-active" : ""}" points="${points}"
+      fill="none" stroke="${enabled ? "red" : "transparent"}" stroke-width="3" pointer-events="none" data-main-anchor-line="1" ${attrs} />`;
+    if (activeOnly) return activeLine;
+    return `${activeLine}
       <polyline class="subview-anchor-hit-zone" points="${points}" fill="none" stroke="transparent"
-      stroke-width="6" pointer-events="stroke" ${attrs} />`;
+      stroke-width="${hitStrokeWidth}" pointer-events="stroke"${proxyAttrs} ${attrs} />`;
   }).join("");
 }
 
@@ -128,11 +221,23 @@ export function resolveMainContigSourcePosition(assembly, context, target, clien
   return resolveTrackCtgOrient(ctg) === "-" ? high - offset : low + offset;
 }
 
-export function patchMainAlignmentAnchors(host, assembly) {
+const escapeXmlAttr = (value) => String(value ?? "")
+  .replaceAll("&", "&amp;")
+  .replaceAll("\"", "&quot;")
+  .replaceAll("<", "&lt;")
+  .replaceAll(">", "&gt;");
+
+export function patchMainAlignmentAnchors(host, assembly, { readDenseBands = null } = {}) {
   const active = mainActiveAnchorKeys(assembly);
   for (const line of host?.querySelectorAll?.('[data-main-anchor-line="1"]') || []) {
     const enabled = active.has(line.getAttribute("data-main-anchor-key"));
     line.setAttribute("stroke", enabled ? "red" : "transparent");
     line.classList?.toggle("is-active", enabled);
+  }
+  if (typeof readDenseBands !== "function") return;
+  for (const scroll of host?.querySelectorAll?.('.assembly-track-scroll[data-main-band-rendering="dense"]') || []) {
+    const group = scroll.querySelector?.('[data-main-dense-active-anchors="1"]');
+    if (!group) continue;
+    group.innerHTML = renderMainBandAnchorLines(readDenseBands(scroll), active, escapeXmlAttr, true);
   }
 }

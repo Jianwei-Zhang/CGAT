@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { bindBandCanvasRuntime, paintBandCanvasScene, adoptBandCanvasRaster } from "../band-canvas-runtime.js";
+import { bindBandCanvasRuntime, paintBandCanvasScene, adoptBandCanvasRaster, createBandZoomPreview } from "../band-canvas-runtime.js";
 import { resolveAlignmentBandStyle, resolveDarkAlignmentBandStyle } from "../alignment-band-style.js";
 
 function createClassList() {
@@ -300,4 +300,52 @@ for(const mismatch of [null,"theme","dpr","scene","dimensions"])test(`worker ras
  assert.equal(blits,mismatch?0:1);
  if(!mismatch){bindBandCanvasRuntime(f.host,{synchronous:true});assert.equal(context.calls.filter(call=>call[0]==="fill").length,0);assert.equal(f.scrollNode.classList.contains("is-track-band-canvas-ready"),true);}
  }finally{globalThis.devicePixelRatio=previousDpr;}
+});
+
+test("deep Main canvas culls outside its overscan, repaints on scroll and binds the scroller only once", () => {
+  const context = createContextRecorder();
+  const bands = [0, 19750, 49900].map(x => ({ points: [[x, 5], [x + 20, 5], [x + 20, 65], [x, 65]] }));
+  const { host, scrollNode, canvas } = createCanvasLayer({ context,
+    sceneOverrides: { kind: "main-track", width: 50000, viewBoxMinX: -50, bands } });
+  const listeners = [];
+  Object.assign(scrollNode, { clientWidth: 1000, scrollLeft: 0, addEventListener(type, fn) {
+    if (type === "scroll") listeners.push(fn);
+  } });
+  bindBandCanvasRuntime(host, { synchronous: true });
+  bindBandCanvasRuntime(host, { synchronous: true });
+  assert.equal(listeners.length, 1);
+  const draws = () => context.calls.filter(call => call[0] === "moveTo").map(call => call[1]);
+  assert.deepEqual(draws(), [66]);
+  scrollNode.scrollLeft = 100; listeners[0]();
+  assert.deepEqual(draws(), [66], "covered by the existing bitmap");
+  scrollNode.scrollLeft = 19500; listeners[0]();
+  assert.deepEqual(draws(), [66, 1050]);
+  assert.equal(canvas.style.width, "2500px");
+  assert.equal(canvas.style.transform, "translateX(18750px)");
+  scrollNode.scrollLeft = 49000; listeners[0](); listeners[0]();
+  assert.deepEqual(draws(), [66, 1050, 1700]);
+  assert.equal(listeners.length, 1);
+});
+
+test("zooming out past the window raster reveals additional bands without allocating the whole scene or damaging cancel", () => {
+  const context = createContextRecorder();
+  const { host, layer, scrollNode, canvas } = createCanvasLayer({ context,
+    sceneOverrides: { kind: "main-track", width: 100000, bands: [{ points: [[5000, 5], [5020, 5], [5020, 65], [5000, 65]] }] } });
+  Object.assign(scrollNode, { clientWidth: 1000, scrollLeft: 0, querySelector: () => layer });
+  const extra = { style: {}, getContext: () => context, remove() { this.parentElement = null; } };
+  layer.ownerDocument = { createElement: () => extra };
+  layer.append = child => { child.parentElement = layer; };
+  bindBandCanvasRuntime(host, { synchronous: true });
+  const preview = createBandZoomPreview(scrollNode);
+  preview.update(0.9, 0);
+  assert.equal(extra.parentElement, undefined);
+  preview.update(0.1, 0);
+  assert.equal(extra.width, 2000);
+  assert.equal(extra.parentElement, layer);
+  assert.equal(canvas.style.visibility, "hidden");
+  preview.update(0.11, 0);
+  assert.equal(context.calls.filter(([name]) => name === "fill").length, 1);
+  preview.restore();
+  assert.equal(extra.parentElement, null);
+  assert.notEqual(canvas.style.visibility, "hidden");
 });

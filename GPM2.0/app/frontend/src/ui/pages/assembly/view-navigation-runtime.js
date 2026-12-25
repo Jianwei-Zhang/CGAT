@@ -1,3 +1,6 @@
+import { createBandZoomPreview } from "./band-canvas-runtime.js";
+import { resolveMainAlignmentContextTarget } from "./main-alignment-anchors.js";
+import { hideAppTooltips } from "../../app-tooltip-runtime.js";
 import { bindDelegatedDelayedFloatingClose, cancelDelayedFloatingClose } from "../floating-menu-runtime.js";
 import { resolveTrackPrefs } from "./track-prefs.js";
 import { readTrackViewportMetrics } from "./track-viewport.js";
@@ -136,7 +139,8 @@ function createController(root, store, window) {
       selection.setAttribute("tabindex", "-1");
       return;
     }
-    const { domain, range } = geometry;
+    const { domain } = geometry;
+    const range = preview?.scroll === scroll ? controller.pending.range : geometry.range;
     bar.querySelectorAll("button,input,select").forEach((node) => { node.disabled = false; });
     selection.setAttribute("aria-disabled", "false");
     selection.setAttribute("tabindex", "0");
@@ -259,17 +263,68 @@ function createController(root, store, window) {
     }
     if (!controller.gesture) persist(role);
   }
+  // A dense layout commit includes projection, DOM replacement, binding and
+  // rasterization. During a continuous gesture project the original layers
+  // together, never accumulating transforms or writing transient store state.
+  let preview = null, idleCommit = null;
+  function clearPending() {
+    clearTimeout(idleCommit);
+    if (controller.frame !== null) cancelFrame(controller.frame);
+    controller.frame = null;
+    controller.pending = null;
+    if (preview) {
+      for (const { style, transform, transformOrigin } of preview.layers) {
+        style.transform = transform;
+        style.transformOrigin = transformOrigin;
+      }
+      preview.bands?.restore();
+      delete preview.scroll.dataset.zoomPreview;
+      preview = null;
+    }
+  }
   function flushPending() {
-    if (controller.frame !== null) { cancelFrame(controller.frame); controller.frame = null; }
-    const pending = controller.pending; controller.pending = null;
-    if (pending && root.isConnected && pending.key === contextKey(pending.role)) {
+    const pending = controller.pending;
+    clearPending();
+    if (pending && root.isConnected && pending.key === contextKey(pending.role)
+      && pending.scroll === scrollFor(pending.role)) {
       applyRange(pending.role, pending.range, pending.options);
     }
   }
+  function previewRange() {
+    controller.frame = null;
+    const pending = controller.pending;
+    if (!pending) return;
+    const { role, scroll, key, range } = pending;
+    if (!root.isConnected || key !== contextKey(role) || scroll !== scrollFor(role)) return clearPending();
+    if (role !== "primary" || scroll.dataset.mainBandRendering !== "dense") return flushPending();
+    if (!preview) {
+      const geometry = geometryFor(role);
+      const layers = [...scroll.querySelectorAll("[data-track-band-canvas-layer], svg.assembly-track-svg")]
+        .map(({ style }) => ({ style, transform: style.transform, transformOrigin: style.transformOrigin }));
+      if (!geometry || !layers.length) return flushPending();
+      preview = { scroll, geometry, layers, bands: createBandZoomPreview(scroll) };
+      hideAppTooltips(root);
+      scroll.dataset.zoomPreview = "1";
+    }
+    const { geometry, layers } = preview;
+    const scale = geometry.range.span / range.span;
+    const shift = scroll.scrollLeft * (1 - scale) + (geometry.range.start - range.start) * scale / geometry.bpPerPx;
+    preview.bands?.update(scale, shift);
+    for (const { style } of layers) {
+      style.transformOrigin = "0 0";
+      style.transform = `translate3d(${shift}px,0,0) scaleX(${scale})`;
+    }
+    sync(role);
+  }
   function queueRange(role, range, options = {}) {
     if (controller.pending && controller.pending.role !== role) flushPending();
-    controller.pending = { role, range, options, key: contextKey(role) };
-    if (controller.frame === null) controller.frame = requestFrame(() => { controller.frame = null; flushPending(); });
+    const scroll = scrollFor(role);
+    controller.pending = { role, range, options, scroll, key: contextKey(role) };
+    if (controller.frame === null) controller.frame = requestFrame(previewRange);
+    if (!controller.gesture && scroll?.dataset.mainBandRendering === "dense") {
+      clearTimeout(idleCommit);
+      idleCommit = setTimeout(flushPending, 90);
+    }
   }
   function closeTickOptions(control) {
     cancelDelayedFloatingClose(root, tickCloseTimer);
@@ -330,7 +385,7 @@ function createController(root, store, window) {
     delete root.dataset.viewNavigationGesture;
     gestureObserver?.disconnect();
     window?.removeEventListener("blur", onBlur);
-    if (cancelled) { if (controller.frame !== null) cancelFrame(controller.frame); controller.frame = null; controller.pending = null; }
+    if (cancelled) clearPending();
     else flushPending();
     window?.removeEventListener("pointermove", onPointerMove, true);
     window?.removeEventListener("pointerup", onPointerUp, true);
@@ -344,7 +399,7 @@ function createController(root, store, window) {
     if (!gesture || event.pointerId !== gesture.pointerId) return;
     if (!root.isConnected || !gesture.scroll?.isConnected || gesture.scroll !== scrollFor(gesture.role)) { endGesture(true); return; }
     const dx = event.clientX - gesture.clientX;
-    if (Math.abs(dx) >= 3) gesture.moved = true;
+    if (Math.abs(dx) >= 3 || (gesture.anchor && Math.abs((event.clientY || 0) - gesture.clientY) >= 3)) gesture.moved = true;
     if (!gesture.moved) return;
     event.preventDefault();
     if (gesture.kind === "pan") {
@@ -405,7 +460,16 @@ function createController(root, store, window) {
     }
     queueRange(gesture.role, next, rangeOptions);
   }
-  function onPointerUp(event) { if (event.pointerId === controller.gesture?.pointerId) endGesture(); }
+  function onPointerUp(event) {
+    const gesture = controller.gesture;
+    if (!gesture || event.pointerId !== gesture.pointerId) return;
+    // Route capture retargets the click. Only an unmoved edge tap toggles;
+    // a pan starting on that same band must never edit anchor state.
+    const tap = gesture.anchor?.edge && !gesture.moved && gesture.scroll === scrollFor(gesture.role)
+      && Math.abs(event.clientX - gesture.clientX) < 3 && Math.abs((event.clientY || 0) - gesture.clientY) < 3;
+    endGesture();
+    if (tap) void controller.deps.toggleMainAlignmentAnchor?.(root, store, gesture.anchor);
+  }
   function onPointerCancel(event) { if (event.pointerId === controller.gesture?.pointerId) endGesture(true); }
   // Capture the cancellable DOM menu event on custom navigation surfaces,
   // including an otherwise unhandled axis/background in macOS WebView.
@@ -427,11 +491,14 @@ function createController(root, store, window) {
     if (plot && (event.ctrlKey || event.metaKey || event.altKey
       || event.target.closest(VIEW_CONTIG_TARGET) || event.target.closest(VIEW_CONTROL_TARGET))) return;
     const kind = edge?.dataset.viewNavEdge || (selection ? "window" : plot ? "pan" : null);
-    const geometry = geometryFor(role), scroll = scrollFor(role);
-    if (!kind || !geometry || !scroll) return;
+    if (!kind) return;
     flushPending();
+    const geometry = geometryFor(role), scroll = scrollFor(role);
+    if (!geometry || !scroll) return;
     event.preventDefault(); event.stopPropagation();
-    controller.gesture = { role, kind, scroll, pointerId: event.pointerId, clientX: event.clientX,
+    const anchor = role === "primary" && kind === "pan" && plot === scroll
+      ? resolveMainAlignmentContextTarget(event.target) : null;
+    controller.gesture = { role, kind, scroll, anchor, clientY: event.clientY || 0, pointerId: event.pointerId, clientX: event.clientX,
       scrollLeft: scroll.scrollLeft, ...geometry, axisWidth: Math.max(1, controller.roles[role].bar.querySelector("[data-view-nav-axis]").clientWidth), moved: false };
     // Capture stays on the stable route host, so its cursor must own the gesture too.
     root.dataset.viewNavigationGesture = kind;
@@ -536,6 +603,7 @@ function createController(root, store, window) {
     const bar = event.target?.closest?.("[data-view-navigation]"); if (!bar) return;
     const edge = event.target.closest?.("[data-view-nav-edge]");
     if (!edge && !event.target.hasAttribute("data-view-nav-window")) return;
+    flushPending();
     const role = bar.dataset.viewNavigation, geometry = geometryFor(role); if (!geometry) return;
     if (["ArrowLeft", "ArrowRight"].includes(event.key)) {
       event.preventDefault();
@@ -556,8 +624,7 @@ function createController(root, store, window) {
     unbindTickAutoClose?.();
     for (const control of root.querySelectorAll("[data-view-tick-control]")) closeTickOptions(control);
     endGesture(true);
-    if (controller.frame !== null) cancelFrame(controller.frame);
-    controller.frame = null; controller.pending = null;
+    clearPending();
     for (const timer of controller.persistTimers.values()) clearTimeout(timer);
     controller.persistTimers.clear();
     for (const remove of listeners) remove();
@@ -567,6 +634,8 @@ function createController(root, store, window) {
     resizeObservers.clear(); controller.roles = {};
   };
   controller.mount = () => {
+    const pending = controller.pending;
+    if (pending && (pending.scroll !== scrollFor(pending.role) || pending.key !== contextKey(pending.role))) clearPending();
     for (const control of root.querySelectorAll("[data-view-tick-control]")) closeTickOptions(control);
     for (const role of ["primary", "subview"]) {
       const scroll = scrollFor(role), layout = scroll?.closest(".assembly-track-layout");

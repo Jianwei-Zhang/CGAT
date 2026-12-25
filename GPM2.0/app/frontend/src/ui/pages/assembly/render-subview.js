@@ -1,3 +1,4 @@
+import { registerBandCanvasScene } from "./band-canvas-runtime.js";
 import { markerCheckboxes, markerVisibilityAttrs } from "./end-marker-projection.js";
 import { renderEndMarkers } from "./end-markers.js";
 import { renderFilterField, renderToolbarGroup } from "./toolbar-groups.js";
@@ -1435,6 +1436,7 @@ function renderSubviewDenseHitSurface({ x, y, width, height }) {
 }
 
 function renderTrackBandCanvasLayer({
+  denseMain = false,
   sceneKind,
   width,
   height,
@@ -1456,7 +1458,7 @@ function renderTrackBandCanvasLayer({
           height: roundTrackMetric(clipRect.height),
         }
       : null,
-    bands: sortAlignmentBands(Array.isArray(bands) ? bands : [])
+    bands: denseMain ? bands : sortAlignmentBands(Array.isArray(bands) ? bands : [])
       .map((band) => {
         const points = parseTrackBandPoints(band?.points);
         if (points.length < 4) {
@@ -1485,7 +1487,9 @@ function renderTrackBandCanvasLayer({
       aria-hidden="true"
     >
       <canvas class="track-band-canvas" data-track-band-canvas="1"></canvas>
-      <script type="application/json" data-track-band-canvas-scene>${escapeHtml(stringifyTrackBandCanvasScene(scene))}</script>
+      ${denseMain
+        ? `<script type="application/json" data-track-band-canvas-scene data-track-band-canvas-scene-id="${registerBandCanvasScene({ ...scene, sorted: true })}"></script>`
+        : `<script type="application/json" data-track-band-canvas-scene>${escapeHtml(stringifyTrackBandCanvasScene(scene))}</script>`}
     </div>
   `;
 }

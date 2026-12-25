@@ -1,3 +1,5 @@
+import { removeDensePrimaryBands } from "./band-canvas-runtime.js";
+
 // Scope popovers now live inside the track header. A same-scope graph/member
 // patch retains scroll/focus by owner key: project for the chromosome picker,
 // project plus chromosome for members. Never carry state to another owner.
@@ -332,10 +334,14 @@ export function createAssemblyDomPatchController({
       .filter(Boolean);
   }
 
-  function rebuildMainTrackCanvasBandsFromSvg(root) {
+  function refreshMainTrackCanvasBands(root, removedIds) {
     const scrollEls = Array.from(root?.querySelectorAll?.(".assembly-track-scroll[data-track-role='primary']") || []);
     let changed = false;
     scrollEls.forEach((scrollEl) => {
+      if (scrollEl.dataset?.mainBandRendering === "dense") {
+        if (removeDensePrimaryBands(scrollEl, removedIds)) changed = true;
+        return;
+      }
       const overlay = scrollEl.querySelector?.("[data-track-band-svg-overlay='1']");
       if (!overlay) {
         return;
@@ -423,6 +429,7 @@ export function createAssemblyDomPatchController({
         "data-band-contig-id",
         ctgId,
       ).forEach((band) => {
+        if (band.dataset?.mainDenseHitSurface) return;
         if (band.dataset) {
           band.dataset.hiddenByPrimaryCtg = "1";
         }
@@ -433,7 +440,7 @@ export function createAssemblyDomPatchController({
       });
     });
     if (touched) {
-      rebuildMainTrackCanvasBandsFromSvg(routeHost);
+      refreshMainTrackCanvasBands(routeHost, changedIds);
     }
     return touched;
   }
@@ -466,12 +473,13 @@ export function createAssemblyDomPatchController({
         "data-band-contig-id",
         ctgId,
       ).forEach((band) => {
+        if (band.dataset?.mainDenseHitSurface) return;
         band.remove?.();
         touched = true;
       });
     });
     if (touched) {
-      rebuildMainTrackCanvasBandsFromSvg(routeHost);
+      refreshMainTrackCanvasBands(routeHost, normalizedIds);
     }
     return touched;
   }

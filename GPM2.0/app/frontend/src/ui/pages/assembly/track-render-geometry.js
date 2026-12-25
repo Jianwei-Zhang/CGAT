@@ -366,7 +366,7 @@ export function resolveMaxTrackEndBp(ctgs) {
   }, 0);
 }
 
-export function buildCollinearityBandPoints({
+export function buildCollinearityBandVertices({
   ctgRect,
   refRect,
   refLeftClamp = 0,
@@ -382,34 +382,17 @@ export function buildCollinearityBandPoints({
   const ctgRight = ctgRect.x + ctgRect.width;
   const refLeft = Math.max(refLeftClamp, refRect.x);
   const refRight = Math.min(refRightClamp, refRect.x + refRect.width);
-  if (direction === "down") {
-    if (reversed) {
-      return [
-        `${ctgLeft.toFixed(2)},${ctgBottom.toFixed(2)}`,
-        `${ctgRight.toFixed(2)},${ctgBottom.toFixed(2)}`,
-        `${refLeft.toFixed(2)},${refTop.toFixed(2)}`,
-        `${refRight.toFixed(2)},${refTop.toFixed(2)}`,
-      ].join(" ");
-    }
-    return [
-      `${ctgLeft.toFixed(2)},${ctgBottom.toFixed(2)}`,
-      `${ctgRight.toFixed(2)},${ctgBottom.toFixed(2)}`,
-      `${refRight.toFixed(2)},${refTop.toFixed(2)}`,
-      `${refLeft.toFixed(2)},${refTop.toFixed(2)}`,
-    ].join(" ");
-  }
-  if (reversed) {
-    return [
-      `${refLeft.toFixed(2)},${refBottom.toFixed(2)}`,
-      `${refRight.toFixed(2)},${refBottom.toFixed(2)}`,
-      `${ctgLeft.toFixed(2)},${ctgTop.toFixed(2)}`,
-      `${ctgRight.toFixed(2)},${ctgTop.toFixed(2)}`,
-    ].join(" ");
-  }
+  const down = direction === "down";
+  const topY = down ? ctgBottom : refBottom;
+  const bottomY = down ? refTop : ctgTop;
+  const left = down ? refLeft : ctgLeft;
+  const right = down ? refRight : ctgRight;
   return [
-    `${refLeft.toFixed(2)},${refBottom.toFixed(2)}`,
-    `${refRight.toFixed(2)},${refBottom.toFixed(2)}`,
-    `${ctgRight.toFixed(2)},${ctgTop.toFixed(2)}`,
-    `${ctgLeft.toFixed(2)},${ctgTop.toFixed(2)}`,
-  ].join(" ");
+    [down ? ctgLeft : refLeft, topY], [down ? ctgRight : refRight, topY],
+    [reversed ? left : right, bottomY], [reversed ? right : left, bottomY],
+  ];
+}
+
+export function buildCollinearityBandPoints(options) {
+  return buildCollinearityBandVertices(options).map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(" ");
 }

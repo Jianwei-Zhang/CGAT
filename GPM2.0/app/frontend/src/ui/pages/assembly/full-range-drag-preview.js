@@ -127,6 +127,7 @@ export function createFullRangeDragPreview(scroll, payload, { subview = false, p
       width: viewportWidth,
       height: viewBox[3],
       denseTargets: subview ? dragTargets(payload) : null,
+      mainDenseTargets: !subview && scroll.getAttribute("data-main-band-rendering") === "dense" ? dragTargets(payload) : null,
     });
   } catch {
     // Keep every original SVG band if the optional paint surface is unavailable.

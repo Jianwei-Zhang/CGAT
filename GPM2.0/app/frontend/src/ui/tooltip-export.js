@@ -8,9 +8,9 @@ export function restoreSvgTooltipTitles(clone) {
   };
   for (const attribute of ["data-final-path-tooltip", "data-app-tooltip", "data-member-tooltip", "data-subview-band-tooltip"]) {
     for (const node of clone.querySelectorAll(`[${attribute}]`)) {
-      // Dense Local View hit surfaces are transient pointer adapters, not plot
+      // Main/Local hit surfaces are transient pointer adapters, not plot
       // objects; never serialize their current hover payload into an export.
-      if (node.matches?.("[data-subview-dense-hit-surface]")) continue;
+      if (node.matches?.("[data-subview-dense-hit-surface], [data-main-dense-hit-surface], .subview-anchor-hit-zone")) continue;
       restore(node, node.getAttribute(attribute));
     }
   }

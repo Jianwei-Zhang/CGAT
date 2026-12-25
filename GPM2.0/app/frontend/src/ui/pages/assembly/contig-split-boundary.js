@@ -1,4 +1,6 @@
-import { mainActiveAnchorKeys, mainAlignmentEndpointKey } from "./main-alignment-anchors.js";
+import { readMainTrackBandRecords } from "./band-canvas-runtime.js";
+export { bandBoundaryAnchors } from "./main-alignment-anchors.js";
+import { resolveMainBandAnchors, mainActiveAnchorKeys, mainAlignmentEndpointKey } from "./main-alignment-anchors.js";
 import { resolveTrackPrefs } from "./track-prefs.js";
 import { resolveHitIdentityPct } from "./track-render-geometry.js";
 import { resolveTrackCtgOrient } from "./track-label-geometry.js";
@@ -111,17 +113,11 @@ export function isCurrentContigSplitAnchor(assembly, anchor) {
     .some((live) => Object.keys(live).every((key) => live[key] === anchor[key]));
 }
 
-// Use actual rendered edge points: no guessed geometry and no viewport movement.
 export function highlightContigSplitAnchor(host, anchor) {
   const reverse = anchor.orient === "-";
   const side = (anchor.edge === "start") !== reverse ? "left" : "right";
-  const bands = [...(host?.querySelectorAll?.(`[data-band-track-role="primary"][data-band-contig-id="${anchor.assemblyCtgId}"]`) || [])]
-    .filter((band) => Number(band.getAttribute("data-band-query-start")) === anchor.queryStart
-      && Number(band.getAttribute("data-band-query-end")) === anchor.queryEnd
-      && (Number(band.getAttribute("data-band-ref-start")) === anchor.refBp
-        || Number(band.getAttribute("data-band-ref-end")) === anchor.refBp));
-  return highlightContigSplitBoundary({ querySelectorAll: () => bands, ownerDocument: host?.ownerDocument },
-    { assemblyCtgId: anchor.assemblyCtgId, reverse, [side]: anchor.cutAfter }, side);
+  return highlightContigSplitBoundary(host,
+    { assemblyCtgId: anchor.assemblyCtgId, reverse, [side]: anchor.cutAfter }, side, anchor);
 }
 
 // Use all current-Ref hits passing the same per-hit filters as the main renderer.
@@ -137,19 +133,37 @@ export function resolveContigSplitBoundaries(assembly, assemblyCtgId) {
     reverse, minAlignmentLength: model.minAlignmentLength, minIdentityPct: model.minIdentityPct };
 }
 
-// Attach the preview to the exact rendered band edge, not to a guessed Ref X.
-export function highlightContigSplitBoundary(host, boundary, side) {
+// Filter on the same source and Ref coordinates in both representations. Only
+// format the chosen edge, not thousands of unrelated dense band endpoints.
+function* renderedSplitEdges(host, id, side, matches) {
+  const scroll = host?.querySelector?.('.assembly-track-scroll[data-main-band-rendering="dense"]');
+  const svg = scroll?.querySelector?.("svg.assembly-track-svg");
+  if (svg) {
+    for (const band of readMainTrackBandRecords(scroll)) {
+      if (band.trackRole !== "primary" || Number(band.contigId) !== Number(id) || !matches(band)) continue;
+      yield { svg, points: resolveMainBandAnchors(band)[side], doc: svg.ownerDocument };
+    }
+    return;
+  }
+  const selector = `polygon.track-collinearity-band[data-band-track-role="primary"][data-band-contig-id="${id}"]`;
+  for (const band of host?.querySelectorAll?.(selector) || []) {
+    if (!matches({ queryStart: Number(band.getAttribute("data-band-query-start")),
+      queryEnd: Number(band.getAttribute("data-band-query-end")), refStartBp: Number(band.getAttribute("data-band-ref-start")),
+      refEndBp: Number(band.getAttribute("data-band-ref-end")) })) continue;
+    yield { svg: band.ownerSVGElement, points: band.getAttribute(`data-band-${side}-anchor`), doc: band.ownerDocument || host.ownerDocument };
+  }
+}
+
+export function highlightContigSplitBoundary(host, boundary, side, anchor = null) {
   if (!boundary || boundary[side] == null) return () => {};
   const created = [];
   const lowSide = (side === "left") !== boundary.reverse;
-  const attribute = lowSide ? "data-band-query-start" : "data-band-query-end";
   const coordinate = boundary[side] + (lowSide ? 1 : 0);
-  const selector = `[data-band-track-role="primary"][data-band-contig-id="${boundary.assemblyCtgId}"]`;
-  for (const band of host.querySelectorAll?.(selector) || []) {
-    if (Number(band.getAttribute(attribute)) !== coordinate) continue;
-    const points = band.getAttribute(`data-band-${side}-anchor`);
-    if (!points || !band.ownerSVGElement) continue;
-    const doc = band.ownerDocument || host.ownerDocument;
+  const matches = band => (lowSide ? band.queryStart : band.queryEnd) === coordinate
+    && (!anchor || (band.queryStart === anchor.queryStart && band.queryEnd === anchor.queryEnd
+      && (band.refStartBp === anchor.refBp || band.refEndBp === anchor.refBp)));
+  for (const { svg, points, doc } of renderedSplitEdges(host, boundary.assemblyCtgId, side, matches)) {
+    if (!points || !svg) continue;
     if (!doc?.createElementNS) continue;
     const group = doc.createElementNS("http://www.w3.org/2000/svg", "g");
     group.setAttribute("class", "track-split-preview");
@@ -161,16 +175,9 @@ export function highlightContigSplitBoundary(host, boundary, side) {
     const [x,y] = points.split(" ")[0].split(",");
     const dot = doc.createElementNS("http://www.w3.org/2000/svg", "circle");
     dot.setAttribute("cx",x); dot.setAttribute("cy",y); dot.setAttribute("r","5");
-    group.append(dot); band.ownerSVGElement.append(group); created.push(group);
+    group.append(dot); svg.append(group); created.push(group);
   }
   return () => created.forEach((node) => node.remove());
-}
-
-export function bandBoundaryAnchors(points, direction, reversed) {
-  const p = points.split(" ");
-  if (direction === "down") return { left: `${p[0]} ${p[3]}`, right: `${p[1]} ${p[2]}` };
-  return reversed ? { left: `${p[2]} ${p[1]}`, right: `${p[3]} ${p[0]}` }
-    : { left: `${p[3]} ${p[0]}`, right: `${p[2]} ${p[1]}` };
 }
 
 // Restore one source boundary, never join unrelated contigs or synthesize gap bases.
