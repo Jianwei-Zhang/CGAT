@@ -14,23 +14,35 @@ pub struct PreviewMark {
     ctg_end: i64,
 }
 
-// Catalog mode returns only marked instances, including datasets not currently
-// displayed. Unlike the Preview reader it never needs all project placement rows.
-fn mark_query(conn: &Connection, details: bool, catalog: bool) -> Result<String> {
-    let mut tables = conn.prepare_cached("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('source_seq_telomere_mark','source_seq_centromere_mark')")?;
+enum MarkScope {
+    Source { details: bool, catalog: bool },
+    ReferenceTrack,
+    ReferencePreview,
+}
+
+fn mark_query(conn: &Connection, scope: MarkScope) -> Result<String> {
+    let (prefix, details, catalog) = match scope {
+        MarkScope::Source { details, catalog } => ("source_seq", details, catalog),
+        MarkScope::ReferenceTrack => ("reference_chr", true, false),
+        MarkScope::ReferencePreview => ("reference_chr", false, false),
+    };
+    let tel_table = format!("{prefix}_telomere_mark");
+    let cen_table = format!("{prefix}_centromere_mark");
+    let mut tables = conn
+        .prepare_cached("SELECT name FROM sqlite_master WHERE type='table' AND name IN (?1, ?2)")?;
     let present = tables
-        .query_map([], |r| r.get::<_, String>(0))?
+        .query_map([&tel_table, &cen_table], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<HashSet<_>>>()?;
     let mut branches = Vec::new();
     for (kind, table, fields) in [
         (
             "tel",
-            "source_seq_telomere_mark",
+            &tel_table,
             "m.rule_id,m.motif,m.min_repeat,m.repeat_count,NULL",
         ),
         (
             "cen",
-            "source_seq_centromere_mark",
+            &cen_table,
             "m.cen_id,m.query_name,m.align_length,m.identity,m.mapq",
         ),
     ] {
@@ -42,20 +54,39 @@ fn mark_query(conn: &Connection, details: bool, catalog: bool) -> Result<String>
         } else {
             String::new()
         };
-        let source_join = if catalog || kind == "tel" {
-            "JOIN source_seq ss ON ss.id=s.source_seq_id"
+        let sequence = if matches!(scope, MarkScope::Source { .. }) {
+            "ss"
         } else {
-            ""
+            "rc"
         };
         // Filter original source coordinates before clipping to the placed segment.
         let tel_filter = if kind == "tel" {
             format!(
                 "AND m.repeat_count * LENGTH(TRIM(m.motif)) >= {TELOMERE_MIN_BP}
                 AND (m.start_bp <= {TELOMERE_TERMINAL_WINDOW_BP}
-                     OR ss.length - m.end_bp < {TELOMERE_TERMINAL_WINDOW_BP})"
+                     OR {sequence}.length - m.end_bp < {TELOMERE_TERMINAL_WINDOW_BP})"
             )
         } else {
             String::new()
+        };
+        if !matches!(scope, MarkScope::Source { .. }) {
+            let key = if details {
+                "rc.id"
+            } else {
+                "rc.reference_genome_id"
+            };
+            // Use the same row layout as source marks, on a forward whole-chromosome axis.
+            branches.push(format!(
+                "SELECT rc.chr_name, '{kind}', m.start_bp, m.end_bp, 1, rc.length, '+' {extra}
+                FROM {table} m JOIN reference_chr rc ON rc.id=m.reference_chr_id
+                WHERE {key}=?1 {tel_filter}"
+            ));
+            continue;
+        }
+        let source_join = if catalog || kind == "tel" {
+            "JOIN source_seq ss ON ss.id=s.source_seq_id"
+        } else {
+            ""
         };
         let (names, dataset_join, scope) = if catalog {
             (
@@ -139,7 +170,13 @@ pub(super) fn telomere_motifs(conn: &Connection) -> Result<Vec<String>> {
 }
 
 pub(super) fn marker_sources(conn: &Connection, project: i64) -> Result<Vec<MarkerSource>> {
-    let sql = mark_query(conn, false, true)?;
+    let sql = mark_query(
+        conn,
+        MarkScope::Source {
+            details: false,
+            catalog: true,
+        },
+    )?;
     if sql.is_empty() {
         return Ok(Vec::new());
     }
@@ -169,7 +206,13 @@ pub(super) fn populate(
     ctgs: &mut [ChrViewCtgItem],
     details: bool,
 ) -> Result<()> {
-    let sql = mark_query(conn, details, false)?;
+    let sql = mark_query(
+        conn,
+        MarkScope::Source {
+            details,
+            catalog: false,
+        },
+    )?;
     if sql.is_empty() {
         return Ok(());
     }
@@ -180,42 +223,10 @@ pub(super) fn populate(
     while let Some(row) = rows.next()? {
         let ctg = &mut ctgs[index[&row.get::<_, i64>(0)?]];
         let m = mark(row)?;
-        let PreviewMark {
-            kind,
-            start_bp,
-            end_bp,
-            ctg_start,
-            ctg_end,
-        } = m;
-        if !details {
-            ctg.preview_marks.push(m);
-        } else if kind == "tel" {
-            ctg.telomere_marks.push(ChrViewTelomereMarkItem {
-                rule_id: row.get(7)?,
-                motif: row.get(8)?,
-                min_repeat: row.get(9)?,
-                repeat_count: row.get(10)?,
-                strand: row.get(12)?,
-                provenance_json: row.get(13)?,
-                start_bp,
-                end_bp,
-                ctg_start,
-                ctg_end,
-            });
+        if details {
+            push_detail(row, m, &mut ctg.telomere_marks, &mut ctg.centromere_marks)?;
         } else {
-            ctg.centromere_marks.push(ChrViewCentromereMarkItem {
-                cen_id: row.get(7)?,
-                query_name: row.get(8)?,
-                align_length: row.get(9)?,
-                identity: row.get(10)?,
-                mapq: row.get(11)?,
-                strand: row.get(12)?,
-                provenance_json: row.get(13)?,
-                start_bp,
-                end_bp,
-                ctg_start,
-                ctg_end,
-            });
+            ctg.preview_marks.push(m);
         }
     }
     for ctg in ctgs {
@@ -227,6 +238,115 @@ pub(super) fn populate(
         ctg.centromere_marks.sort_by(|a, b| {
             (a.ctg_start, a.ctg_end, &a.cen_id).cmp(&(b.ctg_start, b.ctg_end, &b.cen_id))
         });
+    }
+    Ok(())
+}
+
+fn push_detail(
+    row: &rusqlite::Row<'_>,
+    m: PreviewMark,
+    tel: &mut Vec<ChrViewTelomereMarkItem>,
+    cen: &mut Vec<ChrViewCentromereMarkItem>,
+) -> rusqlite::Result<()> {
+    let PreviewMark {
+        kind,
+        start_bp,
+        end_bp,
+        ctg_start,
+        ctg_end,
+    } = m;
+    if kind == "tel" {
+        tel.push(ChrViewTelomereMarkItem {
+            rule_id: row.get(7)?,
+            motif: row.get(8)?,
+            min_repeat: row.get(9)?,
+            repeat_count: row.get(10)?,
+            strand: row.get(12)?,
+            provenance_json: row.get(13)?,
+            start_bp,
+            end_bp,
+            ctg_start,
+            ctg_end,
+        });
+    } else {
+        cen.push(ChrViewCentromereMarkItem {
+            cen_id: row.get(7)?,
+            query_name: row.get(8)?,
+            align_length: row.get(9)?,
+            identity: row.get(10)?,
+            mapq: row.get(11)?,
+            strand: row.get(12)?,
+            provenance_json: row.get(13)?,
+            start_bp,
+            end_bp,
+            ctg_start,
+            ctg_end,
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn reference_preview(
+    conn: &Connection,
+    genome_id: i64,
+) -> Result<HashMap<String, Vec<PreviewMark>>> {
+    let mut marks = HashMap::<String, Vec<PreviewMark>>::new();
+    let sql = mark_query(conn, MarkScope::ReferencePreview)?;
+    if sql.is_empty() {
+        return Ok(marks);
+    }
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([genome_id])?;
+    while let Some(row) = rows.next()? {
+        marks.entry(row.get(0)?).or_default().push(mark(row)?);
+    }
+    for group in marks.values_mut() {
+        group.sort_by_key(|m| (m.start_bp, m.end_bp, m.kind));
+    }
+    Ok(marks)
+}
+
+pub(super) fn populate_reference(
+    conn: &Connection,
+    chr_id: i64,
+    items: &mut [ReferenceTrackMemberItem],
+) -> Result<()> {
+    let sql = mark_query(conn, MarkScope::ReferenceTrack)?;
+    if sql.is_empty() || items.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query([chr_id])?;
+    while let Some(row) = rows.next()? {
+        let original = mark(row)?;
+        // N-free segments are ordered and disjoint. A single mark may cross several gaps.
+        let first = items.partition_point(|item| item.segment_end_bp < original.start_bp);
+        for item in &mut items[first..] {
+            if item.segment_start_bp > original.end_bp {
+                break;
+            }
+            let start_bp = original.start_bp.max(item.segment_start_bp);
+            let end_bp = original.end_bp.min(item.segment_end_bp);
+            let clipped = PreviewMark {
+                kind: original.kind,
+                start_bp,
+                end_bp,
+                ctg_start: start_bp - item.segment_start_bp + 1,
+                ctg_end: end_bp - item.segment_start_bp + 1,
+            };
+            push_detail(
+                row,
+                clipped,
+                &mut item.telomere_marks,
+                &mut item.centromere_marks,
+            )?;
+        }
+    }
+    for item in items {
+        item.telomere_marks
+            .sort_by_key(|m| (m.ctg_start, m.ctg_end));
+        item.centromere_marks
+            .sort_by_key(|m| (m.ctg_start, m.ctg_end));
     }
     Ok(())
 }

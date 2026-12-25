@@ -111,6 +111,11 @@ class GrtAppPackageTests(unittest.TestCase):
         library = self.source / "cen/library.fa"
         library.parent.mkdir(parents=True, exist_ok=True)
         library.write_text(">private_local_repeat\nACGTACGT\n")
+        references = [f"{kind}/reference_marks/chr_Chr1.tsv" for kind in ("tel", "cen")]
+        for relative in references:
+            path = self.source / relative
+            path.parent.mkdir(parents=True)
+            path.write_text("reference_chr_name\nChr1\n")
         snapshot = self.source / "metadata/annotation_library_snapshot.json"
         snapshot.write_text(json.dumps({"schema_version": 1, "tel": [], "cen": [], "files": {}}))
         for include_fasta in (True, False):
@@ -118,6 +123,14 @@ class GrtAppPackageTests(unittest.TestCase):
             grt_app_package.build(self.source, staging, include_fasta=include_fasta)
             self.assertEqual((staging / "metadata/annotation_library_snapshot.json").read_bytes(), snapshot.read_bytes())
             self.assertEqual((staging / "cen/library.fa").exists(), include_fasta)
+            for relative in references:
+                self.assertEqual((staging / relative).read_bytes(), (self.source / relative).read_bytes())
+            if include_fasta:
+                import lgz_app_package as pkg
+                derived = self.root / "derived-light"
+                pkg._derive_light(staging, derived, pkg._pair_inventory(staging))
+                for relative in references:
+                    self.assertEqual((derived / relative).read_bytes(), (self.source / relative).read_bytes())
             if not include_fasta:
                 self.assertFalse(any(path.suffix.lower() in {".fa", ".fasta"} for path in staging.rglob("*")))
 

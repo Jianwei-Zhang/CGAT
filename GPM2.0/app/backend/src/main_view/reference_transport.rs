@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use super::ReferenceTrackMemberItem;
+use super::{ChrViewCentromereMarkItem, ChrViewTelomereMarkItem, ReferenceTrackMemberItem};
 
 type HitGroup = (i64, i64, i64, String, f64, i64);
 type HitRow = (usize, i64, i64, i64, i64, i64, i64, i64, i64);
@@ -28,6 +28,10 @@ pub struct CompactReferenceMember {
     anchor_start: i64,
     total_length: i64,
     ref_orient: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    telomere_marks: Vec<ChrViewTelomereMarkItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    centromere_marks: Vec<ChrViewCentromereMarkItem>,
     // [hit_id, dataset_id, source_seq_id, strand, identity_pct, mapq]
     hit_groups: Vec<HitGroup>,
     // [group, query_start, query_end, ref_start, ref_end, matches, block, ctg_start, ctg_end]
@@ -83,6 +87,8 @@ pub fn compact_reference_track_members(
                     anchor_start: item.anchor_start,
                     total_length: item.total_length,
                     ref_orient: item.ref_orient,
+                    telomere_marks: item.telomere_marks,
+                    centromere_marks: item.centromere_marks,
                     hit_groups,
                     hit_rows,
                 }
@@ -96,12 +102,16 @@ pub const GEOMETRY_ENCODING: &str = "reference-geometry-v1";
 /// An explicit geometry-only response has no evidence fields, including no
 /// fabricated empty hits array. Old full-reference encodings are unchanged.
 pub fn reference_track_geometry(items: Vec<ReferenceTrackMemberItem>) -> serde_json::Value {
-    serde_json::json!({"encoding":GEOMETRY_ENCODING,"items":items.into_iter().map(|item| serde_json::json!({
-        "sourceKind":item.source_kind,"referenceChrId":item.reference_chr_id,
-        "referenceChrName":item.reference_chr_name,"segmentOrder":item.segment_order,
-        "segmentStartBp":item.segment_start_bp,"segmentEndBp":item.segment_end_bp,
-        "name":item.name,"anchorStart":item.anchor_start,"totalLength":item.total_length,"refOrient":item.ref_orient,
-    })).collect::<Vec<_>>()})
+    let items = items
+        .into_iter()
+        .map(|mut item| {
+            item.hits.clear();
+            let mut value = serde_json::json!(item);
+            value.as_object_mut().unwrap().remove("hits");
+            value
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({"encoding": GEOMETRY_ENCODING, "items": items})
 }
 
 #[cfg(test)]
@@ -155,6 +165,8 @@ mod tests {
             anchor_start: 1001,
             total_length: 4000,
             ref_orient: "+".into(),
+            telomere_marks: vec![],
+            centromere_marks: vec![],
             hits: vec![a, b, c],
         };
         let empty = ReferenceTrackMemberItem {

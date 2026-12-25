@@ -24,6 +24,8 @@ pub(super) fn sync_catalog_from_bundle(
     let telomere_rules = read_telomere_rule_rows(bundle_root)?;
     let telomere_marks = read_telomere_mark_rows(bundle_root)?;
     let centromere_marks = read_centromere_mark_rows(bundle_root)?;
+    let reference_marks = read_reference_mark_rows(bundle_root)?;
+    let mut reference_ids = Vec::new();
 
     let mut conn = open_workspace_db(project_db_path)?;
     let tx = conn
@@ -60,6 +62,7 @@ pub(super) fn sync_catalog_from_bundle(
             )
             .context("failed to resolve reference_genome id after upsert")?;
         sync_reference_chr_rows(&tx, reference_id, &fai_path)?;
+        reference_ids.push(reference_id);
         // Precompute N-free spans once so chromosome pages never scan the FASTA.
         // Light packages have no FASTA payload and keep the fallback path.
         let fasta_path_text = path_to_string(&fasta_path)?;
@@ -123,6 +126,7 @@ pub(super) fn sync_catalog_from_bundle(
     sync_source_seq_n_region_rows(&tx, &source_seq_n_regions)?;
     sync_telomere_rows(&tx, &telomere_rules, &telomere_marks)?;
     sync_centromere_rows(&tx, &centromere_marks)?;
+    sync_reference_marks(&tx, &reference_ids, &reference_marks)?;
     persist_grt_package(&tx, grt_package)?;
 
     tx.commit().context("failed to commit catalog sync")?;

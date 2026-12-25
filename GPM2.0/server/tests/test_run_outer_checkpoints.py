@@ -30,6 +30,21 @@ def write(path: Path, text: str) -> None:
 
 
 class OuterCheckpointTests(unittest.TestCase):
+    def test_reference_only_scans_and_header_only_cen_are_checkpointed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = OuterCheckpointManager(root)
+            run = root / "runs/chr_X"
+            write(root / "cen/reference.tsv", "chr_name\nY\n")
+            outputs = []
+            for kind in ("tel", "cen"):
+                write(run / f"{kind}_scan/command.sh", f"python3 /tools/{kind}_scan.py --reference-fasta ref.fa\n")
+                outputs.append(root / f"{kind}/reference_marks/chr_X.tsv")
+            self.assertCountEqual(manager._chromosome_output_paths("X"), outputs)
+            self.assertEqual(manager._chromosome_output_paths("X", alignment_only=True), [])
+            write(root / "cen/reference.tsv", "chr_name\n*\n")
+            self.assertCountEqual(manager._chromosome_output_paths("X"), outputs + [run / "cen_scan/reference.coords.tsv"])
+
     def test_step1_mode_change_invalidates_fast_resume_without_invalidating_prepare(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -283,6 +298,24 @@ class OuterCheckpointTests(unittest.TestCase):
                     self.assertFalse(changed_manager.validate(changed)[0])
 
     @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
+    def test_reference_scan_input_and_output_invalidate_receipt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            server, fake_bin = self.make_server(Path(temporary))
+            with mock.patch.dict(os.environ, self.path_environment(fake_bin)):
+                manager = OuterCheckpointManager(server)
+                fasta = server / "data/reference/chrs/Chr1.fa"
+                marks = server / "tel/reference_marks/chr_Chr1.tsv"
+                write(server / "runs/chr_Chr1/tel_scan/command.sh", f"python3 /tools/tel_scan.py --reference-fasta {fasta}\n")
+                write(marks, "rule_id\treference_chr_name\n")
+                prepared = manager.prepare("chr:Chr1", "runs/chr_Chr1/command.sh")
+                manager.commit(prepared)
+                self.assertTrue(manager.validate(prepared)[0])
+                write(fasta, ">Chr1\nTTTTTTTTTTTT\n")
+                changed = manager.prepare("chr:Chr1", "runs/chr_Chr1/command.sh")
+                self.assertFalse(manager.validate(changed)[0])
+                marks.unlink()
+                self.assertFalse(manager.validate(prepared)[0])
+
     def test_assignment_and_chromosome_output_manifests_are_hash_validated(self):
         with tempfile.TemporaryDirectory() as temporary:
             server, fake_bin = self.make_server(Path(temporary))

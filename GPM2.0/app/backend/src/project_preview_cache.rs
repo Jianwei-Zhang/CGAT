@@ -214,6 +214,31 @@ pub(crate) fn create_schema(conn: &Connection) -> Result<()> {
             )
         },
     )?;
+    // Reference annotations affect chromosome metadata, not individual CTG deltas.
+    for (table, columns) in [
+        (
+            "reference_chr_telomere_mark",
+            vec![
+                "reference_chr_id",
+                "start_bp",
+                "end_bp",
+                "motif",
+                "repeat_count",
+            ],
+        ),
+        (
+            "reference_chr_centromere_mark",
+            vec!["reference_chr_id", "start_bp", "end_bp"],
+        ),
+    ] {
+        install(conn, table, &columns, |row| {
+            format!(
+                "SELECT p.id AS project_id, '*' AS chr_name FROM project p
+             JOIN reference_chr rc ON rc.reference_genome_id = p.reference_genome_id
+             WHERE rc.id = {row}.reference_chr_id"
+            )
+        })?;
+    }
     for (table, columns) in [
         (
             "imported_chr_assignment",
@@ -299,7 +324,7 @@ pub(crate) fn create_schema(conn: &Connection) -> Result<()> {
         })?;
     }
     conn.execute(
-        "INSERT OR REPLACE INTO project_preview_schema(id, version) VALUES (1, 5)",
+        "INSERT OR REPLACE INTO project_preview_schema(id, version) VALUES (1, 6)",
         [],
     )?;
     Ok(())
@@ -399,10 +424,10 @@ fn ensure_cache_schema(conn: &Connection) -> Result<()> {
     } else {
         0
     };
-    if version == 5 {
+    if version == 6 {
         return Ok(());
     }
-    if !(0..=4).contains(&version) {
+    if !(0..=5).contains(&version) {
         bail!("unsupported derived Preview cache schema {version}");
     }
     // Optional derived-cache migration, independent of mandatory project reads.

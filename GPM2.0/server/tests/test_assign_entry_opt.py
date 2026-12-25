@@ -245,6 +245,32 @@ class AssignEntryOptTests(unittest.TestCase):
             self.assertEqual(hash_calls.count(runner.resolve()), 1)
 
     @unittest.skipUnless(shutil.which("minimap2"), "assign_chr_groups writes minimap2 self-batch plans")
+    def test_reference_only_chromosome_schedules_both_scans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_multi_dataset_workspace(Path(tmp))
+            with (root / "data/reference/ref.fa").open("a") as handle:
+                handle.write(">unassigned\nAGAGCTCT\n")
+            _write_tsv(root / "tel/rules.tsv", ["rule_id", "motif", "min_repeat"], [["x", "AG", "2"]])
+            _write_tsv(root / "cen/reference.tsv", ["chr_name"], [["chr1"]])
+            result = _run_assign_subprocess(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for kind in ("tel", "cen"):
+                for name in (f"{kind}_scan.py", "workspace_layout.py", "annotation_library.py"):
+                    shutil.copy2(TOOLS / name, root / ".lib/tools" / name)
+                script = root / f"runs/chr_unassigned/{kind}_scan/command.sh"
+                self.assertNotIn("--dataset", script.read_text())
+                self.assertIn("--reference-fasta", script.read_text())
+                existing = root / kind / "chr_unassigned/marks.tsv"
+                existing.parent.mkdir(parents=True, exist_ok=True)
+                existing.write_text("existing\n")
+                subprocess.run(["bash", str(script)], check=True, env={**os.environ, "GPM_TASK_THREADS": "1"})
+                self.assertEqual(existing.read_text(), "existing\n")
+                lines = (root / kind / "reference_marks/chr_unassigned.tsv").read_text().splitlines()
+                self.assertEqual(len(lines), 3 if kind == "tel" else 1)
+                self.assertIn("reference_chr_name", lines[0])
+                self.assertNotIn("provenance", lines[0])
+
+    @unittest.skipUnless(shutil.which("minimap2"), "assign_chr_groups writes minimap2 self-batch plans")
     def test_end_to_end_hardlinks_zero_rereads_and_multithread_determinism(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

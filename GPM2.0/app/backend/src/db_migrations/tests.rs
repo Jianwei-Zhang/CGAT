@@ -676,7 +676,7 @@ fn version_sixteen_database_migrates_additively_to_seventeen_without_mutating_le
     )?;
     set_user_version(&conn, 16)?;
     super::migrate_workspace_schema(&conn)?;
-    assert_eq!(user_version(&conn)?, 17);
+    assert_eq!(user_version(&conn)?, CURRENT_SCHEMA_VERSION);
     for table in [
         "ref_generation",
         "package_ref_generation",
@@ -708,9 +708,33 @@ fn version_sixteen_database_migrates_additively_to_seventeen_without_mutating_le
     );
     // Repeated open is idempotent and future version rejects cleanly.
     super::migrate_workspace_schema(&conn)?;
-    assert_eq!(user_version(&conn)?, 17);
-    set_user_version(&conn, 18)?;
+    assert_eq!(user_version(&conn)?, CURRENT_SCHEMA_VERSION);
+    set_user_version(&conn, CURRENT_SCHEMA_VERSION + 1)?;
     let err = super::migrate_workspace_schema(&conn).unwrap_err();
     assert!(err.to_string().contains(FUTURE_VERSION_ERROR), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn v17_workspace_gains_reference_marks_and_indexes() -> Result<()> {
+    let conn = Connection::open_in_memory()?;
+    super::migrate_workspace_schema(&conn)?;
+    conn.execute_batch(
+        "DROP TABLE reference_chr_telomere_mark; DROP TABLE reference_chr_centromere_mark;",
+    )?;
+    set_user_version(&conn, 17)?;
+    super::migrate_workspace_schema(&conn)?;
+    super::super::create_reference_mark_tables(&conn)?;
+    for kind in ["telomere", "centromere"] {
+        let table = format!("reference_chr_{kind}_mark");
+        assert!(table_exists(&conn, &table)?);
+        let index = format!("idx_{table}_chr");
+        assert_eq!(
+            conn.query_row("SELECT name FROM pragma_index_info(?1)", [index], |r| {
+                r.get::<_, String>(0)
+            })?,
+            "reference_chr_id"
+        );
+    }
     Ok(())
 }

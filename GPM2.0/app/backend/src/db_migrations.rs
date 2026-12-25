@@ -110,6 +110,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "add_unified_refinement_generations_and_slots",
         apply: super::create_unified_refinement_tables,
     },
+    Migration {
+        version: 18,
+        name: "retain_reference_chromosome_marks",
+        apply: super::create_reference_mark_tables,
+    },
 ];
 
 fn migrate_refinement_inputs_to_v9(conn: &Connection) -> Result<()> {

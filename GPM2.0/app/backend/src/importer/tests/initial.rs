@@ -1190,3 +1190,79 @@ fn zip_import_cancels_during_directory_promotion_and_cleans_owned_workspace() {
     assert!(!workspace_root.exists());
     assert!(zip_path.exists());
 }
+
+#[test]
+fn imports_reference_only_marks_and_cascades_without_source_lookups() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path().join("gpm_server");
+    create_bundle_root(&root);
+    for kind in ["tel", "cen"] {
+        fs::create_dir_all(root.join(kind).join("reference_marks"))?;
+    }
+    fs::write(
+        root.join("tel/rules.tsv"),
+        "rule_id\tmotif\tmin_repeat\nt1\tAT\t1\n",
+    )?;
+    fs::write(
+        root.join("tel/reference_marks/chr_r.tsv"),
+        concat!(
+            "rule_id\treference_chr_name\tmotif\tmin_repeat\trepeat_count\tstart_bp\tend_bp\tstrand\n",
+            "t1\tr\tAT\t1\t1\t1\t2\t+\n"
+        ),
+    )?;
+    let provenance =
+        json!([{"source":"official","id":"c1","sha256":"a".repeat(64),"note":"fixture"}]);
+    let quoted = provenance.to_string().replace('"', "\"\"");
+    fs::write(
+        root.join("cen/reference_marks/chr_r.tsv"),
+        format!(
+            "cen_id\treference_chr_name\tquery_name\tstart_bp\tend_bp\tstrand\talign_length\tidentity\tmapq\tregion_length\tprovenance\nc1\tr\tq\t1\t2\t-\t2\t95.5\t0\t2\t\"{quoted}\"\n"
+        ),
+    )?;
+    let (outcome, _) = import_from_extracted_bundle(&root)?;
+    let db = &outcome.project_db_path;
+    let conn = open_workspace_db(db)?;
+    for table in ["source_seq_telomere_mark", "source_seq_centromere_mark"] {
+        assert_eq!(count_rows(db, table), 0);
+    }
+    let data: (String, String, String, String) = conn.query_row(
+        "SELECT rc.chr_name,t.provenance_json,c.strand,c.provenance_json FROM reference_chr rc
+         JOIN reference_chr_telomere_mark t ON t.reference_chr_id=rc.id
+         JOIN reference_chr_centromere_mark c ON c.reference_chr_id=rc.id
+         JOIN telomere_rule tr ON tr.rule_id=t.rule_id",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    assert_eq!(
+        data,
+        ("r".into(), "[]".into(), "-".into(), provenance.to_string())
+    );
+    conn.execute("DELETE FROM telomere_rule", [])?;
+    assert_eq!(count_rows(db, "reference_chr_telomere_mark"), 0);
+    conn.execute("DELETE FROM reference_chr", [])?;
+    assert_eq!(count_rows(db, "reference_chr_centromere_mark"), 0);
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_reference_annotations() -> Result<()> {
+    for (name, end, strand, error) in [
+        ("r", 2, "?", "strand"),
+        ("unknown", 2, "+", "missing or ambiguous"),
+        ("r", 3, "+", "exceeds chromosome"),
+    ] {
+        let temp = tempdir()?;
+        let root = temp.path().join("gpm_server");
+        create_bundle_root(&root);
+        fs::create_dir_all(root.join("cen/reference_marks"))?;
+        fs::write(
+            root.join("cen/reference_marks/chr_r.tsv"),
+            format!(
+                "cen_id\treference_chr_name\tquery_name\tstart_bp\tend_bp\tstrand\talign_length\tidentity\tmapq\nc1\t{name}\tq\t1\t{end}\t{strand}\t2\t95.5\t0\n"
+            ),
+        )?;
+        let err = import_from_extracted_bundle(&root).unwrap_err();
+        assert!(format!("{err:#}").contains(error), "{err:#}");
+    }
+    Ok(())
+}

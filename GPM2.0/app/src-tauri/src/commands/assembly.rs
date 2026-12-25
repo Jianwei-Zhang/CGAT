@@ -240,47 +240,7 @@ pub async fn list_reference_track_members(
                 ),
             ));
         }
-        let mapped = items
-            .into_iter()
-            .map(|item| {
-                let hits = item
-                    .hits
-                    .into_iter()
-                    .map(|hit| {
-                        json!({
-                            "hitId": hit.hit_id,
-                            "datasetId": hit.dataset_id,
-                            "sourceSeqId": hit.source_seq_id,
-                            "strand": hit.strand,
-                            "queryStart": hit.query_start,
-                            "queryEnd": hit.query_end,
-                            "refStart": hit.ref_start,
-                            "refEnd": hit.ref_end,
-                            "matchLength": hit.match_length,
-                            "blockLength": hit.block_length,
-                            "identityPct": hit.identity_pct,
-                            "mapq": hit.mapq,
-                            "ctgStart": hit.ctg_start,
-                            "ctgEnd": hit.ctg_end
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                json!({
-                    "sourceKind": item.source_kind,
-                    "referenceChrId": item.reference_chr_id,
-                    "referenceChrName": item.reference_chr_name,
-                    "segmentOrder": item.segment_order,
-                    "segmentStartBp": item.segment_start_bp,
-                    "segmentEndBp": item.segment_end_bp,
-                    "name": item.name,
-                    "anchorStart": item.anchor_start,
-                    "totalLength": item.total_length,
-                    "refOrient": item.ref_orient,
-                    "hits": hits
-                })
-            })
-            .collect::<Vec<_>>();
-        Ok(ReferenceTrackResponse::Legacy(json!({ "items": mapped })))
+        Ok(ReferenceTrackResponse::Legacy(json!({ "items": items })))
     })
     .await
     .map_err(|join_error| format!("list_reference_track_members join error: {join_error}"))?

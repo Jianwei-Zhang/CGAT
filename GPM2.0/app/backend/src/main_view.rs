@@ -191,7 +191,8 @@ pub struct ChrViewHitItem {
     pub ctg_end: i64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReferenceTrackMemberItem {
     pub source_kind: String,
     pub reference_chr_id: i64,
@@ -203,10 +204,15 @@ pub struct ReferenceTrackMemberItem {
     pub anchor_start: i64,
     pub total_length: i64,
     pub ref_orient: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub telomere_marks: Vec<ChrViewTelomereMarkItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub centromere_marks: Vec<ChrViewCentromereMarkItem>,
     pub hits: Vec<ReferenceTrackHitItem>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReferenceTrackHitItem {
     pub hit_id: i64,
     pub dataset_id: i64,
@@ -1643,10 +1649,13 @@ fn list_reference_track_members_with_workspace_root(
             anchor_start: segment.start_bp,
             total_length: segment.end_bp - segment.start_bp + 1,
             ref_orient: "+".to_string(),
+            telomere_marks: Vec::new(),
+            centromere_marks: Vec::new(),
             hits: Vec::new(),
         })
         .collect::<Vec<_>>();
 
+    end_marks::populate_reference(conn, reference_chr_id, &mut items)?;
     if items.is_empty() || !include_hits {
         return Ok(items);
     }

@@ -105,6 +105,41 @@ class RealMummerCentromereTests(unittest.TestCase):
         self.assertEqual((int(cen[0]["ctg_start"]), int(cen[0]["ctg_end"])), (4211, 16610))
         self.assertEqual(json.loads(cen[0]["provenance"])[0]["id"], "cen_rice_CentO")
 
+        layout = WorkspaceLayout.detect(fresh)
+        for kind, expected in (("tel", tel), ("cen", cen)):
+            path = layout.path(f"{kind}/reference_marks/chr_Chr01.tsv")
+            self.assertNotIn(b"\r", path.read_bytes())
+            with path.open(newline="") as handle:
+                marks = list(csv.DictReader(handle, delimiter="\t"))
+            self.assertEqual(len(marks), len(expected))
+            for mark, original in zip(marks, expected):
+                self.assertEqual(mark["reference_chr_name"], "Chr01")
+                self.assertNotIn("dataset_name", mark)
+                for key in mark.keys() - {"reference_chr_name"}:
+                    source = {"start_bp": "ctg_start", "end_bp": "ctg_end"}.get(key, key) if kind == "cen" else key
+                    self.assertEqual(mark[key], original[source])
+
+    def test_reference_only_backfill_preserves_dataset_marks(self):
+        unit = self.units["cen_rice_CentO"]
+        fasta = self.root / "reference.fa"
+        fasta.write_bytes(fasta_bytes([("Chr01", "N" * 25 + unit * 80)]))
+        existing = self.project / "cen/chr_Chr01/marks.tsv"
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b"dataset mark\n")
+        run = self.root / "scratch"
+        scan(self.project, "Chr01", [], 1, run, reference_fasta=fasta)
+        self.assertEqual(existing.read_bytes(), b"dataset mark\n")
+        for name in ("reference.coords.tsv", "nucmer_reference.log", "coords_reference.log"):
+            self.assertTrue((run / name).is_file())
+        with (self.project / "cen/reference_marks/chr_Chr01.tsv").open() as stream:
+            reader = csv.DictReader(stream, delimiter="\t")
+            self.assertEqual(reader.fieldnames, ["cen_id", "reference_chr_name", "query_name", "start_bp",
+                                                "end_bp", "strand", "align_length", "identity", "mapq",
+                                                "region_length", "provenance"])
+            mark, = list(reader)
+        self.assertEqual((mark["reference_chr_name"], int(mark["start_bp"]), int(mark["end_bp"])),
+                         ("Chr01", 26, 25 + 80 * len(unit)))
+
     def test_merge_gap_boundary_and_separate_contigs(self):
         unit = self.units["cen_rice_CentO"]
         half = unit * 40

@@ -121,10 +121,12 @@ def output_name(value):
     relative_path("name_" + value)
     return value
 
-def _scan_dataset(dataset_name, fasta_path, output_dir, chr_name, rules, with_provenance):
-    output_path = output_dir / f"{dataset_name}.tsv"
+def _scan_fasta(dataset_name, fasta_path, output_path, chr_name, rules, with_provenance):
+    reference = dataset_name is None
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    names = ["reference_chr_name"] if reference else ["dataset_name", "seq_name", "assigned_chr_name"]
     header = [
-        "rule_id", "dataset_name", "seq_name", "assigned_chr_name", "motif",
+        "rule_id", *names, "motif",
         "min_repeat", "repeat_count", "start_bp", "end_bp", "strand",
     ]
     if with_provenance:
@@ -133,18 +135,19 @@ def _scan_dataset(dataset_name, fasta_path, output_dir, chr_name, rules, with_pr
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
         writer.writerow(header)
         for seq_name, sequence in read_fasta_records(fasta_path):
+            source = [seq_name] if reference else [dataset_name, seq_name, chr_name]
             for rule in rules:
                 for start_bp, end_bp, repeat_count, strand in iter_rule_hits(sequence, rule):
                     writer.writerow(
                         [
-                            rule["rule_id"], dataset_name, seq_name, chr_name,
+                            rule["rule_id"], *source,
                             rule["motif"], rule["min_repeat"], repeat_count,
                             start_bp, end_bp, strand,
                         ] + ([rule["provenance"]] if with_provenance else [])
                     )
 
 
-def scan(work_root, chr_name, datasets, threads=1):
+def scan(work_root, chr_name, datasets, threads=1, reference_fasta=None):
     work_root = Path(work_root).resolve()
     if type(threads) is not int or threads < 1:
         fail("threads must be a positive integer")
@@ -155,18 +158,20 @@ def scan(work_root, chr_name, datasets, threads=1):
     rules = read_rules(workspace_join(work_root, "tel/rules.tsv"))
     with_provenance = workspace_join(work_root, "metadata/annotation_library_snapshot.json").is_file()
     output_dir = workspace_join(work_root, "tel", f"chr_{chr_name}")
-    output_dir.mkdir(parents=True, exist_ok=True)
     arguments = [
-        (dataset_name, fasta_path, output_dir, chr_name, rules, with_provenance)
+        (dataset_name, fasta_path, output_dir / f"{dataset_name}.tsv", chr_name, rules, with_provenance)
         for dataset_name, fasta_path in dataset_specs
     ]
+    if reference_fasta is not None:
+        output = workspace_join(work_root, "tel/reference_marks", f"chr_{chr_name}.tsv")
+        arguments.append((None, Path(reference_fasta), output, chr_name, rules, with_provenance))
     workers = min(threads, len(arguments))
     if workers <= 1:
         for argument in arguments:
-            _scan_dataset(*argument)
+            _scan_fasta(*argument)
         return
     with ProcessPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(_scan_dataset, *argument) for argument in arguments]
+        futures = [executor.submit(_scan_fasta, *argument) for argument in arguments]
         for future in futures:
             future.result()
 
@@ -175,11 +180,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--chr", required=True)
-    parser.add_argument("--dataset", action="append", required=True)
+    parser.add_argument("--dataset", action="append", default=[])
+    parser.add_argument("--reference-fasta", type=Path)
     parser.add_argument("--threads", type=int, default=1)
     args = parser.parse_args()
+    if not args.dataset and args.reference_fasta is None:
+        parser.error("at least one --dataset or --reference-fasta is required")
     try:
-        scan(args.root, args.chr, args.dataset, args.threads)
+        scan(args.root, args.chr, args.dataset, args.threads, args.reference_fasta)
     except (OSError, ValueError) as error:
         parser.exit(2, "ERROR: " + str(error) + "\n")
 
