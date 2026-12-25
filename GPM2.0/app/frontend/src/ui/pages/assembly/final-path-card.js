@@ -1,4 +1,5 @@
-import { createSegmentMarkerProjector, filterTerminalMarksOnSpan, markerBarRect, markerCheckboxes, markerColors, markerVisibilityAttrs } from "./end-marker-projection.js";
+import { createSegmentMarkerProjector, filterTerminalMarksOnSpan, isDisplayableTelomereMark, markerBarRect, markerCheckboxes, markerColors, markerVisibilityAttrs } from "./end-marker-projection.js";
+import { buildCentromereMarkerTooltip, buildTelomereMarkerTooltip } from "./end-markers.js";
 import { buildFinalPathTooltip, describeFinalPathRefinement } from "./final-path-presentation.js";
 import { contigDatasetSlotAttr, createDatasetColorCatalog } from "./contig-colors.js";
 import { FINAL_PATH_SEGMENT_MIN_WIDTH_PX, resolveFinalPathVisualLayouts } from "./final-path-visual-layout.js";
@@ -1433,6 +1434,8 @@ export function renderFinalPathGraph({
     });
     const refBarRadius = (graphMetrics.barRadius / 2).toFixed(2);
     const refBarLabelY = (graphMetrics.refBarY + graphMetrics.textOffsetY).toFixed(2);
+    const refMarkY = (graphMetrics.refBarY + 1).toFixed(2);
+    const refMarkHeight = Math.max(1, graphMetrics.refBarHeight - 2).toFixed(2);
     const refBarRects = refMembersNormalized.members
       .map((member) => {
         const x = (innerWidth * (member.segmentStartBp - 1)) / domainSpanBp;
@@ -1447,11 +1450,39 @@ export function renderFinalPathGraph({
         const titleNode = !controlledTooltips
           ? `<title>${escapeHtml(refTooltip)}</title>`
           : "";
+        const renderRefMarks = (marks, kind) => {
+          if (!Array.isArray(marks) || marks.length === 0 || !(memberLenBp > 0)) return "";
+          const filtered = kind === "tel"
+            ? marks.filter((mark) => isDisplayableTelomereMark(mark, memberLenBp))
+            : marks;
+          return filtered
+            .map((mark) => {
+              const start = normalizePositiveInt(mark?.ctgStart ?? mark?.ctg_start ?? mark?.startBp ?? mark?.start_bp);
+              const end = normalizePositiveInt(mark?.ctgEnd ?? mark?.ctg_end ?? mark?.endBp ?? mark?.end_bp);
+              if (!start || !end || end < start || start > memberLenBp) return "";
+              const high = Math.min(end, memberLenBp);
+              const ink = markerBarRect({ start: start - 1, end: high }, memberLenBp, { x, width });
+              const markTooltip = kind === "tel"
+                ? buildTelomereMarkerTooltip(mark, { ctgStart: start, ctgEnd: high })
+                : buildCentromereMarkerTooltip(mark, { ctgStart: start, ctgEnd: high, i18n: { trackControls: trackLabels } });
+              const markClass = kind === "tel" ? "track-telomere-marker" : "track-centromere-marker";
+              const markTooltipAttr = controlledTooltips
+                ? ` data-app-tooltip="${escapeAttr(markTooltip)}"`
+                : "";
+              const markTitleNode = !controlledTooltips
+                ? `<title>${escapeHtml(markTooltip)}</title>`
+                : "";
+              return `<rect class="${markClass}" data-path-mark="${kind}" data-final-path-ref-mark="${kind}" x="${ink.x.toFixed(2)}" y="${refMarkY}" width="${ink.width.toFixed(2)}" height="${refMarkHeight}" rx="1.5" ry="1.5" fill="${markerColors[kind]}" fill-opacity="0.92"${markTooltipAttr}>${markTitleNode}</rect>`;
+            })
+            .filter(Boolean)
+            .join("");
+        };
+        const refMarkNodes = `${renderRefMarks(member.centromereMarks, "cen")}${renderRefMarks(member.telomereMarks, "tel")}`;
         const labelFits = memberName && width >= estimateGraphTextWidth(memberName) + 12;
         const labelNode = labelFits
           ? `<text class="track-ctg-label is-ref final-path-ref-bar-label" x="${(x + (width / 2)).toFixed(2)}" y="${refBarLabelY}" text-anchor="middle" pointer-events="none">${escapeHtml(memberName)}</text>`
           : "";
-        return `<rect class="final-path-ref-bar" x="${x.toFixed(2)}" y="${graphMetrics.refBarY.toFixed(2)}" width="${width.toFixed(2)}" height="${graphMetrics.refBarHeight.toFixed(2)}" rx="${refBarRadius}" ry="${refBarRadius}" aria-label="${escapeAttr(refTooltip)}" data-final-path-ref-name="${escapeAttr(memberName)}" data-final-path-ref-start-bp="${member.segmentStartBp}" data-final-path-ref-end-bp="${member.segmentEndBp}"${tooltipAttr}>${titleNode}</rect>${labelNode}`;
+        return `<rect class="final-path-ref-bar" x="${x.toFixed(2)}" y="${graphMetrics.refBarY.toFixed(2)}" width="${width.toFixed(2)}" height="${graphMetrics.refBarHeight.toFixed(2)}" rx="${refBarRadius}" ry="${refBarRadius}" aria-label="${escapeAttr(refTooltip)}" data-final-path-ref-name="${escapeAttr(memberName)}" data-final-path-ref-start-bp="${member.segmentStartBp}" data-final-path-ref-end-bp="${member.segmentEndBp}"${tooltipAttr}>${titleNode}</rect>${refMarkNodes}${labelNode}`;
       })
       .join("");
     refTrackNodes = `<g class="final-path-ref-track" data-final-path-ref-track="1">${refBarRects}</g>`;

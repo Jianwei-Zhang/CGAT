@@ -124,6 +124,12 @@ export function normalizeFinalPathReferenceMembers(
       segmentEndBp: derivedEndBp,
       referenceChrId: positiveSafeInt(member.referenceChrId),
       referenceChrName: memberChrName || parentChrName,
+      ...(Array.isArray(member.telomereMarks) && member.telomereMarks.length > 0
+        ? { telomereMarks: member.telomereMarks }
+        : {}),
+      ...(Array.isArray(member.centromereMarks) && member.centromereMarks.length > 0
+        ? { centromereMarks: member.centromereMarks }
+        : {}),
     });
   }
   parsed.sort((a, b) => a.segmentStartBp - b.segmentStartBp || a.segmentEndBp - b.segmentEndBp);

@@ -146,6 +146,64 @@ test("composition canvas projects each reference member against the paired conti
   assert.match(html, /data-subview-hit-key="reference:assembly:1\|ref:Chr01:900-1200\|ref-hit-1"/);
 });
 
+test("Local View composition and pair modes render Ref Cen and Tel markers and honor visibility toggles", () => {
+  const refMember = {
+    assemblyCtgId: 9201,
+    name: "Chr01:1-1000",
+    referenceChrName: "Chr01",
+    segmentStartBp: 1,
+    segmentEndBp: 1000,
+    anchorStart: 1,
+    totalLength: 1000,
+    lengthBp: 1000,
+    refOrient: "+",
+    telomereMarks: [
+      { ruleId: "ref_tel_local", motif: "TTTAGGG", minRepeat: 15, repeatCount: 20, startBp: 1, endBp: 140, ctgStart: 1, ctgEnd: 140, strand: "+" },
+    ],
+    centromereMarks: [
+      { cenId: "ref_cen_local", queryName: "Chr01_cen_local", startBp: 450, endBp: 550, ctgStart: 450, ctgEnd: 550, strand: "+", identity: 97.5 },
+    ],
+    hits: [],
+  };
+  const candidates = buildSubviewCompositionCandidates({
+    primaryDatasetId: 1,
+    allChrCtgs: [{ assemblyCtgId: 1, datasetId: 1, name: "ctg1", lengthBp: 1000, hits: [] }],
+    refCtgs: [refMember],
+  });
+  const composition = normalizeSubviewComposition({
+    members: [
+      { ...candidates[0], lane: "top", xBp: 0 },
+      { ...candidates[1], lane: "bottom", xBp: 0 },
+    ],
+  });
+  const state = compositionState(composition, candidates);
+  state.assembly.trackView = { showTelomeres: true, showCentromeres: false };
+  const compHtml = renderAssemblyPage(state);
+  assert.match(compHtml, /data-subview-panel="1" data-show-centromeres="false" data-show-telomeres="true"/);
+  assert.match(compHtml, /data-telomere-rule-id="ref_tel_local"[\s\S]*?data-telomere-contig-id="9201"/);
+  assert.match(compHtml, /data-centromere-cen-id="ref_cen_local"[\s\S]*?data-centromere-contig-id="9201"/);
+
+  // Pair (2-contig) mode with Ref track member also renders Ref Cen & Tel marks.
+  const pairState = compositionState(null, []);
+  pairState.assembly.refTrackMembers = [refMember];
+  pairState.assembly.chrCtgs = [{ assemblyCtgId: 1, datasetId: 1, name: "ctg1", totalLength: 1000, lengthBp: 1000, anchorStart: 1, refOrient: "+", hits: [] }];
+  pairState.assembly.trackView = { showTelomeres: false, showCentromeres: true };
+  pairState.assembly.subview = {
+    mode: "2-contig",
+    summary: {
+      mode: "2-contig",
+      selections: [
+        { role: "primary", contigId: 1 },
+        { role: "ref", contigId: 9201 },
+      ],
+    },
+  };
+  const pairHtml = renderAssemblyPage(pairState);
+  assert.match(pairHtml, /data-subview-panel="1" data-show-centromeres="true" data-show-telomeres="false"/);
+  assert.match(pairHtml, /data-telomere-rule-id="ref_tel_local"[\s\S]*?data-telomere-contig-id="9201"/);
+  assert.match(pairHtml, /data-centromere-cen-id="ref_cen_local"[\s\S]*?data-centromere-contig-id="9201"/);
+});
+
 test("saved members become unavailable only after candidate loading has completed", () => {
   const composition = normalizeSubviewComposition({
     members: [{

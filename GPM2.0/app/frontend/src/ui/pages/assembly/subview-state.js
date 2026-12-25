@@ -1041,6 +1041,8 @@ export function buildRefSubviewCtgPool(refTrackMembers, { datasetId = null } = {
         startBp: segmentStartBp,
         endBp: segmentEndBp,
         refOrient: String(item?.refOrient || "+") === "-" ? "-" : "+",
+        ...(Array.isArray(item?.telomereMarks) ? { telomereMarks: item.telomereMarks } : {}),
+        ...(Array.isArray(item?.centromereMarks) ? { centromereMarks: item.centromereMarks } : {}),
         ...(hasDeferredReferenceHits(item)
           ? { referenceDatasetId: normalizeSupportDatasetId(datasetId) }
           : { hits: filterRefTrackHitsByDataset(item?.hits, datasetId) }),

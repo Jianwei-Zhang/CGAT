@@ -1629,6 +1629,16 @@ function renderAssemblyTracks(args) {
       }) + 4 <= nextRect.x + 4;
       const slotToken = getSubviewSlotToken(subview, "ref", member.assemblyCtgId);
       const slotClass = slotToken ? " is-subview-selected" : "";
+      const refEndMarkers = renderEndMarkers({
+        ctg: { ...member, lengthBp: member.totalLength },
+        rect,
+        y: refRowLayout.barY,
+        barHeight: TRACK_BAR_HEIGHT,
+        flipped: member.refOrient === "-",
+        i18n,
+        escapeAttr,
+        escapeHtml,
+      });
       return `
         <g
           class="track-ctg-group${slotClass}"
@@ -1673,6 +1683,11 @@ function renderAssemblyTracks(args) {
           ${
             slotToken
               ? `<text class="track-slot-badge" x="${(rect.x + rect.width - 8).toFixed(2)}" y="${(refRowLayout.barY + TRACK_TEXT_OFFSET_Y).toFixed(2)}">${escapeHtml(slotToken)}</text>`
+              : ""
+          }
+          ${
+            refEndMarkers
+              ? `<g class="track-annotation-markers" data-track-annotation-markers="1">${refEndMarkers}</g>`
               : ""
           }
         </g>

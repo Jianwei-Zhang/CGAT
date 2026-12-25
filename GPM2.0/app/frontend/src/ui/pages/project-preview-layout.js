@@ -77,8 +77,47 @@ export function layoutProjectPreviewCard(card, viewportWidth) {
   const refPatches = card.refHighlights.map(patch => ({ ...patch,
     start: reference.reverse ? card.refLength - patch.end : patch.start,
     end: reference.reverse ? card.refLength - patch.start : patch.end }));
+  const refBar = body(reference.start, card.refLength, refPatches, true);
+  if (card.hasReference && reference.marks?.length && card.refLength > 0) {
+    const refStart = Math.max(card.domain.start, reference.start);
+    const refEnd = Math.min(card.domain.end, reference.start + card.refLength);
+    if (refEnd > refStart && refBar.width > 0) {
+      const visibleStartLocal = refStart - reference.start;
+      const visibleEndLocal = refEnd - reference.start;
+      const visibleSpan = Math.max(1, visibleEndLocal - visibleStartLocal);
+      const visibleMarks = reference.marks.filter(m => m.end > visibleStartLocal && m.start < visibleEndLocal);
+      if (visibleMarks.length) {
+        const anchors = [[visibleStartLocal, refBar.x], [visibleEndLocal, refBar.x + refBar.width],
+          ...refBar.highlights
+            .filter(h => h.patch.end > visibleStartLocal && h.patch.start < visibleEndLocal)
+            .flatMap(h => [
+              [Math.max(visibleStartLocal, h.patch.start), h.x],
+              [Math.min(visibleEndLocal, h.patch.end), h.x + h.width],
+            ])].sort((a, b) => a[0] - b[0]);
+        const monotone = anchors.every((p, i) => !i || anchors[i - 1][1] <= p[1]);
+        const position = bp => {
+          const j = anchors.findIndex(([n]) => n >= bp);
+          if (!monotone || j < 0) return refBar.x + (bp - visibleStartLocal) / visibleSpan * refBar.width;
+          if (!j || bp === anchors[j][0]) return anchors[j][1];
+          const [a, x] = anchors[j - 1], [b, y] = anchors[j];
+          return b === a ? x : x + (bp - a) / (b - a) * (y - x);
+        };
+        refBar.marks = visibleMarks.map(m => {
+          const start = Math.max(visibleStartLocal, m.start);
+          const end = Math.min(visibleEndLocal, m.end);
+          return {
+            kind: m.kind,
+            ...markerBarRect({
+              start: position(start) - refBar.x,
+              end: position(end) - refBar.x,
+            }, refBar.width || 1, refBar),
+          };
+        });
+      }
+    }
+  }
   return { paths,
-    reference: body(reference.start, card.refLength, refPatches, true),
+    reference: refBar,
     tracks: card.tracks.map(track => track.positioned.map(item => {
       const bar = body(item.start, item.length, item.highlights);
       if (item.marks?.length) {

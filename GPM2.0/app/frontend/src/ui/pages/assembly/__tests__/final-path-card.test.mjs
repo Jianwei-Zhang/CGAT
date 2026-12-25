@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { renderFinalPathCard, renderFinalPathGraph } from "../final-path-card.js";
+import { buildViewportScopedSvgMarkup } from "../final-path-export-runtime.js";
 import { buildFinalPathReferenceLocatorTupleKey } from "../final-path-reference.js";
 import { renderDegapJobCard, renderDegapRuntime } from "../degap-card.js";
 import { readStylesheetTree } from "../../../../styles/__tests__/style-test-support.mjs";
@@ -2184,4 +2185,76 @@ test("dual-track Final Path switches to dense compound-path batches at >= 1000 r
   assert.deepEqual(indices, Array(hits.length).fill("0"));
   assert.doesNotMatch(html, /<polygon class="final-path-ref-ribbon/);
   assert.match(html, /1020/);
+});
+
+test("dual-track Final Path renders Ref Cen and Tel marks with tooltips, toggle attrs, and export sanitization", () => {
+  const refMember = {
+    name: "Chr01:1-100000",
+    referenceChrName: "Chr01",
+    segmentStartBp: 1,
+    segmentEndBp: 100000,
+    telomereMarks: [
+      { ruleId: "fp_ref_tel", motif: "TTTAGGG", minRepeat: 15, repeatCount: 22, startBp: 1, endBp: 154, ctgStart: 1, ctgEnd: 154, strand: "+" },
+    ],
+    centromereMarks: [
+      { cenId: "fp_ref_cen", queryName: "Chr01_cen", startBp: 48000, endBp: 52000, ctgStart: 48000, ctgEnd: 52000, strand: "+", identity: 99.1 },
+    ],
+  };
+  const seg = {
+    segmentId: "seg-1",
+    type: "ctg",
+    datasetName: "DS1",
+    ctgName: "ctg1",
+    overallLen: 100000,
+    start: 1,
+    end: 100000,
+  };
+  const controlledHtml = renderFinalPathGraph({
+    ...createDeps(),
+    finalPathEntry: { mode: "segments", chrName: "Chr01", totalLength: 100000, segments: [seg] },
+    trackControls: { showTelomeres: true, showCentromeres: false },
+    trackViewportPx: 1000,
+    controlledTooltips: true,
+    trackLabels: { centromereMarkers: "Cen" },
+    referenceView: {
+      available: true,
+      enabled: true,
+      parentChrName: "Chr01",
+      targetChrName: "Chr01",
+      chrLength: 100000,
+      refMembers: [refMember],
+      status: "ready",
+      itemsByTupleKey: new Map(),
+    },
+  });
+  assert.match(controlledHtml, /data-show-centromeres="false" data-show-telomeres="true"/);
+  const refTrack = controlledHtml.match(/<g class="final-path-ref-track" data-final-path-ref-track="1">([\s\S]*?)<\/g>/)?.[1] || "";
+  assert.match(refTrack, /class="track-telomere-marker" data-path-mark="tel" data-final-path-ref-mark="tel"[^>]*data-app-tooltip="TTTAGGG\|repeat=22\|range=1-154\|strand=\+"/);
+  assert.match(refTrack, /class="track-centromere-marker" data-path-mark="cen" data-final-path-ref-mark="cen"[^>]*data-app-tooltip="Cen\|Chr01_cen\|range=48000-52000\|identity=99\.1\|strand=\+"/);
+  // Ref track sits outside segment groups so horizontal Final Path segment drags never move Ref marks.
+  assert.doesNotMatch(refTrack, /data-final-path-segment-id=/);
+
+  const exportHtml = renderFinalPathGraph({
+    ...createDeps(),
+    finalPathEntry: { mode: "segments", chrName: "Chr01", totalLength: 100000, segments: [seg] },
+    trackControls: { showTelomeres: false, showCentromeres: true },
+    trackViewportPx: 1000,
+    controlledTooltips: false,
+    trackLabels: { centromereMarkers: "Cen" },
+    referenceView: {
+      available: true,
+      enabled: true,
+      parentChrName: "Chr01",
+      targetChrName: "Chr01",
+      chrLength: 100000,
+      refMembers: [refMember],
+      status: "ready",
+      itemsByTupleKey: new Map(),
+    },
+  });
+  const svgOnly = exportHtml.match(/<svg[\s\S]*<\/svg>/)?.[0] || "";
+  assert.match(svgOnly, /data-final-path-ref-mark="tel"[^>]*><title>TTTAGGG\|repeat=22\|range=1-154\|strand=\+<\/title><\/rect>/);
+  const scopedExport = buildViewportScopedSvgMarkup({ width: 1000, height: 216, scrollLeft: 0, scrollTop: 0, svgMarkup: svgOnly });
+  assert.doesNotMatch(scopedExport, /data-final-path-ref-mark="tel"/);
+  assert.match(scopedExport, /data-final-path-ref-mark="cen"/);
 });
