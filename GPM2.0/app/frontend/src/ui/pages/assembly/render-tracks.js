@@ -9,9 +9,11 @@ import { renderSubviewWorkspace } from "./render-subview-workspace.js";
 import { renderAssemblyLocalRestoreStatus } from "./assembly-detail-status.js";
 import { sourceIntervalProjectionAttrs } from "./source-interval-projection.js";
 import { renderMainAnchorFragments } from "./main-anchor-fragments.js";
-import { mainAlignmentKey, mainAlignmentEndpointKey, mainActiveAnchorKeys, renderMainAlignmentAnchors } from "./main-alignment-anchors.js";
+import { mainActiveAnchorKeys, renderMainBandAnchorLines, formatBandPointsAttr, resolveMainBandAnchors, resolveMainBandHitKey } from "./main-alignment-anchors.js";
 import { describeMainMemberLocalState, resolveMainMemberSourceRange, resolveMainMemberCardName } from "./main-member-local-state.js";
-import { bandBoundaryAnchors } from "./contig-split-boundary.js";
+import {
+  DENSE_MAIN_BAND_THRESHOLD, renderMainDenseHitSurfaces, resolveMainBandTooltipText,
+} from "./main-dense-hit-runtime.js";
 import { renderManualSplitMarkers } from "./source-fragment-layout.js";
 import { setTrackDragGroupOffsets } from "./source-fragment-drag.js";
 import { renderViewTickControl } from "./view-navigation-ui.js";
@@ -20,8 +22,8 @@ import { renderSourceGapConnections, sourceFragmentDragAttrs } from "./source-fr
 import { renderNRegionMarkersForTrackCtg } from "./n-region-markers.js";
 import { getGraphFontSize } from "../../../services/app-settings.js";
 import {
-  readHitIdentityPct, alignmentBandSvgAttrs, alignmentBandTooltipMetrics,
-  sortAlignmentBands, renderAlignmentIdentityLegend,
+  readHitIdentityPct, alignmentBandSvgAttrs,
+  renderAlignmentIdentityLegend,
 } from "./alignment-band-style.js";
 import { buildDualTrackModel, createReferenceRowPlacer, MIN_ADJACENT_GAP_PX } from "./track-layout.js";
 import { splitReferenceBandHit } from "./reference-band-segments.js";
@@ -83,7 +85,7 @@ import {
 import { formatBpIntervalEnUs } from "./number-format.js";
 import {
   buildEmptyTrackModelLike,
-  buildCollinearityBandPoints,
+  buildCollinearityBandVertices,
   buildTrackBpX,
   buildTrackHitRect,
   buildTrackHitRectWithinCtgDisplay,
@@ -707,9 +709,10 @@ function createRenderTracksRenderer(deps = {}) {
   return `
       <section class="assembly-track-content-stack">
         <section class="card assembly-main-view">
-          ${renderAssemblyStatusToast(assembly)}
+          ${options.layoutOnly ? "" : renderAssemblyStatusToast(assembly)}
           ${renderAssemblyTracks({
-            scopeControls: renderAssemblyScopeControls(state, combinedMemberChips),
+            layoutOnly: options.layoutOnly,
+            scopeControls: options.layoutOnly ? "" : renderAssemblyScopeControls(state, combinedMemberChips),
             model: trackModel,
             mainAnchorKeys: mainActiveAnchorKeys(assembly),
             hasPrimaryData: assembly.chrCtgs.length > 0,
@@ -2002,6 +2005,7 @@ function renderAssemblyTracks(args) {
     })
     .join("");
 
+  const corridors = new Map();
   const collinearityBandItems = rowLayouts
     .flatMap((layout) => {
       if (!layout.includeBands) {
@@ -2021,6 +2025,14 @@ function renderAssemblyTracks(args) {
           return [];
         }
         const ctgDisplayRect = resolveTrackCtgDisplayRect(layout, ctg, ctgIndex);
+        const ctgDisplayName = resolveTrackCtgDisplayName(ctg, ctg.assemblyCtgId, { datasetName: layout.datasetName });
+        const trackRole = layout.interactiveRole || layout.role;
+        const direction = layout.connectorDirection;
+        const ctgLaneTop = layout.laneTop + ctg.laneIndex * TRACK_LANE_HEIGHT + resolveTrackCtgVerticalOffset(layout, ctg.assemblyCtgId);
+        const top = direction === "down" ? ctgLaneTop + TRACK_BAR_HEIGHT : refRowLayout.barY + TRACK_BAR_HEIGHT;
+        const bottom = direction === "down" ? refRowLayout.barY : ctgLaneTop;
+        const corridor = corridors.get(layout.id);
+        corridors.set(layout.id, { top: Math.min(top, corridor?.top ?? top), bottom: Math.max(bottom, corridor?.bottom ?? bottom) });
         return hits.flatMap((hit) => {
           const hitBlockLength = normalizePositiveInt(hit?.blockLength ?? hit?.block_length) ?? 0;
           if (hitBlockLength < blockLength) {
@@ -2030,19 +2042,8 @@ function renderAssemblyTracks(args) {
           if (hitIdentityPct < minIdentityPct) {
             return [];
           }
-          const hitStartOffset = Number(hit?.ctgStart ?? hit?.ctg_start);
-          const hitEndOffset = Number(hit?.ctgEnd ?? hit?.ctg_end);
-          const refStartBp = Number(hit?.refStart ?? hit?.ref_start);
-          const refEndBp = Number(hit?.refEnd ?? hit?.ref_end);
-          if (
-            !Number.isFinite(hitStartOffset) ||
-            !Number.isFinite(hitEndOffset) ||
-            !Number.isFinite(refStartBp) ||
-            !Number.isFinite(refEndBp)
-          ) {
-            return [];
-          }
-          return splitReferenceBandHit(hit, resolvedRefTrackMembers, resolveTrackHitDisplayReversed(ctg, hit)).map((part) => {
+          const reversed = resolveTrackHitDisplayReversed(ctg, hit);
+          return splitReferenceBandHit(hit, resolvedRefTrackMembers, reversed).map((part) => {
             const hitStartOffset = Number(part.ctgStart ?? part.ctg_start);
             const hitEndOffset = Number(part.ctgEnd ?? part.ctg_end);
             const refStartBp = Number(part.refStart ?? part.ref_start);
@@ -2054,9 +2055,7 @@ function renderAssemblyTracks(args) {
               ctgEndOffset: hitEndOffset,
             });
             const refRect = resolveReferenceTrackHitRect(refStartBp, refEndBp);
-            const ctgVerticalOffset = resolveTrackCtgVerticalOffset(layout, ctg.assemblyCtgId);
-            const ctgLaneTop = layout.laneTop + ctg.laneIndex * TRACK_LANE_HEIGHT + ctgVerticalOffset;
-            const bandPoints = buildCollinearityBandPoints({
+            const bandPoints = buildCollinearityBandVertices({
               ctgRect,
               refRect,
               // Reference fragments can extend past the nominal ruler after
@@ -2067,10 +2066,8 @@ function renderAssemblyTracks(args) {
               refBottom: refRowLayout.barY + TRACK_BAR_HEIGHT,
               ctgTop: ctgLaneTop,
               ctgBottom: ctgLaneTop + TRACK_BAR_HEIGHT,
-              direction: layout.connectorDirection,
-              reversed: resolveTrackHitDisplayReversed(ctg, hit),
+              direction, reversed,
             });
-            const trackRole = layout.interactiveRole || layout.role;
             const phasedTrackId = trackRole === "phased"
               ? normalizeSupportDatasetId(layout.phasedTrackId ?? ctg.phasedTrackId)
               : null;
@@ -2078,14 +2075,13 @@ function renderAssemblyTracks(args) {
               ? normalizeSupportDatasetId(ctg.phasedTrackItemId)
               : null;
             return {
-              mainEndpointKeys: Object.fromEntries(["left", "right"].map((edge) => [edge,
-                mainAlignmentEndpointKey(selectedChrName, ctg, hit, edge, trackRole, layout.datasetId ?? ctg.datasetId)])),
-              mainHitKey: ["primary", "support"].includes(trackRole) && !part.referenceProjectionApproximate
+              selectedChrName, ctg, hit, datasetId: layout.datasetId ?? ctg.datasetId,
+              direction, reversed, ctgDisplayName, hitStartOffset, hitEndOffset, hitBlockLength,
+              approximateLabel: i18n.trackControls.approximateReferenceProjection,
+              canAnchor: (trackRole === "primary" || trackRole === "support") && !part.referenceProjectionApproximate
                 && Number.isSafeInteger(Number(hit.queryStart ?? hit.query_start))
-                && Number.isSafeInteger(Number(hit.queryEnd ?? hit.query_end))
-                ? mainAlignmentKey(selectedChrName, ctg, hit, trackRole, layout.datasetId ?? ctg.datasetId) : "",
+                && Number.isSafeInteger(Number(hit.queryEnd ?? hit.query_end)),
               identityPct: readHitIdentityPct(hit),
-              tooltipText: `${resolveTrackCtgDisplayName(ctg, ctg.assemblyCtgId, { datasetName: layout.datasetName }) || ctg.assemblyCtgId}: ${Math.round(hitStartOffset)}–${Math.round(hitEndOffset)} | ${selectedChrName}: ${refStartBp}–${refEndBp} | ${alignmentBandTooltipMetrics({ identityPct: readHitIdentityPct(hit), alignLength: hitBlockLength })}${part.referenceProjectionApproximate ? ` | ${i18n.trackControls.approximateReferenceProjection}` : ""}`,
               refStartBp,
               refEndBp,
               queryStart: Number(hit.queryStart ?? hit.query_start),
@@ -2101,7 +2097,6 @@ function renderAssemblyTracks(args) {
                 ? String(layout.phasedHaplotypeKey || ctg.phasedHaplotypeKey || "").trim()
                 : "",
               points: bandPoints,
-              anchors: bandBoundaryAnchors(bandPoints, layout.connectorDirection, resolveTrackHitDisplayReversed(ctg, hit)),
             };
           });
         });
@@ -2109,8 +2104,16 @@ function renderAssemblyTracks(args) {
     })
     .filter(Boolean);
   const mainAnchorKeys = args.mainAnchorKeys || new Set();
-  const collinearityBands = sortAlignmentBands(collinearityBandItems)
-    .map((band) => {
+  // Keep numeric geometry and defer strings/keys until a dense hit is used.
+  const denseMain = collinearityBandItems.length >= DENSE_MAIN_BAND_THRESHOLD;
+  collinearityBandItems.sort((a, b) => (a.identityPct ?? -1) - (b.identityPct ?? -1));
+  const collinearityBands = denseMain
+    ? renderMainDenseHitSurfaces({ x: renderViewBoxMinX, width: renderInnerWidth, corridors: [...corridors.values()] })
+    : collinearityBandItems.map((band) => {
+      resolveMainBandHitKey(band);
+      resolveMainBandAnchors(band);
+      resolveMainBandTooltipText(band);
+      band.points = formatBandPointsAttr(band.points);
       const phasedBandAttrs = band.trackRole === "phased"
         ? ` data-band-phased-track-id="${band.phasedTrackId || 0}" data-band-phased-track-item-id="${band.phasedTrackItemId || 0}" data-band-phased-haplotype-key="${escapeAttr(band.phasedHaplotypeKey || "")}"`
         : "";
@@ -2120,8 +2123,8 @@ function renderAssemblyTracks(args) {
     })
     .join("");
 
-  const mainAlignmentAnchors = collinearityBandItems.map((band) =>
-    renderMainAlignmentAnchors(band, mainAnchorKeys, escapeAttr)).join("");
+  const lines = renderMainBandAnchorLines(collinearityBandItems, mainAnchorKeys, escapeAttr, denseMain);
+  const mainAlignmentAnchors = denseMain ? `<g data-main-dense-active-anchors="1">${lines}</g>` : lines;
 
   const sourceGapConnections = rowLayouts.map((layout) => renderSourceGapConnections(
     layout.trackModel.ctgs.filter((ctg) => !(isTrackCtgHidden(layout, ctg.assemblyCtgId)))
@@ -2293,6 +2296,58 @@ function renderAssemblyTracks(args) {
     ${refMemberBlocks}
   `;
 
+  const layoutMarkup = `
+      <div class="assembly-track-layout">
+        ${renderAlignmentIdentityLegend(i18n.trackControls, escapeAttr)}
+        <div class="assembly-track-label-column" data-main-track-labels style="width:${LABEL_COLUMN_WIDTH_PX}px;height:${contentBottom}px;--track-label-row-height:${TRACK_LABEL_ROW_HEIGHT}px">
+          ${labelRows}
+        </div>
+        <div
+          class="assembly-track-scroll"
+          data-track-role="primary"
+          ${denseMain ? 'data-main-band-rendering="dense"' : ""}
+          data-view-navigation-content="${hasNavigableTrackContent ? "1" : "0"}"
+          data-view-navigation-start-bp="${visualWindowStart + renderMinX * visualDomainSpanBp / innerWidth}"
+          data-view-navigation-end-bp="${visualWindowStart + renderMaxX * visualDomainSpanBp / innerWidth}"
+          data-focus-center="${focusCenterContentX}"
+          data-focus-start="${focusStartContentX}"
+          data-track-window-start-bp="${visualWindowStart}"
+          data-track-domain-span-bp="${visualDomainSpanBp}"
+          data-track-inner-width="${innerWidth}"
+          data-track-viewbox-min-x="${renderViewBoxMinX}"
+        >
+          ${renderTrackBandCanvasLayer({
+            sceneKind: "main-track",
+            denseMain,
+            width: renderInnerWidth,
+            height: contentBottom,
+            viewBoxMinX: renderViewBoxMinX,
+            bands: collinearityBandItems,
+          })}
+          <svg class="assembly-track-svg" data-track-band-svg-overlay="1" width="${renderInnerWidth}" height="${contentBottom}" viewBox="${renderViewBoxMinX} 0 ${renderInnerWidth} ${contentBottom}" preserveAspectRatio="xMinYMin meet">
+            <line class="track-ruler-line" x1="${refTrackX.toFixed(2)}" y1="${rulerTop}" x2="${(refTrackX + refTrackWidth).toFixed(2)}" y2="${rulerTop}" />
+            ${tickLines}
+            ${collinearityBands}
+            ${mainAlignmentAnchors}
+            ${renderGrtResultOverlayGroup({
+              layer: "evidence",
+              markup: grtResultContext?.mainEnabled ? grtResultScene.evidenceMarkup : "",
+              escapeAttr,
+            })}
+            ${sourceGapConnections}
+            ${rowBlocks}
+            ${refRow}
+            ${renderGrtResultOverlayGroup({
+              layer: "junction",
+              markup: grtResultContext?.mainEnabled ? grtResultScene.junctionMarkup : "",
+              escapeAttr,
+            })}
+          </svg>
+        </div>
+      </div>
+  `;
+  if (args.layoutOnly) return `<div class="assembly-track-unified">${layoutMarkup}</div>`;
+
   const createPhasedTrackButton = renderCreatePhasedTrackButton({
     phasedAssemblyEnabled,
     phasedTrackCount: phasedChrTracks.length,
@@ -2332,52 +2387,7 @@ function renderAssemblyTracks(args) {
       ${renderAssemblyMainViewHeader({ scopeControls, inlineControls, i18n,
         sceneVisible: grtResultScene.hasVisibleResult })}
       ${grtResultToastMarkup}
-      <div class="assembly-track-layout">
-        ${renderAlignmentIdentityLegend(i18n.trackControls, escapeAttr)}
-        <div class="assembly-track-label-column" data-main-track-labels style="width:${LABEL_COLUMN_WIDTH_PX}px;height:${contentBottom}px;--track-label-row-height:${TRACK_LABEL_ROW_HEIGHT}px">
-          ${labelRows}
-        </div>
-        <div
-          class="assembly-track-scroll"
-          data-track-role="primary"
-          data-view-navigation-content="${hasNavigableTrackContent ? "1" : "0"}"
-          data-view-navigation-start-bp="${visualWindowStart + renderMinX * visualDomainSpanBp / innerWidth}"
-          data-view-navigation-end-bp="${visualWindowStart + renderMaxX * visualDomainSpanBp / innerWidth}"
-          data-focus-center="${focusCenterContentX}"
-          data-focus-start="${focusStartContentX}"
-          data-track-window-start-bp="${visualWindowStart}"
-          data-track-domain-span-bp="${visualDomainSpanBp}"
-          data-track-inner-width="${innerWidth}"
-          data-track-viewbox-min-x="${renderViewBoxMinX}"
-        >
-          ${renderTrackBandCanvasLayer({
-            sceneKind: "main-track",
-            width: renderInnerWidth,
-            height: contentBottom,
-            viewBoxMinX: renderViewBoxMinX,
-            bands: collinearityBandItems,
-          })}
-          <svg class="assembly-track-svg" data-track-band-svg-overlay="1" width="${renderInnerWidth}" height="${contentBottom}" viewBox="${renderViewBoxMinX} 0 ${renderInnerWidth} ${contentBottom}" preserveAspectRatio="xMinYMin meet">
-            <line class="track-ruler-line" x1="${refTrackX.toFixed(2)}" y1="${rulerTop}" x2="${(refTrackX + refTrackWidth).toFixed(2)}" y2="${rulerTop}" />
-            ${tickLines}
-            ${collinearityBands}
-            ${mainAlignmentAnchors}
-            ${renderGrtResultOverlayGroup({
-              layer: "evidence",
-              markup: grtResultContext?.mainEnabled ? grtResultScene.evidenceMarkup : "",
-              escapeAttr,
-            })}
-            ${sourceGapConnections}
-            ${rowBlocks}
-            ${refRow}
-            ${renderGrtResultOverlayGroup({
-              layer: "junction",
-              markup: grtResultContext?.mainEnabled ? grtResultScene.junctionMarkup : "",
-              escapeAttr,
-            })}
-          </svg>
-        </div>
-      </div>
+      ${layoutMarkup}
       ${supportDsCtgLenRulesDialog}
     </div>
   `;
@@ -2492,8 +2502,9 @@ export function renderAssemblyMainTab(state, deps = {}) {
   return createRenderTracksRenderer(deps).renderAssemblyMainTab(state);
 }
 
-export function renderAssemblyMainTrackSections(state, deps = {}) {
+export function renderAssemblyMainTrackSections(state, deps = {}, { layoutOnly = false } = {}) {
   return createRenderTracksRenderer(deps).renderAssemblyMainTab(state, {
+    layoutOnly,
     includeFinalPath: false,
     includeSubview: false,
   });

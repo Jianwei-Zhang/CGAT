@@ -52,7 +52,7 @@ function fixture({ role = "primary", count = 2, canvasAvailable = true, dark = f
     if (selector === `[data-track-contig-id="1"][data-track-role="${role}"]`) return [group];
     if (selector === `[data-track-contig-id="2"][data-track-role="${role}"]`) return [sibling];
     if (selector === `[data-band-track-role="${role}"][data-band-contig-id="2"]`) return [bands[1]];
-    if (selector === `[data-band-track-role="${role}"][data-band-contig-id="1"]`) return [bands[0], active, hidden, hitZone];
+    if (selector === `[data-band-track-role="${role}"][data-band-contig-id="1"]`) return [bands[0], active, hidden, hitZone].filter(Boolean);
     const preview = selector.match(/^\[([^=]+)='1'\]$/);
     return preview ? all.filter(item => item.hasAttribute(preview[1])) : [];
   };
@@ -139,4 +139,23 @@ for (const role of ["primary", "support"]) test(`Main ${role} selected fragments
   assert.deepEqual(f.paints.at(-1).points, f.paints.at(-2).points);
   handle.restore();
   assert.equal(f.sibling.getAttribute("transform"), "translate(7 0)");
+});
+
+for (const role of ["primary", "support"]) test(`dense ${role} drag uses viewport-sized paint and moves only the selected contig edge`, () => {
+  const f = fixture({ count: 0, role });
+  f.scroll.setAttribute("data-main-band-rendering", "dense");
+  f.scroll.clientWidth = 190; f.scroll.scrollLeft = 100;
+  f.svg.setAttribute("width", "60000"); f.svg.setAttribute("viewBox", "-100 0 60000 80");
+  const bands = [1, 2].map(contigId => ({ contigId, trackRole: role, direction: role === "support" ? "down" : "up",
+    identityPct: 99, points: [[10,20],[30,20],[80,60],[50,60]] }));
+  const scene = { textContent: JSON.stringify({ bands }) };
+  const query = f.scroll.querySelector;
+  f.scroll.querySelector = selector => selector.includes("canvas-layer") ? { querySelector: () => scene } : query(selector);
+  const handle = f.create();
+  handle.update(20);
+  assert.equal(f.children[0].style.width, "190px");
+  assert.equal(f.children[0].style.left, "100px");
+  assert.deepEqual(f.paints[0].points, role === "support" ? [[30,20],[50,20],[80,60],[50,60]] : [[10,20],[30,20],[100,60],[70,60]]);
+  assert.deepEqual(f.paints[1].points, bands[1].points);
+  handle.restore(); assert.equal(f.children.length, 0);
 });

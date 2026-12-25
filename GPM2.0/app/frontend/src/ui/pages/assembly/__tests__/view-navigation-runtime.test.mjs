@@ -833,3 +833,66 @@ test("dragging overview right edge reaches full range even when zooming out expa
     assert.equal(view.selection.style.width, "100%");
   } finally { h.dispose(); }
 });
+
+function denseMain(h) {
+  const { scroll } = h.views.primary;
+  const layers = [{ style: { transform: "", transformOrigin: "" } }, { style: { transform: "", transformOrigin: "" } }];
+  scroll.dataset.mainBandRendering = "dense";
+  scroll.querySelectorAll = () => layers;
+  return layers;
+}
+
+test("dense Ctrl wheel projects both layers and overview across frames, then commits one layout-only range on idle", async () => {
+  const h = harness(), layers = denseMain(h), view = h.views.primary;
+  const commits = [];
+  h.deps.rerenderAssemblyMainTab = (_root, _store, options) => commits.push(options);
+  const initial = view.selection.style.width;
+  try {
+    for (let i = 0; i < 4; i++) {
+      h.root.emit("wheel", h.event(view.scroll, { ctrlKey: true, deltaY: -24 })); h.flush();
+      assert.equal(h.writes, 0);
+      assert.match(layers[0].style.transform, /translate3d.*scaleX/);
+      assert.equal(layers[1].style.transform, layers[0].style.transform);
+    }
+    assert.ok(parseFloat(view.selection.style.width) < parseFloat(initial));
+    await new Promise(resolve => setTimeout(resolve, 125));
+    assert.deepEqual(commits, [{ layoutOnly: true }]);
+    assert.equal(h.writes, 1);
+    assert.equal(layers[0].style.transform, "");
+    assert.equal(view.scroll.dataset.zoomPreview, undefined);
+  } finally { h.dispose(); }
+});
+
+for (const kind of ["left", "right"]) for (const cancel of [true, false]) {
+  test(`dense ${kind} handle previews until ${cancel ? "cancel" : "release"} without rebuilding per frame`, () => {
+    const h = harness(), layers = denseMain(h), view = h.views.primary;
+    try {
+      const target = { dataset: { viewNavEdge: kind }, closest(selector) {
+        return selector === "[data-view-navigation]" ? view.bar : selector === "[data-view-nav-edge]" ? this : null;
+      } };
+      h.root.emit("pointerdown", h.event(target));
+      for (const clientX of [210, 220, 230]) {
+        h.win.emit("pointermove", h.event(h.root, { clientX })); h.flush();
+        assert.equal(h.renders, 0); assert.equal(view.scroll.dataset.zoomPreview, "1");
+      }
+      h.win.emit(cancel ? "pointercancel" : "pointerup", h.event(h.root, { clientX: 230 }));
+      assert.equal(h.renders, cancel ? 0 : 1);
+      assert.equal(layers[1].style.transform, "");
+      assert.equal(view.scroll.dataset.zoomPreview, undefined);
+    } finally { h.dispose(); }
+  });
+}
+
+test("Main route capture toggles an edge only on a stationary click; layout rebind and pan cannot duplicate it", () => {
+  const h = harness(), view = h.views.primary, calls = [];
+  h.deps.toggleMainAlignmentAnchor = (_root, _store, context) => calls.push(context);
+  try {
+    h.bind(); h.bind();
+    const edge = { getAttribute: key => key === "data-main-alignment-key" ? "hit" : "left",
+      closest(selector) { return selector === "[data-main-alignment-key]" ? this : view.scroll.closest(selector); } };
+    h.root.emit("pointerdown", h.event(edge)); h.win.emit("pointerup", h.event(h.root));
+    h.root.emit("pointerdown", h.event(edge)); h.win.emit("pointermove", h.event(h.root, { clientX: 160 }));
+    h.win.emit("pointerup", h.event(h.root, { clientX: 160 }));
+    assert.deepEqual(calls, [{ hitKey: "hit", edge: "left" }]);
+  } finally { h.dispose(); }
+});

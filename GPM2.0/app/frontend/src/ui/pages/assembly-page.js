@@ -167,7 +167,7 @@ import {
   bindStickyCtgLabels as bindStickyCtgLabelsImpl,
 } from "./assembly/sticky-ctg-label-runtime.js";
 import {
-  bindBandCanvasRuntime as bindBandCanvasRuntimeImpl,
+  bindBandCanvasRuntime as bindBandCanvasRuntimeImpl, readMainTrackBandRecords,
 } from "./assembly/band-canvas-runtime.js";
 import {
   bindSubviewRulerRuntime as bindSubviewRulerRuntimeImpl,
@@ -386,8 +386,8 @@ const renderTracksDeps = {
 function renderAssemblyMainTab(state) {
   return renderAssemblyMainTabImpl(state, renderTracksDeps);
 }
-function renderAssemblyMainTrackSections(state) {
-  return renderAssemblyMainTrackSectionsImpl(state, renderTracksDeps);
+function renderAssemblyMainTrackSections(state, options) {
+  return renderAssemblyMainTrackSectionsImpl(state, renderTracksDeps, options);
 }
 const {
   renderAssemblyConfirmModal,
@@ -1101,6 +1101,7 @@ function createAssemblyPageBindingDeps(options = {}) {
       store,
       { rerender: rerenderImpl },
     ),
+    toggleMainAlignmentAnchor,
     bindAssemblyContextMenu: (host, store) => bindAssemblyContextMenuImpl(host, store, contextMenuRuntimeDeps),
     bindCtgActions: (host, store) => bindCtgActionsImpl(host, store, {
       ...ctgActionsRuntimeDeps,
@@ -2059,13 +2060,14 @@ function rerenderAssemblyMainTab(host, store, { preserveTrackGeometry = false, m
     return;
   }
   const template = doc.createElement("template");
+  const replaceLayout = layoutOnly && !preserveTrackGeometry && Boolean(routeHost.querySelector?.(".assembly-track-unified .assembly-track-layout"));
   template.innerHTML = membersOnly
     ? renderAssemblyMainMembersPanelImpl(store.getState(), renderTracksDeps)
-    : renderAssemblyMainTrackSections(store.getState());
+    : renderAssemblyMainTrackSections(store.getState(), { layoutOnly: replaceLayout });
   const nextContent = template.content;
   const selectors = membersOnly ? [".assembly-members-panel"] : preserveTrackGeometry
     ? [".main-view-history-controls"]
-    : layoutOnly && routeHost.querySelector?.(".assembly-track-unified .assembly-track-layout")
+    : replaceLayout
       ? [".assembly-track-unified .assembly-track-layout"]
       : [".assembly-track-unified"];
   const replacedNodes = selectors.map((selector) =>
@@ -2900,8 +2902,8 @@ export function __testRerenderAssemblyPage(host, store) {
   return rerender(host, store);
 }
 
-export function __testRenderAssemblyMainTrackSections(state) {
-  return renderAssemblyMainTrackSections(state);
+export function __testRenderAssemblyMainTrackSections(state, options) {
+  return renderAssemblyMainTrackSections(state, options);
 }
 
 export function __testRenderAssemblyFinalPathCard(state) {
@@ -3566,7 +3568,7 @@ async function toggleMainAlignmentAnchor(host, store, context) {
   const assembly = toggleMainAlignmentAnchorState(state.assembly, context);
   if (!assembly) return false;
   store.setState({ assembly });
-  patchMainAlignmentAnchors(host, assembly);
+  patchMainAlignmentAnchors(host, assembly, { readDenseBands: readMainTrackBandRecords });
   patchMainAnchorFragments(host, assembly, escapeHtml);
   persistProjectAssemblyViewStateFromStore(host, store);
   return true;

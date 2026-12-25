@@ -143,3 +143,21 @@ for (const subview of [false, true]) test(`full-range ${subview ? "Local" : "Mai
  handle.restore();
  assert.deepEqual(f.snapshot(), before);
 });
+
+test("full-range Main drag obtains the dense geometry from the scene, not SVG polygons", () => {
+  const f = fixture();
+  f.scroll.setAttribute("data-main-band-rendering", "dense");
+  const map = f.queryMaps.get(f.scroll);
+  map['[data-band-track-role="primary"][data-band-contig-id="1"]'] = [];
+  const record = { trackRole: "primary", contigId: 1, direction: "up", points: [[20,20],[40,20],[60,40],[50,40]] };
+  map["[data-track-band-canvas-layer='1']"] = [{ querySelector: () => ({ textContent: JSON.stringify({ bands: [record] }) }) }];
+  const paints = [], context = { setTransform() {}, clearRect() {}, beginPath() {}, closePath() {}, fill() {}, stroke() {},
+    moveTo(x) { paints.push(x); }, lineTo(x) { paints.push(x); } };
+  const canvas = { style: {}, setAttribute() {}, getContext: () => context, remove() {} };
+  f.scroll.ownerDocument = { createElement: () => canvas }; f.scroll.appendChild = () => {};
+  const handle = f.handle();
+  const { scale } = handle.update(30);
+  assert.equal(paints.length, 4);
+  assert.ok(Math.abs(paints[2] - paints[0] - 70 * scale) < 0.001);
+  handle.restore(); assert.equal(f.scroll.classList.contains("is-subview-band-canvas-drag-preview"), false);
+});

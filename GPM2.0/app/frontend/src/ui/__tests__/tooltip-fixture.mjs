@@ -33,6 +33,7 @@ export function tooltipFixture() {
     remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(child => child !== this); this.parentElement = null; }
     replaceChildren(...nodes) { for (const child of this.children) child.parentElement = null; this.children = []; this.append(...nodes); }
     matches(selector) {
+      selector = selector.replaceAll("'", '"');
       if (selector.includes(",")) return selector.split(",").some(part => this.matches(part.trim()));
       if (selector.includes(":not([open])")) return this.tagName === "dialog" && !this.open;
       const tag = selector.match(/^[a-z]+/i)?.[0];

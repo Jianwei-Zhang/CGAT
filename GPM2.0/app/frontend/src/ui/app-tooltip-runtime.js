@@ -218,7 +218,12 @@ export function bindAppTooltips(root = globalThis.document) {
   const pointer = event => {
     if (contains(panel, event.target)) return;
     if (Number(event.buttons || 0) !== 0) { dragging = true; hide({ suppress: true }); return; }
-    const denseSurface = event.target?.closest?.('[data-subview-dense-hit-surface="1"]');
+    // Navigation captures release at the route (sometimes outside the window).
+    // A band may also reuse one SVG surface for every hit in the corridor.
+    dragging = false;
+    if (event.type === "pointermove" && suppressed?.hasAttribute?.("data-band-track-role")
+      && suppressed.hasAttribute("data-subview-band-tooltip")) suppressed = null;
+    const denseSurface = event.target?.closest?.('[data-subview-dense-hit-surface="1"], [data-main-dense-hit-surface="1"]');
     if (denseSurface && !payload(denseSurface)) {
       if (active) hide();
       return;

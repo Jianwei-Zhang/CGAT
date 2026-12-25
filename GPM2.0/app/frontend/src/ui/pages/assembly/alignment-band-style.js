@@ -58,6 +58,14 @@ export function sortAlignmentBands(bands) {
     (readHitIdentityPct(left) ?? -1) - (readHitIdentityPct(right) ?? -1));
 }
 
+export function alignmentBandProxyStyleAttrs(band, tone = band?.tone) {
+  const identity = readHitIdentityPct(band);
+  const resolvedTone = String(tone || "primary");
+  const { fill, stroke } = resolveAlignmentBandStyle(resolvedTone, identity);
+  const dark = resolveDarkAlignmentBandStyle(resolvedTone, identity);
+  return `data-track-band-proxy="1" data-band-identity-pct="${identity ?? ""}" data-band-color-tone="${resolvedTone}" style="--alignment-band-fill:${fill};--alignment-band-stroke:${stroke};--alignment-band-dark-fill:${dark.fill};--alignment-band-dark-stroke:${dark.stroke}"`;
+}
+
 export function alignmentBandSvgAttrs(band, tone = band?.tone) {
   const identity = readHitIdentityPct(band);
   const resolvedTone = String(tone || "primary");

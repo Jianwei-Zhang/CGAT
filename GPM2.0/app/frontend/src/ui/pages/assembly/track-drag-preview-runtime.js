@@ -589,8 +589,10 @@ export function previewTrackContigDrag(host, payload, plan = null) {
     });
     const edgeIndexes = String(trackRole || "").trim() === "support" ? [0, 1] : [2, 3];
     const bandNodes = host.querySelectorAll?.(buildTrackBandPreviewSelector(target)) || [];
-    bandNodes.forEach((bandNode) => applyBandPreview(bandNode,
-      bandNode.getAttribute?.("data-main-anchor-edge") ? [0] : edgeIndexes, offsetPx, plan));
+    bandNodes.forEach((bandNode) => {
+      if (bandNode.hasAttribute?.("data-main-dense-hit-surface")) return;
+      applyBandPreview(bandNode, bandNode.getAttribute?.("data-main-anchor-edge") ? [0] : edgeIndexes, offsetPx, plan);
+    });
   }
   const groups = [...allGroups];
   applySourceGapPreview(host, groups, offsetPx, plan);

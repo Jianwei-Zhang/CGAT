@@ -402,7 +402,8 @@ function getCreateEmptyFinalPathRow(deps) {
 
 export function bindAssemblyPage(host, store, deps, options = {}) {
   assertAssemblyBindingDeps(deps);
-  bindMainTrackTitleLayout(host);
+  const mainLayout = options.scope === "main" && host.matches?.(".assembly-track-layout");
+  if (!mainLayout) bindMainTrackTitleLayout(host);
   bindMainTrackToolbarPopups(host);
   const requestedScope = String(options?.scope || "all").trim().toLowerCase();
   const bindingScope = ["main", "subview", "final-path"].includes(requestedScope)
@@ -1646,7 +1647,9 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
 
   bindCtgActions(host, store);
   bindSeqActions(host, store);
-  bindAssemblyContextMenu(host, store);
+  // The context menu lives outside the replaceable plot. Reuse the route's
+  // delegated owner rather than binding a menu-less handler on every layout.
+  bindAssemblyContextMenu(mainLayout ? host.closest?.("#route-host") || host : host, store);
   bindDeletedMemberChipBoxSelection(host, store);
   bindBandCanvasRuntime(host);
   bindSubviewBandTooltips(host);
@@ -1670,6 +1673,7 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
       rerenderAssemblyMainTab, rerenderSubviewPanel, rerenderFinalPathCard,
       persistMainTrackViewState, persistProjectAssemblyViewStateFromStore,
       rememberTrackViewportAnchor, markNextTrackAutoFocusSuppressed,
+      toggleMainAlignmentAnchor: deps.toggleMainAlignmentAnchor,
     });
   }
   bindSubviewRulerRuntime(host);
