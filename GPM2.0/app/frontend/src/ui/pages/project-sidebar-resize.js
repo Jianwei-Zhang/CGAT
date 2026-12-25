@@ -1,4 +1,5 @@
 import { projectIcon } from "./project-icons.js";
+import { prefersReducedMotion } from "../shell/app-motion.js";
 
 // UI-only preference: never write layout changes to project data or rerender previews per move.
 const STORAGE_KEY = "gpm.project-library-width";
@@ -56,6 +57,7 @@ export function bindProjectSidebarResize(host) {
   let drag = null;
   let flyoutOpen = collapsed && persistedFlyoutOpen;
   let flyoutLeaveTimer = null;
+  let sidebarAnimFrame = null;
   let observer;
   let disposed = false;
   let containerWidth = browser.getBoundingClientRect().width;
@@ -73,6 +75,68 @@ export function bindProjectSidebarResize(host) {
     handle.setAttribute("aria-valuemin", String(min));
     handle.setAttribute("aria-valuemax", String(max));
     handle.setAttribute("aria-valuenow", String(width));
+  };
+  const cancelSidebarAnim = () => {
+    if (sidebarAnimFrame !== null) {
+      view?.cancelAnimationFrame?.(sidebarAnimFrame);
+      sidebarAnimFrame = null;
+    }
+    if (browser?.style) browser.style.gridTemplateColumns = "";
+    if (recents?.style) recents.style.overflow = "";
+  };
+  const animateSidebarWidth = (fromWidth, toWidth, nextCollapsed) => {
+    cancelSidebarAnim();
+    if (
+      disposed
+      || prefersReducedMotion(view)
+      || typeof view?.requestAnimationFrame !== "function"
+      || !browser?.style
+      || !Number.isFinite(fromWidth)
+      || !Number.isFinite(toWidth)
+      || Math.abs(toWidth - fromWidth) < 2
+    ) {
+      return;
+    }
+    const duration = 220;
+    const now = () => (typeof view?.performance?.now === "function" ? view.performance.now() : Date.now());
+    const startTime = now();
+    if (recents?.style) recents.style.overflow = "hidden";
+    const templateFor = px => (nextCollapsed ? `${px.toFixed(1)}px minmax(0, 1fr)` : `${px.toFixed(1)}px 0 minmax(0, 1fr)`);
+    browser.style.gridTemplateColumns = templateFor(fromWidth);
+    if (!nextCollapsed && typeof flyoutPanel?.animate === "function") {
+      try {
+        flyoutPanel.animate(
+          [
+            { opacity: 0, transform: "translate3d(-8px, 0, 0)" },
+            { opacity: 1, transform: "translate3d(0, 0, 0)" },
+          ],
+          { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" },
+        );
+      } catch {}
+    } else if (nextCollapsed && typeof switcherBtn?.animate === "function") {
+      try {
+        switcherBtn.animate(
+          [{ opacity: 0 }, { opacity: 1 }],
+          { duration: 180, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" },
+        );
+      } catch {}
+    }
+    const step = () => {
+      if (disposed || drag || browser.isConnected === false) {
+        cancelSidebarAnim();
+        return;
+      }
+      const progress = Math.min(1, Math.max(0, (now() - startTime) / duration));
+      const eased = 1 - ((1 - progress) ** 3);
+      const current = fromWidth + ((toWidth - fromWidth) * eased);
+      browser.style.gridTemplateColumns = templateFor(current);
+      if (progress < 1) {
+        sidebarAnimFrame = view.requestAnimationFrame(step);
+      } else {
+        cancelSidebarAnim();
+      }
+    };
+    sidebarAnimFrame = view.requestAnimationFrame(step);
   };
   const cancelFlyoutLeave = () => {
     if (flyoutLeaveTimer !== null) {
@@ -113,6 +177,17 @@ export function bindProjectSidebarResize(host) {
     switcherBtn?.setAttribute?.("aria-expanded", String(flyoutOpen));
     if (flyoutOpen) {
       positionFlyout();
+      if (!prefersReducedMotion(view) && typeof flyoutPanel?.animate === "function") {
+        try {
+          flyoutPanel.animate(
+            [
+              { opacity: 0, transform: "translate3d(-6px, 0, 0)" },
+              { opacity: 1, transform: "translate3d(0, 0, 0)" },
+            ],
+            { duration: 160, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" },
+          );
+        } catch {}
+      }
       if (focusInput) {
         const focusTarget = flyoutPanel?.querySelector?.(".library-search-input, [data-recent-path]");
         focusTarget?.focus?.({ preventScroll: true });
@@ -160,12 +235,18 @@ export function bindProjectSidebarResize(host) {
     }
   };
   const setCollapsed = next => {
-    collapsed = Boolean(next);
+    const nextCollapsed = Boolean(next);
+    const measuredFrom = Number(recents?.getBoundingClientRect?.().width || 0);
+    const fromWidth = measuredFrom > 0 ? measuredFrom : (collapsed ? 48 : width);
+    collapsed = nextCollapsed;
+    cancelSidebarAnim();
     finish();
     if (!collapsed) setFlyoutOpen(false);
     writeProjectSidebarCollapsed(collapsed, view?.localStorage);
     syncCollapsed();
     if (!collapsed) apply(preferred ?? defaultWidth());
+    const toWidth = collapsed ? 48 : width;
+    animateSidebarWidth(fromWidth, toWidth, collapsed);
   };
   const save = () => {
     preferred = width;
@@ -227,6 +308,7 @@ export function bindProjectSidebarResize(host) {
   });
   on("pointerdown", event => {
     if (collapsed || event.button !== 0 || event.isPrimary === false || drag) return;
+    cancelSidebarAnim();
     event.preventDefault();
     handle.focus({ preventScroll: true });
     handle.setPointerCapture(event.pointerId);
@@ -263,6 +345,7 @@ export function bindProjectSidebarResize(host) {
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    cancelSidebarAnim();
     cancelFlyoutLeave();
     finish();
     observer?.disconnect();

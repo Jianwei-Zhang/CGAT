@@ -6,9 +6,9 @@ const bindings = new WeakMap();
 const escape = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
   .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
-export function renderShellSelect(id, label, options, { name = "", nameTooltips = true, bounded = false } = {}) {
+export function renderShellSelect(id, label, options, { name = "", nameTooltips = true, bounded = false, keepOpenOnSelect = false } = {}) {
   const selected = options.find(option => option.selected) || options[0];
-  return `<span class="shell-select" data-shell-select${bounded ? ' data-shell-select-bounded="true"' : ""}${nameTooltips ? "" : ' data-shell-select-tooltips="none"'}>
+  return `<span class="shell-select" data-shell-select${bounded ? ' data-shell-select-bounded="true"' : ""}${keepOpenOnSelect ? ' data-shell-select-keep-open="true"' : ""}${nameTooltips ? "" : ' data-shell-select-tooltips="none"'}>
     <button type="button" id="${id}-toggle" class="shell-select-toggle" data-shell-select-toggle aria-label="${escape(label)}: ${escape(selected.label)}" aria-haspopup="listbox" aria-expanded="false" aria-controls="${id}-menu"><span data-shell-select-caption>${escape(selected.caption ?? selected.label)}</span><span class="shell-select-marker" aria-hidden="true">▾</span></button>
     <select id="${id}"${name ? ` name="${escape(name)}"` : ""} hidden aria-hidden="true" tabindex="-1" aria-label="${escape(label)}">${options.map(option => `<option value="${escape(option.value)}" ${option.selected ? "selected" : ""}${option.disabled ? " disabled" : ""}${option.caption != null ? ` data-caption="${escape(option.caption)}"` : ""}${option.description ? ` data-description="${escape(option.description)}"` : ""}>${escape(option.label)}</option>`).join("")}</select>
     <span id="${id}-menu" class="assembly-track-combo-menu shell-select-menu is-hidden" role="listbox" aria-label="${escape(label)}" data-shell-select-menu></span>
@@ -25,6 +25,8 @@ export function bindShellSelects(root) {
     const menu = combo.querySelector("[data-shell-select-menu]"), caption = combo.querySelector("[data-shell-select-caption]");
     const timerKey = Symbol("shellSelectClose");
     const bounded = combo.getAttribute("data-shell-select-bounded") === "true";
+    const keepOpenOnSelect = combo.getAttribute("data-shell-select-keep-open") === "true";
+    const isOpen = () => !menu.classList.contains("is-hidden");
     const place = () => {
       if (!bounded || menu.classList.contains("is-hidden")) return;
       const rect = placeAnchoredPanel(toggle, menu, { matchAnchorWidth: false });
@@ -55,9 +57,11 @@ export function bindShellSelects(root) {
       const width = select.style.getPropertyValue("--workspace-select-width");
       if (width) combo.style.setProperty("--workspace-select-width", width);
       toggle.setAttribute("aria-label", `${select.getAttribute("aria-label")}: ${caption.textContent}`);
+      const wasOpen = isOpen();
       const nextSignature = JSON.stringify([nameTooltips, values.map(option => [option.value, option.textContent, option.disabled, option.dataset?.caption, option.dataset?.description])]);
       if (signature !== nextSignature) {
-        close(); signature = nextSignature;
+        if (!signature || !keepOpenOnSelect || !wasOpen) close();
+        signature = nextSignature;
         menu.replaceChildren(...values.map((option, index) => {
           const button = select.ownerDocument.createElement("button");
           button.type = "button"; button.className = "assembly-track-combo-option";
@@ -72,14 +76,18 @@ export function bindShellSelects(root) {
             button.setAttribute("data-app-tooltip", option.textContent);
             button.setAttribute("data-app-tooltip-overflow", option.dataset?.description ? ".shell-select-option-name" : "");
           }
-          button.disabled = option.disabled; return button;
+          button.disabled = option.disabled;
+          if (keepOpenOnSelect) button.setAttribute("aria-disabled", String(Boolean(option.disabled || select.disabled)));
+          return button;
         }));
+        if (keepOpenOnSelect && wasOpen) place();
       }
       options().forEach((button, index) => {
         const active = values[index] === selected;
         button.setAttribute("aria-selected", String(active)); button.classList.toggle("is-active", active);
+        if (keepOpenOnSelect) button.setAttribute("aria-disabled", String(Boolean(values[index]?.disabled || select.disabled)));
       });
-      if (select.disabled) close();
+      if (select.disabled && !(keepOpenOnSelect && wasOpen)) close();
     };
     const open = (edge = "selected") => {
       sync(); if (select.disabled) return;
@@ -96,10 +104,16 @@ export function bindShellSelects(root) {
     };
     listen(toggle, "click", () => menu.classList.contains("is-hidden") ? open() : close());
     listen(menu, "click", event => {
-      const option = event.target.closest("[data-shell-option-index]"); if (!option || option.disabled) return;
+      const option = event.target.closest("[data-shell-option-index]"); if (!option || option.disabled || (keepOpenOnSelect && select.disabled)) return;
       const value = select.options[Number(option.dataset.shellOptionIndex)]?.value;
       const changed = select.value !== value;
-      select.value = value; close(); sync(); toggle.focus();
+      select.value = value;
+      if (keepOpenOnSelect) {
+        cancelDelayedFloatingClose(combo, timerKey);
+        sync();
+      } else {
+        close(); sync(); toggle.focus();
+      }
       if (changed) select.dispatchEvent(new (select.ownerDocument.defaultView?.Event || Event)("change", { bubbles: true }));
     });
     listen(combo, "keydown", event => {
@@ -114,7 +128,10 @@ export function bindShellSelects(root) {
         : (index + (event.key === "ArrowDown" ? 1 : -1) + available.length) % available.length;
       available[next]?.focus();
     });
-    listen(combo, "focusout", event => { if (!combo.contains(event.relatedTarget)) close(); });
+    listen(combo, "focusout", event => {
+      if (keepOpenOnSelect && select.disabled && !event.relatedTarget) return;
+      if (!combo.contains(event.relatedTarget)) close();
+    });
     const outside = event => { if (!combo.contains(event.target)) close(); };
     listen(root.ownerDocument, "pointerdown", outside);
     cleanups.push(bindDelayedFloatingClose(combo, close, { timerKey }));

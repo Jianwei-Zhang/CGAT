@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { bindShellSelects, syncShellSelect, renderShellSelect } from "../shell-select-runtime.js";
 
-function fixture({ nameTooltips = true, bounded = false } = {}) {
+function fixture({ nameTooltips = true, bounded = false, keepOpenOnSelect = false } = {}) {
   const doc = { activeElement: null, defaultView: { Event }, handlers: new Map() };
   function element() {
     const classes = new Set(), handlers = new Map();
@@ -25,6 +25,7 @@ function fixture({ nameTooltips = true, bounded = false } = {}) {
   Object.assign(doc, element()); doc.createElement = element;
   const select = element(), menu = element(), toggle = element(), caption = element(), combo = element(), root = element();
   if (bounded) combo.setAttribute("data-shell-select-bounded", "true");
+  if (keepOpenOnSelect) combo.setAttribute("data-shell-select-keep-open", "true");
   if (!nameTooltips) combo.setAttribute("data-shell-select-tooltips", "none");
   select.options = [{ value: "a", textContent: "Project A", selected: true }, { value: "b", textContent: "Project <B>", selected: false }];
   Object.defineProperty(select, "value", {
@@ -230,3 +231,49 @@ for (const [scope, contentWidth] of [["partition", 130], ["project", 290], ["chr
     assert.equal(h.menu.style.width, `${contentWidth}px`, "shorter content must not retain the previous width");
   });
 }
+
+test("keepOpenOnSelect shell popups stay open on selection and transient busy reload, closing on pointer leave", () => {
+  const originalSet = globalThis.setTimeout, originalClear = globalThis.clearTimeout;
+  const timers = new Map(); let id = 0;
+  try {
+    globalThis.setTimeout = (callback, delay) => { timers.set(++id, { callback, delay }); return id; };
+    globalThis.clearTimeout = key => timers.delete(key);
+    const h = fixture({ keepOpenOnSelect: true });
+    let changes = 0;
+    h.select.addEventListener("change", () => { changes++; });
+
+    h.toggle.emit("click");
+    assert.equal(h.menu.classList.contains("is-hidden"), false);
+
+    // Selecting an option emits change and keeps the menu open without flashing focus back to toggle
+    h.menu.emit("click", { target: h.menu.children[1] });
+    assert.equal(changes, 1);
+    assert.equal(h.select.value, "b");
+    assert.equal(h.menu.classList.contains("is-hidden"), false);
+    assert.equal(h.toggle.getAttribute("aria-expanded"), "true");
+
+    // Transient busy disabled state during async switch must not close the open dropdown
+    h.select.disabled = true;
+    syncShellSelect(h.select);
+    assert.equal(h.menu.classList.contains("is-hidden"), false);
+    h.combo.emit("focusout", { relatedTarget: null });
+    assert.equal(h.menu.classList.contains("is-hidden"), false);
+
+    // Busy finishes: options become interactive again while popup remains open
+    h.select.disabled = false;
+    syncShellSelect(h.select);
+    assert.equal(h.menu.classList.contains("is-hidden"), false);
+
+    // Leaving the dropdown closes it after the shared 400ms grace period
+    h.combo.emit("pointerleave", { relatedTarget: null });
+    assert.equal(timers.size, 1);
+    assert.equal([...timers.values()][0].delay, 400);
+    const closeCb = [...timers.values()][0].callback;
+    timers.clear();
+    closeCb();
+    assert.equal(h.menu.classList.contains("is-hidden"), true);
+  } finally {
+    globalThis.setTimeout = originalSet;
+    globalThis.clearTimeout = originalClear;
+  }
+});

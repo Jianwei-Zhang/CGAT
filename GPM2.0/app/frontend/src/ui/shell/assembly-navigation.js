@@ -58,7 +58,7 @@ export function buildAssemblyNavigationModel(state, library = readProjectLibrary
 
 export function renderAssemblyNavigation(state) {
   const model = buildAssemblyNavigationModel(state);
-  const field = (kind, id, text, options) => `<label class="assembly-navigation-field assembly-navigation-${kind}" for="${id}-toggle"><span class="assembly-navigation-label">${text}</span>${renderShellSelect(id, text, options, { bounded: true })}</label>`;
+  const field = (kind, id, text, options) => `<label class="assembly-navigation-field assembly-navigation-${kind}" for="${id}-toggle"><span class="assembly-navigation-label">${text}</span>${renderShellSelect(id, text, options, { bounded: true, keepOpenOnSelect: true })}</label>`;
   return `<div class="assembly-navigation" data-current-scope="${model.currentScope}" data-assembly-navigation ${assemblyNavigationVisible(state) ? "" : "hidden"}>
     ${field("partition", "assembly-partition-select", model.copy.partition, model.partitions)}
     ${field("project", "session-workspace-select", model.copy.project, model.projects)}

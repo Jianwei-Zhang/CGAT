@@ -8,6 +8,7 @@ import { formatProjectPreviewBp as bpLabel } from "./project-preview-presentatio
 import { syncPreviewExportActions } from "./project-preview-image-export.js";
 import { resolveContigColorTokens } from "./assembly/contig-colors.js";
 import { getDenovoColorMode } from "../../services/app-settings.js";
+import { prefersReducedMotion } from "../shell/app-motion.js";
 import { createProjectPreviewViewport } from "./project-preview-viewport.js";
 import { previewSemanticSignature, previewMutationStamp } from "../../services/preview-content-events.js";
 import { getProjectPreviewCache, putProjectPreviewCache } from "../../services/workflow-api.js";
@@ -26,6 +27,107 @@ import { buildProjectPreviewModel, previewProjectKey, requestPreviewChromosome }
 
 const requests = new WeakMap();
 const BOUND = Symbol("projectPreviewBound");
+const previewCardAnimations = new WeakMap();
+
+function cancelPreviewCardAnimation(details) {
+  const prev = previewCardAnimations.get(details);
+  if (!prev) return;
+  previewCardAnimations.delete(details);
+  try { prev.cancel?.(); } catch {}
+}
+
+function setPreviewCardExpandedVisual(card, expanded, { animate = false, onExpandBeforeMeasure = null, onAfterFinish = null } = {}) {
+  const details = card?.querySelector?.(".project-preview-details");
+  const toggleBtn = card?.querySelector?.("[data-preview-toggle]");
+  const chevron = card?.querySelector?.(".project-preview-chevron");
+  if (details) cancelPreviewCardAnimation(details);
+  const view = card?.ownerDocument?.defaultView || globalThis.window;
+  const canAnimate = animate && details && !prefersReducedMotion(view) && typeof details.animate === "function";
+
+  if (expanded) {
+    card.dataset.previewExpanded = "true";
+    toggleBtn?.setAttribute?.("aria-expanded", "true");
+    if (chevron) chevron.textContent = "▾";
+    if (details) details.hidden = false;
+    onExpandBeforeMeasure?.();
+    if (!canAnimate) {
+      onAfterFinish?.();
+      return;
+    }
+    const targetHeight = Number(details.scrollHeight || 0);
+    if (!(targetHeight > 0)) {
+      onAfterFinish?.();
+      return;
+    }
+    details.style.overflow = "hidden";
+    let anim = null;
+    try {
+      anim = details.animate(
+        [
+          { height: "0px", opacity: 0, transform: "translate3d(0, -4px, 0)" },
+          { height: `${targetHeight}px`, opacity: 1, transform: "translate3d(0, 0, 0)" },
+        ],
+        { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" },
+      );
+    } catch {
+      details.style.overflow = "";
+      onAfterFinish?.();
+      return;
+    }
+    previewCardAnimations.set(details, anim);
+    const done = () => {
+      if (previewCardAnimations.get(details) === anim) previewCardAnimations.delete(details);
+      details.style.overflow = "";
+      onAfterFinish?.();
+    };
+    anim.addEventListener?.("finish", done, { once: true });
+    anim.addEventListener?.("cancel", () => {
+      if (previewCardAnimations.get(details) === anim) previewCardAnimations.delete(details);
+      details.style.overflow = "";
+    }, { once: true });
+    return;
+  }
+
+  const startHeight = canAnimate ? Number(details.getBoundingClientRect?.().height || details.scrollHeight || 0) : 0;
+  toggleBtn?.setAttribute?.("aria-expanded", "false");
+  if (chevron) chevron.textContent = "▸";
+  if (!canAnimate || !(startHeight > 0)) {
+    card.dataset.previewExpanded = "false";
+    if (details) details.hidden = true;
+    onAfterFinish?.();
+    return;
+  }
+  details.style.overflow = "hidden";
+  let anim = null;
+  try {
+    anim = details.animate(
+      [
+        { height: `${startHeight}px`, opacity: 1, transform: "translate3d(0, 0, 0)" },
+        { height: "0px", opacity: 0, transform: "translate3d(0, -4px, 0)" },
+      ],
+      { duration: 190, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" },
+    );
+  } catch {
+    details.style.overflow = "";
+    card.dataset.previewExpanded = "false";
+    details.hidden = true;
+    onAfterFinish?.();
+    return;
+  }
+  previewCardAnimations.set(details, anim);
+  const done = () => {
+    if (previewCardAnimations.get(details) === anim) previewCardAnimations.delete(details);
+    details.style.overflow = "";
+    details.hidden = true;
+    card.dataset.previewExpanded = "false";
+    onAfterFinish?.();
+  };
+  anim.addEventListener?.("finish", done, { once: true });
+  anim.addEventListener?.("cancel", () => {
+    if (previewCardAnimations.get(details) === anim) previewCardAnimations.delete(details);
+    details.style.overflow = "";
+  }, { once: true });
+}
 const nodeModels = new WeakMap();
 function syncPreviewGeometry(host) {
   if (host[BOUND]?.viewport) host[BOUND].viewport.refresh();
@@ -420,14 +522,29 @@ export function toggleAllProjectPreviewChromosomes(host, store) {
   const expand = !visible.every(card => session.expanded.has(card.chrName));
   setProjectPreviewExpandedAll(key, visible.map(card => card.chrName), expand);
   if (host) {
+    const view = host.ownerDocument?.defaultView || globalThis.window;
+    const viewportHeight = Number(view?.innerHeight || 0);
+    let animatedCount = 0;
     for (const card of host.querySelectorAll?.("[data-preview-chr]") || []) {
       const isExpanded = session.expanded.has(card.dataset.previewChr);
-      card.dataset.previewExpanded = String(isExpanded);
-      card.querySelector("[data-preview-toggle]")?.setAttribute("aria-expanded", String(isExpanded));
-      const chevron = card.querySelector(".project-preview-chevron");
-      if (chevron) chevron.textContent = isExpanded ? "▾" : "▸";
-      const details = card.querySelector(".project-preview-details");
-      if (details) details.hidden = !isExpanded;
+      const wasExpanded = card.dataset.previewExpanded === "true";
+      const rect = card.getBoundingClientRect?.();
+      const inView = viewportHeight > 0 && rect && rect.bottom >= 0 && rect.top <= viewportHeight;
+      const shouldAnimate = wasExpanded !== isExpanded && inView && animatedCount < 12;
+      if (shouldAnimate) animatedCount += 1;
+      setPreviewCardExpandedVisual(card, isExpanded, {
+        animate: shouldAnimate,
+        onExpandBeforeMeasure: () => {
+          const model = nodeModels.get(card);
+          if (model && card.dataset.previewMounted !== "true" && typeof card.ownerDocument?.createElement === "function") {
+            mountCardDetails(card, model, previewLabels(state));
+          }
+        },
+        onAfterFinish: shouldAnimate && !isExpanded ? () => {
+          host[BOUND]?.viewport?.refresh?.();
+          markPreviewDom(host, state);
+        } : null,
+      });
     }
     syncProjectPreviewControls(host, state);
     host[BOUND]?.viewport?.refresh?.();
@@ -690,14 +807,20 @@ export function bindProjectPreviewPage(host, store, deps = {}) {
           requestPreviewChromosome(binding.store, card.dataset.previewChr, path);
         } else if (event.target.closest?.("[data-preview-toggle], .project-preview-paths")) {
           const expanded = toggleProjectPreviewChromosome(key, card.dataset.previewChr);
-          card.dataset.previewExpanded = String(expanded);
-          card.querySelector("[data-preview-toggle]")?.setAttribute("aria-expanded", String(expanded));
-          const chevron = card.querySelector(".project-preview-chevron");
-          if (chevron) chevron.textContent = expanded ? "▾" : "▸";
-          const details = card.querySelector(".project-preview-details");
-          if (details) details.hidden = !expanded;
+          setPreviewCardExpandedVisual(card, expanded, {
+            animate: true,
+            onExpandBeforeMeasure: () => {
+              const model = nodeModels.get(card);
+              if (model && card.dataset.previewMounted !== "true" && typeof card.ownerDocument?.createElement === "function") {
+                mountCardDetails(card, model, previewLabels(binding.store.getState()));
+              }
+              binding.viewport?.refresh();
+            },
+            onAfterFinish: () => {
+              binding.viewport?.refresh();
+            },
+          });
           syncProjectPreviewControls(host, binding.store.getState());
-          binding.viewport?.refresh();
         }
         return;
       }
