@@ -297,6 +297,31 @@ pub(super) struct CentromereMarkRow {
     pub(super) provenance_json: String,
 }
 
+pub(super) struct ReferenceMarkRow {
+    pub(super) chr_name: String,
+    pub(super) start_bp: i64,
+    pub(super) end_bp: i64,
+    pub(super) strand: String,
+    pub(super) provenance_json: String,
+    pub(super) annotation: ReferenceAnnotation,
+}
+
+pub(super) enum ReferenceAnnotation {
+    Telomere {
+        rule_id: String,
+        motif: String,
+        min_repeat: i64,
+        repeat_count: i64,
+    },
+    Centromere {
+        cen_id: String,
+        query_name: String,
+        align_length: i64,
+        identity: f64,
+        mapq: i64,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct FaiRow {
     pub(super) seq_name: String,

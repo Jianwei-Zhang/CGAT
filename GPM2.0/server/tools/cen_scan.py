@@ -29,6 +29,8 @@ except ModuleNotFoundError:  # Imported through server.tools.
 MERGE_GAP_BP = 200
 MARK_FIELDS = ("cen_id", "chr_name", "query_name", "dataset_name", "ctg_name", "ctg_start", "ctg_end",
                "strand", "align_length", "identity", "mapq", "region_length", "provenance")
+REFERENCE_FIELDS = ("cen_id", "reference_chr_name", "query_name", "start_bp", "end_bp",
+                    "strand", "align_length", "identity", "mapq", "region_length", "provenance")
 
 
 def table(path):
@@ -99,14 +101,20 @@ def merge_hits(hits, entries, chromosome, dataset, min_len):
     return rows
 
 
-def scan(root, chromosome, datasets, threads, run_dir):
+def scan(root, chromosome, datasets, threads, run_dir, reference_fasta=None):
     verify_snapshot(root)
     rows = [r for r in table(workspace_join(root, "cen/reference.tsv")) if r.get("chr_name") in ("*", chromosome)]
     output = workspace_join(root, "cen", f"chr_{chromosome}")
     # Preserve legacy package/append TSV headers for an already-prepared project.
-    fields = MARK_FIELDS if (workspace_join(root, "metadata/annotation_library_snapshot.json")).is_file() else MARK_FIELDS[:11]
+    snapshot = workspace_join(root, "metadata/annotation_library_snapshot.json").is_file()
+    fields = MARK_FIELDS if snapshot else MARK_FIELDS[:-2]
+    ref_fields = REFERENCE_FIELDS if snapshot else REFERENCE_FIELDS[:-2]
+    ref_output = workspace_join(root, "cen/reference_marks", f"chr_{chromosome}.tsv")
     if not rows:
-        write_tsv(output / "marks.tsv", fields, [])
+        if datasets:
+            write_tsv(output / "marks.tsv", fields, [])
+        if reference_fasta is not None:
+            write_tsv(ref_output, ref_fields, [])
         return
     entries = {row["sequence_name"]: row for row in rows}
     sequences = {}
@@ -121,12 +129,10 @@ def scan(root, chromosome, datasets, threads, run_dir):
     run_dir.mkdir(parents=True, exist_ok=True)
     query = run_dir / "scan_inputs/library.fa"
     atomic_write(query, fasta_bytes(sorted(sequences.items())))
-    marks = []
     shortest = min(len(sequence) for sequence in sequences.values())
     min_match, min_cluster = min(12, shortest), min(40, shortest)
-    for index, spec in enumerate(datasets):
-        name, fasta = spec.split("=", 1)
-        prefix = run_dir / f"dataset_{index}"
+
+    def align(name, fasta, index, prefix):
         with (run_dir / f"nucmer_{index}.log").open("w") as log:
             subprocess.run(["nucmer", "--maxmatch", "--nosimplify", "-l", str(min_match), "-c", str(min_cluster),
                             "-t", str(threads), "-p", str(prefix), str(query), str(Path(fasta).resolve())],
@@ -134,21 +140,35 @@ def scan(root, chromosome, datasets, threads, run_dir):
         coords = prefix.with_suffix(".coords.tsv")
         with coords.open("w") as out, (run_dir / f"coords_{index}.log").open("w") as log:
             subprocess.run(["show-coords", "-THrcl", str(prefix) + ".delta"], check=True, stdout=out, stderr=log)
-        marks.extend(merge_hits(parse_coords(coords, entries, min_identity), entries, chromosome, name, min_len))
-    write_tsv(output / "marks.tsv", fields, marks)
+        return merge_hits(parse_coords(coords, entries, min_identity), entries, chromosome, name, min_len)
+
+    if datasets:
+        marks = []
+        for index, spec in enumerate(datasets):
+            name, fasta = spec.split("=", 1)
+            marks.extend(align(name, fasta, index, run_dir / f"dataset_{index}"))
+        write_tsv(output / "marks.tsv", fields, marks)
+    if reference_fasta is not None:
+        marks = align(None, reference_fasta, "reference", run_dir / "reference")
+        for mark in marks:
+            mark.update(reference_chr_name=mark["ctg_name"], start_bp=mark["ctg_start"], end_bp=mark["ctg_end"])
+        write_tsv(ref_output, ref_fields, marks)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--chr", required=True)
-    parser.add_argument("--dataset", action="append", required=True)
+    parser.add_argument("--dataset", action="append", default=[])
+    parser.add_argument("--reference-fasta", type=Path)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--run-dir", type=Path, required=True)
     args = parser.parse_args()
+    if not args.dataset and args.reference_fasta is None:
+        parser.error("at least one --dataset or --reference-fasta is required")
     if args.threads < 1:
         parser.error("--threads must be positive")
-    scan(args.root.resolve(), args.chr, args.dataset, args.threads, args.run_dir.resolve())
+    scan(args.root.resolve(), args.chr, args.dataset, args.threads, args.run_dir.resolve(), args.reference_fasta)
 
 
 if __name__ == "__main__":

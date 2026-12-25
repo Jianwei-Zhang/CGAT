@@ -75,6 +75,20 @@ class TelScanTests(unittest.TestCase):
                     scan(root, chromosome, [dataset + "=" + str(fasta)])
                 self.assertEqual(output.read_text().count("known\t"), 2)
 
+    def test_reference_only_keeps_record_names_and_terminal_coordinates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "tel").mkdir()
+            (root / "tel/rules.tsv").write_text("rule_id\tmotif\tmin_repeat\nx\tAG\t2\n")
+            fasta = root / "reference.fa"
+            fasta.write_text(">a first\nAGAG\n>b\n" + "N" * 60000 + "AGAG" + "N" * 60000 + "CTCT\n")
+            scan(root, "a", [], reference_fasta=fasta)
+            self.assertFalse((root / "tel/chr_a").exists())
+            self.assertEqual((root / "tel/reference_marks/chr_a.tsv").read_bytes(), (
+                b"rule_id\treference_chr_name\tmotif\tmin_repeat\trepeat_count\tstart_bp\tend_bp\tstrand\n"
+                b"x\ta\tAG\t2\t2\t1\t4\t+\n"
+                b"x\tb\tAG\t2\t2\t120005\t120008\t-\n"))
+
     def test_actual_generated_command_executes_the_matching_numbered_runtime(self):
         from test_self_alignment_parameters import load_command_writer
         with tempfile.TemporaryDirectory() as directory:

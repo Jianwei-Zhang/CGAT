@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use super::super::ReferenceTrackMemberItem;
+use super::super::{ChrViewCentromereMarkItem, ChrViewTelomereMarkItem, ReferenceTrackMemberItem};
 use super::HitGroup;
 
 pub const ENCODING: &str = "reference-hits-v2";
@@ -29,6 +29,10 @@ pub struct PackedReferenceMember {
     anchor_start: i64,
     total_length: i64,
     ref_orient: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    telomere_marks: Vec<ChrViewTelomereMarkItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    centromere_marks: Vec<ChrViewCentromereMarkItem>,
     // Same immutable attributes and first-seen group order as compact v1.
     hit_groups: Vec<HitGroup>,
     hit_count: usize,
@@ -139,6 +143,8 @@ pub fn pack_reference_track_members(items: Vec<ReferenceTrackMemberItem>) -> Pac
                     anchor_start: item.anchor_start,
                     total_length: item.total_length,
                     ref_orient: item.ref_orient,
+                    telomere_marks: item.telomere_marks,
+                    centromere_marks: item.centromere_marks,
                     hit_groups,
                     hit_count,
                     hit_data: base64(&bytes),
@@ -214,6 +220,8 @@ mod tests {
                     anchor_start: item["anchorStart"].as_i64().unwrap(),
                     total_length: item["totalLength"].as_i64().unwrap(),
                     ref_orient: item["refOrient"].as_str().unwrap().into(),
+                    telomere_marks: vec![],
+                    centromere_marks: vec![],
                     hits: item["hitRows"]
                         .as_array()
                         .unwrap()

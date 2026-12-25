@@ -580,9 +580,12 @@ def write_self_batch_scripts(
     return master, task_rows
 
 
-def write_tel_scan_command_script(path, run_dir, work_root, chr_name, selected_dataset_fastas):
+def write_tel_scan_command_script(path, run_dir, work_root, chr_name, selected_dataset_fastas,
+                                  reference_chr_fasta=None):
     args = ["python3", "-B", str(workspace_join(work_root, ".lib/tools/tel_scan.py")),
             "--root", str(work_root), "--chr=" + chr_name]
+    if reference_chr_fasta is not None:
+        args.extend(["--reference-fasta", str(reference_chr_fasta)])
     for dataset, fasta in selected_dataset_fastas:
         args.append(f"--dataset={dataset}={fasta}")
     args.extend(["--threads", THREAD_ARGUMENT])
@@ -590,15 +593,19 @@ def write_tel_scan_command_script(path, run_dir, work_root, chr_name, selected_d
     path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + command + "\n", encoding="utf-8")
 
 
-def write_cen_scan_command_script(path, run_dir, work_root, chr_name, selected_dataset_fastas, threads, minimap_preset):
-    rows = read_tsv_rows(workspace_join(work_root, "cen", "reference.tsv"))
-    if not any(row.get("chr_name") in ("*", chr_name) for row in rows):
-        return False
+def write_cen_scan_command_script(path, run_dir, work_root, chr_name, selected_dataset_fastas, threads,
+                                  minimap_preset, reference_chr_fasta=None):
+    if reference_chr_fasta is None:
+        rows = read_tsv_rows(workspace_join(work_root, "cen", "reference.tsv"))
+        if not any(row.get("chr_name") in ("*", chr_name) for row in rows):
+            return False
     args = ["python3", str(workspace_join(work_root, ".lib/tools/cen_scan.py")),
-            "--root", str(work_root), "--chr", chr_name, "--run-dir", str(run_dir),
+            "--root", str(work_root), "--chr=" + chr_name, "--run-dir", str(run_dir),
             "--threads", THREAD_ARGUMENT]
+    if reference_chr_fasta is not None:
+        args.extend(["--reference-fasta", str(reference_chr_fasta)])
     for dataset_name, fasta_path in selected_dataset_fastas:
-        args.extend(["--dataset", f"{dataset_name}={fasta_path}"])
+        args.append(f"--dataset={dataset_name}={fasta_path}")
     command = " ".join(quote_command_arg(part) for part in args)
     path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + command + "\n", encoding="utf-8")
     return True
@@ -1136,8 +1143,12 @@ def main() -> None:
                        indent=2, sort_keys=True) + "\n", encoding="utf-8")
         command_paths = []
 
+        reference_chr_fasta = reference_chr_dir / f"{chr_name}.fa"
+        if not reference_chr_fasta.is_file():
+            reference_chr_fasta = None
+        has_scan_inputs = bool(selected_dataset_fastas) or reference_chr_fasta is not None
         tel_rules_path = workspace_join(work_root, "tel", "rules.tsv")
-        if tel_rules_path.exists() and selected_dataset_fastas:
+        if tel_rules_path.exists() and has_scan_inputs:
             run_dir = chr_run_dir / "tel_scan"
             run_dir.mkdir(parents=True, exist_ok=True)
             command_path = run_dir / "command.sh"
@@ -1147,12 +1158,13 @@ def main() -> None:
                 work_root,
                 chr_name,
                 selected_dataset_fastas,
+                reference_chr_fasta,
             )
             command_paths.append(command_path)
-            task_caps[command_path] = len(selected_dataset_fastas)
+            task_caps[command_path] = len(selected_dataset_fastas) + int(reference_chr_fasta is not None)
 
         cen_reference_path = workspace_join(work_root, "cen", "reference.tsv")
-        if cen_reference_path.exists() and selected_dataset_fastas:
+        if cen_reference_path.exists() and has_scan_inputs:
             run_dir = chr_run_dir / "cen_scan"
             run_dir.mkdir(parents=True, exist_ok=True)
             command_path = run_dir / "command.sh"
@@ -1164,6 +1176,7 @@ def main() -> None:
                 selected_dataset_fastas,
                 threads,
                 minimap_preset,
+                reference_chr_fasta,
             ):
                 command_paths.append(command_path)
                 task_caps[command_path] = int(threads)

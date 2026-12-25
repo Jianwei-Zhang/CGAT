@@ -120,17 +120,23 @@ pub fn get_project_overview_sources_with_connection(
             "items": items
         }));
     }
+    let reference_marks =
+        super::end_marks::reference_preview(conn, chromosomes.reference_genome_id)?;
     let items = chromosomes
         .items
         .iter()
         .map(|chr| {
-            json!({
+            let mut item = json!({
                 "chrName": chr.chr_name,
                 "chrOrder": chr.chr_order,
                 "chrLength": chr.chr_length,
                 "ctgCount": chr.ctg_count,
                 "placedBp": chr.placed_bp
-            })
+            });
+            if let Some(marks) = reference_marks.get(&chr.chr_name) {
+                item["refPreviewMarks"] = json!(marks);
+            }
+            item
         })
         .collect::<Vec<_>>();
     Ok(json!({

@@ -18,6 +18,7 @@ except ModuleNotFoundError:
     from .runtime_verification import FAST_STAT_MIN_BYTES, strict_verify, output_header, stat_identity
 import json
 import os
+import shlex
 import shutil
 import uuid
 from dataclasses import dataclass
@@ -740,6 +741,15 @@ class OuterCheckpointManager:
         command = operation / "command.sh"
         return command.is_file() and "/tools/cen_scan.py" in command.read_text(encoding="utf-8")
 
+    @staticmethod
+    def _scan_inputs(operation: Path) -> tuple[bool, bool]:
+        command = operation / "command.sh"
+        text = command.read_text(encoding="utf-8") if command.is_file() else ""
+        options = {token.split("=", 1)[0] for token in shlex.split(text, comments=True)}
+        reference = "--reference-fasta" in options
+        # Older scripts (including wrappers) always scan datasets.
+        return reference, not reference or "--dataset" in options
+
     def _alignment_tools(self) -> list[dict[str, object]]:
         engine = self._read_options()["alignment_engine"]
         if engine != "minimap2":
@@ -906,6 +916,8 @@ class OuterCheckpointManager:
         if datasets_dir.is_dir():
             paths.extend(path for path in datasets_dir.rglob("*") if path.is_file())
         operations = self._chromosome_operations(run_dir, alignment_only=alignment_only)
+        if any(child.name in {"tel_scan", "cen_scan"} and self._scan_inputs(child)[0] for child in operations):
+            paths.append(workspace_join(self.server_dir, f"data/reference/chrs/{chromosome}.fa"))
         for child in operations:
             command = child / "command.sh"
             if command.is_file():
@@ -1109,8 +1121,16 @@ class OuterCheckpointManager:
         run_dir = workspace_join(self.server_dir, f"runs/chr_{chromosome}")
         paths: list[Path] = []
         operation_dirs = self._chromosome_operations(run_dir, alignment_only=alignment_only)
+        if not alignment_only:
+            for kind in ("tel", "cen"):
+                ref_marks = workspace_join(self.server_dir, f"{kind}/reference_marks/chr_{chromosome}.tsv")
+                scan = run_dir / f"{kind}_scan"
+                if ref_marks.is_file() or (scan in operation_dirs and self._scan_inputs(scan)[0]):
+                    paths.append(ref_marks)
         for operation in operation_dirs:
             if operation.name == "tel_scan":
+                if not self._scan_inputs(operation)[1]:
+                    continue
                 tel_outputs = sorted((workspace_join(self.server_dir, f"tel/chr_{chromosome}")).glob("*.tsv"))
                 if not tel_outputs:
                     raise OrchestrationContractError(
@@ -1119,7 +1139,16 @@ class OuterCheckpointManager:
                 paths.extend(tel_outputs)
                 continue
             if operation.name == "cen_scan" and self._repeat_cen_scan(operation):
-                paths.append(workspace_join(self.server_dir, f"cen/chr_{chromosome}/marks.tsv"))
+                reference, datasets = self._scan_inputs(operation)
+                if datasets:
+                    paths.append(workspace_join(self.server_dir, f"cen/chr_{chromosome}/marks.tsv"))
+                if reference:
+                    # No library entry: the scanner emits only TSV headers.
+                    if not any(row.get("chr_name") in ("*", chromosome) for row in self._read_tsv("cen/reference.tsv")):
+                        continue
+                    paths.append(operation / "reference.coords.tsv")
+                if not datasets:
+                    continue
                 coords = sorted(operation.glob("dataset_*.coords.tsv"))
                 if not coords:
                     raise OrchestrationContractError(f"centromere scan outputs are missing: {operation}")

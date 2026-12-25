@@ -273,3 +273,98 @@ fn project_wide_overview_does_not_bind_every_source_id() {
     assert_eq!(result["ctgs"].as_array().unwrap().len(), 35006);
     assert_eq!(result["ctgs"][0]["coAssignedChrNames"], json!(["chr2"]));
 }
+
+#[test]
+fn reference_marks_filter_before_clipping_and_survive_every_transport() -> Result<()> {
+    use crate::main_view::{
+        list_reference_track_geometry_with_connection,
+        list_reference_track_members_with_connection, reference_transport,
+    };
+    let conn = fixture();
+    conn.execute_batch("
+        UPDATE reference_chr SET length=200000 WHERE id=1;
+        UPDATE reference_chr_segment SET end_bp=45 WHERE reference_chr_id=1;
+        INSERT INTO reference_chr_segment(reference_chr_id,segment_order,start_bp,end_bp) VALUES(1,1,56,200000);
+        INSERT INTO reference_genome(id,name,species_name,assembly_label,fasta_path,fai_path)
+            VALUES (2,'other','test','other','other.fa','other.fa.fai');
+        INSERT INTO reference_chr(id,reference_genome_id,chr_name,chr_order,length) VALUES(3,2,'chr1',1,200000);
+        INSERT INTO telomere_rule(rule_id,motif,min_repeat) VALUES('t','TTAGG',1);
+        INSERT INTO reference_chr_telomere_mark(reference_chr_id,rule_id,motif,min_repeat,repeat_count,start_bp,end_bp,strand) VALUES
+            (1,'t','TTAGG',1,20,1,100,'-'), (1,'t',' TTAGG ',1,19,1,95,'+'),
+            (1,'t','TTAGG',1,20,50000,50099,'+'), (1,'t','TTAGG',1,20,50001,50100,'+'),
+            (1,'t','TTAGG',1,20,149901,150000,'-'), (1,'t','TTAGG',1,20,149902,150001,'-');
+        INSERT INTO reference_chr_centromere_mark(reference_chr_id,cen_id,query_name,start_bp,end_bp,strand,align_length,identity,mapq) VALUES
+            (1,'c','q',1,100,'-',90,95.25,0), (1,'mid','q',90000,90001,'+',2,100,0),
+            (3,'unrelated','q',6,7,'+',2,100,0);")?;
+    let overview = get_project_overview_sources_with_connection(&conn, 1)?;
+    assert!(overview["chromosomes"][1].get("refPreviewMarks").is_none());
+    let expected = [("cen",1,100), ("tel",1,100), ("tel",50000,50099), ("cen",90000,90001), ("tel",149902,150001)]
+        .map(|(kind,start,end)| json!({"kind":kind,"startBp":start,"endBp":end,"ctgStart":start,"ctgEnd":end}));
+    assert_eq!(
+        overview["chromosomes"][0]["refPreviewMarks"],
+        json!(expected)
+    );
+    let members = list_reference_track_members_with_connection(&conn, 1, "chr1")?;
+    let geometry = list_reference_track_geometry_with_connection(&conn, 1, "chr1")?;
+    assert_eq!(members.len(), 2);
+    let raw = json!(members);
+    let first = &raw[0]["telomereMarks"][0];
+    assert_eq!(
+        (first["startBp"].as_i64(), first["endBp"].as_i64()),
+        (Some(1), Some(45))
+    );
+    assert_eq!(first["strand"], "-");
+    assert_eq!(first["repeatCount"], 20);
+    assert_eq!(members[1].telomere_marks.len(), 3);
+    assert_eq!(members[1].centromere_marks.len(), 2);
+    let c = &members[1].centromere_marks[0];
+    assert_eq!(
+        (c.start_bp, c.end_bp, c.ctg_start, c.ctg_end),
+        (56, 100, 1, 45)
+    );
+    assert_eq!((c.align_length, c.identity), (90, 95.25));
+    let geometry = reference_transport::reference_track_geometry(geometry);
+    assert!(geometry["items"][0].get("hits").is_none());
+    for encoded in [
+        geometry,
+        json!(reference_transport::compact_reference_track_members(
+            members.clone()
+        )),
+        json!(reference_transport::packed::pack_reference_track_members(
+            members
+        )),
+    ] {
+        for i in 0..2 {
+            for key in ["telomereMarks", "centromereMarks"] {
+                assert_eq!(encoded["items"][i][key], raw[i][key]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_read_only_reference_without_mark_tables_omits_keys() -> Result<()> {
+    use crate::main_view::{list_reference_track_geometry_with_connection, reference_transport};
+    let conn = fixture();
+    conn.execute_batch("DROP TABLE reference_chr_telomere_mark; DROP TABLE reference_chr_centromere_mark; PRAGMA query_only=ON;")?;
+    let overview = get_project_overview_sources_with_connection(&conn, 1)?;
+    assert!(overview["chromosomes"][0].get("refPreviewMarks").is_none());
+    let items = list_reference_track_geometry_with_connection(&conn, 1, "chr1")?;
+    for first in [
+        json!(items)[0].clone(),
+        reference_transport::reference_track_geometry(items.clone())["items"][0].clone(),
+        json!(reference_transport::compact_reference_track_members(
+            items.clone()
+        ))["items"][0]
+            .clone(),
+        json!(reference_transport::packed::pack_reference_track_members(
+            items
+        ))["items"][0]
+            .clone(),
+    ] {
+        assert!(first.get("telomereMarks").is_none());
+        assert!(first.get("centromereMarks").is_none());
+    }
+    Ok(())
+}

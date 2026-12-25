@@ -6,7 +6,7 @@ use rusqlite::Connection;
 #[path = "db_migrations.rs"]
 mod migrations;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 17;
+pub const CURRENT_SCHEMA_VERSION: i64 = 18;
 
 pub fn open_workspace_db(project_db_path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(project_db_path).with_context(|| {
@@ -697,7 +697,50 @@ pub(super) fn create_current_schema(conn: &Connection) -> Result<()> {
     create_package_auto_versions(conn)?;
     create_project_delivery_identity(conn)?;
     create_auto_adoptions(conn)?;
-    create_unified_refinement_tables(conn)
+    create_unified_refinement_tables(conn)?;
+    create_reference_mark_tables(conn)
+}
+
+pub(super) fn create_reference_mark_tables(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS reference_chr_telomere_mark (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reference_chr_id INTEGER NOT NULL,
+            rule_id TEXT NOT NULL,
+            motif TEXT NOT NULL,
+            min_repeat INTEGER NOT NULL,
+            repeat_count INTEGER NOT NULL,
+            start_bp INTEGER NOT NULL,
+            end_bp INTEGER NOT NULL,
+            strand TEXT NOT NULL CHECK(strand IN ('+', '-')),
+            provenance_json TEXT NOT NULL DEFAULT '[]',
+            FOREIGN KEY(reference_chr_id) REFERENCES reference_chr(id) ON DELETE CASCADE,
+            FOREIGN KEY(rule_id) REFERENCES telomere_rule(rule_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS reference_chr_centromere_mark (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reference_chr_id INTEGER NOT NULL,
+            cen_id TEXT NOT NULL,
+            query_name TEXT NOT NULL,
+            start_bp INTEGER NOT NULL,
+            end_bp INTEGER NOT NULL,
+            strand TEXT NOT NULL CHECK(strand IN ('+', '-')),
+            align_length INTEGER NOT NULL,
+            identity REAL NOT NULL,
+            mapq INTEGER NOT NULL,
+            provenance_json TEXT NOT NULL DEFAULT '[]',
+            FOREIGN KEY(reference_chr_id) REFERENCES reference_chr(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_reference_chr_telomere_mark_chr
+            ON reference_chr_telomere_mark(reference_chr_id);
+        CREATE INDEX IF NOT EXISTS idx_reference_chr_centromere_mark_chr
+            ON reference_chr_centromere_mark(reference_chr_id);
+        ",
+    )
+    .context("failed to create reference chromosome annotation storage")
 }
 
 pub(super) fn create_unified_refinement_tables(conn: &Connection) -> Result<()> {

@@ -267,6 +267,8 @@ fn full_schema_installs_invalidation_for_every_semantic_source() -> Result<()> {
         "source_seq_telomere_mark",
         "source_seq_centromere_mark",
         "reference_chr",
+        "reference_chr_telomere_mark",
+        "reference_chr_centromere_mark",
         "imported_chr_assignment",
         "ref_alignment_hit",
         "imported_track_member_order",
@@ -541,5 +543,28 @@ fn source_and_chromosome_reassignment_invalidates_old_and_new_scopes() -> Result
         changed["revision"].as_i64(),
     )?;
     assert_eq!(after["dirtyChrNames"], json!(["Chr1", "Chr2"]));
+    Ok(())
+}
+
+#[test]
+fn reference_marks_invalidate_cached_chromosome_metadata() -> Result<()> {
+    let (_root, db) = fixture()?;
+    let conn = open_workspace_db(&db)?;
+    conn.execute_batch(
+        "INSERT INTO telomere_rule(rule_id,motif,min_repeat) VALUES('t','TTAGG',20);",
+    )?;
+    for edit in [
+        "INSERT INTO reference_chr_telomere_mark(reference_chr_id,rule_id,motif,min_repeat,repeat_count,start_bp,end_bp,strand) VALUES(1,'t','TTAGG',20,20,1,100,'+')",
+        "UPDATE reference_chr_telomere_mark SET repeat_count=19",
+        "INSERT INTO reference_chr_centromere_mark(reference_chr_id,cen_id,query_name,start_bp,end_bp,strand,align_length,identity,mapq) VALUES(1,'c','q',101,200,'-',100,90,0)",
+        "DELETE FROM reference_chr_centromere_mark",
+    ] {
+        let state = metadata(&db)?;
+        assert_eq!(store(&db, &state)?["stored"], true);
+        conn.execute(edit, [])?;
+        let after = metadata(&db)?;
+        assert_eq!(after["valid"], false);
+        assert_eq!(after["dirtyChrNames"], json!(["*"]));
+    }
     Ok(())
 }

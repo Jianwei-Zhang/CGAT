@@ -990,6 +990,61 @@ pub(super) fn read_centromere_mark_rows(bundle_root: &Path) -> Result<Vec<Centro
     Ok(rows)
 }
 
+pub(super) fn read_reference_mark_rows(bundle_root: &Path) -> Result<Vec<ReferenceMarkRow>> {
+    let mut rows = Vec::new();
+    for kind in ["tel", "cen"] {
+        let dir = bundle_root.join(kind).join("reference_marks");
+        if !dir.try_exists()? {
+            continue;
+        }
+        let mut files = fs::read_dir(&dir)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        files.sort();
+        for path in files {
+            if path.extension().is_none_or(|ext| ext != "tsv") {
+                continue;
+            }
+            rows.extend(read_tsv_rows(&path, |header, cols| {
+                let field = |name| value_by_header(header, cols, name);
+                let strand = field("strand")?;
+                let start_bp = field("start_bp")?.parse()?;
+                let end_bp = field("end_bp")?.parse()?;
+                if !matches!(strand.as_str(), "+" | "-") || start_bp < 1 || end_bp < start_bp {
+                    bail!(
+                        "invalid reference {kind} interval or strand: {start_bp}-{end_bp} {strand}"
+                    );
+                }
+                let annotation = if kind == "tel" {
+                    ReferenceAnnotation::Telomere {
+                        rule_id: field("rule_id")?,
+                        motif: field("motif")?,
+                        min_repeat: field("min_repeat")?.parse()?,
+                        repeat_count: field("repeat_count")?.parse()?,
+                    }
+                } else {
+                    ReferenceAnnotation::Centromere {
+                        cen_id: field("cen_id")?,
+                        query_name: field("query_name")?,
+                        align_length: field("align_length")?.parse()?,
+                        identity: field("identity")?.parse()?,
+                        mapq: field("mapq")?.parse()?,
+                    }
+                };
+                Ok(ReferenceMarkRow {
+                    chr_name: field("reference_chr_name")?,
+                    start_bp,
+                    end_bp,
+                    strand,
+                    annotation,
+                    provenance_json: read_annotation_provenance(header, cols)?,
+                })
+            })?);
+        }
+    }
+    Ok(rows)
+}
+
 fn read_annotation_provenance(header: &[String], cols: &[String]) -> Result<String> {
     let raw =
         optional_value_by_header(header, cols, "provenance").unwrap_or_else(|| "[]".to_string());

@@ -10,10 +10,7 @@ pub(super) fn sync_telomere_rows(
     tx.execute("DELETE FROM telomere_rule", [])
         .context("failed to clear telomere_rule rows")?;
 
-    if rules.is_empty() && marks.is_empty() {
-        return Ok(());
-    }
-
+    // Rules are also required by reference-only annotations.
     for rule in rules {
         tx.execute(
             "INSERT INTO telomere_rule (
@@ -127,6 +124,106 @@ pub(super) fn sync_centromere_rows(
                 mark.dataset_name, mark.seq_name, mark.cen_id
             )
         })?;
+    }
+    Ok(())
+}
+
+// sync_reference_chr_rows already cleared both mark tables for the replaced
+// chromosomes via ON DELETE CASCADE. Resolve only within this import: names
+// are genome-local, and the TSV has no genome key to disambiguate collisions.
+pub(super) fn sync_reference_marks(
+    tx: &Transaction<'_>,
+    reference_ids: &[i64],
+    marks: &[ReferenceMarkRow],
+) -> Result<()> {
+    if marks.is_empty() {
+        return Ok(());
+    }
+    let genomes = serde_json::to_string(reference_ids)?;
+    let mut resolve = tx.prepare(
+        "SELECT MIN(id), MIN(length) FROM reference_chr
+         WHERE reference_genome_id IN (SELECT value FROM json_each(?1)) AND chr_name = ?2
+         HAVING COUNT(*) = 1",
+    )?;
+    let mut tel = tx.prepare(
+        "INSERT INTO reference_chr_telomere_mark
+         (reference_chr_id, rule_id, motif, min_repeat, repeat_count, start_bp, end_bp, strand, provenance_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?;
+    let mut cen = tx.prepare(
+        "INSERT INTO reference_chr_centromere_mark
+         (reference_chr_id, cen_id, query_name, start_bp, end_bp, strand, align_length, identity, mapq, provenance_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )?;
+    for mark in marks {
+        let (id, length): (i64, i64) = resolve
+            .query_row(params![genomes, mark.chr_name], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .with_context(|| {
+                format!(
+                    "missing or ambiguous reference chromosome: {}",
+                    mark.chr_name
+                )
+            })?;
+        if mark.end_bp > length {
+            bail!(
+                "reference mark exceeds chromosome {} length {length}",
+                mark.chr_name
+            );
+        }
+        match &mark.annotation {
+            ReferenceAnnotation::Telomere {
+                rule_id,
+                motif,
+                min_repeat,
+                repeat_count,
+            } => {
+                tel.execute(params![
+                    id,
+                    rule_id,
+                    motif,
+                    min_repeat,
+                    repeat_count,
+                    mark.start_bp,
+                    mark.end_bp,
+                    mark.strand,
+                    mark.provenance_json
+                ])
+                .with_context(|| {
+                    format!(
+                        "failed to insert reference telomere {}:{rule_id}",
+                        mark.chr_name
+                    )
+                })?;
+            }
+            ReferenceAnnotation::Centromere {
+                cen_id,
+                query_name,
+                align_length,
+                identity,
+                mapq,
+            } => {
+                cen.execute(params![
+                    id,
+                    cen_id,
+                    query_name,
+                    mark.start_bp,
+                    mark.end_bp,
+                    mark.strand,
+                    align_length,
+                    identity,
+                    mapq,
+                    mark.provenance_json
+                ])
+                .with_context(|| {
+                    format!(
+                        "failed to insert reference centromere {}:{cen_id}",
+                        mark.chr_name
+                    )
+                })?;
+            }
+        }
     }
     Ok(())
 }
