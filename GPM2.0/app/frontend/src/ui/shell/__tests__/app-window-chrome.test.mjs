@@ -103,7 +103,8 @@ test("custom mode renders localized window controls and all 8 perimeter resize h
     const html = withWindowChrome({ mode: "custom", title: "Genome Puzzle Master (2.0.28)" }, () => renderAppShell({ locale }));
     assert.match(html, /<div class="desktop-shell" data-window-chrome-mode="custom" data-window-maximized="false">/);
     assert.match(html, /<nav class="panel app-nav" data-window-chrome-mode="custom" data-tauri-drag-region>/);
-    assert.match(html, /<span class="app-brand" data-tauri-drag-region><img class="app-brand-logo" src="\/gpm-logo\.svg"/);
+    assert.match(html, /<span class="app-brand" data-tauri-drag-region><svg class="app-brand-logo" viewBox="176 152 708 708" width="28" height="28"/);
+    assert.doesNotMatch(html, /logo-background/);
     assert.match(html, new RegExp(`data-window-chrome-controls[^>]*aria-label="${expected.group}"`));
     assert.match(html, new RegExp(`data-window-action="minimize"[^>]*aria-label="${expected.min}"`));
     assert.match(html, new RegExp(`data-window-action="toggle-maximize"[^>]*aria-label="${expected.max}"`));
@@ -329,6 +330,9 @@ test("internal scroll container, custom scrollbars, and frameless chrome CSS con
   assert.match(themeCss, /\.main-stage,\s*\.settings-content\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:/);
   assert.match(themeCss, /\.main-stage::-webkit-scrollbar,\s*\.settings-content::-webkit-scrollbar\s*\{/);
   assert.match(themeCss, /\.main-stage::-webkit-scrollbar-thumb,\s*\.settings-content::-webkit-scrollbar-thumb\s*\{/);
+  assert.match(baseCss, /--app-logo-primary:\s*#003366;/);
+  assert.match(themeCss, /--app-logo-primary:\s*#7eb6f2;/);
+  assert.match(shellCss, /\.app-brand-logo\s*\{[^}]*width:\s*28px;[^}]*height:\s*28px;/);
   assert.match(shellCss, /\.app-nav\[data-window-chrome-mode="macos-overlay"\]\s*\{[^}]*padding-left:\s*78px;/);
   assert.match(shellCss, /\.app-window-control\.is-close:hover:not\(:disabled\)\s*\{[^}]*background:\s*#e81123;[^}]*color:\s*#ffffff;/);
   assert.match(

@@ -118,6 +118,10 @@
   --scrollbar-thumb: rgba(100, 116, 139, 0.34);
   --scrollbar-thumb-hover: rgba(71, 85, 105, 0.54);
   --scrollbar-thumb-active: rgba(51, 65, 85, 0.72);
+  --app-logo-primary: #003366;
+  --app-logo-accent: #cc0033;
+  --app-logo-badge: #0b7b36;
+  --app-logo-badge-ink: #ffffff;
 }
 
 * {

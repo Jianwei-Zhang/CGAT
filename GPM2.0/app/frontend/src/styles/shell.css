@@ -125,11 +125,15 @@
 
 .app-brand-logo {
   display: block;
-  width: 24px;
-  height: 24px;
-  border-radius: 5px;
+  width: 28px;
+  height: 28px;
   pointer-events: none;
 }
+
+.app-brand-logo-primary { fill: var(--app-logo-primary, #003366); }
+.app-brand-logo-accent { fill: var(--app-logo-accent, #cc0033); }
+.app-brand-logo-badge { fill: var(--app-logo-badge, #0b7b36); }
+.app-brand-logo-badge-ink { fill: var(--app-logo-badge-ink, #ffffff); }
 
 .route-nav {
   display: inline-flex;

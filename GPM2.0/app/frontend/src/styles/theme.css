@@ -61,6 +61,10 @@
   --scrollbar-thumb: rgba(148, 163, 184, 0.30);
   --scrollbar-thumb-hover: rgba(148, 163, 184, 0.48);
   --scrollbar-thumb-active: rgba(186, 202, 222, 0.64);
+  --app-logo-primary: #7eb6f2;
+  --app-logo-accent: #f24b63;
+  --app-logo-badge: #189647;
+  --app-logo-badge-ink: #ffffff;
 }
 
 /* Native controls, editor fields and scrollbar thumbs follow the active scheme. */
