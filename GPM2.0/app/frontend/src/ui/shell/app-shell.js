@@ -81,9 +81,12 @@ export function renderAppShell(state) {
     ? ` data-window-chrome-mode="${chromeMode}" data-tauri-drag-region`
     : "";
 
+  const dragAttr = chromeMode !== "none" ? " data-tauri-drag-region" : "";
+
   return `
     <div class="desktop-shell"${shellChromeAttrs}>
       <nav class="panel app-nav"${navChromeAttrs}>
+        <span class="app-brand"${dragAttr}><img class="app-brand-logo" src="/gpm-logo.svg" alt="GPM 2.0" width="24" height="24" draggable="false" /></span>
         <nav class="route-nav">
           <button class="route-button" data-route="importer">${labels.workspaceRoute}</button>
           <button class="route-button" data-route="assembly">${labels.assembly}</button>

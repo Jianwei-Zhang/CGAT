@@ -259,7 +259,10 @@ export function bindAssemblyNavigation(root, store, { flush, switchWorkspace, se
     if (!nav?.getBoundingClientRect || !assemblyNavigationVisible(store.getState())) return;
     const style = view?.getComputedStyle?.(nav);
     const width = nav.clientWidth - (parseFloat(style?.paddingLeft) || 10) - (parseFloat(style?.paddingRight) || 10);
-    const routesWidth = nav.querySelector(".route-nav")?.getBoundingClientRect().width || 0;
+    const brandEl = nav.querySelector(".app-brand");
+    const brandWidth = brandEl?.classList?.contains?.("app-brand") ? (brandEl.getBoundingClientRect?.().width || 0) : 0;
+    const routesWidth = (nav.querySelector(".route-nav")?.getBoundingClientRect().width || 0)
+      + (brandWidth > 0 ? brandWidth + 12 : 0);
     const toolsWidth = nav.querySelector(".nav-session-controls")?.getBoundingClientRect().width || 0;
     const labelWidths = [...navigation.querySelectorAll(".assembly-navigation-label")]
       .map(label => Math.ceil(Math.max(label.scrollWidth || 0, label.getBoundingClientRect?.().width || 0)));

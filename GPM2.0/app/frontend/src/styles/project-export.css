@@ -770,9 +770,10 @@
 }
 .project-preview-filter-empty p { margin: 0; }
 
-/* Expanding the first group can introduce the document scrollbar. Reserve its
-   gutter on Project so that this cannot shrink or shift every Final Path. */
-:root:has(.project-integrated-overview) { scrollbar-gutter: stable; }
+/* Expanding the first group can introduce the main-stage scrollbar. Reserve
+   its gutter on .main-stage (never :root, which is overflow:hidden) so Home
+   and Assembly share identical full-height right-edge geometry without shift. */
+:root:has(.project-integrated-overview) .main-stage { scrollbar-gutter: stable; }
 
 .project-integrated-overview .project-assembly-statistics[hidden],
 .project-integrated-overview .project-export-detail-section[hidden],

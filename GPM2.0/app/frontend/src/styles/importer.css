@@ -482,7 +482,7 @@
 .project-no-selection { min-height: 360px; padding: 40px 16px; gap: 18px; }
 .project-no-selection h4 { font-size: var(--font-title); }
 
-.project-browser { --project-sidebar-default: 280px; display: grid; flex: 1; grid-template-columns: var(--project-sidebar-width, var(--project-sidebar-default)) 0 minmax(0, 1fr); min-height: 440px; }
+.project-browser { --project-sidebar-default: 280px; display: grid; flex: 1 0 auto; grid-template-columns: var(--project-sidebar-width, var(--project-sidebar-default)) 0 minmax(0, 1fr); min-height: 440px; }
 .project-browser.is-sidebar-collapsed { grid-template-columns: 48px minmax(0, 1fr); }
 .project-browser.is-sidebar-collapsed > .project-sidebar-splitter { display: none; }
 /* A zero-width grid track keeps the original boundary; the hit area straddles it. */

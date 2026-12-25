@@ -120,8 +120,9 @@ test("standalone Preview retains its existing whole-card highlights and Overview
   assert.ok(imports.indexOf('"./project-export.css"') > imports.indexOf('"./project-preview.css"'));
 });
 
-test("Project reserves the document scrollbar gutter so expanding details cannot change the shared strip width", () => {
-  assert.match(rule("project-export", ":root:has(.project-integrated-overview)"), /scrollbar-gutter:\s*stable;/);
+test("Project reserves the main-stage scrollbar gutter without reserving a second gutter on :root", () => {
+  assert.match(rule("project-export", ":root:has(.project-integrated-overview) .main-stage"), /scrollbar-gutter:\s*stable;/);
+  assert.doesNotMatch(css["project-export"], /:root:has\(\.project-integrated-overview\)\s*\{[^}]*scrollbar-gutter:/);
 });
 
 test("folded cards have no adopted-interval or Final Path highlight, including hover and focus", () => {

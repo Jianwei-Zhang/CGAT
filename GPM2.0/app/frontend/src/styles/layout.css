@@ -24,9 +24,8 @@
 }
 
 .main-stage {
-  display: grid;
-  grid-template-rows: minmax(100%, auto);
-  align-content: start;
+  display: flex;
+  flex-direction: column;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
@@ -36,14 +35,21 @@
 
 .desktop-shell[data-window-chrome-mode="custom"] > .main-stage,
 .desktop-shell[data-window-chrome-mode="macos-overlay"] > .main-stage {
-  padding: 6px 6px 8px 8px;
+  padding: 0;
+  background: var(--surface-panel, #ffffff);
 }
 
 
 .stage-panel {
   /* Project Export's existing outer inset is the shared route boundary. */
   --route-content-inset: 8px;
-  min-height: 100%;
+  flex: 1 0 auto;
+}
+
+.desktop-shell[data-window-chrome-mode="custom"] > .main-stage > .stage-panel,
+.desktop-shell[data-window-chrome-mode="macos-overlay"] > .main-stage > .stage-panel {
+  border: 0;
+  box-shadow: none;
 }
 
 .panel.stage-panel {

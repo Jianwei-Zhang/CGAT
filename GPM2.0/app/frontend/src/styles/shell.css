@@ -105,14 +105,31 @@
   touch-action: none;
 }
 
-.app-window-resize-handle.is-north { top: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
-.app-window-resize-handle.is-south { bottom: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
-.app-window-resize-handle.is-west { top: 10px; bottom: 10px; left: 0; width: 5px; cursor: ew-resize; }
-.app-window-resize-handle.is-east { top: 10px; bottom: 10px; right: 0; width: 5px; cursor: ew-resize; }
+.app-window-resize-handle.is-north { top: 0; left: 10px; right: 10px; height: 4px; cursor: ns-resize; }
+.app-window-resize-handle.is-south { bottom: 0; left: 10px; right: 10px; height: 4px; cursor: ns-resize; }
+.app-window-resize-handle.is-west { top: 10px; bottom: 10px; left: 0; width: 4px; cursor: ew-resize; }
+.app-window-resize-handle.is-east { top: 10px; bottom: 10px; right: 0; width: 4px; cursor: ew-resize; }
 .app-window-resize-handle.is-north-west { top: 0; left: 0; width: 10px; height: 10px; cursor: nwse-resize; }
 .app-window-resize-handle.is-north-east { top: 0; right: 0; width: 10px; height: 10px; cursor: nesw-resize; }
 .app-window-resize-handle.is-south-west { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
 .app-window-resize-handle.is-south-east { bottom: 0; right: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+
+.app-brand {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  line-height: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.app-brand-logo {
+  display: block;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  pointer-events: none;
+}
 
 .route-nav {
   display: inline-flex;
@@ -253,7 +270,8 @@
 .nav-session-field[hidden] { display: none; }
 
 /* All three pickers share one surface; full names show when space allows and compress only on overflow. */
-.app-nav.has-assembly-navigation { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; gap: 12px; align-items: center; }
+.app-nav.has-assembly-navigation { display: grid; grid-template-columns: max-content max-content minmax(0, 1fr) max-content; gap: 10px 12px; align-items: center; }
+.app-nav.has-assembly-navigation > .app-brand { justify-self: start; }
 .app-nav.has-assembly-navigation > .route-nav { justify-self: start; }
 .assembly-navigation { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; width: max-content; justify-self: start; padding: 3px 8px; border: 1px solid var(--theme-blue-line, #b6cde4); border-radius: 6px; background: var(--theme-blue-surface, #ebf3fc); }
 .assembly-navigation-partition { --assembly-picker-min: 7ch; }
@@ -277,10 +295,10 @@
 .assembly-navigation-chr .shell-select-menu { left: auto; right: 0; }
 .assembly-navigation .assembly-track-combo-option { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; white-space: normal; overflow-wrap: anywhere; }
 .shell-select-option-description { font-size: var(--font-small); color: var(--text-muted); font-weight: 400; }
-.app-nav.is-assembly-nav-stacked { grid-template-columns: minmax(0, 1fr) max-content; }
+.app-nav.is-assembly-nav-stacked { grid-template-columns: max-content minmax(0, 1fr) max-content; }
 .app-nav.is-assembly-nav-stacked > .assembly-navigation { grid-column: 1 / -1; grid-row: 2; }
 .app-nav.has-assembly-navigation > .nav-session-controls { flex-wrap: nowrap; }
-.app-nav.is-assembly-nav-stacked > .nav-session-controls { grid-column: 2; grid-row: 1; }
+.app-nav.is-assembly-nav-stacked > .nav-session-controls { grid-column: 3; grid-row: 1; }
 @media (max-width: 600px) {
   .assembly-navigation { display: grid; width: 100%; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) minmax(0, .8fr); }
   .assembly-navigation-field { flex-direction: column; align-items: stretch; gap: 3px; }

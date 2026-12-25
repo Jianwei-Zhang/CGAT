@@ -113,7 +113,7 @@
   --helper-hint-bg: #fff7ed;
   --helper-hint-border: #f59e0b;
   --helper-hint-text: #92400e;
-  --scrollbar-size: 9px;
+  --scrollbar-size: 10px;
   --scrollbar-track: transparent;
   --scrollbar-thumb: rgba(100, 116, 139, 0.34);
   --scrollbar-thumb-hover: rgba(71, 85, 105, 0.54);

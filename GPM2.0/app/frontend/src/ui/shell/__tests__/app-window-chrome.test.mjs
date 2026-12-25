@@ -103,6 +103,7 @@ test("custom mode renders localized window controls and all 8 perimeter resize h
     const html = withWindowChrome({ mode: "custom", title: "Genome Puzzle Master (2.0.28)" }, () => renderAppShell({ locale }));
     assert.match(html, /<div class="desktop-shell" data-window-chrome-mode="custom" data-window-maximized="false">/);
     assert.match(html, /<nav class="panel app-nav" data-window-chrome-mode="custom" data-tauri-drag-region>/);
+    assert.match(html, /<span class="app-brand" data-tauri-drag-region><img class="app-brand-logo" src="\/gpm-logo\.svg"/);
     assert.match(html, new RegExp(`data-window-chrome-controls[^>]*aria-label="${expected.group}"`));
     assert.match(html, new RegExp(`data-window-action="minimize"[^>]*aria-label="${expected.min}"`));
     assert.match(html, new RegExp(`data-window-action="toggle-maximize"[^>]*aria-label="${expected.max}"`));
@@ -295,6 +296,8 @@ test("macos-overlay binds drag and dblclick on .app-nav without requiring custom
 test("internal scroll container, custom scrollbars, and frameless chrome CSS contracts hold", () => {
   const baseCss = readFileSync(new URL("../../../styles/base.css", import.meta.url), "utf8");
   const layoutCss = readFileSync(new URL("../../../styles/layout.css", import.meta.url), "utf8");
+  const importerCss = readFileSync(new URL("../../../styles/importer.css", import.meta.url), "utf8");
+  const projectExportCss = readFileSync(new URL("../../../styles/project-export.css", import.meta.url), "utf8");
   const themeCss = readFileSync(new URL("../../../styles/theme.css", import.meta.url), "utf8");
   const shellCss = readFileSync(new URL("../../../styles/shell.css", import.meta.url), "utf8");
 
@@ -310,8 +313,19 @@ test("internal scroll container, custom scrollbars, and frameless chrome CSS con
   );
   assert.match(
     layoutCss,
-    /\.main-stage\s*\{[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;[^}]*overflow-x:\s*hidden;[^}]*scrollbar-gutter:\s*stable;/,
+    /\.main-stage\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;[^}]*overflow-x:\s*hidden;[^}]*scrollbar-gutter:\s*stable;/,
   );
+  assert.match(layoutCss, /\.stage-panel\s*\{[^}]*flex:\s*1 0 auto;/);
+  assert.match(
+    layoutCss,
+    /\.desktop-shell\[data-window-chrome-mode="custom"\] > \.main-stage,\s*\.desktop-shell\[data-window-chrome-mode="macos-overlay"\] > \.main-stage\s*\{[^}]*padding:\s*0;/,
+  );
+  assert.match(
+    layoutCss,
+    /\.desktop-shell\[data-window-chrome-mode="custom"\] > \.main-stage > \.stage-panel,\s*\.desktop-shell\[data-window-chrome-mode="macos-overlay"\] > \.main-stage > \.stage-panel\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*none;/,
+  );
+  assert.match(importerCss, /\.project-browser\s*\{[^}]*flex:\s*1 0 auto;/);
+  assert.doesNotMatch(projectExportCss, /:root:has\(\.project-integrated-overview\)\s*\{[^}]*scrollbar-gutter:/);
   assert.match(themeCss, /\.main-stage,\s*\.settings-content\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:/);
   assert.match(themeCss, /\.main-stage::-webkit-scrollbar,\s*\.settings-content::-webkit-scrollbar\s*\{/);
   assert.match(themeCss, /\.main-stage::-webkit-scrollbar-thumb,\s*\.settings-content::-webkit-scrollbar-thumb\s*\{/);
