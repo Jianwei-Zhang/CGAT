@@ -1930,6 +1930,8 @@ test("dual-track Final Path renders Ref [R] bar, synteny ribbons, true-to-scale 
   assert.match(dualHtml, /data-final-path-dual-reference="1"/);
   assert.match(dualHtml, /height="216"/);
   assert.match(dualHtml, /class="final-path-ref-bar" x="0\.00" y="46\.00" width="1000\.00" height="14\.00"/);
+  assert.match(dualHtml, /class="final-path-ref-bar"[^>]*data-app-tooltip="Chr01 \| start=1 \| end=100,000 \| length=100,000 bp"/);
+  assert.match(dualHtml, /class="track-ctg-label is-ref final-path-ref-bar-label"[^>]*>Chr01<\/text>/);
   assert.match(dualHtml, /class="track-tick-guide is-major"[^>]*y2="148\.00"/);
   assert.match(dualHtml, /data-final-path-ref-label="1"[\s\S]*Chr01[\s\S]*\[R\]/);
   assert.match(dualHtml, /data-final-path-path-label="1"[\s\S]*<strong>Final Path<\/strong>/);

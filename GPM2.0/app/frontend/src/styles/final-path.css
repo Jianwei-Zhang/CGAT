@@ -1179,6 +1179,10 @@
   fill: var(--ctg-ref-fill, #cfcfcf);
   stroke: var(--ctg-ref-stroke, #8e8e8e);
   stroke-width: 1;
+  pointer-events: all;
+}
+
+.final-path-ref-bar-label {
   pointer-events: none;
 }
 

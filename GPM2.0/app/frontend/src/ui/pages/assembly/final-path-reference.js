@@ -117,7 +117,9 @@ export function normalizeFinalPathReferenceMembers(
     if (resolvedChrLength > 0 && derivedEndBp > resolvedChrLength) {
       continue;
     }
+    const memberName = nonemptyExactString(member.name) || memberChrName || parentChrName;
     parsed.push({
+      name: memberName,
       segmentStartBp: startBp,
       segmentEndBp: derivedEndBp,
       referenceChrId: positiveSafeInt(member.referenceChrId),
@@ -129,7 +131,7 @@ export function normalizeFinalPathReferenceMembers(
   const members = hasExplicitMembers
     ? parsed
     : (resolvedChrLength > 0
-      ? [{ segmentStartBp: 1, segmentEndBp: resolvedChrLength, referenceChrId: null, referenceChrName: parentChrName }]
+      ? [{ name: parentChrName, segmentStartBp: 1, segmentEndBp: resolvedChrLength, referenceChrId: null, referenceChrName: parentChrName }]
       : []);
   const signature = hasExplicitMembers
     ? parsed.map((item) => `${item.segmentStartBp}-${item.segmentEndBp}`).join(",")

@@ -31,6 +31,7 @@ import {
 } from "./final-path-state.js";
 import { buildFinalPathLogModel, canUseFinalPathLog } from "./final-path-log-state.js";
 import { formatFinalPathHistoryActionLabel } from "./final-path-history-state.js";
+import { formatIntegerEnUs } from "./number-format.js";
 
 function normalizeViewMode(viewMode) {
   return normalizeFinalPathViewMode(viewMode);
@@ -1439,12 +1440,26 @@ export function renderFinalPathGraph({
       chrLength: refChrLength,
     });
     const refBarRadius = (graphMetrics.barRadius / 2).toFixed(2);
+    const refBarLabelY = (graphMetrics.refBarY + graphMetrics.textOffsetY).toFixed(2);
     const refBarRects = refMembersNormalized.members
       .map((member) => {
         const x = (innerWidth * (member.segmentStartBp - 1)) / domainSpanBp;
         const endX = (innerWidth * member.segmentEndBp) / domainSpanBp;
         const width = Math.max(1, endX - x);
-        return `<rect class="final-path-ref-bar" x="${x.toFixed(2)}" y="${graphMetrics.refBarY.toFixed(2)}" width="${width.toFixed(2)}" height="${graphMetrics.refBarHeight.toFixed(2)}" rx="${refBarRadius}" ry="${refBarRadius}" pointer-events="none" />`;
+        const memberName = normalizeString(member.name || member.referenceChrName || referenceView.parentChrName) || "Reference";
+        const memberLenBp = Math.max(0, member.segmentEndBp - member.segmentStartBp + 1);
+        const refTooltip = `${memberName} | start=${formatIntegerEnUs(member.segmentStartBp)} | end=${formatIntegerEnUs(member.segmentEndBp)} | length=${formatIntegerEnUs(memberLenBp)} bp`;
+        const tooltipAttr = controlledTooltips
+          ? ` data-app-tooltip="${escapeAttr(refTooltip)}"`
+          : "";
+        const titleNode = !controlledTooltips
+          ? `<title>${escapeHtml(refTooltip)}</title>`
+          : "";
+        const labelFits = memberName && width >= estimateGraphTextWidth(memberName) + 12;
+        const labelNode = labelFits
+          ? `<text class="track-ctg-label is-ref final-path-ref-bar-label" x="${(x + (width / 2)).toFixed(2)}" y="${refBarLabelY}" text-anchor="middle" pointer-events="none">${escapeHtml(memberName)}</text>`
+          : "";
+        return `<rect class="final-path-ref-bar" x="${x.toFixed(2)}" y="${graphMetrics.refBarY.toFixed(2)}" width="${width.toFixed(2)}" height="${graphMetrics.refBarHeight.toFixed(2)}" rx="${refBarRadius}" ry="${refBarRadius}" aria-label="${escapeAttr(refTooltip)}" data-final-path-ref-name="${escapeAttr(memberName)}" data-final-path-ref-start-bp="${member.segmentStartBp}" data-final-path-ref-end-bp="${member.segmentEndBp}"${tooltipAttr}>${titleNode}</rect>${labelNode}`;
       })
       .join("");
     refTrackNodes = `<g class="final-path-ref-track" data-final-path-ref-track="1">${refBarRects}</g>`;
