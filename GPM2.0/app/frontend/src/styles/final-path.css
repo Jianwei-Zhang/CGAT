@@ -115,6 +115,45 @@
 
 .final-path-card-list-shell {
   overflow-x: auto;
+  overflow-y: auto;
+  max-height: clamp(240px, 38dvh, 440px);
+  padding-right: 2px;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+.final-path-all-card.is-table .final-path-card-list-shell {
+  max-height: clamp(180px, 28dvh, 320px);
+}
+
+.final-path-card-list-shell::-webkit-scrollbar {
+  width: var(--scrollbar-size, 10px);
+  height: var(--scrollbar-size, 10px);
+}
+
+.final-path-card-list-shell::-webkit-scrollbar-track {
+  background: var(--scrollbar-track, transparent);
+}
+
+.final-path-card-list-shell::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-color: var(--scrollbar-thumb);
+  background-clip: content-box;
+}
+
+.final-path-card-list-shell::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+.final-path-card-list-shell::-webkit-scrollbar-thumb:active {
+  background-color: var(--scrollbar-thumb-active);
+}
+
+.final-path-card-list-shell::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 .final-path-card-list-head,
@@ -136,11 +175,19 @@
 }
 
 .final-path-card-list-head {
-  margin-bottom: 6px;
-  padding: 0;
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  margin-bottom: 0;
+  padding: 0 0 6px;
+  background: var(--surface-subtle, #f8fafc);
   color: var(--text-secondary, #334155);
   font-size: var(--font-small);
   font-weight: 700;
+}
+
+.final-path-all-card.is-table .final-path-card-list-head {
+  background: var(--surface-panel, #ffffff);
 }
 
 .final-path-card-list-head > :first-child {

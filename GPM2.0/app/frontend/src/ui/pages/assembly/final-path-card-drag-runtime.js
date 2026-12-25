@@ -269,6 +269,7 @@ export function bindFinalPathCardDrag(host, store, deps) {
     const cardContainerNode = listNode.closest?.(".final-path-card")
       || sourceRowNode.closest?.(".final-path-card")
       || null;
+    const scrollShell = listNode.closest?.(".final-path-card-list-shell") || null;
     const canDragOutDelete = typeof deps.removeFinalPathRow === "function";
 
     event.preventDefault();
@@ -356,6 +357,21 @@ export function bindFinalPathCardDrag(host, store, deps) {
       }
       cardContainerNode?.classList?.remove("is-drag-delete-outside");
       setGhostDeleteBadge(ghostNode, doc, false, "");
+      if (scrollShell && Number(scrollShell.scrollHeight) > Number(scrollShell.clientHeight)) {
+        const shellRect = scrollShell.getBoundingClientRect?.();
+        if (shellRect && Number.isFinite(shellRect.top) && Number.isFinite(shellRect.bottom)) {
+          const edgeThreshold = 28;
+          const headerOffset = 38;
+          if (currentClientY < shellRect.top + headerOffset + edgeThreshold) {
+            scrollShell.scrollTop = Math.max(0, Number(scrollShell.scrollTop || 0) - 14);
+          } else if (currentClientY > shellRect.bottom - edgeThreshold) {
+            scrollShell.scrollTop = Math.min(
+              scrollShell.scrollHeight - scrollShell.clientHeight,
+              Number(scrollShell.scrollTop || 0) + 14,
+            );
+          }
+        }
+      }
       const draggedTop = currentClientY - pointerOffset.y;
       const draggedBottom = draggedTop + Number(sourceRect?.height || 0);
       const target = resolveNearestDropTarget(rows, sourceRowNode, draggedTop, draggedBottom);

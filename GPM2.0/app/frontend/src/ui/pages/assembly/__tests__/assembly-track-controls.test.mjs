@@ -336,6 +336,8 @@ test("final path table css uses responsive grids instead of the old fixed 1550px
   assert.doesNotMatch(css, /\.final-path-sort-row\s*\{[^}]*grid-template-columns:\s*78px minmax\(1450px,\s*1fr\);/);
   assert.match(css, /\.final-path-card-list-head,\s*\.final-path-sort-row\s*\{[\s\S]*grid-template-columns:\s*64px minmax\(0,\s*1fr\);/);
   assert.match(css, /\.final-path-card-list-head-card,\s*\.final-path-sort-card-grid\s*\{[\s\S]*grid-template-columns:\s*var\(--final-path-table-columns\);/);
+  assert.match(css, /\.final-path-card-list-shell\s*\{[^}]*overflow-y:\s*auto;[^}]*max-height:\s*clamp\(240px,\s*38dvh,\s*440px\);/);
+  assert.match(css, /\.final-path-card-list-head\s*\{[^}]*position:\s*sticky;[^}]*top:\s*0;/);
 });
 
 test("final path header css places the mode toggle after title and highlights the active mode", () => {
