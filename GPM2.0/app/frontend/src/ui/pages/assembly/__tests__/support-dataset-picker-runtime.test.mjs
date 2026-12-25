@@ -131,16 +131,10 @@ test("track arrow keeps its glyph and hint, stays open across switches/rerenders
     assert.deepEqual(rerendered.changes, [{ value: "44", bubbles: true }]);
     assert.equal(rerendered.toggle.attributes["aria-expanded"], "true");
 
-    // Continuous pointer movement outside schedules once (does not reset timer) and closes after 400ms.
+    // Moving outside the trigger/menu corridor dismisses immediately without a 400ms linger.
     const outsideTarget = {};
-    sharedDoc.emit("pointermove", { target: outsideTarget });
-    assert.equal(timers.size, 1);
-    const firstTimerId = [...timers.keys()][0];
-    sharedDoc.emit("pointermove", { target: outsideTarget });
-    assert.equal([...timers.keys()][0], firstTimerId, "subsequent outside pointermove must not extend close delay");
-    const closeCb = timers.get(firstTimerId).callback;
-    timers.clear();
-    closeCb();
+    sharedDoc.emit("pointermove", { target: outsideTarget, clientX: 500, clientY: 500 });
+    assert.equal(timers.size, 0);
     assert.equal(rerendered.toggle.attributes["aria-expanded"], "false");
 
     // Subsequent rerender stays closed once dismissed.

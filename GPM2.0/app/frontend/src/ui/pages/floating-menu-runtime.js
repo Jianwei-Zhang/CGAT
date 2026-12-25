@@ -1,6 +1,23 @@
 // Shared departure grace period for transient menus. Reentry cancels it;
 // dialogs, persistent panels and editable-input commit timers are not menus.
 export const FLOATING_MENU_CLOSE_DELAY_MS = 400;
+export const FLOATING_MENU_BRIDGE_DELAY_MS = 120;
+
+export function isPointerInTriggerMenuBridge(trigger, menu, event) {
+  const x = Number(event?.clientX), y = Number(event?.clientY);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+  const t = trigger?.getBoundingClientRect?.();
+  const m = menu?.getBoundingClientRect?.();
+  if (!t || !m || !(t.width > 0 && t.height > 0 && m.width > 0 && m.height > 0)) return false;
+  const inRect = (r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+  if (inRect(t) || inRect(m)) return true;
+  const minX = Math.min(t.left, m.left);
+  const maxX = Math.max(t.right, m.right);
+  if (x < minX || x > maxX) return false;
+  if (m.top >= t.bottom) return y >= t.bottom - 2 && y <= m.top + 2;
+  if (t.top >= m.bottom) return y >= m.bottom - 2 && y <= t.top + 2;
+  return false;
+}
 
 function resolveTimerApi(options = {}) {
   return {

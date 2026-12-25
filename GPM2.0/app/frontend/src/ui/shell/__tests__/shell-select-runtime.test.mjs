@@ -264,13 +264,19 @@ test("keepOpenOnSelect shell popups stay open on selection and transient busy re
     syncShellSelect(h.select);
     assert.equal(h.menu.classList.contains("is-hidden"), false);
 
-    // Leaving the dropdown closes it after the shared 400ms grace period
-    h.combo.emit("pointerleave", { relatedTarget: null });
+    // Crossing the narrow gap between toggle and menu stays open briefly instead of dismissing mid-travel
+    h.toggle.getBoundingClientRect = () => ({ left: 100, right: 180, top: 10, bottom: 34, width: 80, height: 24 });
+    h.menu.getBoundingClientRect = () => ({ left: 100, right: 260, top: 38, bottom: 200, width: 160, height: 162 });
+    h.combo.emit("pointerleave", { relatedTarget: null, clientX: 140, clientY: 36 });
+    assert.equal(h.menu.classList.contains("is-hidden"), false);
     assert.equal(timers.size, 1);
-    assert.equal([...timers.values()][0].delay, 400);
-    const closeCb = [...timers.values()][0].callback;
-    timers.clear();
-    closeCb();
+    assert.equal([...timers.values()][0].delay, 120);
+    h.combo.emit("pointerenter");
+    assert.equal(timers.size, 0);
+
+    // Leaving outside the trigger/menu corridor closes immediately without waiting 400ms
+    h.combo.emit("pointerleave", { relatedTarget: null, clientX: 400, clientY: 300 });
+    assert.equal(timers.size, 0);
     assert.equal(h.menu.classList.contains("is-hidden"), true);
   } finally {
     globalThis.setTimeout = originalSet;

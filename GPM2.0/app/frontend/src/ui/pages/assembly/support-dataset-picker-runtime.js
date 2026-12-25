@@ -1,6 +1,8 @@
 import {
+  FLOATING_MENU_BRIDGE_DELAY_MS,
   bindDelayedFloatingClose,
   cancelDelayedFloatingClose,
+  isPointerInTriggerMenuBridge,
   scheduleDelayedFloatingClose,
 } from "../floating-menu-runtime.js";
 import { hideAppTooltips } from "../../app-tooltip-runtime.js";
@@ -25,6 +27,7 @@ export function clearPersistedTrackPickerOpen(owner, field = null) {
 export function bindSupportDatasetPicker({ select, setOpen, closeOthers }) {
   const combo = select?.closest?.("[data-track-combo-field]");
   const toggle = combo?.querySelector("[data-track-combo-toggle]");
+  const menu = combo?.querySelector?.(".assembly-track-combo-menu") || null;
   const options = [...(combo?.querySelectorAll("[data-support-dataset-option]") || [])];
   if (!toggle || !options.length || combo[BOUND]) return;
   combo[BOUND] = true;
@@ -63,10 +66,14 @@ export function bindSupportDatasetPicker({ select, setOpen, closeOthers }) {
       }
       if (combo.contains?.(event?.target)) {
         cancelDelayedFloatingClose(combo, closeTimer);
-      } else if (!combo[closeTimer]) {
-        scheduleDelayedFloatingClose(combo, closeTimer, () => {
-          if (combo.isConnected !== false) close();
-        });
+      } else if (isPointerInTriggerMenuBridge(toggle, menu, event)) {
+        if (!combo[closeTimer]) {
+          scheduleDelayedFloatingClose(combo, closeTimer, () => {
+            if (combo.isConnected !== false) close();
+          }, { delayMs: FLOATING_MENU_BRIDGE_DELAY_MS });
+        }
+      } else {
+        close();
       }
     };
     doc.addEventListener("pointermove", onPointerMove, true);
@@ -152,9 +159,25 @@ export function bindSupportDatasetPicker({ select, setOpen, closeOthers }) {
       }
     });
   });
-  bindDelayedFloatingClose(combo, () => {
-    if (combo.isConnected !== false) close();
-  }, { timerKey: closeTimer });
+  if (isTrackPicker()) {
+    const cancelTrackClose = () => cancelDelayedFloatingClose(combo, closeTimer);
+    combo.addEventListener("pointerenter", cancelTrackClose);
+    combo.addEventListener("focusin", cancelTrackClose);
+    combo.addEventListener("pointerleave", event => {
+      if (combo.isConnected === false || !isOpen() || combo.contains?.(event?.relatedTarget)) return;
+      if (isPointerInTriggerMenuBridge(toggle, menu, event)) {
+        scheduleDelayedFloatingClose(combo, closeTimer, () => {
+          if (combo.isConnected !== false) close();
+        }, { delayMs: FLOATING_MENU_BRIDGE_DELAY_MS });
+        return;
+      }
+      close();
+    });
+  } else {
+    bindDelayedFloatingClose(combo, () => {
+      if (combo.isConnected !== false) close();
+    }, { timerKey: closeTimer });
+  }
   combo.addEventListener("focusout", event => {
     if (combo.isConnected === false) return;
     if (!combo.contains(event.relatedTarget)) close();

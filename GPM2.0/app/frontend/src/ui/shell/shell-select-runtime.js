@@ -1,5 +1,11 @@
 import { placeAnchoredPanel, clearAnchoredPanelPlacement } from "../pages/assembly/anchored-panel-placement.js";
-import { bindDelayedFloatingClose, cancelDelayedFloatingClose } from "../pages/floating-menu-runtime.js";
+import {
+  FLOATING_MENU_BRIDGE_DELAY_MS,
+  bindDelayedFloatingClose,
+  cancelDelayedFloatingClose,
+  isPointerInTriggerMenuBridge,
+  scheduleDelayedFloatingClose,
+} from "../pages/floating-menu-runtime.js";
 
 const SYNC = Symbol("shellSelectSync");
 const bindings = new WeakMap();
@@ -134,7 +140,37 @@ export function bindShellSelects(root) {
     });
     const outside = event => { if (!combo.contains(event.target)) close(); };
     listen(root.ownerDocument, "pointerdown", outside);
-    cleanups.push(bindDelayedFloatingClose(combo, close, { timerKey }));
+    if (keepOpenOnSelect) {
+      const cancelClose = () => cancelDelayedFloatingClose(combo, timerKey);
+      const handleLeave = event => {
+        if (!isOpen() || combo.contains?.(event?.relatedTarget)) return;
+        if (isPointerInTriggerMenuBridge(toggle, menu, event)) {
+          scheduleDelayedFloatingClose(combo, timerKey, close, { delayMs: FLOATING_MENU_BRIDGE_DELAY_MS });
+          return;
+        }
+        close();
+      };
+      const handleDocMove = event => {
+        if (!isOpen()) return;
+        if (combo.contains?.(event?.target)) {
+          cancelClose();
+          return;
+        }
+        if (isPointerInTriggerMenuBridge(toggle, menu, event)) {
+          if (!combo[timerKey]) {
+            scheduleDelayedFloatingClose(combo, timerKey, close, { delayMs: FLOATING_MENU_BRIDGE_DELAY_MS });
+          }
+          return;
+        }
+        close();
+      };
+      listen(combo, "pointerenter", cancelClose);
+      listen(combo, "pointerleave", handleLeave);
+      listen(combo, "focusin", cancelClose);
+      listen(root.ownerDocument, "pointermove", handleDocMove, true);
+    } else {
+      cleanups.push(bindDelayedFloatingClose(combo, close, { timerKey }));
+    }
     if (bounded) {
       if (root.ownerDocument.defaultView?.addEventListener) listen(root.ownerDocument.defaultView, "resize", place);
       listen(root.ownerDocument, "scroll", place, true);
