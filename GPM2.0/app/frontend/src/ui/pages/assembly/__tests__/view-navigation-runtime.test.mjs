@@ -792,3 +792,44 @@ test("navigation help describes Ctrl-only wheel zoom in both languages", () => {
     }
   }
 });
+
+test("dragging overview right edge reaches full range even when zooming out expands content domain", () => {
+  const h = harness();
+  try {
+    const view = h.views.primary;
+    h.deps.rerenderAssemblyMainTab = () => {
+      const prefs = h.store.getState().assembly.trackView;
+      // Simulate fixed-pixel contig gaps expanding navigation end as visibleSpanBp grows.
+      const expandedEnd = prefs.visibleSpanBp > 700 ? 1400 : 1000;
+      view.scroll.dataset.viewNavigationStartBp = "0";
+      view.scroll.dataset.viewNavigationEndBp = String(expandedEnd);
+      const span = prefs.fullRange ? expandedEnd : Math.max(1, Math.min(expandedEnd, prefs.visibleSpanBp));
+      view.scroll.dataset.trackDomainSpanBp = String(expandedEnd);
+      view.scroll.dataset.trackInnerWidth = String(Math.round(expandedEnd / span * view.scroll.clientWidth));
+      view.scroll.scrollWidth = Number(view.scroll.dataset.trackInnerWidth);
+    };
+    view.scroll.scrollLeft = 0;
+    view.scroll.dataset.viewNavigationStartBp = "0";
+    view.scroll.dataset.viewNavigationEndBp = "1000";
+    h.bind();
+    const rightEdge = {
+      dataset: { viewNavEdge: "right" },
+      closest(selector) {
+        return selector === "[data-view-navigation]" ? view.bar : selector === "[data-view-nav-edge]" ? this : null;
+      },
+    };
+    h.root.emit("pointerdown", h.event(rightEdge, { clientX: 200 }));
+    // First drag zooms out enough to expand domain 1000 -> 1400 (mid-drag).
+    h.win.emit("pointermove", h.event(h.root, { clientX: 400 }));
+    h.flush();
+    assert.equal(view.scroll.dataset.viewNavigationEndBp, "1400");
+    // Continue dragging to/past the right edge of the 500px overview axis.
+    h.win.emit("pointermove", h.event(h.root, { clientX: 520 }));
+    h.flush();
+    h.win.emit("pointerup", h.event(h.root, { clientX: 520 }));
+    const prefs = h.store.getState().assembly.trackView;
+    assert.equal(prefs.fullRange, true);
+    assert.equal(view.selection.style.left, "0%");
+    assert.equal(view.selection.style.width, "100%");
+  } finally { h.dispose(); }
+});

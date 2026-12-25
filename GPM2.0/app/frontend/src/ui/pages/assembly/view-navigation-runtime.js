@@ -191,12 +191,13 @@ function createController(root, store, window) {
     const t = viewNavText(locale());
     bar.setAttribute("data-app-tooltip", `${t.group}: ${Math.round(range.start).toLocaleString("en-US")}–${Math.round(range.start + range.span).toLocaleString("en-US")} bp`);
   }
-  function applyRange(role, requested) {
+  function applyRange(role, requested, options = {}) {
     const geometry = geometryFor(role), scroll = scrollFor(role);
     if (!geometry || !scroll) return;
     const range = clampViewRange(requested, geometry.domain);
     if (!range) return;
-    const fullRange = range.span >= geometry.domain.end - geometry.domain.start - geometry.bpPerPx / 2;
+    const fullRange = options.fullRange === true
+      || range.span >= geometry.domain.end - geometry.domain.start - geometry.bpPerPx / 2;
     const active = root.ownerDocument.activeElement;
     let focusSelector = null;
     if (active?.closest?.("[data-view-navigation]")?.dataset?.viewNavigation === role) {
@@ -219,6 +220,24 @@ function createController(root, store, window) {
     controller.applyingRange = true;
     try { rerender?.(root, store); } finally { controller.applyingRange = false; }
     if (controller.gesture?.role === role) controller.gesture.scroll = scrollFor(role);
+    const settlePass = Number(options.settlePass || 0);
+    if (!fullRange && settlePass < 2 && (options.pinStart || options.pinEnd)) {
+      const afterGeometry = geometryFor(role);
+      if (afterGeometry) {
+        const eps = Math.max(0.5, afterGeometry.bpPerPx / 2);
+        const targetStart = options.pinStart ? afterGeometry.domain.start : range.start;
+        const targetEnd = options.pinEnd ? afterGeometry.domain.end : (range.start + range.span);
+        const startMoved = options.pinStart && Math.abs(afterGeometry.domain.start - geometry.domain.start) > eps;
+        const endMoved = options.pinEnd && Math.abs(afterGeometry.domain.end - geometry.domain.end) > eps;
+        if ((startMoved || endMoved) && targetEnd > targetStart) {
+          applyRange(role, { start: targetStart, span: targetEnd - targetStart }, {
+            ...options,
+            settlePass: settlePass + 1,
+          });
+          return;
+        }
+      }
+    }
     // Explicit range positioning also covers scoped refreshes that don't restore an anchor.
     const currentScroll = scrollFor(role), metrics = readTrackViewportMetrics(currentScroll, role);
     if (metrics && currentScroll) {
@@ -240,11 +259,13 @@ function createController(root, store, window) {
   function flushPending() {
     if (controller.frame !== null) { cancelFrame(controller.frame); controller.frame = null; }
     const pending = controller.pending; controller.pending = null;
-    if (pending && root.isConnected && pending.key === contextKey(pending.role)) applyRange(pending.role, pending.range);
+    if (pending && root.isConnected && pending.key === contextKey(pending.role)) {
+      applyRange(pending.role, pending.range, pending.options);
+    }
   }
-  function queueRange(role, range) {
+  function queueRange(role, range, options = {}) {
     if (controller.pending && controller.pending.role !== role) flushPending();
-    controller.pending = { role, range, key: contextKey(role) };
+    controller.pending = { role, range, options, key: contextKey(role) };
     if (controller.frame === null) controller.frame = requestFrame(() => { controller.frame = null; flushPending(); });
   }
   function closeTickOptions(control) {
@@ -329,20 +350,44 @@ function createController(root, store, window) {
       sync(gesture.role);
       return;
     }
-    const delta = dx / gesture.axisWidth * (gesture.domain.end - gesture.domain.start);
+    const liveGeometry = geometryFor(gesture.role);
+    const liveDomain = liveGeometry?.domain || gesture.domain;
+    const liveSpan = liveDomain.end - liveDomain.start;
+    const startDomainSpan = gesture.domain.end - gesture.domain.start;
+    const anchorEps = Math.max(0.5, (gesture.bpPerPx || 1) / 2);
     let next;
-    if (gesture.kind === "window") next = moveViewRange(gesture.range, gesture.domain, delta);
-    else if (gesture.kind === "left") {
-      const end = gesture.range.start + gesture.range.span;
-      const minimum = clampViewRange({ start: gesture.range.start, span: 1 }, gesture.domain).span;
-      const start = Math.max(gesture.domain.start, Math.min(end - minimum, gesture.range.start + delta));
+    let rangeOptions = {};
+    if (gesture.kind === "window") {
+      const delta = dx / gesture.axisWidth * startDomainSpan;
+      next = moveViewRange(gesture.range, liveDomain, delta);
+    } else if (gesture.kind === "left") {
+      const rightAnchored = gesture.range.start + gesture.range.span >= gesture.domain.end - anchorEps;
+      const end = rightAnchored ? liveDomain.end : Math.min(liveDomain.end, gesture.range.start + gesture.range.span);
+      const minimum = clampViewRange({ start: liveDomain.start, span: 1 }, liveDomain).span;
+      const startFrac = (gesture.range.start - gesture.domain.start) / startDomainSpan;
+      const targetFrac = startFrac + dx / gesture.axisWidth;
+      const pinStart = targetFrac <= 1e-4;
+      const targetStart = pinStart
+        ? liveDomain.start
+        : liveDomain.start + Math.max(0, Math.min(1, targetFrac)) * liveSpan;
+      const start = Math.max(liveDomain.start, Math.min(end - minimum, targetStart));
       next = { start, span: end - start };
+      rangeOptions = { pinStart, pinEnd: rightAnchored, fullRange: pinStart && rightAnchored };
     } else {
-      const minimum = clampViewRange({ start: gesture.range.start, span: 1 }, gesture.domain).span;
-      const end = Math.max(gesture.range.start + minimum, Math.min(gesture.domain.end, gesture.range.start + gesture.range.span + delta));
-      next = { start: gesture.range.start, span: end - gesture.range.start };
+      const leftAnchored = gesture.range.start <= gesture.domain.start + anchorEps;
+      const start = leftAnchored ? liveDomain.start : Math.max(liveDomain.start, gesture.range.start);
+      const minimum = clampViewRange({ start, span: 1 }, liveDomain).span;
+      const endFrac = (gesture.range.start + gesture.range.span - gesture.domain.start) / startDomainSpan;
+      const targetFrac = endFrac + dx / gesture.axisWidth;
+      const pinEnd = targetFrac >= 1 - 1e-4;
+      const targetEnd = pinEnd
+        ? liveDomain.end
+        : liveDomain.start + Math.max(0, Math.min(1, targetFrac)) * liveSpan;
+      const end = Math.max(start + minimum, Math.min(liveDomain.end, targetEnd));
+      next = { start, span: end - start };
+      rangeOptions = { pinStart: leftAnchored, pinEnd, fullRange: leftAnchored && pinEnd };
     }
-    queueRange(gesture.role, next);
+    queueRange(gesture.role, next, rangeOptions);
   }
   function onPointerUp(event) { if (event.pointerId === controller.gesture?.pointerId) endGesture(); }
   function onPointerCancel(event) { if (event.pointerId === controller.gesture?.pointerId) endGesture(true); }

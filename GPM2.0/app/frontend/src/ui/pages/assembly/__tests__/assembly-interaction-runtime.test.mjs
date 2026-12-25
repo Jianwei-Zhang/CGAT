@@ -2736,6 +2736,7 @@ test("assembly page public binder wires host-level listeners once for the same h
     "scroll",
     "pointerover", // scoped assembly menu hover
     "pointerdown",
+    "dblclick",
     "pointerdown",
     "pointerdown",
     "click",
