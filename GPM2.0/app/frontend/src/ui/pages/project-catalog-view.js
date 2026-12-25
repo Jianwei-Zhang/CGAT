@@ -302,16 +302,34 @@ export function bindProjectCatalog(host, store, rerender, deps = {}) {
     store.setState({ initializer: { ...state.initializer, ...renamed, projectCatalog: { ...currentCatalog(state), key, ...patch } } });
   };
   const refresh = () => { if (live()) rerender(host, store); };
-  const load = async () => {
+  const load = async ({ silent = false } = {}) => {
     const requestId = ++nextRequest;
-    set({ loading: true, error: "", requestId });
+    const prevData = currentCatalog(store.getState()).data;
+    set({ loading: true, stale: false, error: "", requestId });
     const current = () => live() && currentCatalog(store.getState()).requestId === requestId;
-    try { const data = await list(scope); if (current()) set({ data, loading: false }); }
-    catch (error) { if (current()) set({ loading: false, error: String(error?.message || error) }); }
-    refresh();
+    let shouldRefresh = !silent;
+    try {
+      const data = await list(scope);
+      if (current()) {
+        shouldRefresh = !silent || JSON.stringify(prevData) !== JSON.stringify(data);
+        set({ data, loading: false, stale: false });
+      }
+    } catch (error) {
+      if (current()) {
+        if (silent && prevData) {
+          set({ loading: false, stale: false });
+          shouldRefresh = false;
+        } else {
+          set({ loading: false, stale: false, error: String(error?.message || error) });
+          shouldRefresh = true;
+        }
+      }
+    }
+    if (shouldRefresh) refresh();
   };
   const catalog = currentCatalog(store.getState());
   if (!catalog.loading && !catalog.data && !catalog.error) void load();
+  else if (!catalog.loading && catalog.data && catalog.stale) void load({ silent: true });
   const catalogHeader = host.querySelector?.("#project-data-catalog > .project-section-collapsible");
   const toggleBtn = host.querySelector?.('[data-overview-section-toggle="datasets"]');
   const handleSectionToggle = (event) => {

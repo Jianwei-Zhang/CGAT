@@ -65,7 +65,13 @@ function renderRoute(root, store) {
   const previousRoute = String(host?.dataset?.route || "");
   if (["importer", "workspace"].includes(previousRoute)) releaseProjectPathOverview(host);
   if (state.activeRoute === "importer" && previousRoute && previousRoute !== "importer" && state.initializer?.projectCatalog) {
-    store.setState({ initializer: { ...state.initializer, projectCatalog: null } });
+    const prevCatalog = state.initializer.projectCatalog;
+    store.setState({
+      initializer: {
+        ...state.initializer,
+        projectCatalog: prevCatalog.data ? { ...prevCatalog, stale: true, error: "" } : null,
+      },
+    });
     state = store.getState();
   }
   const previousAssemblyDomCacheKey = String(host?.dataset?.assemblyDomCacheKey || "");

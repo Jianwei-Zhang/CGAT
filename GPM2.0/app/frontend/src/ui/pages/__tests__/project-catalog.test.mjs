@@ -243,3 +243,36 @@ test("catalog excludes automatic and manual refinement patch datasets from the d
   assert.doesNotMatch(html, /DEGAP Auto|Manual Batch|Custom Patch|cgat_refinement_degap_run1/);
   assert.match(html, /<span class="project-section-count"><span aria-hidden="true">·<\/span>3<\/span>/);
 });
+
+test("stale catalog revalidates silently without rerendering when data is unchanged and refreshes when changed", async () => {
+  const { state, data, row } = fixture();
+  state.initializer.projectCatalog = { ...state.initializer.projectCatalog, stale: true };
+  let renders = 0;
+  const h = harness(state);
+  const bindCounting = (deps) => bindProjectCatalog(
+    { querySelector: sel => (sel === "#project-data-catalog" ? {} : null), querySelectorAll: () => [] },
+    h.store,
+    () => { renders += 1; },
+    deps,
+  );
+
+  // Identical payload: keeps table rendered and avoids flashing rerender
+  bindCounting({ listProjectCatalog: async () => structuredClone(data) });
+  await new Promise(done => setImmediate(done));
+  assert.equal(renders, 0);
+  assert.equal(h.store.getState().initializer.projectCatalog.stale, false);
+
+  // Changed payload: silently revalidates and refreshes once with updated data
+  h.store.setState({
+    initializer: {
+      ...h.store.getState().initializer,
+      projectCatalog: { ...h.store.getState().initializer.projectCatalog, stale: true },
+    },
+  });
+  const updated = structuredClone(data);
+  updated.datasets[0] = { ...row, displayName: "Renamed After Assembly" };
+  bindCounting({ listProjectCatalog: async () => updated });
+  await new Promise(done => setImmediate(done));
+  assert.equal(renders, 1);
+  assert.equal(h.store.getState().initializer.projectCatalog.data.datasets[0].displayName, "Renamed After Assembly");
+});
