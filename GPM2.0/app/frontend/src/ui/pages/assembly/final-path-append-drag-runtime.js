@@ -1,3 +1,4 @@
+import { DRAG_START_PX, nextDragIntent } from "./drag-gesture-intent.js";
 import { resolveSubviewContigDropTarget } from "./contig-drop-target.js";
 import { createFinalPathDragCopy } from "./final-path-append-preview.js";
 import { resolveAssemblyCtgContextTarget, resolveSubviewFragmentContextTarget,
@@ -375,7 +376,7 @@ export function bindFinalPathAppendDrag(host, store, deps) {
   }
   function scrollFrame() {
     frame = null;
-    if (!gesture?.moved) return;
+    if (gesture?.intent !== "lifted") return;
     if (!isCurrent()) { cancel(); return; }
     const point = gesture.point;
     const targetDoc = point?.document;
@@ -407,9 +408,7 @@ export function bindFinalPathAppendDrag(host, store, deps) {
     frame = win.requestAnimationFrame(scrollFrame);
   }
   function startTransfer() {
-    if (gesture.moved) return;
     runtime.deps.cancelHorizontal?.(root);
-    gesture.moved = true;
     const ghost = doc.createElement("div");
     ghost.className = "final-path-append-ghost"; ghost.setAttribute("role", "status");
     const copy = createFinalPathDragCopy(doc, gesture.originalTarget, {
@@ -446,10 +445,10 @@ export function bindFinalPathAppendDrag(host, store, deps) {
     if (!context) return;
     const state = store.getState();
     if (state.assembly?.loading || state.assembly?.mainViewHistory?.inFlight || state.assembly?.sourceEditingReloadRequired) return;
-    gesture = { context, scope: scopeOf(state), source: event.target.closest(SOURCE), originalTarget: event.target,
+    gesture = { context, intent: "pending", scope: scopeOf(state), source: event.target.closest(SOURCE), originalTarget: event.target,
       owner: ownerOf(event.target), localContext: resolveSubviewFragmentContextTarget(event.target)
         || resolveSubviewTrackPairContextTarget(event.target), pointerId: event.pointerId,
-      startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, moved: false,
+      startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY,
       point: { document: doc, x: event.clientX, y: event.clientY },
       generation: state.assembly?.subviewWorkspace?.generation,
       main: state.assembly.chrCtgs, support: state.assembly.supportChrCtgs,
@@ -469,7 +468,7 @@ export function bindFinalPathAppendDrag(host, store, deps) {
     if (!isCurrent()) { cancel(); return; }
     gesture.x = event.clientX; gesture.y = event.clientY;
     const dx = gesture.x - gesture.startX, dy = gesture.y - gesture.startY;
-    if (Math.hypot(dx, dy) >= 4 && root.dataset.viewContigGesture !== "drag") {
+    if (Math.hypot(dx, dy) >= DRAG_START_PX && root.dataset.viewContigGesture !== "drag") {
       root.dataset.viewContigGesture = "drag";
       // Ref bands do not enter the positional controller (which prevents the
       // native selection default). Clear any residual range only for a real
@@ -478,11 +477,14 @@ export function bindFinalPathAppendDrag(host, store, deps) {
       if (selection && !selection.isCollapsed) selection.removeAllRanges();
     }
     const outside = gesture.x < 0 || gesture.y < 0 || gesture.x >= win.innerWidth || gesture.y >= win.innerHeight;
-    const destination = targetAt({ document: doc, x: gesture.x, y: gesture.y });
-    if (!gesture.moved && (Math.hypot(dx, dy) < 4 || (!outside && !destination
-      && (Math.abs(dy) < 10 || Math.abs(dy) < Math.abs(dx) * 0.6)))) return;
+    const previous = gesture.intent;
+    gesture.intent = nextDragIntent(previous, {
+      dx, dy, outside,
+      hasDropDestination: previous !== "lifted" && Boolean(targetAt({ document: doc, x: gesture.x, y: gesture.y })),
+    });
+    if (gesture.intent !== "lifted") return;
     event.preventDefault(); event.stopImmediatePropagation();
-    startTransfer();
+    if (previous !== "lifted") startTransfer();
     // Native polling uses physical desktop hit testing. Never overwrite it with
     // client coordinates from a captured pointer outside its source window.
     if (!runtime.deps.dragPoint) position({ document: doc, x: gesture.x, y: gesture.y });
@@ -491,10 +493,10 @@ export function bindFinalPathAppendDrag(host, store, deps) {
     const active = gesture;
     if (!active || active.finishing) return;
     active.finishing = true;
-    if (isCurrent() && active.moved) position(point);
-    const valid = isCurrent(), { target, context, localContext, moved } = active;
+    if (isCurrent() && active.intent === "lifted") position(point);
+    const valid = isCurrent(), { target, context, localContext, intent } = active;
     cancel();
-    if (!valid || !moved || !target) return;
+    if (!valid || intent !== "lifted" || !target) return;
     try {
       if (target.kind === "local") await runtime.deps.dropLocal(root, store, {
         target, context, localContext, sourceWindowId: active.owner?.dataset.localViewWindow || null,
@@ -511,7 +513,7 @@ export function bindFinalPathAppendDrag(host, store, deps) {
   }
   function onUp(event) {
     if (!gesture || gesture.finishing || event.pointerId !== gesture.pointerId) return;
-    if (!gesture.moved) { cancel(); return; }
+    if (gesture.intent !== "lifted") { cancel(); return; }
     event.preventDefault(); event.stopImmediatePropagation();
     const active = gesture;
     if (runtime.deps.dragPoint) {
@@ -526,10 +528,15 @@ export function bindFinalPathAppendDrag(host, store, deps) {
   }
   function onLostPointerCapture(event) {
     if (!gesture || event.pointerId !== gesture.pointerId || gesture.finishing) return;
-    runtime.deps.cancelHorizontal?.(root);
+    if (gesture.intent !== "lifted") runtime.deps.cancelHorizontal?.(root);
     cancel();
   }
-  function onKey(event) { if (event.key === "Escape") { event.preventDefault(); event.stopImmediatePropagation(); cancel(); } }
+  function onKey(event) {
+    if (!gesture || event.key !== "Escape") return;
+    event.preventDefault(); event.stopImmediatePropagation();
+    if (gesture.intent !== "lifted") runtime.deps.cancelHorizontal?.(root);
+    cancel();
+  }
   function onNativeSelection(event) {
     // Do not prevent pointerdown: the horizontal editor still needs to observe
     // it. Cancel only native text selection/HTML dragging during this gesture.
@@ -542,7 +549,7 @@ export function bindFinalPathAppendDrag(host, store, deps) {
   function cancel() {
     if (!gesture) return;
     clearTarget();
-    if (gesture.moved) suppressClickUntil = Date.now() + 300;
+    if (gesture.intent === "lifted") suppressClickUntil = Date.now() + 300;
     gesture.ghost?.remove();
     const pointerId = gesture.pointerId;
     gesture = null;

@@ -39,7 +39,8 @@ test("resetAssemblyPageSession clears disposable state and restores defaults", (
   assemblyPageSession.pendingAssemblyConfirmResolvers.set("dialog-1", (value) => resolved.push(value));
   assemblyPageSession.lastTrackViewportKey = "project-7";
   assemblyPageSession.trackContigDragActive = true;
-  assemblyPageSession.finalPathGraphPreviewState = { previewSegmentOrder: ["seg-1"] };
+  assemblyPageSession.finalPathGraphPreviewState = { cancel() { inputCalls.push("cancel graph"); } };
+  assemblyPageSession.finalPathGraphOffsets = { scope: "chr1", byChr: new Map() };
   const previousSubviewRenderCache = assemblyPageSession.subviewRenderCache;
   assemblyPageSession.subviewRenderCache.segmentPairs.set("pair-1", [{ id: 1 }]);
 
@@ -49,7 +50,7 @@ test("resetAssemblyPageSession clears disposable state and restores defaults", (
   );
 
   assert.deepEqual(clearedTimers, [91]);
-  assert.deepEqual(inputCalls, ["destroy"]);
+  assert.deepEqual(inputCalls, ["cancel graph", "destroy"]);
   assert.notEqual(assemblyPageSession.trackNumberInputBindings, previousInputBindings);
   assert.equal(assemblyPageSession.trackNumberInputBindings.size, 0);
   assert.deepEqual(coordinatorCalls, ["destroy", "cancel"]);
@@ -58,6 +59,7 @@ test("resetAssemblyPageSession clears disposable state and restores defaults", (
   assert.equal(assemblyPageSession.lastTrackViewportKey, "");
   assert.equal(assemblyPageSession.trackContigDragActive, false);
   assert.equal(assemblyPageSession.finalPathGraphPreviewState, null);
+  assert.equal(assemblyPageSession.finalPathGraphOffsets, null);
   assert.notEqual(assemblyPageSession.subviewRenderCache, previousSubviewRenderCache);
   assert.equal(assemblyPageSession.subviewRenderCache.segmentPairs.size, 0);
   assert.deepEqual(widths, { primary: 720, subview: 480, finalPath: 1200 });

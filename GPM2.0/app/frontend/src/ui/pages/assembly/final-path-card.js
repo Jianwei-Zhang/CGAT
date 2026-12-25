@@ -111,25 +111,6 @@ function normalizeFinalPathSegments(finalPathEntry) {
     }));
 }
 
-function resolveGraphSegmentsForRender(finalPathEntry, previewSegmentOrder = null) {
-  const segments = normalizeFinalPathSegments(finalPathEntry);
-  if (!Array.isArray(previewSegmentOrder) || !previewSegmentOrder.length) {
-    return segments;
-  }
-  const byId = new Map(segments.map((segment) => [normalizeString(segment.segmentId), segment]));
-  const ordered = previewSegmentOrder
-    .map((segmentId) => byId.get(normalizeString(segmentId)))
-    .filter((segment) => segment);
-  const used = new Set(ordered.map((segment) => normalizeString(segment.segmentId)));
-  segments.forEach((segment) => {
-    const segmentId = normalizeString(segment.segmentId);
-    if (!used.has(segmentId)) {
-      ordered.push(segment);
-    }
-  });
-  return ordered;
-}
-
 const FINAL_PATH_LABEL_COLUMN_WIDTH_PX = 136;
 const FINAL_PATH_GRAPH_VIEWPORT_PX = 1200;
 const FINAL_PATH_GRAPH_HEIGHT = 154;
@@ -1084,7 +1065,7 @@ export function renderFinalPathGraph({
   trackViewportPx,
   primaryDatasetName = "",
   ctgColorContext = {},
-  previewSegmentOrder = null,
+  graphOffsets = null,
   scaleDomainSpanBp = null,
   fitToViewport = true,
   showRuler = true,
@@ -1099,7 +1080,7 @@ export function renderFinalPathGraph({
   alignmentTrackView = null,
   controlledTooltips = false,
 }) {
-  const segments = resolveGraphSegmentsForRender(finalPathEntry, previewSegmentOrder);
+  const segments = normalizeFinalPathSegments(finalPathEntry);
   const datasetColorCatalog = createDatasetColorCatalog({ ...ctgColorContext, primaryDatasetName, segments });
   const resolveColorRole = (segment) => datasetColorCatalog.resolveRole(segment);
   const projectMarks = createSegmentMarkerProjector([...(ctgColorContext.sourceCtgs || []), ...(ctgColorContext.markerSources || [])]);
@@ -1227,12 +1208,19 @@ export function renderFinalPathGraph({
   const bottomBudget = isDualReferenceMode
     ? Math.min(innerWidth, Math.max(rawBottomBudget, minSegmentBudget))
     : innerWidth;
-  const visualLayouts = resolveFinalPathVisualLayouts(layoutItems, bottomBudget);
+  // Offset only the final visual geometry. The ruler, biological intervals and
+  // widths (including minimum-width gaps) keep their original scale and order.
+  const baseLayouts = resolveFinalPathVisualLayouts(layoutItems, bottomBudget);
+  const visualLayouts = baseLayouts.map((layout, index) => {
+    const offset = graphOffsets?.get(layoutItems[index].segment.segmentId);
+    return Number.isFinite(offset) ? { ...layout, x: Math.max(0, layout.x + offset) } : layout;
+  });
+  const visualWidth = visualLayouts.reduce((max, { x, width }) => Math.max(max, x + width), innerWidth);
   const gapMarkerLayouts = resolveGapMarkerLayouts(layoutItems, bottomBudget, visualLayouts);
   const ctgLabelPlacements = resolveFinalPathCtgLabelPlacements(
     layoutItems,
     gapMarkerLayouts,
-    innerWidth,
+    visualWidth,
     visualLayouts,
     graphMetrics,
   );
@@ -1257,7 +1245,7 @@ export function renderFinalPathGraph({
   const gapLabelLayouts = resolveGapLabelLayouts(
     layoutItems,
     gapMarkerLayouts,
-    innerWidth,
+    visualWidth,
     occupiedCtgLabelBounds,
   );
   const maxLabelRight = layoutItems.reduce((layoutMax, item, index, items) => {
@@ -1280,7 +1268,7 @@ export function renderFinalPathGraph({
       textAnchor: labelPlacement.textAnchor,
     });
     return Math.max(layoutMax, labelRight);
-  }, innerWidth);
+  }, visualWidth);
   const lengthLabelX = normalizedLengthLabel
     ? Math.min(innerWidth + 8, ((actualSpanBp / domainSpanBp) * innerWidth) + 8)
     : 0;
@@ -1300,6 +1288,7 @@ export function renderFinalPathGraph({
     .map((item, index, items) => {
       const { segment } = item;
       const segmentId = normalizeString(segment.segmentId);
+      const baseLeft = baseLayouts[index].x.toFixed(2);
       if (isFinalPathGapSegment(segment)) {
         const { markerWidth, markerX } = gapMarkerLayouts[index] || resolveGapMarkerLayout(item, innerWidth);
         const labelLayout = gapLabelLayouts[index];
@@ -1311,6 +1300,7 @@ export function renderFinalPathGraph({
           <g
             data-final-path-segment-id="${escapeAttr(segmentId)}"
             data-final-path-segment-type="gap"
+            data-final-path-base-left="${baseLeft}"
            ${targetChrAttr}
             data-final-path-slot-left="${escapeAttr(slotLeft.toFixed(2))}"
             data-final-path-slot-right="${escapeAttr(slotRight.toFixed(2))}"
@@ -1369,6 +1359,8 @@ export function renderFinalPathGraph({
           class="${groupClass}"${dsSlotAttr}
           data-final-path-segment-id="${escapeAttr(segmentId)}"
           data-final-path-segment-type="ctg"
+          data-final-path-base-left="${baseLeft}"
+          data-final-path-segment-index="${index}"
           aria-label="${escapeAttr(tooltipText)}"
           ${controlledTooltips ? `data-final-path-tooltip="${escapeAttr(tooltipText)}"` : ""}
          ${targetChrAttr}
@@ -1432,7 +1424,7 @@ export function renderFinalPathGraph({
         gapMarkerLayouts,
         visualLayouts,
       );
-      segmentVisualById.set(segmentId, { visualStartX, barWidth });
+      segmentVisualById.set(segmentId, { visualStartX, barWidth, index });
     });
 
     const refMembersNormalized = normalizeFinalPathReferenceMembers(referenceView.refMembers, {
@@ -1487,10 +1479,16 @@ export function renderFinalPathGraph({
     });
 
     if (renderShapes.mode === "dense") {
+      // Batches retain shape order but can mix segments. Record one compact
+      // layout index per subpath so a live drag never moves a neighbour's hit.
+      const indices = renderShapes.shapes.map(shape => segmentVisualById.get(shape.band.segmentId).index);
+      let start = 0;
       const batchNodes = renderShapes.batches
-        .map((batch) =>
-          `<path class="${batch.className}" data-fp-ref-batch="1" data-fp-ref-batch-count="${batch.count}" data-fp-ref-direction="${batch.direction}" d="${batch.d}" ${batch.svgAttrs} pointer-events="none" />`,
-        )
+        .map((batch) => {
+          const segmentIndices = indices.slice(start, start + batch.count).join(" ");
+          start += batch.count;
+          return `<path class="${batch.className}" data-fp-ref-batch="1" data-fp-ref-batch-count="${batch.count}" data-fp-ref-direction="${batch.direction}" data-fp-ref-segment-indices="${segmentIndices}" d="${batch.d}" ${batch.svgAttrs} pointer-events="none" />`;
+        })
         .join("");
       refRibbonNodes = `<g class="final-path-ref-ribbons is-dense" data-final-path-ref-ribbons="1" data-final-path-ref-mode="dense" data-final-path-ref-count="${renderShapes.shapes.length}">${batchNodes}</g>`;
     } else {
@@ -1957,7 +1955,7 @@ export function renderFinalPathCard(
     trackViewportPx = null,
     primaryDatasetName = "",
     ctgColorContext = {},
-    graphPreviewSegmentOrder = null,
+    graphOffsetsByChr = null,
     graphAddonByChr = {},
     degapRuntimeBody = "",
     finalPathToastBody = "",
@@ -2002,9 +2000,6 @@ export function renderFinalPathCard(
         chrName: entryChrName,
         finalPathEntry: entryFinalPath,
         finalPathLogModel: entry?.finalPathLogModel || null,
-        graphPreviewSegmentOrder: Array.isArray(entry?.graphPreviewSegmentOrder)
-          ? entry.graphPreviewSegmentOrder
-          : null,
       };
     })
     .filter(Boolean);
@@ -2114,7 +2109,7 @@ export function renderFinalPathCard(
         trackViewportPx,
         primaryDatasetName,
         ctgColorContext,
-        previewSegmentOrder: allMode ? entry.graphPreviewSegmentOrder : graphPreviewSegmentOrder,
+        graphOffsets: graphOffsetsByChr?.get(entry.chrName),
         targetChrName: allMode ? entry.chrName : "",
         allGraphLabel: allMode ? entry.label : "",
         labels,

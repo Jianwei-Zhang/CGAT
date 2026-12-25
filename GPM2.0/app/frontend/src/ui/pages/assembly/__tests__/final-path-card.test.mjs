@@ -959,24 +959,38 @@ test("renderFinalPathCard strips chr suffix from visible ctg names while keeping
   );
 });
 
-test("renderFinalPathCard graph mode can render a supplied preview segment order", () => {
-  const html = renderFinalPathCard(
-    {
-      projectName: "projA",
-      chrName: "Chr01",
-      finalPathEntry: createEntry(),
-      viewMode: "graph",
-      trackViewportPx: 800,
-      graphPreviewSegmentOrder: ["seg-3", "seg-2", "seg-1"],
-    },
-    {
-      ...createDeps(),
-      i18n: createI18n(),
-    },
-  );
-
-  assert.ok(html.indexOf('data-final-path-segment-id="seg-3"') < html.indexOf('data-final-path-segment-id="seg-2"'));
-  assert.ok(html.indexOf('data-final-path-segment-id="seg-2"') < html.indexOf('data-final-path-segment-id="seg-1"'));
+test("graph offsets shift bars, labels and Tel/Cen markers without changing path order or coordinates", () => {
+  const entry = createEntry();
+  const original = structuredClone(entry);
+  const options = {
+    projectName: "projA", chrName: "Chr01", finalPathEntry: entry, viewMode: "graph", trackViewportPx: 800,
+    ctgColorContext: { sourceCtgs: [{ assemblyCtgId: 9, previewMarks: [
+      { kind: "tel", startBp: 1, endBp: 20, ctgStart: 1, ctgEnd: 20 },
+      { kind: "cen", startBp: 440, endBp: 510, ctgStart: 440, ctgEnd: 510 },
+    ] }] },
+  };
+  const deps = { ...createDeps(), i18n: createI18n() };
+  const before = renderFinalPathCard(options, deps);
+  const graphOffsetsByChr = new Map([["Chr01", new Map([["seg-1", 500], ["seg-2", 77], ["seg-3", -1000]])]]);
+  const after = renderFinalPathCard({ ...options, graphOffsetsByChr }, deps);
+  assert.deepEqual(entry, original);
+  assert.deepEqual([...after.matchAll(/data-final-path-segment-id="([^"]+)"/g)].map(m => m[1]), ["seg-1", "seg-2", "seg-3"]);
+  for (const [pattern, dx] of [
+    [/class="track-ctg"[^>]*\sx="([\d.]+)"/, 500],
+    [/class="track-ctg-label"[^>]*\sx="([\d.]+)"/, 500],
+    [/data-path-mark="tel" x="([\d.]+)"/, 500],
+    [/data-path-mark="cen" x="([\d.]+)"/, 500],
+    [/class="final-path-gap-marker"[^>]*\sx="([\d.]+)"/, 77],
+  ]) {
+    assert.ok(Math.abs(Number(after.match(pattern)?.[1]) - Number(before.match(pattern)?.[1]) - dx) < 0.01, String(pattern));
+  }
+  assert.match(after, /data-final-path-segment-id="seg-3"[^>]*data-final-path-slot-left="0.00"/);
+  const right = Number(after.match(/data-final-path-slot-right="([\d.]+)"/)[1]);
+  const width = Number(after.match(/data-final-path-graph-svg[^>]*width="(\d+)"/)[1]);
+  assert.ok(right > 800 && width >= right);
+  assert.ok(after.includes(`viewBox="0 0 ${width} `));
+  assert.equal(renderFinalPathCard({ ...options, viewMode: "table", graphOffsetsByChr }, deps),
+    renderFinalPathCard({ ...options, viewMode: "table" }, deps));
 });
 
 test("renderFinalPathCard table mode renders a readonly Origin ID column after Ctg", () => {
@@ -1950,15 +1964,15 @@ test("dual-track Final Path renders Ref [R] bar, synteny ribbons, true-to-scale 
   assert.equal((dualHtml.match(/class="track-ctg(?=[" ])/g) || []).length, 2);
   assert.equal((dualHtml.match(/class="final-path-ref-ribbon\b/g) || []).length, 2);
 
-  // Drag reorder preview moves ribbon bottom endpoints by segmentId (seg-2 now at [0, 250], seg-1 at [250, 500]).
-  const reorderedHtml = renderFinalPathCard({
+  // Independent visual offsets change only the bottom endpoints, including reverse hits.
+  const shiftedHtml = renderFinalPathCard({
     projectName: "Demo",
     chrName: "Chr01",
     finalPathEntry: entry,
     viewMode: "graph",
     trackViewportPx: 1000,
     primaryDatasetName: "DS1",
-    graphPreviewSegmentOrder: ["seg-2", "seg-1"],
+    graphOffsetsByChr: new Map([["Chr01", new Map([["seg-1", 250], ["seg-2", 650]])]]),
     alignmentTrackView: { alignmentLength: 10000, minIdentityPct: 0 },
     referenceView: {
       available: true,
@@ -1979,7 +1993,10 @@ test("dual-track Final Path renders Ref [R] bar, synteny ribbons, true-to-scale 
     controlledTooltips: true,
   }, { ...createDeps(), i18n: createI18n() });
   // seg-1 (forward) moved to [250, 500] at bottom, top stays [0, 250]
-  assert.match(reorderedHtml, /data-fp-ref-segment-id="seg-1"[^>]*points="0\.00,60\.00 250\.00,60\.00 500\.00,132\.00 250\.00,132\.00"/);
+  assert.match(shiftedHtml, /data-fp-ref-segment-id="seg-1"[^>]*points="0\.00,60\.00 250\.00,60\.00 500\.00,132\.00 250\.00,132\.00"/);
+
+  assert.match(shiftedHtml, /data-fp-ref-segment-id="seg-2"[^>]*points="500\.00,60\.00 750\.00,60\.00 900\.00,132\.00 1150\.00,132\.00"/);
+  assert.match(shiftedHtml, /viewBox="0 0 1150 216"/);
 
   // Longer Final Path (50 kb) than Ref (25 kb): Ref bar scales to W * 25000 / 50000 = 500.
   const longerFpHtml = renderFinalPathGraph({
@@ -2163,6 +2180,8 @@ test("dual-track Final Path switches to dense compound-path batches at >= 1000 r
   });
   assert.match(html, /data-final-path-ref-mode="dense"/);
   assert.match(html, /data-fp-ref-batch="1"/);
+  const indices = [...html.matchAll(/data-fp-ref-segment-indices="([^"]+)"/g)].flatMap(match => match[1].split(" "));
+  assert.deepEqual(indices, Array(hits.length).fill("0"));
   assert.doesNotMatch(html, /<polygon class="final-path-ref-ribbon/);
   assert.match(html, /1020/);
 });
