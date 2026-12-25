@@ -3,6 +3,7 @@ import { readWorkspaceHistory, workspacePathIdentity } from "../../services/work
 import { defaultProjectName } from "../../services/project-session.js";
 import { projectEntryBusy } from "../../services/project-drop-controller.js";
 import { renderShellSelect, syncShellSelect } from "./shell-select-runtime.js";
+import { animateAssemblyNavigationEnter } from "./app-motion.js";
 
 export const ALL_PARTITIONS = "__all__";
 export const assemblyNavigationVisible = state => state.activeRoute === "assembly";
@@ -170,6 +171,7 @@ const signatures = new WeakMap();
 export function syncAssemblyNavigation(root, state) {
   const navigation = root.querySelector("[data-assembly-navigation]");
   if (!navigation) return;
+  const wasHidden = Boolean(navigation.hidden);
   const visible = assemblyNavigationVisible(state);
   navigation.hidden = !visible;
   const nav = root.querySelector(".app-nav");
@@ -202,6 +204,9 @@ export function syncAssemblyNavigation(root, state) {
     syncShellSelect(select);
   }
   bindings.get(root)?.layout();
+  if (wasHidden && visible) {
+    animateAssemblyNavigationEnter(navigation);
+  }
 }
 
 export function bindAssemblyNavigation(root, store, { flush, switchWorkspace, selectChromosome, refresh, notice }) {

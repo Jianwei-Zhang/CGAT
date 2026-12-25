@@ -21,7 +21,8 @@ import "./styles/settings.css";
 import { createStore } from "./state/store.js";
 import { flushAssemblyProjectState, selectAssemblyChromosome } from "./ui/pages/assembly-page.js";
 import { openProjectWorkspace as openWorkspace } from "./services/project-session.js";
-import { bindAppShellUpdateIndicator, bindAppThemeToggle, renderAppShell } from "./ui/shell/app-shell.js";
+import { bindAppShellUpdateIndicator, bindAppThemeToggle, renderAppBrandLogo, renderAppShell } from "./ui/shell/app-shell.js";
+import { bindRouteNavIndicator, playAppLaunchLogoIntro, syncRouteNavIndicator } from "./ui/shell/app-motion.js";
 import { bindAppWindowChrome, syncAppWindowChromeLocale } from "./ui/shell/app-window-chrome.js";
 import { registerRoutes, renderCurrentRoute } from "./ui/shell/router.js";
 import {
@@ -355,7 +356,9 @@ registerRoutes(app, store, () => {
   renderCurrentRoute(app, store);
 });
 renderCurrentRoute(app, store);
+bindRouteNavIndicator(app);
 syncSessionHeader(store.getState());
+playAppLaunchLogoIntro(app, { logoMarkup: renderAppBrandLogo() });
 bindProjectDrop(app, store).catch(error => console.error("GPM drag/drop setup failed", error));
 if (getAppSettings().restoreLastWorkspace !== false) {
   restoreLastWorkspace(store).finally(() => {
@@ -485,6 +488,7 @@ function applyGlobalLanguageChange(root, storeRef, locale) {
     retagAssemblyDomLocale(routeHost, next);
     syncAssemblyTransientInteractions(routeHost, storeRef);
     syncSessionHeader(next);
+    syncRouteNavIndicator(root, { animate: false });
     return;
   }
   disposeAssemblyTransientInteractions(root.querySelector("#route-host"));
@@ -497,6 +501,7 @@ function applyGlobalLanguageChange(root, storeRef, locale) {
     renderCurrentRoute(root, storeRef);
   });
   renderCurrentRoute(root, storeRef);
+  bindRouteNavIndicator(root);
   syncSessionHeader(storeRef.getState());
 }
 

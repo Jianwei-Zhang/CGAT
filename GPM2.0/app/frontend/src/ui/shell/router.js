@@ -10,6 +10,7 @@ import {
   rememberAssemblyDom,
   restoreAssemblyDom,
 } from "./assembly-session-cache.js";
+import { animateRouteTransition, syncRouteNavIndicator } from "./app-motion.js";
 
 const routeRenderers = {
   importer: renderImporterPage,
@@ -125,6 +126,11 @@ function renderRoute(root, store) {
     const active = button.dataset.route === state.activeRoute;
     button.classList.toggle("is-active", active);
   });
+  const routeChanged = Boolean(previousRoute && previousRoute !== state.activeRoute);
+  syncRouteNavIndicator(root, { animate: routeChanged });
+  if (routeChanged) {
+    animateRouteTransition(host, previousRoute, state.activeRoute);
+  }
 }
 
 function setRouteHostDataset(host, route, assemblyDomCacheKey) {
