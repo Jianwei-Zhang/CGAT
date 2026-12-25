@@ -1,4 +1,5 @@
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { tooltipFixture } from "../../../__tests__/tooltip-fixture.mjs";
 import { restoreSvgTooltipTitles } from "../../../tooltip-export.js";
@@ -10,7 +11,7 @@ import { buildFinalPathReferenceLocatorTupleKey } from "../final-path-reference.
 import { resolveAlignmentBandStyle, resolveDarkAlignmentBandStyle } from "../alignment-band-style.js";
 
 const attrs = tag => Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, k, v]) => [k, v]));
-function fixture(dense) {
+function fixture(dense, primaryDatasetName = "DS1") {
   const h = tooltipFixture(), listeners = new Map();
   h.host.addEventListener = (type, callback) => listeners.set(type, callback);
   const seg = { segmentId: "seg", type: "ctg", datasetName: "DS1", ctgName: "ctg1", overallLen: 50000,
@@ -35,7 +36,7 @@ function fixture(dense) {
   };
   const render = () => {
     const html = renderFinalPathGraph({ escapeHtml: String, escapeAttr: String, controlledTooltips: true,
-      finalPathEntry: entry, trackViewportPx: 1000, graphOffsets: graphOffsetsByChr(state).get("Chr01"),
+      primaryDatasetName, finalPathEntry: entry, trackViewportPx: 1000, graphOffsets: graphOffsetsByChr(state).get("Chr01"),
       alignmentTrackView: { alignmentLength: 10000, minIdentityPct: 0 }, referenceView });
     const wrap = h.create("div", { class: "assembly-final-path-svg-wrap" });
     const svg = create("svg", html.match(/<svg[^>]*data-final-path-graph-svg[^>]*>/)[0]);
@@ -110,4 +111,65 @@ for (const dense of [false, true]) test(`Final Path ${dense ? "dense" : "sparse"
   }
   assert.equal(h.events.get("pointermove").length, 1);
   assert.equal(h.windowEvents.get("pointermove").length, dense ? 1 : 0);
+});
+
+test("Final Path sparse ribbons use Main hover strokes for both themes, including direct Ref", () => {
+  assert.equal(fixture(false).ribbon.className, "final-path-ref-ribbon");
+  assert.equal(fixture(false, "DS2").ribbon.className, "final-path-ref-ribbon is-companion");
+  const css = readFileSync(new URL("../../../../styles/final-path.css", import.meta.url), "utf8");
+  const rules = new Map();
+  for (const [, selectors, body] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    for (const selector of selectors.split(",")) rules.set(selector.trim(), body);
+  }
+  for (const theme of ["", ':root[data-theme="dark"] ']) {
+    const ribbon = theme + ".final-path-ref-ribbon";
+    const hover = rules.get(`${ribbon}:hover`);
+    assert.match(hover, /stroke-width:\s*2;/);
+    assert.match(hover, /vector-effect:\s*non-scaling-stroke;/);
+    for (const variant of ["", ".is-direct-ref", ".is-companion"]) {
+      const rule = rules.get(`${ribbon}${variant}:hover`);
+      const color = variant === ".is-companion" ? "rgba(124, 100, 64, 0.88)" : "rgba(46, 86, 127, 0.88)";
+      assert.ok(rule.includes(`stroke: ${color};`));
+      assert.doesNotMatch(rule, /brightness/);
+    }
+  }
+  assert.match(rules.get('[data-fp-segment-drag] [data-final-path-dense-hover-proxy="1"]'), /display:\s*none/);
+});
+
+for (const companion of [false, true]) test(`Final Path dense ${companion ? "companion" : "primary"} outline stays in the ribbon layer and out of exports`, () => {
+  const h = fixture(true, companion ? "DS2" : "DS1");
+  const layer = h.ribbon.parentElement;
+  let insertions = 0;
+  h.ribbon.insertAdjacentElement = (position, node) => {
+    assert.equal(position, "afterend");
+    insertions++;
+    layer.append(node);
+  };
+  h.send("pointerover", h.ribbon);
+  const proxy = h.svg.querySelector("[data-final-path-dense-hover-proxy]");
+  assert.equal(layer.children.at(-2), h.ribbon);
+  assert.equal(layer.children.at(-1), proxy);
+  assert.equal(proxy.classList.contains("is-companion"), companion);
+  assert.equal(proxy.getAttribute("stroke"), companion ? "rgba(124, 100, 64, 0.88)" : "rgba(46, 86, 127, 0.88)");
+  assert.equal(proxy.getAttribute("stroke-width"), "2");
+  assert.equal(proxy.getAttribute("fill"), "none");
+  assert.equal(proxy.getAttribute("pointer-events"), "none");
+  assert.equal(proxy.getAttribute("aria-hidden"), "true");
+  const points = proxy.getAttribute("points");
+  assert.equal(points.split(" ").length, 4);
+  const clone = restoreSvgTooltipTitles(h.svg.cloneNode(true));
+  assert.equal(clone.querySelector("[data-final-path-dense-hover-proxy]"), null);
+  for (const type of ["pointerout", "pointerdown"]) {
+    h.send(type, h.ribbon);
+    assert.equal(proxy.style.display, "none");
+    assert.equal(proxy.getAttribute("points"), "");
+    h.send("pointermove", h.ribbon);
+    assert.equal(proxy.style.display, "");
+    assert.equal(proxy.getAttribute("points"), points);
+  }
+  h.svg.setAttribute("data-fp-segment-drag", "1");
+  h.send("pointermove", h.ribbon);
+  assert.equal(proxy.style.display, "none");
+  assert.equal(proxy.getAttribute("points"), "");
+  assert.equal(insertions, 1);
 });

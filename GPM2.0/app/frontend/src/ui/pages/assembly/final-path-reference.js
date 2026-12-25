@@ -929,7 +929,7 @@ function resolveShapeStyleMeta(band) {
   const dark = resolveDarkAlignmentBandStyle(tone, identity);
   return {
     styleKey: `${tone}:${light.fill}:${light.stroke}:${dark.fill}:${dark.stroke}:${band.effectiveReverse ? "rev" : "fwd"}`,
-    className: `final-path-ref-ribbon${band.effectiveReverse ? " is-reverse" : ""}`,
+    className: `final-path-ref-ribbon${tone === "companion" ? " is-companion" : ""}${band.effectiveReverse ? " is-reverse" : ""}`,
     svgAttrs: alignmentBandSvgAttrs(band, tone),
   };
 }

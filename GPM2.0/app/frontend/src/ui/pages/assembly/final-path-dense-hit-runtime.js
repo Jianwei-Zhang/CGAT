@@ -1,5 +1,5 @@
 import { readHitIdentityPct } from "./alignment-band-style.js";
-import { eventPoint, setDenseBandColors, topBandAt } from "./dense-band-geometry.js";
+import { eventPoint, paintDenseHoverProxy, setDenseBandColors, topBandAt } from "./dense-band-geometry.js";
 
 const SURFACE = '[data-final-path-dense-hit-surface="1"]';
 const pendingScenes = new Map();
@@ -34,12 +34,16 @@ export function bindFinalPathDenseHitRuntime(host) {
   const win = surfaces[0].ownerDocument?.defaultView;
   if (!win?.addEventListener || bound.has(win)) return;
   bound.add(win);
-  let active, presented;
+  let active, presented, proxy;
   function clear() {
     if (!active) return;
     active.removeAttribute("data-app-tooltip");
     setDenseBandColors(active, null);
-    active = presented = null;
+    if (proxy) {
+      proxy.setAttribute("points", "");
+      proxy.style.display = "none";
+    }
+    active = presented = proxy = null;
   }
   function update(event) {
     const surface = event.target?.closest?.(SURFACE);
@@ -53,6 +57,7 @@ export function bindFinalPathDenseHitRuntime(host) {
     active = surface;
     presented = record;
     setDenseBandColors(surface, record);
+    proxy = paintDenseHoverProxy(surface, record, "data-final-path-dense-hover-proxy");
     surface.setAttribute("data-app-tooltip", record.tooltipText);
   }
   // Window capture prepares the target before the document AppTooltip listener.

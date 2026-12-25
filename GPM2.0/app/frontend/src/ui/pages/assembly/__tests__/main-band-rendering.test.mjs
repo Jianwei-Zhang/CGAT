@@ -92,7 +92,7 @@ test("threshold counts rendered records, preserves sparse JSON and avoids per-hi
   const html = render(stateFor(200, true), { layoutOnly: true });
   assert.match(html, /data-main-band-rendering="dense"/);
   assert.doesNotMatch(html, /track-collinearity-band|subview-anchor-hit-zone|data-main-view-header|data-main-anchor-line|"bands":/);
-  const h = tooltipFixture(), { surfaces, bands, fire } = mountDense(h, html);
+  const h = tooltipFixture(), { surfaces, bands, fire, svg } = mountDense(h, html);
   assert.equal(surfaces.length, 2);
   assert.equal(bands.length, 400);
   assert.ok(bands.every((b, i) => !i || b.identityPct >= bands[i - 1].identityPct));
@@ -103,6 +103,8 @@ test("threshold counts rendered records, preserves sparse JSON and avoids per-hi
     fire("pointerover", surface, point);
     assert.match(h.panel.textContent, role === "primary" ? /alpha/ : /beta/);
     assert.equal(surface.getAttribute("data-band-track-role"), role);
+    assert.equal(svg.querySelector("[data-main-dense-hover-proxy]").getAttribute("stroke"),
+      role === "support" ? "rgba(124, 100, 64, 0.88)" : "rgba(46, 86, 127, 0.88)");
   }
 });
 

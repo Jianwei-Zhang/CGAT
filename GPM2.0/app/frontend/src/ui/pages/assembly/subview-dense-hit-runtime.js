@@ -1,6 +1,5 @@
 import { readTrackBandCanvasScene } from "./band-canvas-scene.js";
-import { anchorCandidatesAt, distanceToSegment, eventPoint, setDenseBandColors, topBandAt } from "./dense-band-geometry.js";
-import { resolveAlignmentBandStyle, resolveDarkAlignmentBandStyle } from "./alignment-band-style.js";
+import { anchorCandidatesAt, distanceToSegment, eventPoint, paintDenseHoverProxy, setDenseBandColors, topBandAt } from "./dense-band-geometry.js";
 import { formatSubviewBandTooltipText } from "./subview-band-tooltip.js";
 
 export const DENSE_SUBVIEW_BAND_THRESHOLD = 1000;
@@ -126,29 +125,6 @@ function clearDynamicHit(surface) {
   if (proxy) { proxy.setAttribute("points", ""); proxy.style.display = "none"; }
 }
 
-function paintBandProxy(surface, record) {
-  const svg = surface.ownerSVGElement;
-  if (!svg) return;
-  let proxy = svg.querySelector('[data-subview-dense-hover-proxy="1"]');
-  if (!proxy) {
-    proxy = svg.ownerDocument.createElementNS("http://www.w3.org/2000/svg", "polygon");
-    proxy.setAttribute("class", "subview-dense-hover-proxy");
-    proxy.setAttribute("data-subview-dense-hover-proxy", "1");
-    proxy.setAttribute("aria-hidden", "true");
-    proxy.setAttribute("pointer-events", "none");
-    svg.append(proxy);
-  }
-  const dark = svg.ownerDocument.documentElement?.dataset?.theme === "dark";
-  const style = (dark ? resolveDarkAlignmentBandStyle : resolveAlignmentBandStyle)(record?.tone, record?.identityPct);
-  proxy.setAttribute("class", `subview-dense-hover-proxy${record?.tone === "companion" ? " is-companion" : ""}`);
-  proxy.setAttribute("points", Array.isArray(record?.points)
-    ? record.points.map((point) => `${point[0]},${point[1]}`).join(" ") : "");
-  proxy.setAttribute("fill", "none");
-  proxy.setAttribute("stroke", style.stroke);
-  proxy.setAttribute("stroke-width", "2");
-  proxy.style.display = "";
-}
-
 function presentHit(surface, hit) {
   if (!surface) return;
   if (!hit) { clearDynamicHit(surface); return; }
@@ -159,7 +135,7 @@ function presentHit(surface, hit) {
   setDenseBandColors(surface, band);
   if (band) {
     surface.setAttribute("data-subview-band-tooltip", band.tooltipText || formatSubviewBandTooltipText(band.tooltip));
-    paintBandProxy(surface, band);
+    paintDenseHoverProxy(surface, band, "data-subview-dense-hover-proxy");
   }
   if (hit.kind === "anchor") {
     const record = hit.record || {};

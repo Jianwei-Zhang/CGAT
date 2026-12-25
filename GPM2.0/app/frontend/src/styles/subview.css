@@ -880,6 +880,10 @@
 [data-zoom-preview="1"] .track-sticky-label-layer { display: none; }
 [data-zoom-preview="1"] .track-ctg-label.is-sticky-hidden { display: inline; }
 
+[data-zoom-preview="1"] svg :is(rect, line, polygon, polyline, path) {
+  vector-effect: non-scaling-stroke;
+}
+
 [data-zoom-preview="1"] .subview-dense-hit-surface,
 .is-track-drag-preview .main-dense-hit-surface {
   pointer-events: none;
