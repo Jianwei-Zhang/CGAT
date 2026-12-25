@@ -82,7 +82,9 @@
 .project-preview-card-heading .project-preview-open { border: 0; background: transparent; padding: 8px 12px; cursor: pointer; font-family: inherit; }
 .project-preview-open:focus-visible { outline: 2px solid var(--preview-card-ring, #4678ad); outline-offset: -3px; }
 .project-preview-card .project-preview-paths { margin-top: 6px; padding-top: 0; border-top: 0; }
-.project-preview-details { margin-top: 8px; }
+.project-preview-reference-row { margin-top: 6px; }
+.project-preview-reference-row[hidden] { display: none; }
+.project-preview-details { margin-top: 6px; }
 .project-preview-details[hidden] { display: none; }
 .project-preview-chevron { flex: 0 0 12px; }
 @media (max-width: 560px) {

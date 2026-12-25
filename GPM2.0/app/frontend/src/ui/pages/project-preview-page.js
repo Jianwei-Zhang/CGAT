@@ -3,7 +3,7 @@ import { markerFields, markerVisibilityAttrs, renderPreviewMarkerToggleButtons }
 import { projectPreviewSession, toggleProjectPreviewChromosome, setProjectPreviewExpandedAll } from "./project-preview-session.js";
 import { cardHasGaps, filterPreviewCards, getPreviewFilterState, setPreviewFilterState } from "./project-overview-sections.js";
 import {planPreviewSourceDelta,mergePreviewSourceDelta} from "./project-preview-source-delta.js";
-import { projectPreviewDisplayCards, syncProjectPreviewCards } from "./project-preview-layout.js";
+import { projectPreviewDisplayCards, syncProjectPreviewCards, syncProjectPreviewSources } from "./project-preview-layout.js";
 import { formatProjectPreviewBp as bpLabel } from "./project-preview-presentation.js";
 import { syncPreviewExportActions } from "./project-preview-image-export.js";
 import { resolveContigColorTokens } from "./assembly/contig-colors.js";
@@ -37,96 +37,106 @@ function cancelPreviewCardAnimation(details) {
 }
 
 function setPreviewCardExpandedVisual(card, expanded, { animate = false, onExpandBeforeMeasure = null, onAfterFinish = null } = {}) {
+  const refWrap = card?.querySelector?.(".project-preview-reference-row");
   const details = card?.querySelector?.(".project-preview-details");
   const toggleBtn = card?.querySelector?.("[data-preview-toggle]");
   const chevron = card?.querySelector?.(".project-preview-chevron");
-  if (details) cancelPreviewCardAnimation(details);
+  const panels = [refWrap, details].filter(Boolean);
+  for (const panel of panels) cancelPreviewCardAnimation(panel);
   const view = card?.ownerDocument?.defaultView || globalThis.window;
-  const canAnimate = animate && details && !prefersReducedMotion(view) && typeof details.animate === "function";
+  const canAnimate = animate && panels.length > 0 && !prefersReducedMotion(view) && panels.every(panel => typeof panel.animate === "function");
 
   if (expanded) {
     card.dataset.previewExpanded = "true";
     toggleBtn?.setAttribute?.("aria-expanded", "true");
     if (chevron) chevron.textContent = "▾";
-    if (details) details.hidden = false;
+    for (const panel of panels) panel.hidden = false;
     onExpandBeforeMeasure?.();
     if (!canAnimate) {
       onAfterFinish?.();
       return;
     }
-    const targetHeight = Number(details.scrollHeight || 0);
-    if (!(targetHeight > 0)) {
+    const targets = panels.map(panel => ({ panel, height: Number(panel.scrollHeight || 0) })).filter(item => item.height > 0);
+    if (!targets.length) {
       onAfterFinish?.();
       return;
     }
-    details.style.overflow = "hidden";
-    let anim = null;
-    try {
-      anim = details.animate(
-        [
-          { height: "0px", opacity: 0, transform: "translate3d(0, -4px, 0)" },
-          { height: `${targetHeight}px`, opacity: 1, transform: "translate3d(0, 0, 0)" },
-        ],
-        { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" },
-      );
-    } catch {
-      details.style.overflow = "";
-      onAfterFinish?.();
-      return;
-    }
-    previewCardAnimations.set(details, anim);
-    const done = () => {
-      if (previewCardAnimations.get(details) === anim) previewCardAnimations.delete(details);
-      details.style.overflow = "";
-      onAfterFinish?.();
+    let remaining = targets.length;
+    const handleDone = (panel, anim, notify) => {
+      if (previewCardAnimations.get(panel) === anim) previewCardAnimations.delete(panel);
+      panel.style.overflow = "";
+      if (notify && --remaining === 0) onAfterFinish?.();
     };
-    anim.addEventListener?.("finish", done, { once: true });
-    anim.addEventListener?.("cancel", () => {
-      if (previewCardAnimations.get(details) === anim) previewCardAnimations.delete(details);
-      details.style.overflow = "";
-    }, { once: true });
+    for (const { panel, height } of targets) {
+      panel.style.overflow = "hidden";
+      let anim = null;
+      try {
+        anim = panel.animate(
+          [
+            { height: "0px", opacity: 0, transform: "translate3d(0, -4px, 0)" },
+            { height: `${height}px`, opacity: 1, transform: "translate3d(0, 0, 0)" },
+          ],
+          { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" },
+        );
+      } catch {
+        panel.style.overflow = "";
+        if (--remaining === 0) onAfterFinish?.();
+        continue;
+      }
+      previewCardAnimations.set(panel, anim);
+      anim.addEventListener?.("finish", () => handleDone(panel, anim, true), { once: true });
+      anim.addEventListener?.("cancel", () => handleDone(panel, anim, false), { once: true });
+    }
     return;
   }
 
-  const startHeight = canAnimate ? Number(details.getBoundingClientRect?.().height || details.scrollHeight || 0) : 0;
+  const starts = canAnimate
+    ? panels.map(panel => ({ panel, height: Number(panel.getBoundingClientRect?.().height || panel.scrollHeight || 0) })).filter(item => item.height > 0)
+    : [];
   toggleBtn?.setAttribute?.("aria-expanded", "false");
   if (chevron) chevron.textContent = "▸";
-  if (!canAnimate || !(startHeight > 0)) {
+  if (!canAnimate || !starts.length) {
     card.dataset.previewExpanded = "false";
-    if (details) details.hidden = true;
+    for (const panel of panels) panel.hidden = true;
     onAfterFinish?.();
     return;
   }
-  details.style.overflow = "hidden";
-  let anim = null;
-  try {
-    anim = details.animate(
-      [
-        { height: `${startHeight}px`, opacity: 1, transform: "translate3d(0, 0, 0)" },
-        { height: "0px", opacity: 0, transform: "translate3d(0, -4px, 0)" },
-      ],
-      { duration: 190, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" },
-    );
-  } catch {
-    details.style.overflow = "";
-    card.dataset.previewExpanded = "false";
-    details.hidden = true;
-    onAfterFinish?.();
-    return;
-  }
-  previewCardAnimations.set(details, anim);
-  const done = () => {
-    if (previewCardAnimations.get(details) === anim) previewCardAnimations.delete(details);
-    details.style.overflow = "";
-    details.hidden = true;
-    card.dataset.previewExpanded = "false";
-    onAfterFinish?.();
+  let remaining = starts.length;
+  const finishCollapse = (panel, anim, commit) => {
+    if (previewCardAnimations.get(panel) === anim) previewCardAnimations.delete(panel);
+    panel.style.overflow = "";
+    if (!commit) return;
+    panel.hidden = true;
+    if (--remaining === 0) {
+      for (const p of panels) p.hidden = true;
+      card.dataset.previewExpanded = "false";
+      onAfterFinish?.();
+    }
   };
-  anim.addEventListener?.("finish", done, { once: true });
-  anim.addEventListener?.("cancel", () => {
-    if (previewCardAnimations.get(details) === anim) previewCardAnimations.delete(details);
-    details.style.overflow = "";
-  }, { once: true });
+  for (const { panel, height } of starts) {
+    panel.style.overflow = "hidden";
+    let anim = null;
+    try {
+      anim = panel.animate(
+        [
+          { height: `${height}px`, opacity: 1, transform: "translate3d(0, 0, 0)" },
+          { height: "0px", opacity: 0, transform: "translate3d(0, -4px, 0)" },
+        ],
+        { duration: 190, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" },
+      );
+    } catch {
+      panel.style.overflow = "";
+      panel.hidden = true;
+      if (--remaining === 0) {
+        card.dataset.previewExpanded = "false";
+        onAfterFinish?.();
+      }
+      continue;
+    }
+    previewCardAnimations.set(panel, anim);
+    anim.addEventListener?.("finish", () => finishCollapse(panel, anim, true), { once: true });
+    anim.addEventListener?.("cancel", () => finishCollapse(panel, anim, false), { once: true });
+  }
 }
 const nodeModels = new WeakMap();
 function syncPreviewGeometry(host) {
@@ -314,9 +324,10 @@ export function renderProjectPreviewCard(card, labels, details = true, expanded 
   const summary = [card.hasReference ? `Ref ${bpLabel(card.refLength)}` : "", pathSummary ? `Final Path ${pathSummary}` : ""].filter(Boolean).join(" · ");
   return `<article class="project-preview-card" data-preview-chr="${html(card.chrName)}" data-preview-mounted="${details}" data-preview-expanded="${expanded}" data-preview-path-count="${Math.max(1, card.paths.length)}" style="--preview-path-count:${Math.max(1, card.paths.length)}" aria-label="${html(card.chrName)}">
     <div class="project-preview-card-heading"><button type="button" class="project-preview-card-header" data-preview-toggle aria-expanded="${expanded}" aria-controls="preview-details-${encodeURIComponent(card.chrName)}" aria-label="${html(card.chrName)}"><span class="project-preview-chevron" aria-hidden="true">${expanded ? "▾" : "▸"}</span><span class="project-preview-chr-name" data-app-tooltip="${html(card.chrName)}" data-app-tooltip-overflow>${html(card.chrName)}</span><span class="project-preview-card-summary">${html(summary)}</span></button><button type="button" class="project-preview-open" data-preview-open aria-label="${html(`${card.chrName} · ${labels.open}`)}">${html(labels.open)} →</button></div>
+    ${ref ? `<div class="project-preview-reference-row" ${expanded ? "" : "hidden"}>${ref}</div>` : ""}
     <div class="project-preview-paths">${paths || `<div class="project-preview-row"><span class="project-preview-track-label project-preview-final-label">Final Path</span><span class="project-preview-empty-track">${html(labels.noPath)}</span></div>`}</div>
     <div class="project-preview-details" id="preview-details-${encodeURIComponent(card.chrName)}" ${expanded ? "" : "hidden"}>
-      ${ref}${rows}
+      ${rows}
       ${card.unresolvedCount ? `<span class="project-preview-warning">${html(labels.unresolved)} (${card.unresolvedCount})</span>` : ""}
     </div>
   </article>`;
@@ -539,8 +550,11 @@ export function toggleAllProjectPreviewChromosomes(host, store) {
           if (model && card.dataset.previewMounted !== "true" && typeof card.ownerDocument?.createElement === "function") {
             mountCardDetails(card, model, previewLabels(state));
           }
+          if (model) syncProjectPreviewSources(card, model);
         },
         onAfterFinish: shouldAnimate && !isExpanded ? () => {
+          const model = nodeModels.get(card);
+          if (model) syncProjectPreviewSources(card, model);
           host[BOUND]?.viewport?.refresh?.();
           markPreviewDom(host, state);
         } : null,
@@ -800,7 +814,10 @@ export function bindProjectPreviewPage(host, store, deps = {}) {
       if (card && host.contains(card)) {
         const key = previewProjectKey(binding.store.getState());
         if (event.target.closest?.("[data-preview-open]") ||
-          (card.dataset.previewExpanded === "true" && event.target.closest?.(".project-preview-paths, .project-preview-details"))) {
+          (card.dataset.previewExpanded === "true" && (
+            event.target.closest?.(".project-preview-paths, .project-preview-details")
+            || event.target.closest?.(".project-preview-reference-row")
+          ))) {
           const pathName = event.target.closest?.("[data-final-path-name]")?.dataset.finalPathName
             || event.target.closest?.("[data-preview-path]")?.dataset.previewPath;
           const path = nodeModels.get(card)?.paths.find(path => path.name === pathName);
@@ -814,9 +831,11 @@ export function bindProjectPreviewPage(host, store, deps = {}) {
               if (model && card.dataset.previewMounted !== "true" && typeof card.ownerDocument?.createElement === "function") {
                 mountCardDetails(card, model, previewLabels(binding.store.getState()));
               }
-              binding.viewport?.refresh();
+              if (model) syncProjectPreviewSources(card, model);
             },
             onAfterFinish: () => {
+              const model = nodeModels.get(card);
+              if (model) syncProjectPreviewSources(card, model);
               binding.viewport?.refresh();
             },
           });
