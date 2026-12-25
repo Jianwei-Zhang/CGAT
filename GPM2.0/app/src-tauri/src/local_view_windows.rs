@@ -51,6 +51,19 @@ fn local_view_id(url: &tauri::Url, main: &tauri::Url) -> Option<String> {
     Some(id)
 }
 
+fn main_window_initialization_script(title: &str) -> serde_json::Result<String> {
+    let mode = if cfg!(target_os = "macos") {
+        "macos-overlay"
+    } else {
+        "custom"
+    };
+    let chrome = serde_json::to_string(&serde_json::json!({ "mode": mode, "title": title }))?;
+    Ok(format!(
+        "window.__GPM_NATIVE_LOCAL_VIEWS__ = true;\n\
+         window.__GPM_WINDOW_CHROME__ = Object.freeze({chrome});"
+    ))
+}
+
 pub fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
     let config = app
         .config()
@@ -60,10 +73,23 @@ pub fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
         .find(|window| window.label == "main")
         .expect("main window configuration")
         .clone();
+    let title = super::main_window_title(&app.package_info().version);
+    let script = main_window_initialization_script(&title)?;
+    let builder = tauri::WebviewWindowBuilder::from_config(app, &config)?
+        .title(title)
+        .initialization_script(script);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder
+        .decorations(false)
+        .shadow(true)
+        .min_inner_size(960.0, 620.0);
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+
     let owner = app.handle().clone();
-    tauri::WebviewWindowBuilder::from_config(app, &config)?
-        .title(super::main_window_title(&app.package_info().version))
-        .initialization_script("window.__GPM_NATIVE_LOCAL_VIEWS__ = true;")
+    builder
         .on_new_window(move |url, features| {
             let Some(main) = owner
                 .get_webview_window("main")
@@ -291,6 +317,52 @@ pub fn probe_local_view_drag(app: tauri::AppHandle) -> Result<DragProbe, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_window_script_preserves_local_views_and_escapes_the_chrome_title() {
+        let title = "Genome Puzzle Master (\"preview\" \\ test)\n第二行";
+        let script = main_window_initialization_script(title).unwrap();
+        assert!(script.contains("window.__GPM_NATIVE_LOCAL_VIEWS__ = true;"));
+        let (_, payload) = script
+            .split_once("window.__GPM_WINDOW_CHROME__ = Object.freeze(")
+            .unwrap();
+        let chrome: serde_json::Value =
+            serde_json::from_str(payload.strip_suffix(");").unwrap()).unwrap();
+        assert_eq!(chrome["title"], title);
+        #[cfg(target_os = "macos")]
+        assert_eq!(chrome["mode"], "macos-overlay");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(chrome["mode"], "custom");
+    }
+
+    #[test]
+    fn main_chrome_permissions_keep_local_view_geometry_private() {
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        assert_eq!(capability["windows"], serde_json::json!(["main"]));
+        let permissions = capability["permissions"].as_array().unwrap();
+        let allows = |action: &str| {
+            permissions.contains(&serde_json::Value::String(format!(
+                "core:window:allow-{action}"
+            )))
+        };
+        for action in [
+            "close",
+            "is-maximized",
+            "maximize",
+            "minimize",
+            "start-dragging",
+            "start-resize-dragging",
+            "toggle-maximize",
+            "unmaximize",
+        ] {
+            assert!(allows(action), "main window needs {action}");
+        }
+        for action in ["set-size", "set-position", "set-title", "show"] {
+            assert!(!allows(action), "{action} belongs only to Local View");
+        }
+    }
+
     #[test]
     fn local_view_pin_defaults_on_and_accepts_only_explicit_boolean_flags() {
         let url: tauri::Url =
