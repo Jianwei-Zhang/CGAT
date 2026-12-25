@@ -1,14 +1,10 @@
-import {
-  alignmentBandTooltipMetrics,
-  resolveAlignmentBandStyle,
-  resolveDarkAlignmentBandStyle,
-} from "./alignment-band-style.js";
+import { alignmentBandTooltipMetrics } from "./alignment-band-style.js";
+import { distanceToSegment, eventPoint, setDenseBandColors, topBandAt } from "./dense-band-geometry.js";
 import { formatBandPointsAttr, resolveMainBandHitKey, resolveMainBandAnchors } from "./main-alignment-anchors.js";
 
 export const DENSE_MAIN_BAND_THRESHOLD = 400;
 export const MAIN_DENSE_HIT_SURFACE_ATTR = "data-main-dense-hit-surface";
 
-const SPATIAL_BIN_PX = 64;
 const MAIN_BAND_DYNAMIC_ATTRIBUTES = [
   "data-band-track-role",
   "data-band-contig-id",
@@ -24,14 +20,10 @@ const MAIN_BAND_DYNAMIC_ATTRIBUTES = [
   "data-band-ref-start",
   "data-band-ref-end",
   "data-band-approximate",
-  "data-track-band-proxy",
-  "data-band-identity-pct",
-  "data-band-color-tone",
   "data-subview-band-tooltip",
 ];
 
 const BOUND_DOCUMENTS = new WeakSet();
-const SPATIAL_INDEX_CACHE = new WeakMap();
 const PRESENTED = new WeakMap();
 
 export function resolveMainBandTooltipText(record) {
@@ -63,134 +55,10 @@ export function renderMainDenseHitSurfaces({ x, width, corridors = [] }) {
     .join("");
 }
 
-function pointInPolygon(x, y, points) {
-  let inside = false;
-  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
-    const [xi, yi] = points[i];
-    const [xj, yj] = points[j];
-    if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) inside = !inside;
-  }
-  return inside;
-}
-
-function distanceToSegment(x, y, x1, y1, x2, y2) {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  if (!dx && !dy) return Math.hypot(x - x1, y - y1);
-  const t = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)));
-  return Math.hypot(x - (x1 + t * dx), y - (y1 + t * dy));
-}
-
-function buildSpatialIndex(bands) {
-  const cached = SPATIAL_INDEX_CACHE.get(bands);
-  if (cached) return cached;
-  const bins = new Map();
-  // A deep zoom can make a single diagonal span millions of SVG units.
-  // Bound bin fan-out even for a chromosome-wide rearrangement.
-  let binWidth = SPATIAL_BIN_PX;
-  for (const { points } of bands) {
-    if (points?.length !== 4) continue;
-    const [a, b, c, d] = points;
-    binWidth = Math.max(binWidth, (Math.max(a[0], b[0], c[0], d[0]) - Math.min(a[0], b[0], c[0], d[0])) / 128);
-  }
-  for (let index = 0; index < bands.length; index++) {
-    const band = bands[index];
-    if (band?.hiddenByPrimaryCtg) continue;
-    const pts = band?.points;
-    if (!Array.isArray(pts) || pts.length < 4) continue;
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (let p = 0; p < pts.length; p++) {
-      const px = Number(pts[p][0]);
-      const py = Number(pts[p][1]);
-      if (px < minX) minX = px;
-      if (px > maxX) maxX = px;
-      if (py < minY) minY = py;
-      if (py > maxY) maxY = py;
-    }
-    if (!Number.isFinite(minX) || !Number.isFinite(maxX)) continue;
-    band.minX = minX;
-    band.maxX = maxX;
-    band.minY = minY;
-    band.maxY = maxY;
-    const firstBin = Math.floor((minX - 3) / binWidth);
-    const lastBin = Math.floor((maxX + 3) / binWidth);
-    for (let bin = firstBin; bin <= lastBin; bin++) {
-      let list = bins.get(bin);
-      if (!list) {
-        list = [];
-        bins.set(bin, list);
-      }
-      list.push(index);
-    }
-  }
-  const indexObj = { bins, binWidth };
-  SPATIAL_INDEX_CACHE.set(bands, indexObj);
-  return indexObj;
-}
-
-function eventPoint(surface, point) {
-  const svg = surface?.ownerSVGElement;
-  const clientX = Number(point?.clientX);
-  const clientY = Number(point?.clientY);
-  const matrix = svg?.getScreenCTM?.();
-  if (!svg || !matrix || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
-  try {
-    const inverse = matrix.inverse();
-    const local = typeof DOMPoint === "function"
-      ? new DOMPoint(clientX, clientY).matrixTransform(inverse)
-      : (() => {
-          const p = svg.createSVGPoint();
-          p.x = clientX;
-          p.y = clientY;
-          return p.matrixTransform(inverse);
-        })();
-    const scaleX = Math.max(0.01, Math.hypot(matrix.a, matrix.b));
-    return {
-      x: local.x,
-      y: local.y,
-      strokeTolerance: 1.25 / scaleX,
-      edgeTolerance: 3 / scaleX,
-    };
-  } catch {
-    return null;
-  }
-}
-
 export function resolveMainDenseHitFromBands(bands, local) {
-  if (!Array.isArray(bands) || !bands.length || !local) return null;
-  const { bins, binWidth } = buildSpatialIndex(bands);
-  const candidates = bins.get(Math.floor(local.x / binWidth));
-  if (!candidates?.length) return null;
-  const tol = local.strokeTolerance;
-  let fallbackHit = null;
-  // Traverse top-to-bottom paint order (highest identity is at the end).
-  for (let i = candidates.length - 1; i >= 0; i--) {
-    const bandIndex = candidates[i];
-    const band = bands[bandIndex];
-    if (!band || band.hiddenByPrimaryCtg) continue;
-    if (local.y < band.minY - 1 || local.y > band.maxY + 1) continue;
-    if (local.x < band.minX - tol || local.x > band.maxX + tol) continue;
-    const pts = band.points;
-    if (pointInPolygon(local.x, local.y, pts)) {
-      return { record: band, index: bandIndex, edge: resolveHoveredAnchorEdge(band, local) };
-    }
-    if (!fallbackHit) {
-      let minSegDist = Infinity;
-      for (let p = 0, q = pts.length - 1; p < pts.length; q = p++) {
-        const d = distanceToSegment(local.x, local.y, pts[q][0], pts[q][1], pts[p][0], pts[p][1]);
-        if (d < minSegDist) minSegDist = d;
-      }
-      if (minSegDist <= tol) {
-        fallbackHit = { record: band, index: bandIndex, edge: resolveHoveredAnchorEdge(band, local) };
-        // Since bands are ordered by paint z-order, an exact 1px stroke hit on the topmost band wins.
-        if (minSegDist <= tol * 0.6) return fallbackHit;
-      }
-    }
-  }
-  return fallbackHit;
+  if (!Array.isArray(bands) || !local) return null;
+  const index = topBandAt(bands, local);
+  return index < 0 ? null : { record: bands[index], index, edge: resolveHoveredAnchorEdge(bands[index], local) };
 }
 
 function resolveHoveredAnchorEdge(band, local) {
@@ -212,10 +80,7 @@ function clearDynamicMainHit(surface) {
   for (const attr of MAIN_BAND_DYNAMIC_ATTRIBUTES) {
     surface.removeAttribute(attr);
   }
-  surface.style?.removeProperty?.("--alignment-band-fill");
-  surface.style?.removeProperty?.("--alignment-band-stroke");
-  surface.style?.removeProperty?.("--alignment-band-dark-fill");
-  surface.style?.removeProperty?.("--alignment-band-dark-stroke");
+  setDenseBandColors(surface, null);
   const proxy = surface.ownerSVGElement?.querySelector?.('[data-main-dense-hover-proxy="1"]');
   if (proxy) {
     proxy.setAttribute("points", "");
@@ -266,8 +131,6 @@ export function presentMainDenseHit(surface, hit) {
   const anchors = resolveMainBandAnchors(record);
   const mainHitKey = resolveMainBandHitKey(record);
   const tooltipText = resolveMainBandTooltipText(record);
-  const light = resolveAlignmentBandStyle(record.tone, record.identityPct);
-  const dark = resolveDarkAlignmentBandStyle(record.tone, record.identityPct);
   for (const attr of MAIN_BAND_DYNAMIC_ATTRIBUTES) surface.removeAttribute(attr);
   const entries = [
     ["data-band-track-role", record.trackRole || "primary"],
@@ -279,9 +142,6 @@ export function presentMainDenseHit(surface, hit) {
     ["data-band-ref-start", record.refStartBp ?? ""],
     ["data-band-ref-end", record.refEndBp ?? ""],
     ["data-band-approximate", record.approximate ? "1" : "0"],
-    ["data-track-band-proxy", "1"],
-    ["data-band-identity-pct", record.identityPct ?? ""],
-    ["data-band-color-tone", record.tone || "primary"],
     ["data-subview-band-tooltip", tooltipText],
   ];
   if (record.trackRole === "phased") {
@@ -300,10 +160,7 @@ export function presentMainDenseHit(surface, hit) {
   for (const [name, value] of entries) {
     surface.setAttribute(name, String(value ?? ""));
   }
-  surface.style?.setProperty?.("--alignment-band-fill", light.fill);
-  surface.style?.setProperty?.("--alignment-band-stroke", light.stroke);
-  surface.style?.setProperty?.("--alignment-band-dark-fill", dark.fill);
-  surface.style?.setProperty?.("--alignment-band-dark-stroke", dark.stroke);
+  setDenseBandColors(surface, record);
   paintMainBandHoverProxy(surface, record);
 }
 

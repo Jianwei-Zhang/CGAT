@@ -834,54 +834,91 @@ test("dragging overview right edge reaches full range even when zooming out expa
   } finally { h.dispose(); }
 });
 
-function denseMain(h) {
-  const { scroll } = h.views.primary;
+function denseLayers(h, role) {
+  const { scroll } = h.views[role];
   const layers = [{ style: { transform: "", transformOrigin: "" } }, { style: { transform: "", transformOrigin: "" } }];
-  scroll.dataset.mainBandRendering = "dense";
+  scroll.dataset[role === "primary" ? "mainBandRendering" : "subviewBandRendering"] = "dense";
   scroll.querySelectorAll = () => layers;
   return layers;
 }
 
-test("dense Ctrl wheel projects both layers and overview across frames, then commits one layout-only range on idle", async () => {
-  const h = harness(), layers = denseMain(h), view = h.views.primary;
-  const commits = [];
-  h.deps.rerenderAssemblyMainTab = (_root, _store, options) => commits.push(options);
-  const initial = view.selection.style.width;
-  try {
-    for (let i = 0; i < 4; i++) {
-      h.root.emit("wheel", h.event(view.scroll, { ctrlKey: true, deltaY: -24 })); h.flush();
-      assert.equal(h.writes, 0);
-      assert.match(layers[0].style.transform, /translate3d.*scaleX/);
-      assert.equal(layers[1].style.transform, layers[0].style.transform);
-    }
-    assert.ok(parseFloat(view.selection.style.width) < parseFloat(initial));
-    await new Promise(resolve => setTimeout(resolve, 125));
-    assert.deepEqual(commits, [{ layoutOnly: true }]);
-    assert.equal(h.writes, 1);
-    assert.equal(layers[0].style.transform, "");
-    assert.equal(view.scroll.dataset.zoomPreview, undefined);
-  } finally { h.dispose(); }
-});
-
-for (const kind of ["left", "right"]) for (const cancel of [true, false]) {
-  test(`dense ${kind} handle previews until ${cancel ? "cancel" : "release"} without rebuilding per frame`, () => {
-    const h = harness(), layers = denseMain(h), view = h.views.primary;
+for (const role of ["primary", "subview"]) {
+  test(`${role} dense Ctrl wheel projects both layers and overview across frames, then commits one layout-only range on idle`, async () => {
+    const h = harness(), layers = denseLayers(h, role), view = h.views[role];
+    const commits = [];
+    h.deps[role === "primary" ? "rerenderAssemblyMainTab" : "rerenderSubviewPanel"] = (_root, _store, options) => commits.push(options);
+    const initial = view.selection.style.width;
     try {
-      const target = { dataset: { viewNavEdge: kind }, closest(selector) {
-        return selector === "[data-view-navigation]" ? view.bar : selector === "[data-view-nav-edge]" ? this : null;
-      } };
-      h.root.emit("pointerdown", h.event(target));
-      for (const clientX of [210, 220, 230]) {
-        h.win.emit("pointermove", h.event(h.root, { clientX })); h.flush();
-        assert.equal(h.renders, 0); assert.equal(view.scroll.dataset.zoomPreview, "1");
+      for (let i = 0; i < 4; i++) {
+        h.root.emit("wheel", h.event(view.scroll, { ctrlKey: true, deltaY: -24 })); h.flush();
+        assert.equal(h.writes, 0);
+        assert.match(layers[0].style.transform, /translate3d.*scaleX/);
+        assert.equal(layers[1].style.transform, layers[0].style.transform);
       }
-      h.win.emit(cancel ? "pointercancel" : "pointerup", h.event(h.root, { clientX: 230 }));
-      assert.equal(h.renders, cancel ? 0 : 1);
-      assert.equal(layers[1].style.transform, "");
+      assert.ok(parseFloat(view.selection.style.width) < parseFloat(initial));
+      await new Promise(resolve => setTimeout(resolve, 125));
+      assert.deepEqual(commits, [{ layoutOnly: true }]);
+      assert.equal(h.writes, 1);
+      assert.equal(layers[0].style.transform, "");
       assert.equal(view.scroll.dataset.zoomPreview, undefined);
     } finally { h.dispose(); }
   });
+
+  for (const kind of ["left", "right"]) for (const cancel of [true, false]) {
+    test(`${role} dense ${kind} handle previews until ${cancel ? "cancel" : "release"} without rebuilding per frame`, () => {
+      const h = harness(), layers = denseLayers(h, role), view = h.views[role];
+      const commits = [];
+      h.deps[role === "primary" ? "rerenderAssemblyMainTab" : "rerenderSubviewPanel"] = (_root, _store, options) => commits.push(options);
+      try {
+        const target = { dataset: { viewNavEdge: kind }, closest(selector) {
+          return selector === "[data-view-navigation]" ? view.bar : selector === "[data-view-nav-edge]" ? this : null;
+        } };
+        h.root.emit("pointerdown", h.event(target));
+        for (const clientX of [210, 220, 230]) {
+          h.win.emit("pointermove", h.event(h.root, { clientX })); h.flush();
+          assert.equal(commits.length, 0); assert.equal(view.scroll.dataset.zoomPreview, "1");
+        }
+        h.win.emit(cancel ? "pointercancel" : "pointerup", h.event(h.root, { clientX: 230 }));
+        assert.deepEqual(commits, cancel ? [] : [{ layoutOnly: true }]);
+        assert.equal(layers[1].style.transform, "");
+        assert.equal(view.scroll.dataset.zoomPreview, undefined);
+      } finally { h.dispose(); }
+    });
+  }
 }
+
+for (const change of ["chromosome", "subview", "dispose"]) {
+  test(`wide sparse Local wheel restores original transforms on ${change}`, () => {
+    const h = harness(), layers = denseLayers(h, "subview"), view = h.views.subview;
+    delete view.scroll.dataset.subviewBandRendering;
+    view.scroll.scrollWidth = 200000;
+    layers[0].style.transform = "translateX(4px)";
+    h.root.emit("wheel", h.event(view.scroll, { ctrlKey: true, deltaY: -20 })); h.flush();
+    assert.equal(view.scroll.dataset.zoomPreview, "1");
+    if (change === "chromosome") h.store.getState().assembly.selectedChrName = "Chr2";
+    if (change === "subview") h.store.getState().assembly.subview.summary = { mode: "composition" };
+    if (change === "dispose") h.dispose(); else h.bind();
+    assert.equal(view.scroll.dataset.zoomPreview, undefined);
+    assert.equal(layers[0].style.transform, "translateX(4px)");
+    assert.equal(h.writes, 0);
+    h.dispose();
+  });
+}
+
+test("Local route capture sends stationary dense edge taps, never pans, to the scoped anchor handler", () => {
+  const h = harness(), calls = [], scroll = h.views.subview.scroll;
+  h.deps.toggleSubviewAnchorEdge = (_root, _store, anchor) => calls.push(anchor);
+  const edge = { getAttribute: name => name.endsWith("-edge") ? "left" : "abc",
+    closest(selector) { return selector.includes("data-subview-anchor-kind") ? this : scroll.closest(selector); } };
+  try {
+    for (const clientX of [200, 220]) {
+      h.root.emit("pointerdown", h.event(edge));
+      h.win.emit("pointermove", h.event(h.root, { clientX }));
+      h.win.emit("pointerup", h.event(h.root, { clientX }));
+    }
+    assert.deepEqual(calls, [{ hitKey: "abc", edge: "left" }]);
+  } finally { h.dispose(); }
+});
 
 test("Main route capture toggles an edge only on a stationary click; layout rebind and pan cannot duplicate it", () => {
   const h = harness(), view = h.views.primary, calls = [];

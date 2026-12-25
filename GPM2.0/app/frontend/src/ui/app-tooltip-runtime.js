@@ -1,6 +1,7 @@
 import { resolveTooltipColors } from "./tooltip-colors.js";
 
 const owners = new WeakMap();
+const DENSE_SURFACE = '[data-subview-dense-hit-surface="1"], [data-main-dense-hit-surface="1"], [data-final-path-dense-hit-surface="1"]';
 const ATTRIBUTES = ["data-app-tooltip", "data-final-path-tooltip", "data-member-tooltip", "data-subview-band-tooltip"];
 let nextId = 0;
 const element = value => value?.nodeType === 3 ? value.parentElement : value;
@@ -221,9 +222,11 @@ export function bindAppTooltips(root = globalThis.document) {
     // Navigation captures release at the route (sometimes outside the window).
     // A band may also reuse one SVG surface for every hit in the corridor.
     dragging = false;
-    if (event.type === "pointermove" && suppressed?.hasAttribute?.("data-band-track-role")
-      && suppressed.hasAttribute("data-subview-band-tooltip")) suppressed = null;
-    const denseSurface = event.target?.closest?.('[data-subview-dense-hit-surface="1"], [data-main-dense-hit-surface="1"]');
+    if (event.type === "pointermove" && suppressed && (
+      suppressed.matches?.(DENSE_SURFACE) || suppressed.hasAttribute?.("data-subview-band-tooltip")
+      || suppressed.closest?.("[data-final-path-graph-svg]")
+    )) suppressed = null;
+    const denseSurface = event.target?.closest?.(DENSE_SURFACE);
     if (denseSurface && !payload(denseSurface)) {
       if (active) hide();
       return;

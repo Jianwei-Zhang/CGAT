@@ -1,3 +1,4 @@
+import { DENSE_SUBVIEW_BAND_THRESHOLD, renderSubviewDenseAnchorScene } from "./subview-dense-hit-runtime.js";
 import { renderEndMarkers } from "./end-markers.js";
 import { resolveReferenceHitDisplayReversed } from "./subview-band-orientation.js";
 import { sourceIntervalProjectionAttrs } from "./source-interval-projection.js";
@@ -8,7 +9,7 @@ import { resolveFullRangeVisibleSpan } from "./view-navigation-state.js";
 import { renderNRegionMarkersForTrackCtg } from "./n-region-markers.js";
 import { getGraphFontSize } from "../../../services/app-settings.js";
 import {
-  readHitIdentityPct, alignmentBandSvgAttrs, alignmentBandTooltipMetrics,
+  readHitIdentityPct, alignmentBandSvgAttrs, alignmentBandProxyStyleAttrs, alignmentBandTooltipMetrics,
   sortAlignmentBands, renderAlignmentIdentityLegend,
 } from "./alignment-band-style.js";
 import {
@@ -274,14 +275,39 @@ function anchorPreviewAttrs(edge, escapeAttr) {
     data-subview-anchor-top-entity-key="${escapeAttr(edge.top.entityKey || "")}" data-subview-anchor-bottom-entity-key="${escapeAttr(edge.bottom.entityKey || "")}"`;
 }
 
-function renderEvidenceAnchors(bands, activeAnchors, escapeAttr) {
+function bandTooltipAttrs(band, escapeAttr) {
+  return band ? `${alignmentBandProxyStyleAttrs(band)} data-subview-band-tooltip="${escapeAttr(band.tooltipText)}"` : "";
+}
+
+function denseCompositionEdge(edge, topY, bottomY) {
+  const record = { hitKey: edge.hitKey, edge: edge.edge, hitTopY: topY, hitBottomY: bottomY };
+  for (const side of ["top", "bottom"]) {
+    const member = edge[side], source = member.source || {};
+    record[`${side}X`] = edge[`${side}X`];
+    record[`${side}ContigId`] = member.assemblyCtgId || 0;
+    record[`${side}CutBp`] = Math.round(edge[`${side}Cut`]);
+    record[`${side}EndpointKey`] = endpointKey(member);
+    record[`${side}LengthBp`] = member.lengthBp;
+    record[`${side}Name`] = member.label;
+    record[`${side}SourceRole`] = source.role;
+    record[`${side}SourceKind`] = source.sourceType;
+    record[`${side}SourceName`] = source.datasetName || source.hap;
+  }
+  return record;
+}
+
+function renderEvidenceAnchors(bands, activeAnchors, escapeAttr, denseEdges) {
   const { TOP_Y, BOTTOM_Y, BAR_HEIGHT } = getCompositionVerticalMetrics();
   const active = new Set((Array.isArray(activeAnchors) ? activeAnchors : [])
     .filter((anchor) => !anchor.descriptor).map((anchor) => `${anchor.hitKey}:${anchor.edge}`));
   return bands.flatMap((band) => ["left", "right"].map((side) => {
     const points = edgeDescriptor(band, side);
-    const edge = { ...band, ...points, edge: side };
+    const edge = { top: band.top, bottom: band.bottom, hitKey: band.hitKey, ...points, edge: side };
     const isActive = active.has(`${band.hitKey}:${side}`);
+    if (denseEdges && !isActive) {
+      denseEdges.push(denseCompositionEdge(edge, TOP_Y + BAR_HEIGHT, BOTTOM_Y));
+      return "";
+    }
     const attrs = anchorAttrs(edge, "evidence", band.hitKey, isActive, escapeAttr);
     const objectId = anchorObjectId(edge, "evidence", band.hitKey);
     return `<line class="subview-anchor-line${isActive ? " is-active" : ""}" x1="${points.topX.toFixed(2)}"
@@ -290,11 +316,12 @@ function renderEvidenceAnchors(bands, activeAnchors, escapeAttr) {
       data-subview-anchor-object-id="${escapeAttr(objectId)}" ${anchorPreviewAttrs(edge, escapeAttr)} />
       <line class="subview-anchor-hit-zone${isActive ? " is-active" : ""}" x1="${points.topX.toFixed(2)}"
       y1="${TOP_Y + BAR_HEIGHT}" x2="${points.bottomX.toFixed(2)}" y2="${BOTTOM_Y}"
-      stroke="transparent" stroke-width="4" pointer-events="stroke" ${attrs} />`;
+      stroke="transparent" stroke-width="4" pointer-events="stroke" ${attrs} ${bandTooltipAttrs(band, escapeAttr)} />`;
   })).join("");
 }
 
-function renderManualAnchors(layout, anchors, escapeAttr, evidence = false) {
+function renderManualAnchors(layout, anchors, escapeAttr, evidenceBands = null) {
+  const evidence = Boolean(evidenceBands);
   const { TOP_Y, BOTTOM_Y, BAR_HEIGHT } = getCompositionVerticalMetrics();
   const byEndpoint = new Map(layout.members.map((member) => [endpointKey(member), member]));
   return (Array.isArray(anchors) ? anchors : []).map((anchor) => {
@@ -330,7 +357,7 @@ function renderManualAnchors(layout, anchors, escapeAttr, evidence = false) {
       data-subview-anchor-object-id="${escapeAttr(objectId)}" ${anchorPreviewAttrs(edge, escapeAttr)} />
       <line class="subview-anchor-hit-zone is-active" x1="${edge.topX.toFixed(2)}" y1="${TOP_Y + BAR_HEIGHT}"
       x2="${edge.bottomX.toFixed(2)}" y2="${BOTTOM_Y}" stroke="transparent" stroke-width="4"
-      pointer-events="stroke" ${anchorAttrs(edge, kind, identity, true, escapeAttr)} />`;
+      pointer-events="stroke" ${anchorAttrs(edge, kind, identity, true, escapeAttr)} ${bandTooltipAttrs(evidenceBands?.get(anchor.hitKey), escapeAttr)} />`;
   }).join("");
 }
 
@@ -513,6 +540,7 @@ function evidenceStatus(evidence, labels, escapeHtml) {
 }
 
 export function renderSubviewCompositionAlignmentCard({
+  renderTrackBandCanvasLayer, renderSubviewDenseHitSurface,
   subview,
   supportContext,
   trackPrefs,
@@ -591,6 +619,9 @@ export function renderSubviewCompositionAlignmentCard({
     ...buildEvidenceBands(layout, subview?.pairwiseEvidence, prefs),
     ...buildReferenceBands(layout, candidates, prefs),
   ]);
+  const dense = bands.length >= DENSE_SUBVIEW_BAND_THRESHOLD;
+  const denseEdges = dense ? [] : null;
+  const activeKeys = new Set(composition.activeAnchors.map(anchor => `${anchor.hitKey}:${anchor.edge}`));
   const bandMarkup = bands.map((band) => {
     const bottomLeft = band.reversed ? band.bottomRange.right : band.bottomRange.left;
     const bottomRight = band.reversed ? band.bottomRange.left : band.bottomRange.right;
@@ -602,12 +633,23 @@ export function renderSubviewCompositionAlignmentCard({
     ].join(" ");
     const tone = band.top.source?.role === "support" ? "companion" : "primary";
     const tooltip = `${memberBaseDisplayName(band.top)}: ${band.topCuts.left}–${band.topCuts.right} | ${memberBaseDisplayName(band.bottom)}: ${band.bottomCuts.left}–${band.bottomCuts.right} | ${alignmentBandTooltipMetrics(band)}${band.projectionApproximate ? " | Approximate projection" : ""}`;
+    Object.assign(band, { tone, points, tooltipText: tooltip,
+      leftActive: activeKeys.has(`${band.hitKey}:left`), rightActive: activeKeys.has(`${band.hitKey}:right`),
+      topContigId: band.top.assemblyCtgId || 0, bottomContigId: band.bottom.assemblyCtgId || 0,
+      topEntityKey: band.top.entityKey, bottomEntityKey: band.bottom.entityKey });
+    if (dense) return "";
     return `<polygon class="track-collinearity-band${tone === "companion" ? " is-companion" : ""}" points="${points}" ${alignmentBandSvgAttrs(band, tone)} pointer-events="visibleFill"
       data-subview-band-tooltip="${escapeAttr(tooltip)}"
       data-track-band-proxy="1" data-subview-hit-key="${escapeAttr(band.hitKey)}"
+      data-subview-hit-left-active="${band.leftActive ? "1" : "0"}" data-subview-hit-right-active="${band.rightActive ? "1" : "0"}"
       data-subview-top-contig-id="${band.top.assemblyCtgId || 0}" data-subview-top-entity-key="${escapeAttr(band.top.entityKey)}"
       data-subview-bottom-contig-id="${band.bottom.assemblyCtgId || 0}" data-subview-bottom-entity-key="${escapeAttr(band.bottom.entityKey)}" />`;
   }).join("");
+  const evidenceAnchors = renderEvidenceAnchors(bands, composition.activeAnchors, escapeAttr, denseEdges);
+  const descriptors = composition.activeAnchors.filter(anchor => anchor.descriptor)
+    .map(anchor => ({ ...anchor, endpointA: anchor.descriptor.top, endpointB: anchor.descriptor.bottom }));
+  const descriptorAnchors = descriptors.length ? renderManualAnchors(layout, descriptors, escapeAttr,
+    new Map(bands.map(band => [band.hitKey, band]))) : "";
   const anchorCutsByEndpoint = buildAnchorCutsByEndpoint(
     layout,
     bands,
@@ -694,10 +736,14 @@ export function renderSubviewCompositionAlignmentCard({
         <div class="assembly-track-label-row" style="top:${BOTTOM_Y - 4}px" data-app-tooltip="${escapeAttr(i18n.subview.tools.compositionManager.lanes.bottom)}" data-app-tooltip-overflow="span" aria-label="${escapeAttr(i18n.subview.tools.compositionManager.lanes.bottom)}"><span>${escapeHtml(i18n.subview.tools.compositionManager.lanes.bottom)}</span></div>
       </div>
       <div class="assembly-track-scroll subview-track-scroll" data-track-role="subview"
+        ${dense ? 'data-subview-band-rendering="dense"' : ""}
         data-view-navigation-start-bp="${layout.contentStartBp}"
         data-view-navigation-end-bp="${layout.contentEndBp}"
         data-subview-domain-span-bp="${layout.width * layout.bpPerPx}" data-subview-inner-width="${layout.width}"
         data-subview-viewbox-min-x="${layout.viewBoxMinX}" data-subview-window-start-bp="0">
+        ${dense ? renderTrackBandCanvasLayer({ denseSubview: true, sceneKind: "subview-composition",
+          width: layout.width, height: CONTENT_HEIGHT, viewBoxMinX: layout.viewBoxMinX, bands,
+        }) + renderSubviewDenseAnchorScene(denseEdges) : ""}
         <svg class="assembly-track-svg subview-track-svg" width="${layout.width}" height="${CONTENT_HEIGHT}"
           viewBox="${layout.viewBoxMinX} 0 ${layout.width} ${CONTENT_HEIGHT}" preserveAspectRatio="xMinYMin meet" data-subview-drop-top-y="${TOP_Y}" data-subview-drop-bottom-y="${BOTTOM_Y}">
           <line class="track-ruler-line" x1="0" y1="${RULER_Y}" x2="${rulerWidth}" y2="${RULER_Y}" />
@@ -707,16 +753,17 @@ export function renderSubviewCompositionAlignmentCard({
             tickY2: CONTENT_HEIGHT - 20,
             tickLabelY: RULER_Y - 6 * Math.max(1, getGraphFontSize() / 12),
           })}
-          ${bandMarkup}${emptyTop}${emptyBottom}
+          ${dense ? renderSubviewDenseHitSurface({ x: layout.viewBoxMinX, width: layout.width,
+            y: TOP_Y + BAR_HEIGHT, height: BOTTOM_Y - TOP_Y - BAR_HEIGHT }) : bandMarkup}${emptyTop}${emptyBottom}
           ${renderGrtResultOverlayGroup({
             layer: "evidence",
             markup: grtResult.context?.subviewEnabled ? grtScene.evidenceMarkup : "",
             escapeAttr,
           })}
           ${memberMarkup}
-          ${renderEvidenceAnchors(bands, composition.activeAnchors, escapeAttr)}
+          ${evidenceAnchors}
           ${renderManualAnchors(layout, composition.manualAnchors, escapeAttr)}
-          ${renderManualAnchors(layout, composition.activeAnchors.filter((anchor) => anchor.descriptor).map((anchor) => ({ ...anchor, endpointA: anchor.descriptor.top, endpointB: anchor.descriptor.bottom })), escapeAttr, true)}
+          ${descriptorAnchors}
           ${grtAnchorScene.markup}
           ${renderGrtResultOverlayGroup({
             layer: "junction",

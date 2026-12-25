@@ -15,7 +15,7 @@ import { renderSourceGapConnections, sourceFragmentDragAttrs, renderManualSplitM
 import { renderNRegionMarkersForTrackCtg } from "./n-region-markers.js";
 import { getGraphFontSize } from "../../../services/app-settings.js";
 import {
-  readHitIdentityPct, alignmentBandSvgAttrs,
+  readHitIdentityPct, alignmentBandSvgAttrs, alignmentBandProxyStyleAttrs,
   sortAlignmentBands, renderAlignmentIdentityLegend,
 } from "./alignment-band-style.js";
 import { buildSubviewBandTooltipData, formatSubviewBandTooltipText } from "./subview-band-tooltip.js";
@@ -697,6 +697,8 @@ export function getSubviewSlotToken(subview, role, contigId) {
 
 export function createAssemblySubviewRenderer(deps = {}) {
   const {
+    registerSubviewScenes = typeof document !== "undefined",
+    layoutOnly = false,
     escapeAttr,
     escapeHtml,
     getMeasuredTrackViewportPx,
@@ -817,6 +819,18 @@ function renderSubviewSelectionPanel(assembly, supportContext, trackPrefs, i18n)
   }
   const subview = getSubviewStateImpl(assembly);
   if (!subview.summary) return `<article class="subview-selection-panel" data-subview-panel="1">${renderSubviewEmptyGuide(i18n.subview)}</article>`;
+  const grtResultContext = resolveGrtResultContext(assembly);
+  const grtAnchorPlan = buildGrtResultPlan(grtResultContext.baselineEntry);
+  const grtResultPlan = grtResultContext.available ? grtAnchorPlan : null;
+  const alignmentCard = renderSubviewAlignmentCard(
+    subview,
+    supportContext,
+    trackPrefs,
+    assembly?.subviewTrackDragOffsets,
+    i18n,
+    { context: grtResultContext, plan: grtResultPlan, anchorPlan: grtAnchorPlan },
+  );
+  if (layoutOnly) return alignmentCard;
   const candidates = getSubviewSelections(subview);
   const trackSelections = getSubviewTrackSelections(subview);
   const flippedKeySet = buildSubviewFlippedCtgKeySet(subview?.flippedCtgs);
@@ -903,18 +917,7 @@ function renderSubviewSelectionPanel(assembly, supportContext, trackPrefs, i18n)
     : "";
   const allBadges = `${candidateBadges}${trackBadges}${compositionBadge}`;
   const sameContigWarning = resolveSubviewPanelSameContigWarningText(subview, supportContext, i18n);
-  const grtResultContext = resolveGrtResultContext(assembly);
-  const grtAnchorPlan = buildGrtResultPlan(grtResultContext.baselineEntry);
-  const grtResultPlan = grtResultContext.available ? grtAnchorPlan : null;
   const history = resolveCurrentSubviewHistory(assembly);
-  const alignmentCard = renderSubviewAlignmentCard(
-    subview,
-    supportContext,
-    trackPrefs,
-    assembly?.subviewTrackDragOffsets,
-    i18n,
-    { context: grtResultContext, plan: grtResultPlan, anchorPlan: grtAnchorPlan },
-  );
   const blankWindow = assembly.subviewWindowRendering && subview.summary.mode === "composition"
     && !subview.summary.members?.length;
   const grtResultToast = assembly?.grtResultToast?.scope === "subview"
@@ -1341,9 +1344,15 @@ function buildSubviewFragmentRects({
   }).join("");
 }
 
-function renderSubviewAnchorLines(anchorEdges, { topY, bottomY, hitTopY, hitBottomY }) {
+function renderSubviewAnchorLines(anchorEdges, { topY, bottomY, hitTopY, hitBottomY, bands, tone }) {
+  if (!anchorEdges.length) return "";
+  const byKey = new Map(bands.map(band => [band.hitKey, band]));
+  const tooltipAttrs = edge => {
+    const band = !edge.manualAnchorId && byKey.get(edge.hitKey);
+    return band ? `${alignmentBandProxyStyleAttrs(band, tone)} data-subview-band-tooltip="${escapeAttr(formatSubviewBandTooltipText(band.tooltip))}"` : "";
+  };
   if (anchorEdges?.length >= 256) return renderCompactSubviewAnchors(anchorEdges,
-    { topY, bottomY, hitTopY, hitBottomY }, { escapeAttr, buildObjectId: buildSubviewAnchorObjectId });
+    { topY, bottomY, hitTopY, hitBottomY }, { escapeAttr, buildObjectId: buildSubviewAnchorObjectId, tooltipAttrs });
   return (Array.isArray(anchorEdges) ? anchorEdges : [])
     .map(
       (edge) => {
@@ -1375,7 +1384,7 @@ function renderSubviewAnchorLines(anchorEdges, { topY, bottomY, hitTopY, hitBott
                   y2="${Number(hitBottomY ?? edge.hitBottomY ?? edge.bottomY ?? bottomY ?? 0).toFixed(2)}"
                   stroke="transparent"
                   stroke-width="3"
-                  pointer-events="stroke"
+                  pointer-events="stroke" ${tooltipAttrs(edge)}
                   data-subview-anchor-preview="1"
                   data-subview-anchor-kind="${anchorKind}"
                   data-subview-anchor-object-id="${escapeAttr(objectId)}"
@@ -1426,7 +1435,8 @@ function parseTrackBandPoints(pointsText) {
 }
 
 function stringifyTrackBandCanvasScene(scene) {
-  return JSON.stringify(scene).replaceAll("</", "<\\/");
+  // Script elements contain raw text, not HTML entities.
+  return JSON.stringify(scene).replaceAll("<", "\\u003c");
 }
 
 function renderSubviewDenseHitSurface({ x, y, width, height }) {
@@ -1437,6 +1447,7 @@ function renderSubviewDenseHitSurface({ x, y, width, height }) {
 
 function renderTrackBandCanvasLayer({
   denseMain = false,
+  denseSubview = false,
   sceneKind,
   width,
   height,
@@ -1446,6 +1457,7 @@ function renderTrackBandCanvasLayer({
 }) {
   const scene = {
     version: 1,
+    sorted: true,
     kind: String(sceneKind || "").trim() || "track",
     width: roundTrackMetric(width),
     height: roundTrackMetric(height),
@@ -1458,7 +1470,7 @@ function renderTrackBandCanvasLayer({
           height: roundTrackMetric(clipRect.height),
         }
       : null,
-    bands: denseMain ? bands : sortAlignmentBands(Array.isArray(bands) ? bands : [])
+    bands: denseMain ? bands : (denseSubview ? bands : sortAlignmentBands(bands))
       .map((band) => {
         const points = parseTrackBandPoints(band?.points);
         if (points.length < 4) {
@@ -1470,7 +1482,7 @@ function renderTrackBandCanvasLayer({
           identityPct: readHitIdentityPct(band),
           points,
         };
-        for (const key of ["topContigId", "bottomContigId", "leftActive", "rightActive"]) {
+        for (const key of ["topContigId", "bottomContigId", "topEntityKey", "bottomEntityKey", "leftActive", "rightActive", "tooltipText"]) {
           if (band?.[key] !== undefined && band?.[key] !== null) record[key] = band[key];
         }
         if (band?.tooltip) record.tooltip = band.tooltip;
@@ -1487,9 +1499,9 @@ function renderTrackBandCanvasLayer({
       aria-hidden="true"
     >
       <canvas class="track-band-canvas" data-track-band-canvas="1"></canvas>
-      ${denseMain
-        ? `<script type="application/json" data-track-band-canvas-scene data-track-band-canvas-scene-id="${registerBandCanvasScene({ ...scene, sorted: true })}"></script>`
-        : `<script type="application/json" data-track-band-canvas-scene>${escapeHtml(stringifyTrackBandCanvasScene(scene))}</script>`}
+      ${denseMain || (denseSubview && registerSubviewScenes)
+        ? `<script type="application/json" data-track-band-canvas-scene data-track-band-canvas-scene-id="${registerBandCanvasScene(scene)}"></script>`
+        : `<script type="application/json" data-track-band-canvas-scene>${stringifyTrackBandCanvasScene(scene)}</script>`}
     </div>
   `;
 }
@@ -1525,6 +1537,7 @@ function renderSubviewAlignmentCard(
   if (String(summary.mode || "") === "composition") {
     const resolvedTrackPrefs = resolveTrackPrefs(trackPrefs || {});
     return renderSubviewCompositionAlignmentCard({
+      renderTrackBandCanvasLayer, renderSubviewDenseHitSurface,
       subview,
       supportContext,
       trackPrefs: resolvedTrackPrefs,
@@ -1960,6 +1973,7 @@ function renderSubviewAlignmentCard(
           ${denseBandRendering ? 'data-subview-band-rendering="dense"' : ""}
         >
           ${renderTrackBandCanvasLayer({
+            denseSubview: denseBandRendering,
             sceneKind: "subview-ctg",
             width: svgModel.renderInnerWidth,
             height: svgModel.contentBottom,
@@ -2148,6 +2162,7 @@ function renderSubviewAlignmentCard(
               })}
             </g>
             ${renderSubviewAnchorLines(renderedAnchorEdges, {
+              bands: svgModel.collinearityBands, tone: bandTone,
               topY: svgModel.topBarY,
               bottomY: svgModel.bottomBarY + svgModel.barHeight,
             })}
@@ -3313,6 +3328,7 @@ function renderSubviewTrackPairAlignmentCard(
         </div>
         <div class="assembly-track-scroll subview-track-scroll" data-track-role="subview" data-view-navigation-start-bp="${domainStart + renderViewBoxMinX * domainSpanBp / baseInnerWidth}" data-view-navigation-end-bp="${domainStart + (renderViewBoxMinX + renderInnerWidth) * domainSpanBp / baseInnerWidth}" data-subview-domain-span-bp="${domainSpanBp}" data-subview-inner-width="${baseInnerWidth}" data-subview-viewbox-min-x="${renderViewBoxMinX}" data-subview-window-start-bp="${domainStart}" ${denseBandRendering ? 'data-subview-band-rendering="dense"' : ""}>
           ${renderTrackBandCanvasLayer({
+            denseSubview: denseBandRendering,
             sceneKind: "subview-track-pair",
             width: renderInnerWidth,
             height: contentBottom,
@@ -3372,6 +3388,7 @@ function renderSubviewTrackPairAlignmentCard(
             ${renderTrackCtgs(resolvedTopLayout, topRoleClass)}
             ${renderTrackCtgs(resolvedBottomLayout, bottomRoleClass)}
             ${renderSubviewAnchorLines(renderedAnchorEdges, {
+              bands: collinearityBands, tone: topTrack.role === "support" ? "companion" : "primary",
               topY: resolvedTopLayout.laneTop,
               bottomY: resolvedBottomLayout.laneTop + TRACK_BAR_HEIGHT,
             })}

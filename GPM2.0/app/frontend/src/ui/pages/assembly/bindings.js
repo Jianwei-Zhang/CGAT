@@ -1,3 +1,4 @@
+import { bindFinalPathDenseHitRuntime } from "./final-path-dense-hit-runtime.js";
 import { getNativeSubviewManager } from "./subview-native-windows.js";
 import { syncToolbarControlWidth } from "./toolbar-control-sizing.js";
 import { bindAssemblyScopePopovers } from "./scope-popover-runtime.js";
@@ -403,7 +404,8 @@ function getCreateEmptyFinalPathRow(deps) {
 export function bindAssemblyPage(host, store, deps, options = {}) {
   assertAssemblyBindingDeps(deps);
   const mainLayout = options.scope === "main" && host.matches?.(".assembly-track-layout");
-  if (!mainLayout) bindMainTrackTitleLayout(host);
+  const localLayout = options.scope === "subview" && host.matches?.(".subview-track-layout");
+  if (!mainLayout && !localLayout) bindMainTrackTitleLayout(host);
   bindMainTrackToolbarPopups(host);
   const requestedScope = String(options?.scope || "all").trim().toLowerCase();
   const bindingScope = ["main", "subview", "final-path"].includes(requestedScope)
@@ -1246,6 +1248,7 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
     removeFinalPathRow,
     rerender: rerenderFinalPathCard,
   });
+  bindFinalPathDenseHitRuntime(host);
   bindFinalPathTooltips(host);
   bindFinalPathSelection(host, store);
   (deps.bindFinalPathExport || bindFinalPathExport)(host, store, deps);
@@ -1579,6 +1582,7 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   };
 
   const bindTrackNumberInput = (field, inputElement, viewKey = "trackView") => {
+    if (!inputElement) return;
     const registry = assemblyPageSession.trackNumberInputBindings;
     const getScope = () => {
       const state = store.getState();
@@ -1649,7 +1653,9 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   bindSeqActions(host, store);
   // The context menu lives outside the replaceable plot. Reuse the route's
   // delegated owner rather than binding a menu-less handler on every layout.
-  bindAssemblyContextMenu(mainLayout ? host.closest?.("#route-host") || host : host, store);
+  const menuHost = localLayout ? host.closest?.("[data-local-view-window]") || host.closest?.("#route-host")
+    : mainLayout ? host.closest?.("#route-host") : host;
+  bindAssemblyContextMenu(menuHost || host, store);
   bindDeletedMemberChipBoxSelection(host, store);
   bindBandCanvasRuntime(host);
   bindSubviewBandTooltips(host);
@@ -1674,6 +1680,7 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
       persistMainTrackViewState, persistProjectAssemblyViewStateFromStore,
       rememberTrackViewportAnchor, markNextTrackAutoFocusSuppressed,
       toggleMainAlignmentAnchor: deps.toggleMainAlignmentAnchor,
+      toggleSubviewAnchorEdge: deps.toggleSubviewAnchorEdge,
     });
   }
   bindSubviewRulerRuntime(host);

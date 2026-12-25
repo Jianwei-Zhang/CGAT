@@ -291,8 +291,9 @@ function updateDenseEnvelopeBandPreview(scrollNode, groupNodes, offsetPx, minX, 
   const targets = [...new Map(groupNodes.map((node) => {
     const slot = String(node?.getAttribute?.("data-subview-track-slot") || "").trim();
     const contigId = Number(node?.getAttribute?.("data-subview-contig-id") || 0);
-    return [`${slot}:${contigId}`, { slot, contigId }];
-  }).filter(([, target]) => target.slot && target.contigId)).values()];
+    const entityKey = node?.getAttribute?.("data-subview-composition-entity-key") || "";
+    return [`${slot}:${contigId}:${entityKey}`, { slot, contigId, entityKey }];
+  }).filter(([, target]) => target.slot && (target.contigId || target.entityKey))).values()];
   if (!targets.length) return null;
   const safeWidth = Math.max(1, Number(width) || 0), safeHeight = Math.max(1, Number(height) || 0);
   let state = scrollNode[DENSE_BAND_PREVIEW_KEY];
@@ -338,7 +339,7 @@ function applySubviewPreviewEnvelope(groupNodes, offsetPx, { pointerClientX = nu
       scrollNode.querySelectorAll?.(
         "[data-track-band-canvas-scene-kind='subview-track-pair']",
       ) || [],
-    )[0] || null;
+    )[0] || scrollNode.querySelector?.("[data-track-band-canvas-scene-kind='subview-composition']") || null;
     const svgNode = Array.from(
       scrollNode.querySelectorAll?.(".subview-track-svg") || [],
     )[0] || null;

@@ -2139,7 +2139,7 @@ test("dual-track Final Path renders Ref [R] bar, synteny ribbons, true-to-scale 
   assert.match(errorHtml, /data-final-path-ref-status="error"[\s\S]*data-final-path-reference-retry="1"/);
 });
 
-test("dual-track Final Path switches to dense compound-path batches at >= 1000 ribbons and shows summary", () => {
+test("dual-track Final Path switches to dense compound-path batches at >= 1000 ribbons without a batching notice", () => {
   const seg = {
     segmentId: "seg-dense",
     type: "ctg",
@@ -2184,7 +2184,10 @@ test("dual-track Final Path switches to dense compound-path batches at >= 1000 r
   const indices = [...html.matchAll(/data-fp-ref-segment-indices="([^"]+)"/g)].flatMap(match => match[1].split(" "));
   assert.deepEqual(indices, Array(hits.length).fill("0"));
   assert.doesNotMatch(html, /<polygon class="final-path-ref-ribbon/);
-  assert.match(html, /1020/);
+  assert.match(html, /data-final-path-ref-count="1020"/);
+  assert.doesNotMatch(html, /final-path-ref-status-bar|已合并渲染|Rendered .* synteny ribbons/);
+  assert.equal(html.match(/data-final-path-dense-hit-surface="1"/g)?.length, 1);
+  assert.ok(html.indexOf("data-final-path-dense-hit-surface") < html.indexOf("data-final-path-ref-track"));
 });
 
 test("dual-track Final Path renders Ref Cen and Tel marks with tooltips, toggle attrs, and export sanitization", () => {

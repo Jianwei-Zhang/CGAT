@@ -1,5 +1,7 @@
 // Apply only to a detached export clone. Live objects use app-owned tooltips.
 export function restoreSvgTooltipTitles(clone) {
+  for (const node of clone.querySelectorAll("[data-final-path-dense-hit-surface], [data-subview-dense-hit-surface], [data-main-dense-hit-surface], [data-subview-dense-hover-proxy], [data-main-dense-hover-proxy]")) node.remove();
+  for (const group of clone.querySelectorAll("[data-fp-ref-scene-id]")) group.removeAttribute("data-fp-ref-scene-id");
   const restored = new Set();
   const restore = (node, text) => {
     if (!node || !text || restored.has(node) || node.querySelector?.(":scope > title")) return;
@@ -8,9 +10,7 @@ export function restoreSvgTooltipTitles(clone) {
   };
   for (const attribute of ["data-final-path-tooltip", "data-app-tooltip", "data-member-tooltip", "data-subview-band-tooltip"]) {
     for (const node of clone.querySelectorAll(`[${attribute}]`)) {
-      // Main/Local hit surfaces are transient pointer adapters, not plot
-      // objects; never serialize their current hover payload into an export.
-      if (node.matches?.("[data-subview-dense-hit-surface], [data-main-dense-hit-surface], .subview-anchor-hit-zone")) continue;
+      if (node.matches?.(".subview-anchor-hit-zone")) continue;
       restore(node, node.getAttribute(attribute));
     }
   }

@@ -1,3 +1,5 @@
+import { readTrackBandCanvasScene } from "./band-canvas-scene.js";
+import { anchorCandidatesAt, distanceToSegment, eventPoint, setDenseBandColors, topBandAt } from "./dense-band-geometry.js";
 import { resolveAlignmentBandStyle, resolveDarkAlignmentBandStyle } from "./alignment-band-style.js";
 import { formatSubviewBandTooltipText } from "./subview-band-tooltip.js";
 
@@ -31,10 +33,10 @@ const BAND_DYNAMIC_ATTRIBUTES = [
   "data-subview-hit-key", "data-subview-hit-left-active", "data-subview-hit-right-active",
   "data-subview-band-tooltip",
 ];
-const BOUND = Symbol("subviewDenseHitBound");
 const BOUND_DOCUMENTS = new WeakSet();
 const ANCHOR_CACHE = new WeakMap();
-const BAND_CACHE = new WeakMap();
+const BANDS_BY_KEY = new WeakMap();
+const PRESENTED = new WeakMap();
 const LAST_POINT_CACHE = new WeakMap();
 
 export function renderSubviewDenseAnchorScene(edges) {
@@ -68,53 +70,12 @@ export function readDenseAnchorScene(host) {
 }
 
 export function readDenseBandScene(scroll) {
-  const node = scroll?.querySelector?.("[data-track-band-canvas-scene]");
-  if (!node) return null;
-  const cached = BAND_CACHE.get(node);
-  if (cached) return cached.scene;
-  const text = String(node.textContent || "").trim();
-  let scene = null;
-  try { scene = JSON.parse(text || "null"); } catch { scene = null; }
-  BAND_CACHE.set(node, { scene });
-  return scene;
+  return readTrackBandCanvasScene(scroll?.querySelector?.("[data-track-band-canvas-layer='1']") || scroll);
 }
 
 export function readDenseBandRecords(scroll) {
   const scene = readDenseBandScene(scroll);
   return Array.isArray(scene?.bands) ? scene.bands : [];
-}
-
-function pointInPolygon(x, y, points) {
-  let inside = false;
-  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
-    const [xi, yi] = points[i], [xj, yj] = points[j];
-    if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) inside = !inside;
-  }
-  return inside;
-}
-
-function distanceToSegment(x, y, x1, y1, x2, y2) {
-  const dx = x2 - x1, dy = y2 - y1;
-  if (!dx && !dy) return Math.hypot(x - x1, y - y1);
-  const t = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)));
-  return Math.hypot(x - (x1 + t * dx), y - (y1 + t * dy));
-}
-
-function eventPoint(surface, point) {
-  const svg = surface?.ownerSVGElement;
-  const clientX = Number(point?.clientX), clientY = Number(point?.clientY);
-  const matrix = svg?.getScreenCTM?.();
-  if (!svg || !matrix || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
-  try {
-    const inverse = matrix.inverse();
-    const local = typeof DOMPoint === "function"
-      ? new DOMPoint(clientX, clientY).matrixTransform(inverse)
-      : (() => { const p = svg.createSVGPoint(); p.x = clientX; p.y = clientY; return p.matrixTransform(inverse); })();
-    const scaleX = Math.hypot(matrix.a, matrix.b), scaleY = Math.hypot(matrix.c, matrix.d);
-    return { x: local.x, y: local.y, tolerance: 4 / Math.max(0.01, Math.min(scaleX, scaleY)) };
-  } catch {
-    return null;
-  }
 }
 
 export function resolveSubviewDenseHit(surface, point) {
@@ -126,7 +87,10 @@ export function resolveSubviewDenseHit(surface, point) {
   const cached = LAST_POINT_CACHE.get(surface);
   if (cached?.key === cacheKey) return cached.hit;
   let best = null, bestDistance = Infinity;
-  for (const record of readDenseAnchorScene(scroll)) {
+  const bands = readDenseBandRecords(scroll);
+  const anchors = readDenseAnchorScene(scroll);
+  for (const index of anchorCandidatesAt(anchors, local)) {
+    const record = anchors[index];
     const topY = Number(record.hitTopY ?? record.topY), bottomY = Number(record.hitBottomY ?? record.bottomY);
     if (![record.topX, topY, record.bottomX, bottomY].every(Number.isFinite)) continue;
     const distance = distanceToSegment(local.x, local.y, Number(record.topX), topY,
@@ -135,16 +99,13 @@ export function resolveSubviewDenseHit(surface, point) {
       best = { kind: "anchor", record }; bestDistance = distance;
     }
   }
-  if (!best) {
-    const bands = readDenseBandRecords(scroll);
-    for (let index = bands.length - 1; index >= 0; index--) {
-      const band = bands[index];
-      if (Array.isArray(band?.points) && band.points.length >= 3
-        && pointInPolygon(local.x, local.y, band.points)) {
-        best = { kind: "band", record: band, index };
-        break;
-      }
-    }
+  if (best) {
+    // The edge wins the action even on a sub-pixel ribbon; it still owns its band tooltip.
+    if (!BANDS_BY_KEY.has(bands)) BANDS_BY_KEY.set(bands, new Map(bands.map(band => [band.hitKey, band])));
+    best.band = BANDS_BY_KEY.get(bands).get(best.record.hitKey);
+  } else {
+    const index = topBandAt(bands, local);
+    if (index >= 0) best = { kind: "band", record: bands[index], index };
   }
   LAST_POINT_CACHE.set(surface, { key: cacheKey, hit: best });
   return best;
@@ -155,12 +116,11 @@ function setAttributes(node, entries) {
 }
 
 function clearDynamicHit(surface) {
-  if (!surface) return;
+  if (!PRESENTED.delete(surface)) return;
   for (const name of [...ANCHOR_DYNAMIC_ATTRIBUTES, ...BAND_DYNAMIC_ATTRIBUTES, "data-subview-dense-hit-kind"]) {
     surface.removeAttribute(name);
   }
-  surface.style?.removeProperty?.("--alignment-band-fill");
-  surface.style?.removeProperty?.("--alignment-band-stroke");
+  setDenseBandColors(surface, null);
   surface.style?.setProperty?.("cursor", "default");
   const proxy = surface.ownerSVGElement?.querySelector?.('[data-subview-dense-hover-proxy="1"]');
   if (proxy) { proxy.setAttribute("points", ""); proxy.style.display = "none"; }
@@ -192,9 +152,17 @@ function paintBandProxy(surface, record) {
 function presentHit(surface, hit) {
   if (!surface) return;
   if (!hit) { clearDynamicHit(surface); return; }
+  if (PRESENTED.get(surface) === hit.record) return;
+  PRESENTED.set(surface, hit.record);
+  const band = hit.kind === "anchor" ? hit.band : hit.record;
+  for (const name of BAND_DYNAMIC_ATTRIBUTES) surface.removeAttribute(name);
+  setDenseBandColors(surface, band);
+  if (band) {
+    surface.setAttribute("data-subview-band-tooltip", band.tooltipText || formatSubviewBandTooltipText(band.tooltip));
+    paintBandProxy(surface, band);
+  }
   if (hit.kind === "anchor") {
     const record = hit.record || {};
-    for (const name of BAND_DYNAMIC_ATTRIBUTES) surface.removeAttribute(name);
     setAttributes(surface, [
       ["data-subview-dense-hit-kind", "anchor"],
       ["data-subview-anchor-kind", "evidence"],
@@ -225,7 +193,7 @@ function presentHit(surface, hit) {
     ]);
     surface.style?.setProperty?.("cursor", "crosshair");
     const proxy = surface.ownerSVGElement?.querySelector?.('[data-subview-dense-hover-proxy="1"]');
-    if (proxy) { proxy.setAttribute("points", ""); proxy.style.display = "none"; }
+    if (!band && proxy) { proxy.setAttribute("points", ""); proxy.style.display = "none"; }
     return;
   }
   const record = hit.record || {};
@@ -235,20 +203,13 @@ function presentHit(surface, hit) {
     ["data-subview-hit-key", record.hitKey],
     ["data-subview-hit-left-active", record.leftActive ? "1" : "0"],
     ["data-subview-hit-right-active", record.rightActive ? "1" : "0"],
-    ["data-subview-band-tooltip", formatSubviewBandTooltipText(record.tooltip)],
   ]);
-  const dark = surface.ownerDocument.documentElement?.dataset?.theme === "dark";
-  const style = (dark ? resolveDarkAlignmentBandStyle : resolveAlignmentBandStyle)(record.tone, record.identityPct);
-  surface.style?.setProperty?.("--alignment-band-fill", style.fill);
-  surface.style?.setProperty?.("--alignment-band-stroke", style.stroke);
   surface.style?.setProperty?.("cursor", "default");
-  paintBandProxy(surface, record);
 }
 
 export function bindSubviewDenseHitRuntime(host) {
   const surfaces = [...(host?.querySelectorAll?.(`[${DENSE_HIT_SURFACE_ATTR}="1"]`) || [])];
   if (!surfaces.length) return;
-  for (const surface of surfaces) surface[BOUND] = true;
   const document = surfaces[0].ownerDocument;
   if (!document || BOUND_DOCUMENTS.has(document)) return;
   const win = document?.defaultView;
@@ -261,9 +222,10 @@ export function bindSubviewDenseHitRuntime(host) {
       if (activeSurface) { clearDynamicHit(activeSurface); activeSurface = null; }
       return;
     }
+    if (activeSurface && activeSurface !== next) clearDynamicHit(activeSurface);
     activeSurface = next;
     if ((!allowPressed && Number(event.buttons || 0) !== 0)
-      || next.closest?.(".is-subview-track-drag-preview")) {
+      || next.closest?.('.is-subview-track-drag-preview, [data-zoom-preview="1"]')) {
       clearDynamicHit(next); return;
     }
     presentHit(next, resolveSubviewDenseHit(next, event));
@@ -273,6 +235,12 @@ export function bindSubviewDenseHitRuntime(host) {
   win.addEventListener("pointerover", update, true);
   win.addEventListener("pointermove", update, true);
   win.addEventListener("pointerdown", (event) => update(event, true), true);
+  win.addEventListener("contextmenu", (event) => update(event, true), true);
+  win.addEventListener("scroll", event => {
+    if (activeSurface && event.target?.contains?.(activeSurface)) {
+      clearDynamicHit(activeSurface); activeSurface = null;
+    }
+  }, true);
   win.addEventListener("pointerout", (event) => {
     if (activeSurface && !activeSurface.contains?.(event.relatedTarget)
       && !event.relatedTarget?.closest?.(`[${DENSE_HIT_SURFACE_ATTR}="1"]`)) {

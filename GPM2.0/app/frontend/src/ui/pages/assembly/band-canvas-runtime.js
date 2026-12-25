@@ -6,27 +6,18 @@ import {
 import { formatBandPointsAttr } from "./main-alignment-anchors.js";
 import { bindMainDenseHitRuntime, presentMainDenseHit } from "./main-dense-hit-runtime.js";
 import { bindSubviewDenseHitRuntime, readDenseBandRecords } from "./subview-dense-hit-runtime.js";
+import { TRACK_BAND_CANVAS_BOUND, readTrackBandCanvasScene, resolveRegisteredSceneId, takeRegisteredScene } from "./band-canvas-scene.js";
+export { readTrackBandCanvasScene, registerBandCanvasScene } from "./band-canvas-scene.js";
 
-const TRACK_BAND_CANVAS_BOUND = Symbol("trackBandCanvasBound");
+const preparedSceneCache = new WeakMap();
 const TRACK_BAND_CANVAS_SCROLL_BOUND = Symbol("trackBandCanvasScrollBound");
 const TRACK_BAND_CANVAS_READY_CLASS = "is-track-band-canvas-ready";
 const MAX_CANVAS_BITMAP_DIMENSION = 32767;
 const MAX_CANVAS_BITMAP_AREA = 67_108_864;
-const WINDOWED_CANVAS_MIN_SCENE_WIDTH = 3200;
-const MAX_REGISTERED_SCENES = 24;
-const registeredScenes = new Map();
-const preparedSceneCache = new WeakMap();
-let nextRegisteredSceneId = 0;
+export const WINDOWED_CANVAS_MIN_SCENE_WIDTH = 3200;
 
-export function registerBandCanvasScene(scene) {
-  if (!scene || typeof scene !== "object") return "";
-  const id = String(++nextRegisteredSceneId);
-  registeredScenes.set(id, scene);
-  while (registeredScenes.size > MAX_REGISTERED_SCENES) {
-    const oldest = registeredScenes.keys().next().value;
-    registeredScenes.delete(oldest);
-  }
-  return id;
+function canvasDpr(node) {
+  return Math.max(1, Number(node?.ownerDocument?.defaultView?.devicePixelRatio || globalThis.devicePixelRatio || 1));
 }
 
 function resolveAnimationFrameApi() {
@@ -37,34 +28,6 @@ function resolveAnimationFrameApi() {
     ? globalThis.cancelAnimationFrame.bind(globalThis)
     : (handle) => globalThis.clearTimeout(handle);
   return { request, cancel };
-}
-
-function resolveRegisteredSceneId(sceneNode) {
-  return String(
-    sceneNode?.dataset?.trackBandCanvasSceneId
-      ?? sceneNode?.getAttribute?.("data-track-band-canvas-scene-id")
-      ?? "",
-  ).trim();
-}
-
-export function readTrackBandCanvasScene(layer) {
-  const boundScene = layer?.[TRACK_BAND_CANVAS_BOUND]?.paintedScene;
-  const sceneNode = layer?.querySelector?.("[data-track-band-canvas-scene]");
-  const registeredId = resolveRegisteredSceneId(sceneNode);
-  if (registeredId && registeredScenes.has(registeredId)) {
-    return registeredScenes.get(registeredId);
-  }
-  if (boundScene && registeredId && layer[TRACK_BAND_CANVAS_BOUND].registeredId === registeredId) {
-    return boundScene;
-  }
-  if (!sceneNode) {
-    return boundScene || null;
-  }
-  try {
-    return JSON.parse(String(sceneNode.textContent || "").trim() || "null");
-  } catch {
-    return null;
-  }
 }
 
 export function readMainTrackBandRecords(scroll) {
@@ -152,7 +115,7 @@ function disableCanvas(canvas) {
   if (canvas.style) { canvas.style.width = "0px"; canvas.style.height = "0px"; }
 }
 
-function configureCanvas(canvas, width, height, dpr = Math.max(1, Number(globalThis.devicePixelRatio || 1))) {
+function configureCanvas(canvas, width, height, dpr = canvasDpr(canvas)) {
   const safeWidth = Math.max(1, Math.round(Number(width) || 0));
   const safeHeight = Math.max(1, Math.round(Number(height) || 0));
   if (!canAllocateCanvasBitmap(safeWidth, safeHeight, dpr)) {
@@ -200,7 +163,7 @@ function drawPolygon(context, points, offsetX, styles) {
 
 export function paintBandCanvasScene(canvas, scene, {
   theme = "light",
-  dpr = Math.max(1, Number(globalThis.devicePixelRatio || 1)),
+  dpr = canvasDpr(canvas),
   windowLeft = null,
   windowWidth = null,
   rasterScaleX = 1,
@@ -272,7 +235,9 @@ export function paintBandCanvasScene(canvas, scene, {
 }
 
 function resolveCanvasWindowForScroll(scene, trackScroll, dpr) {
-  const viewportWidth = Number(trackScroll?.clientWidth || 0);
+  // Detached templates and hidden tabs have no measured width. Seed a bounded
+  // window and recheck on mount/resize rather than allocating the entire chromosome.
+  const viewportWidth = trackScroll?.clientWidth === 0 ? 1200 : Number(trackScroll?.clientWidth || 0);
   const sceneWidth = Number(scene?.width || 0);
   if (!(viewportWidth > 0) || !(sceneWidth > 0)) return null;
   const exceedsFastFullCanvas = sceneWidth > Math.max(viewportWidth * 2.5, WINDOWED_CANVAS_MIN_SCENE_WIDTH)
@@ -291,12 +256,17 @@ function resolveCanvasWindowForScroll(scene, trackScroll, dpr) {
     ? { left: viewBoxMinX + scrollLeft, width: viewportWidth } : null;
 }
 
+export function syncBandCanvasViewport(scroll) {
+  scroll?.[TRACK_BAND_CANVAS_SCROLL_BOUND]?.onScroll();
+}
+
 function ensureWindowedCanvasScrollSync(trackScroll, layer) {
   if (!trackScroll?.addEventListener) return;
   let entry = trackScroll[TRACK_BAND_CANVAS_SCROLL_BOUND];
   if (!entry) {
     const layers = new Set();
     const onScroll = () => {
+      if (!trackScroll.clientWidth || trackScroll.isConnected === false) return;
       for (const activeLayer of [...layers]) {
         if (activeLayer.isConnected === false) {
           layers.delete(activeLayer);
@@ -305,34 +275,41 @@ function ensureWindowedCanvasScrollSync(trackScroll, layer) {
         const state = activeLayer[TRACK_BAND_CANVAS_BOUND];
         const painted = state?.paintedBounds;
         const scene = state?.paintedScene;
-        if (!painted?.windowed || !scene) continue;
+        if (!scene || (painted && !painted.windowed)) continue;
         const viewBoxMinX = Number(scene.viewBoxMinX || 0);
         const scrollLeft = Math.max(0, Number(trackScroll.scrollLeft || 0));
         const viewportWidth = Math.max(1, Number(trackScroll.clientWidth || 0));
         const visibleLeft = viewBoxMinX + scrollLeft;
         const visibleRight = visibleLeft + viewportWidth;
-        const guard = painted.width <= viewportWidth ? 0 : Math.min(240, Math.floor(viewportWidth * 0.2));
+        const guard = !painted || painted.width <= viewportWidth ? 0 : Math.min(240, Math.floor(viewportWidth * 0.2));
         const minBound = viewBoxMinX;
         const maxBound = viewBoxMinX + Number(scene.width || 0);
-        const coveredLeft = painted.left <= minBound || visibleLeft >= painted.left + guard;
-        const coveredRight = painted.left + painted.width >= maxBound || visibleRight <= painted.left + painted.width - guard;
+        const coveredLeft = painted && (painted.left <= minBound || visibleLeft >= painted.left + guard);
+        const coveredRight = painted && (painted.left + painted.width >= maxBound || visibleRight <= painted.left + painted.width - guard);
         if (coveredLeft && coveredRight) continue;
         let nextDrew;
         try { nextDrew = drawTrackBandCanvasLayer(activeLayer, scene, trackScroll); } catch { /* restore SVG below */ }
         if (!nextDrew) {
           trackScroll.classList?.remove?.(TRACK_BAND_CANVAS_READY_CLASS);
-          if (state.registeredId) syncDenseFallback(trackScroll, scene, state.theme, false);
+          if (painted) syncDenseFallback(trackScroll, scene, state.theme, false);
           state.paintedBounds = null;
         } else {
+          if (!painted) {
+            syncDenseFallback(trackScroll, scene, state.theme, true);
+            trackScroll.classList?.add?.(TRACK_BAND_CANVAS_READY_CLASS);
+          }
           activeLayer[TRACK_BAND_CANVAS_BOUND] = {
             ...state,
-            paintedBounds: nextDrew,
+            paintedBounds: nextDrew, paintedCanvas: nextDrew.canvas,
           };
         }
       }
     };
     trackScroll.addEventListener("scroll", onScroll, { passive: true });
-    entry = { layers, onScroll };
+    const Observer = trackScroll.ownerDocument?.defaultView?.ResizeObserver || globalThis.ResizeObserver;
+    const observer = Observer ? new Observer(onScroll) : null;
+    observer?.observe(trackScroll);
+    entry = { layers, onScroll, observer };
     trackScroll[TRACK_BAND_CANVAS_SCROLL_BOUND] = entry;
   }
   entry.layers.add(layer);
@@ -342,7 +319,8 @@ function ensureWindowedCanvasScrollSync(trackScroll, layer) {
 // polygons, so materialize a non-interactive fallback only on Canvas failure.
 function syncDenseFallback(scroll, scene, theme, painted) {
   const svg = scroll?.querySelector?.("svg.assembly-track-svg");
-  const first = svg?.querySelector?.('[data-main-dense-hit-surface="1"]');
+  const first = svg?.querySelector?.('[data-main-dense-hit-surface="1"]')
+    || svg?.querySelector?.('[data-subview-dense-hit-surface="1"]');
   if (!first) return;
   svg.querySelector('[data-main-band-fallback]')?.remove();
   if (painted) return;
@@ -365,8 +343,9 @@ function drawTrackBandCanvasLayer(layer, scene, trackScroll = null) {
   const canvas = layer?.querySelector?.("[data-track-band-canvas='1']");
   const theme = layer?.ownerDocument?.documentElement?.dataset?.theme
     ?? globalThis.document?.documentElement?.dataset?.theme ?? "light";
-  const dpr = Math.max(1, Number(globalThis.devicePixelRatio || 1));
+  const dpr = canvasDpr(layer);
   const windowSpec = resolveCanvasWindowForScroll(scene, trackScroll, dpr);
+  if (windowSpec) ensureWindowedCanvasScrollSync(trackScroll, layer);
   const painted = paintBandCanvasScene(canvas, scene, {
     theme,
     dpr,
@@ -377,10 +356,12 @@ function drawTrackBandCanvasLayer(layer, scene, trackScroll = null) {
     if (canvas.style) {
       canvas.style.width = `${painted.width}px`;
       canvas.style.height = `${painted.height}px`;
-      canvas.style.transform = `translateX(${painted.left - Number(scene.viewBoxMinX || 0)}px)`;
-    }
-    if (painted.windowed && trackScroll) {
-      ensureWindowedCanvasScrollSync(trackScroll, layer);
+      // Position the small bitmap in layout space, without a huge compositor translation.
+      const offset = painted.left - Number(scene.viewBoxMinX || 0);
+      canvas.style.position = painted.windowed ? "absolute" : "";
+      canvas.style.left = painted.windowed ? `${offset}px` : "";
+      canvas.style.top = painted.windowed ? "0" : "";
+      canvas.style.transform = painted.windowed ? "" : `translateX(${offset}px)`;
     }
   }
   return painted;
@@ -427,7 +408,7 @@ export function adoptBandCanvasRaster(layer, raster) {
   const sceneText = String(layer?.querySelector?.("[data-track-band-canvas-scene]")?.textContent || "");
   const theme = layer?.ownerDocument?.documentElement?.dataset?.theme
     ?? globalThis.document?.documentElement?.dataset?.theme ?? "light";
-  const dpr = Math.max(1, Number(globalThis.devicePixelRatio || 1));
+  const dpr = canvasDpr(layer);
   if (!canvas || !raster?.bitmap || raster.sceneText !== sceneText || raster.theme !== theme || raster.dpr !== dpr) return false;
   if (!canAllocateCanvasBitmap(raster.width, raster.height, dpr)
     || raster.bitmap.width !== Math.round(raster.width * dpr)
@@ -461,17 +442,17 @@ export function bindBandCanvasRuntime(host, { synchronous = false } = {}) {
     const sceneNode = layer.querySelector?.("[data-track-band-canvas-scene]");
     const registeredId = resolveRegisteredSceneId(sceneNode);
     // Transfer ownership to the mounted layer; do not retain old datasets in the registry.
-    const registered = registeredId && readTrackBandCanvasScene(layer);
-    if (registered) registeredScenes.delete(registeredId);
+    const registered = registeredId && takeRegisteredScene(layer, registeredId);
     const sceneText = registeredId
       ? `registered:${registeredId}:${Number(registered?.revision || 0)}`
       : String(sceneNode?.textContent || "");
     const activeTheme = layer?.ownerDocument?.documentElement?.dataset?.theme
       ?? globalThis.document?.documentElement?.dataset?.theme ?? "light";
-    const dpr = Math.max(1, Number(globalThis.devicePixelRatio || 1));
+    const dpr = canvasDpr(layer);
     const previous = layer[TRACK_BAND_CANVAS_BOUND] || null;
     if (previous?.sceneText === sceneText && (previous?.theme || "light") === activeTheme
       && previous.dpr === dpr && !(synchronous && previous.frameHandle !== undefined)) {
+      if (previous.paintedBounds?.windowed) syncBandCanvasViewport(layer.closest?.(".assembly-track-scroll") || layer.parentElement);
       return;
     }
     if (previous?.frameHandle !== undefined) {
@@ -483,7 +464,7 @@ export function bindBandCanvasRuntime(host, { synchronous = false } = {}) {
     const draw = () => {
       let drew = false;
       try { drew = drawTrackBandCanvasLayer(layer, scene, trackScroll); } catch { /* Keep the complete SVG fallback. */ }
-      if (registered) syncDenseFallback(trackScroll, scene, activeTheme, drew);
+      if (registered || (scene && trackScroll?.dataset?.subviewBandRendering === "dense")) syncDenseFallback(trackScroll, scene, activeTheme, drew);
       if (drew) {
         trackScroll?.classList?.add?.(TRACK_BAND_CANVAS_READY_CLASS);
       } else {
@@ -495,7 +476,7 @@ export function bindBandCanvasRuntime(host, { synchronous = false } = {}) {
           ...nextState,
           frameHandle: undefined,
           paintedBounds: drew || null,
-          paintedScene: drew ? scene : (registeredId ? scene : null),
+          paintedScene: scene,
           paintedCanvas: drew ? layer.querySelector("[data-track-band-canvas='1']") : null,
         };
       }
@@ -544,7 +525,7 @@ function readReusableBandBitmap(scroll, bands) {
   const scene = bound?.paintedScene, canvas = bound?.paintedCanvas;
   const theme = scroll.ownerDocument?.documentElement?.dataset?.theme || "light";
   if (!scene || !canvas || bound.frameHandle !== undefined || bound.theme !== theme
-    || bound.dpr !== Math.max(1, Number(globalThis.devicePixelRatio || 1))
+    || bound.dpr !== canvasDpr(scroll)
     || (bound.registeredId ? readTrackBandCanvasScene(layer) !== scene
       : bound.sceneText !== String(layer.querySelector?.("[data-track-band-canvas-scene]")?.textContent || ""))
     || canvas !== layer.querySelector?.("[data-track-band-canvas='1']")
@@ -572,7 +553,7 @@ function createBandDragBitmapPreview(document, scroll, bands, nodes, { width, he
   if (!runs?.length) return null;
   const layer = document.createElement("div");
   if (!layer?.appendChild) return null;
-  const dpr = Math.max(1, Number(globalThis.devicePixelRatio || 1));
+  const dpr = canvasDpr(scroll);
   const reusable = runs.length === 1 ? readReusableBandBitmap(scroll, bands) : null;
   let area = 0;
   for (const run of runs) {
@@ -696,7 +677,8 @@ export function createSubviewBandCanvasDragPreview(scroll, actions, { width, hei
     const targets = denseTargets.map((target) => ({
       slot: String(target?.slot || "").trim(),
       contigId: Number(target?.contigId || 0),
-    })).filter((target) => target.slot && target.contigId);
+      entityKey: target.entityKey || target.compositionEntityKey,
+    })).filter((target) => target.slot && (target.contigId || target.entityKey));
     if (!targets.length) return null;
     const layer = scroll.querySelector?.("[data-track-band-canvas-layer='1']");
     const records = layer?.[TRACK_BAND_CANVAS_BOUND]?.paintedScene?.bands;
@@ -706,8 +688,10 @@ export function createSubviewBandCanvasDragPreview(scroll, actions, { width, hei
         || point.length !== 2 || !point.every(Number.isFinite))) return null;
       const moving = [0, 0, 0, 0];
       for (const target of targets) {
-        if (target.slot === "top" && Number(record.topContigId) === target.contigId) moving[0] = moving[1] = 1;
-        if (target.slot === "bottom" && Number(record.bottomContigId) === target.contigId) moving[2] = moving[3] = 1;
+        const matches = target.entityKey ? record[`${target.slot}EntityKey`] === target.entityKey
+          : Number(record[`${target.slot}ContigId`]) === target.contigId;
+        if (matches && target.slot === "top") moving[0] = moving[1] = 1;
+        if (matches && target.slot === "bottom") moving[2] = moving[3] = 1;
       }
       const tone = String(record?.tone || "primary") === "companion" ? "companion" : "primary";
       const identityPct = record?.identityPct === null || record?.identityPct === undefined || record?.identityPct === ""
