@@ -54,9 +54,14 @@ export function compactPreviewInputs({ chromosomes, ctgs, datasets, project, ...
 }
 
 export function previewPaletteKey(inputs, paths) {
-  const projectIds = new Set([inputs.project?.primaryDatasetId, ...(inputs.project?.supportDatasetIds || [])].map(Number));
-  const datasets = (inputs.datasets || []).filter(ds => projectIds.has(Number(ds.datasetId))).slice()
-    .sort((a, b) => Number(b.datasetId === inputs.project?.primaryDatasetId) - Number(a.datasetId === inputs.project?.primaryDatasetId));
+  const primaryId = Number(inputs.project?.primaryDatasetId || 0);
+  const supportIds = (inputs.project?.supportDatasetIds || []).map(Number).filter(id => id > 0 && id !== primaryId);
+  const rank = new Map();
+  if (primaryId > 0) rank.set(primaryId, 0);
+  supportIds.forEach((id, index) => { if (!rank.has(id)) rank.set(id, index + 1); });
+  const datasets = (inputs.datasets || []).filter(ds => rank.has(Number(ds.datasetId))).slice()
+    .sort((a, b) => (rank.get(Number(a.datasetId)) ?? Number.MAX_SAFE_INTEGER)
+      - (rank.get(Number(b.datasetId)) ?? Number.MAX_SAFE_INTEGER));
   const names = new Set();
   const add = (name, id = 0) => names.add(String(name || "").trim() || `ds:${Number(id) || "unknown"}`);
   datasets.forEach(ds => add(ds.name || ds.label, ds.datasetId));

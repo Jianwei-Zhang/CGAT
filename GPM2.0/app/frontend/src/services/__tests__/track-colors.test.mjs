@@ -141,6 +141,24 @@ test("denovoColorMode normalization, >10 dataset wraparound, and slot 0 primary 
     assert.notEqual(light.fill, dark.fill);
   }
   assert.ok(seenWrap.size >= 9, "wrapped auxiliary slots remain visually distinct");
+
+  // All 10 built-in CVD-safe dataset slots pass WCAG AA (>= 4.5:1) text contrast in both light and dark themes.
+  const luminance = (hex) => {
+    const channels = [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const ratio = (a, b) => {
+    const la = luminance(a);
+    const lb = luminance(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  };
+  for (let slot = 0; slot < DENOVO_DATASET_SLOT_COUNT; slot += 1) {
+    const light = deriveDenovoDatasetSlotColors(slot, { dark: false });
+    const dark = deriveDenovoDatasetSlotColors(slot, { dark: true });
+    assert.ok(ratio(light.fill, light.text) >= 4.5, `slot ${slot} light contrast >= 4.5`);
+    assert.ok(ratio(dark.fill, dark.text) >= 4.5, `slot ${slot} dark contrast >= 4.5`);
+  }
 });
 
 test("custom track colors update publication exports, alignment bands, and notify theme subscribers", () => {

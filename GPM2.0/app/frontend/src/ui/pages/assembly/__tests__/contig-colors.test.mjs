@@ -389,3 +389,35 @@ test("canonical cross-view dataset slots stay identical across Home Preview, Mai
     else globalThis.document = originalDocument;
   }
 });
+
+test("createDatasetColorCatalog preserves supportDatasetIds order without displayOrder, resolves splitFromAssemblyCtgId, and skips refinement_patch", () => {
+  const catalog = createDatasetColorCatalog({
+    primaryDatasetId: 1,
+    supportDatasetIds: [8, 4],
+    datasets: [
+      { datasetId: 1, name: "Primary_DS" },
+      { datasetId: 4, name: "Support_Four" },
+      { datasetId: 8, name: "Support_Eight" },
+    ],
+    supportCtgs: [
+      { assemblyCtgId: 501, datasetId: 8, datasetName: "Support_Eight" },
+    ],
+    segments: [
+      { type: "ctg", sourceKind: "refinement_patch", refinementPatchSha256: "abc123", ctgName: "patch_1" },
+    ],
+  });
+  assert.equal(catalog.getSlot({ datasetId: 1 }), 0);
+  assert.equal(catalog.getSlot({ datasetId: 8 }), 1, "supportDatasetIds rank 0 wins over workspace ID sort");
+  assert.equal(catalog.getSlot({ datasetId: 4 }), 2, "supportDatasetIds rank 1 wins over workspace ID sort");
+  assert.equal(
+    catalog.resolve({ type: "ctg", assemblyCtgId: null, splitFromAssemblyCtgId: 501 }).slot,
+    1,
+    "rewritten split segment with assemblyCtgId: null resolves via splitFromAssemblyCtgId",
+  );
+  assert.equal(
+    catalog.resolve({ type: "ctg", sourceKind: "refinement_patch", refinementPatchSha256: "abc123" }).slot,
+    null,
+    "manual refinement_patch keeps patch styling without allocating a dataset slot",
+  );
+  assert.equal(catalog.entries().length, 3, "refinement_patch does not allocate an extra catalog entry");
+});

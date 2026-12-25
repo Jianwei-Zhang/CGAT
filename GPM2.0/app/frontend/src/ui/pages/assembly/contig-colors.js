@@ -1,4 +1,8 @@
-import { isFinalPathGapSegment, isFinalPathRefSegment } from "./final-path-state.js";
+import {
+  isFinalPathGapSegment,
+  isFinalPathRefSegment,
+  isFinalPathRefinementPatchSegment,
+} from "./final-path-state.js";
 import { getAppliedAppTheme, getAppSettings } from "../../../services/app-settings.js";
 import {
   DENOVO_DATASET_SLOT_COUNT,
@@ -321,14 +325,18 @@ export function createDatasetColorCatalog({
     });
   }
 
-  // 2. Project auxiliary datasets -> Slots 1, 2, 3, ... ordered by (displayOrder, datasetId).
+  // 2. Project auxiliary datasets -> Slots 1, 2, 3, ...
+  // Respect explicit displayOrder when provided; otherwise preserve the canonical
+  // project.supportDatasetIds order before falling back to ascending datasetId.
   const canonicalAuxById = new Map();
+  const explicitSupportRank = new Map();
   const explicitSupportIds = (Array.isArray(supportDatasetIds) ? supportDatasetIds : [])
     .map(normalizePositiveDatasetId)
     .filter((id) => id !== null && id !== normalizedPrimaryId);
   if (explicitSupportIds.length > 0) {
     for (const id of explicitSupportIds) {
       if (!canonicalAuxById.has(id)) {
+        explicitSupportRank.set(id, explicitSupportRank.size);
         const ds = datasetById.get(id) || { datasetId: id };
         canonicalAuxById.set(id, ds);
       }
@@ -347,7 +355,12 @@ export function createDatasetColorCatalog({
   const orderedAuxDatasets = [...canonicalAuxById.values()].sort((a, b) => {
     const orderDiff = datasetDisplayOrder(a) - datasetDisplayOrder(b);
     if (orderDiff !== 0) return orderDiff;
-    return normalizePositiveDatasetId(a?.datasetId) - normalizePositiveDatasetId(b?.datasetId);
+    const idA = normalizePositiveDatasetId(a?.datasetId);
+    const idB = normalizePositiveDatasetId(b?.datasetId);
+    const rankA = explicitSupportRank.has(idA) ? explicitSupportRank.get(idA) : Number.MAX_SAFE_INTEGER;
+    const rankB = explicitSupportRank.has(idB) ? explicitSupportRank.get(idB) : Number.MAX_SAFE_INTEGER;
+    if (rankA !== rankB) return rankA - rankB;
+    return idA - idB;
   });
   for (const ds of orderedAuxDatasets) {
     const id = normalizePositiveDatasetId(ds?.datasetId);
@@ -408,11 +421,12 @@ export function createDatasetColorCatalog({
     }
   }
   for (const seg of Array.isArray(segments) ? segments : []) {
-    if (!seg || isFinalPathGapSegment(seg) || isFinalPathRefSegment(seg)) continue;
+    if (!seg || isFinalPathGapSegment(seg) || isFinalPathRefSegment(seg) || isFinalPathRefinementPatchSegment(seg)) continue;
     const directId = normalizePositiveDatasetId(seg?.datasetId ?? seg?.source?.datasetId);
     const lookupId = directId
       ?? datasetIdByCtgId.get(Number(seg?.splitFragmentCtgId))
       ?? datasetIdByCtgId.get(Number(seg?.assemblyCtgId))
+      ?? datasetIdByCtgId.get(Number(seg?.splitFromAssemblyCtgId))
       ?? null;
     const name = seg?.source?.dataset ?? seg?.source?.datasetName ?? seg?.datasetName ?? "";
     collectObserved(lookupId, name);
@@ -441,7 +455,7 @@ export function createDatasetColorCatalog({
       if (directDatasetId !== null) {
         return directDatasetId === normalizedPrimaryId ? "primary" : "companion";
       }
-      for (const id of [segment?.splitFragmentCtgId, segment?.assemblyCtgId]) {
+      for (const id of [segment?.splitFragmentCtgId, segment?.assemblyCtgId, segment?.splitFromAssemblyCtgId]) {
         const ctgDatasetId = datasetIdByCtgId.get(Number(id));
         if (ctgDatasetId !== undefined) {
           return ctgDatasetId === normalizedPrimaryId ? "primary" : "companion";
@@ -450,7 +464,7 @@ export function createDatasetColorCatalog({
     }
     // Actual track membership wins for derived ctgs assigned to the primary lane.
     // Split/cross-chr copies keep their own IDs; never infer identity from a label.
-    for (const id of [segment?.splitFragmentCtgId, segment?.assemblyCtgId]) {
+    for (const id of [segment?.splitFragmentCtgId, segment?.assemblyCtgId, segment?.splitFromAssemblyCtgId]) {
       const role = rolesById.get(Number(id));
       if (role) return role;
     }
@@ -468,6 +482,9 @@ export function createDatasetColorCatalog({
     if (roleHint === "ref" || isFinalPathRefSegment(segment)) {
       return { role: "ref", slot: null, datasetId: null, datasetName: "" };
     }
+    if (isFinalPathRefinementPatchSegment(segment)) {
+      return { role: resolveRole(segment, options), slot: null, datasetId: null, datasetName: "" };
+    }
     const role = resolveRole(segment, options);
 
     const directDatasetId = normalizePositiveDatasetId(
@@ -475,7 +492,7 @@ export function createDatasetColorCatalog({
     );
     let resolvedDatasetId = directDatasetId;
     if (resolvedDatasetId === null) {
-      for (const id of [segment?.splitFragmentCtgId, segment?.assemblyCtgId]) {
+      for (const id of [segment?.splitFragmentCtgId, segment?.assemblyCtgId, segment?.splitFromAssemblyCtgId]) {
         const ctgDatasetId = datasetIdByCtgId.get(Number(id));
         if (ctgDatasetId !== undefined) {
           resolvedDatasetId = ctgDatasetId;
@@ -487,7 +504,7 @@ export function createDatasetColorCatalog({
       options.datasetName ?? segment?.source?.dataset ?? segment?.source?.datasetName ?? segment?.datasetName,
     );
     if (!resolvedDatasetName) {
-      for (const id of [segment?.splitFragmentCtgId, segment?.assemblyCtgId]) {
+      for (const id of [segment?.splitFragmentCtgId, segment?.assemblyCtgId, segment?.splitFromAssemblyCtgId]) {
         const ctgDatasetName = datasetNameByCtgId.get(Number(id));
         if (ctgDatasetName) {
           resolvedDatasetName = ctgDatasetName;
@@ -502,7 +519,7 @@ export function createDatasetColorCatalog({
     } else if (
       resolvedDatasetId === null
       && normalizedPrimaryId === null
-      && [segment?.splitFragmentCtgId, segment?.assemblyCtgId].some((id) => rolesById.has(Number(id)))
+      && [segment?.splitFragmentCtgId, segment?.assemblyCtgId, segment?.splitFromAssemblyCtgId].some((id) => rolesById.has(Number(id)))
     ) {
       slot = role === "primary" ? 0 : (
         resolvedDatasetName && slotByDatasetName.has(resolvedDatasetName)

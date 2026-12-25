@@ -10,15 +10,15 @@ export const DEFAULT_DENOVO_COLOR_MODE = "role";
 
 export const DENOVO_DATASET_BASE_COLORS = Object.freeze([
   "#d2dfef", // Slot 0 ([P] Primary — respects trackColors.primary override)
-  "#f2dfb6", // Slot 1 (Warm Sand / Amber)
-  "#dfcde8", // Slot 2 (Soft Lavender / Mauve)
-  "#c5e7df", // Slot 3 (Soft Mint Teal)
-  "#f2cbb8", // Slot 4 (Soft Apricot Peach)
-  "#cbe8f6", // Slot 5 (Pale Sky Cyan)
-  "#e8e4b0", // Slot 6 (Soft Pale Lemon)
-  "#e9c8d8", // Slot 7 (Soft Dusty Rose)
-  "#cdd5f0", // Slot 8 (Periwinkle Indigo)
-  "#d7e3c4", // Slot 9 (Soft Sage)
+  "#e6bf85", // Slot 1 (Warm Amber / Ochre — CVD-verified)
+  "#a39afe", // Slot 2 (Periwinkle Indigo — CVD-verified)
+  "#cd9da5", // Slot 3 (Muted Dusty Rose — CVD-verified)
+  "#b09de1", // Slot 4 (Soft Lavender Violet — CVD-verified)
+  "#ede9dc", // Slot 5 (Warm Ivory Cream — CVD-verified)
+  "#f7c0fe", // Slot 6 (Soft Orchid — CVD-verified)
+  "#ed8d87", // Slot 7 (Soft Coral — CVD-verified)
+  "#ef9fda", // Slot 8 (Soft Rose Pink — CVD-verified)
+  "#d5bdb0", // Slot 9 (Warm Taupe — CVD-verified)
 ]);
 
 export const DENOVO_DATASET_SLOT_COUNT = DENOVO_DATASET_BASE_COLORS.length;
