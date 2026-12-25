@@ -73,17 +73,29 @@ function readSettings() {
 let current = readSettings();
 export function getAppSettings() { return { ...current, trackColors: { ...current.trackColors } }; }
 export function getDenovoColorMode() { return current.denovoColorMode; }
-export function setAppSettings(value, { persist = true } = {}) {
+export function setAppSettings(value, { persist = true, animateTheme = true } = {}) {
   const next = normalizeAppSettings(value);
   const trackColorsChanged = !trackColorsEqual(current.trackColors, next.trackColors);
   const denovoColorModeChanged = current.denovoColorMode !== next.denovoColorMode;
+  const systemDark = globalThis.matchMedia?.("(prefers-color-scheme: dark)")?.matches ?? false;
+  const nextResolvedTheme = resolveAppTheme(next.theme, systemDark);
+  const shouldAnimateTheme = animateTheme
+    && appliedTheme !== null
+    && nextResolvedTheme !== appliedTheme;
   // Persist before changing runtime state: storage failures must remain visible to the user.
   if (persist) globalThis.localStorage?.setItem(APP_SETTINGS_KEY, JSON.stringify(next));
   current = next;
-  applyAppTypography();
-  applyAppTheme(globalThis.document?.documentElement, undefined, {
-    forceNotify: trackColorsChanged || denovoColorModeChanged,
-  });
+  const applyVisuals = () => {
+    applyAppTypography();
+    applyAppTheme(globalThis.document?.documentElement, undefined, {
+      forceNotify: trackColorsChanged || denovoColorModeChanged,
+    });
+  };
+  if (shouldAnimateTheme) {
+    runThemeRadialTransition(applyVisuals);
+  } else {
+    applyVisuals();
+  }
   return getAppSettings();
 }
 export function getHistoryCapacity() { return current.historyCapacity; }
@@ -111,9 +123,86 @@ export function resolveNativeWindowTheme(preference) {
   return preference === "dark" ? "dark" : preference === "light" ? "light" : null;
 }
 
+export const THEME_RADIAL_TRANSITION_DURATION_MS = 460;
+
 let appliedTheme = null;
 let lastNativeWindowTheme = undefined;
+let activeThemeTransition = null;
+let themeTransitionSeq = 0;
 const themeSubscribers = new Set();
+
+export function runThemeRadialTransition(
+  applyChange,
+  {
+    doc = globalThis.document,
+    win = globalThis.window,
+    matchMedia = globalThis.matchMedia?.bind(globalThis),
+  } = {},
+) {
+  const root = doc?.documentElement;
+  const reducedMotion = Boolean(matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+  if (
+    reducedMotion
+    || !root
+    || typeof doc?.startViewTransition !== "function"
+    || typeof root?.animate !== "function"
+  ) {
+    applyChange();
+    return false;
+  }
+
+  activeThemeTransition?.skipTransition?.();
+  const token = ++themeTransitionSeq;
+  if (root.dataset) root.dataset.themeTransition = "radial";
+
+  let transition;
+  try {
+    transition = doc.startViewTransition(() => {
+      applyChange();
+    });
+  } catch {
+    if (themeTransitionSeq === token && root.dataset) delete root.dataset.themeTransition;
+    applyChange();
+    return false;
+  }
+
+  activeThemeTransition = transition;
+  const width = Math.max(1, Number(win?.innerWidth || root.clientWidth || 1280));
+  const height = Math.max(1, Number(win?.innerHeight || root.clientHeight || 800));
+  const cx = width / 2;
+  const cy = height / 2;
+  const radius = Math.hypot(cx, cy);
+
+  Promise.resolve(transition?.ready)
+    .then(() => {
+      if (themeTransitionSeq !== token) return;
+      root.animate(
+        {
+          clipPath: [
+            `circle(0px at ${cx}px ${cy}px)`,
+            `circle(${radius}px at ${cx}px ${cy}px)`,
+          ],
+        },
+        {
+          duration: THEME_RADIAL_TRANSITION_DURATION_MS,
+          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+          pseudoElement: "::view-transition-new(root)",
+        },
+      );
+    })
+    .catch(() => {});
+
+  Promise.resolve(transition?.finished)
+    .catch(() => {})
+    .finally(() => {
+      if (themeTransitionSeq === token) {
+        if (root.dataset) delete root.dataset.themeTransition;
+        if (activeThemeTransition === transition) activeThemeTransition = null;
+      }
+    });
+
+  return true;
+}
 
 export function syncNativeWindowTheme(preference = current.theme, { force = false } = {}) {
   const target = resolveNativeWindowTheme(preference);

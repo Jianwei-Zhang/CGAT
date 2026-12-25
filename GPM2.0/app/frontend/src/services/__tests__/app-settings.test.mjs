@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { resolveAppTheme, resolveNativeWindowTheme, syncNativeWindowTheme, initializeAppTheme, applyAppTheme, resetAppLayoutPreferences, subscribeAppTheme, getDenovoColorMode, PROJECT_SIDEBAR_WIDTH_KEY, PROJECT_SIDEBAR_COLLAPSED_KEY, SUBVIEW_TOOLS_PREFS_KEY } from "../app-settings.js";
+import { resolveAppTheme, resolveNativeWindowTheme, syncNativeWindowTheme, initializeAppTheme, applyAppTheme, resetAppLayoutPreferences, subscribeAppTheme, getDenovoColorMode, runThemeRadialTransition, THEME_RADIAL_TRANSITION_DURATION_MS, PROJECT_SIDEBAR_WIDTH_KEY, PROJECT_SIDEBAR_COLLAPSED_KEY, SUBVIEW_TOOLS_PREFS_KEY } from "../app-settings.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { normalizeAppSettings, setAppSettings, getAppSettings, DEFAULT_APP_SETTINGS, getGraphFontSize, estimateGraphTextWidth, APP_SETTINGS_KEY } from "../app-settings.js";
@@ -192,5 +192,91 @@ test("denovoColorMode defaults to role, persists cleanly, updates root dataset, 
     if (originalDocument === undefined) delete globalThis.document;
     else globalThis.document = originalDocument;
     setAppSettings(DEFAULT_APP_SETTINGS, { persist: false });
+  }
+});
+
+test("theme switching runs a center-out circular View Transition and respects prefers-reduced-motion", async () => {
+  const originalDocument = globalThis.document;
+  const originalWindow = globalThis.window;
+  const originalMatchMedia = globalThis.matchMedia;
+  const animations = [];
+  let finishTransition;
+  let startCalls = 0;
+  const root = {
+    dataset: {},
+    style: { setProperty() {}, removeProperty() {} },
+    animate(keyframes, options) {
+      animations.push({ keyframes, options });
+      return {};
+    },
+  };
+  const doc = {
+    documentElement: root,
+    startViewTransition(callback) {
+      startCalls += 1;
+      callback();
+      return {
+        ready: Promise.resolve(),
+        finished: new Promise((resolve) => { finishTransition = resolve; }),
+        skipTransition() {},
+      };
+    },
+  };
+  try {
+    globalThis.document = doc;
+    globalThis.window = { innerWidth: 1200, innerHeight: 800 };
+    globalThis.matchMedia = () => ({ matches: false });
+
+    // Initialize in light theme (no animation on initial sync), then switch to dark.
+    setAppSettings({ ...DEFAULT_APP_SETTINGS, theme: "light" }, { persist: false, animateTheme: false });
+    startCalls = 0;
+    animations.length = 0;
+
+    setAppSettings({ ...getAppSettings(), theme: "dark" }, { persist: false });
+    assert.equal(startCalls, 1, "switching light -> dark invokes View Transition");
+    assert.equal(root.dataset.theme, "dark");
+    assert.equal(root.dataset.themeTransition, "radial");
+
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(animations.length, 1);
+    const radius = Math.hypot(600, 400);
+    assert.deepEqual(animations[0].keyframes.clipPath, [
+      "circle(0px at 600px 400px)",
+      `circle(${radius}px at 600px 400px)`,
+    ]);
+    assert.equal(animations[0].options.pseudoElement, "::view-transition-new(root)");
+    assert.equal(animations[0].options.duration, THEME_RADIAL_TRANSITION_DURATION_MS);
+
+    finishTransition();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(root.dataset.themeTransition, undefined, "radial transition marker clears on finish");
+
+    // Non-theme preference changes must not trigger the radial theme reveal.
+    setAppSettings({ ...getAppSettings(), fontSize: 16 }, { persist: false });
+    assert.equal(startCalls, 1);
+
+    // prefers-reduced-motion: reduce bypasses animation and applies synchronously.
+    let applied = 0;
+    const ran = runThemeRadialTransition(() => { applied += 1; }, {
+      doc,
+      win: { innerWidth: 1200, innerHeight: 800 },
+      matchMedia: (query) => ({ matches: query.includes("prefers-reduced-motion") }),
+    });
+    assert.equal(ran, false);
+    assert.equal(applied, 1);
+    assert.equal(startCalls, 1);
+
+    const themeCss = readFileSync(new URL("../../styles/theme.css", import.meta.url), "utf8");
+    assert.match(themeCss, /:root\[data-theme-transition="radial"\]::view-transition-new\(root\)/);
+  } finally {
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+    if (originalMatchMedia === undefined) delete globalThis.matchMedia;
+    else globalThis.matchMedia = originalMatchMedia;
+    setAppSettings(DEFAULT_APP_SETTINGS, { persist: false, animateTheme: false });
   }
 });

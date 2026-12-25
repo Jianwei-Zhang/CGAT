@@ -246,3 +246,16 @@ textarea { background: var(--surface-panel); color: var(--text-primary); }
   --end-marker-cen-color: #38bdf8;
   --end-marker-toggle-active-bg: var(--surface-muted, #243041);
 }
+
+/* Center-out circular theme reveal animation (View Transitions API). */
+:root[data-theme-transition="radial"]::view-transition-old(root),
+:root[data-theme-transition="radial"]::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+:root[data-theme-transition="radial"]::view-transition-old(root) {
+  z-index: 1;
+}
+:root[data-theme-transition="radial"]::view-transition-new(root) {
+  z-index: 2;
+}

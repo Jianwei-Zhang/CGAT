@@ -378,16 +378,18 @@ function renderTrackColorsGroup(copy, trackColors, denovoColorMode = DEFAULT_DEN
       <button type="button" class="settings-group-action" data-settings-reset-track-colors${hasCustom ? "" : " disabled"}>${copy.trackColorsResetAll}</button>
     </div>
     <p class="settings-group-desc">${copy.trackColorsDesc}</p>
-    <div class="settings-row settings-row-stacked settings-denovo-mode-row">
-      <div class="settings-row-info">
-        <span class="settings-row-title">${copy.denovoColorMode}</span>
-        <p class="settings-row-desc">${copy.denovoColorModeDesc}</p>
-      </div>
-      <div class="settings-row-control">
-        ${renderSegmented("denovoColorMode", copy.denovoColorMode, [
-          { value: "role", label: copy.denovoColorModeRole, selected: !isPerDataset },
-          { value: "perDataset", label: copy.denovoColorModePerDataset, selected: isPerDataset },
-        ])}
+    <div class="settings-denovo-mode-block">
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <span class="settings-row-title">${copy.denovoColorMode}</span>
+          <p class="settings-row-desc">${copy.denovoColorModeDesc}</p>
+        </div>
+        <div class="settings-row-control">
+          ${renderSegmented("denovoColorMode", copy.denovoColorMode, [
+            { value: "role", label: copy.denovoColorModeRole, selected: !isPerDataset },
+            { value: "perDataset", label: copy.denovoColorModePerDataset, selected: isPerDataset },
+          ])}
+        </div>
       </div>
       <div class="settings-denovo-palette-swatches" data-settings-denovo-swatches aria-label="${escapeHtml(copy.denovoPaletteSwatchesLabel)}"${isPerDataset ? "" : " hidden"}>${paletteSwatchesHtml}</div>
     </div>
@@ -487,8 +489,10 @@ export function renderSettingsContent(locale, settings = getAppSettings(), activ
         <section class="settings-section" role="tabpanel" id="settings-panel-appearance" data-settings-panel="appearance" aria-labelledby="settings-appearance-title"${currentTab !== "appearance" ? " hidden" : ""}>
           <header class="settings-panel-header"><h3 id="settings-appearance-title">${c.display}</h3></header>
           <div class="settings-group">
-            <h4 class="settings-group-title">${c.themeGroup}</h4>
-            <p class="settings-group-desc">${c.themeDesc}</p>
+            <div class="settings-group-head">
+              <h4 class="settings-group-title">${c.themeGroup}</h4>
+              <span class="settings-group-head-hint">${c.themeDesc}</span>
+            </div>
             ${renderThemeCards(c, settings.theme)}
           </div>
           ${renderTrackColorsGroup(c, settings.trackColors, settings.denovoColorMode)}
