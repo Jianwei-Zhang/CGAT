@@ -8,7 +8,6 @@ import { formatProjectPreviewBp as bpLabel } from "./project-preview-presentatio
 import { syncPreviewExportActions } from "./project-preview-image-export.js";
 import { resolveContigColorTokens } from "./assembly/contig-colors.js";
 import { getDenovoColorMode } from "../../services/app-settings.js";
-import { prefersReducedMotion } from "../shell/app-motion.js";
 import { createProjectPreviewViewport } from "./project-preview-viewport.js";
 import { previewSemanticSignature, previewMutationStamp } from "../../services/preview-content-events.js";
 import { getProjectPreviewCache, putProjectPreviewCache } from "../../services/workflow-api.js";
@@ -27,116 +26,18 @@ import { buildProjectPreviewModel, previewProjectKey, requestPreviewChromosome }
 
 const requests = new WeakMap();
 const BOUND = Symbol("projectPreviewBound");
-const previewCardAnimations = new WeakMap();
 
-function cancelPreviewCardAnimation(details) {
-  const prev = previewCardAnimations.get(details);
-  if (!prev) return;
-  previewCardAnimations.delete(details);
-  try { prev.cancel?.(); } catch {}
-}
-
-function setPreviewCardExpandedVisual(card, expanded, { animate = false, onExpandBeforeMeasure = null, onAfterFinish = null } = {}) {
+function setPreviewCardExpandedVisual(card, expanded, { onAfterToggle = null } = {}) {
   const refWrap = card?.querySelector?.(".project-preview-reference-row");
   const details = card?.querySelector?.(".project-preview-details");
   const toggleBtn = card?.querySelector?.("[data-preview-toggle]");
   const chevron = card?.querySelector?.(".project-preview-chevron");
-  const panels = [refWrap, details].filter(Boolean);
-  for (const panel of panels) cancelPreviewCardAnimation(panel);
-  const view = card?.ownerDocument?.defaultView || globalThis.window;
-  const canAnimate = animate && panels.length > 0 && !prefersReducedMotion(view) && panels.every(panel => typeof panel.animate === "function");
-
-  if (expanded) {
-    card.dataset.previewExpanded = "true";
-    toggleBtn?.setAttribute?.("aria-expanded", "true");
-    if (chevron) chevron.textContent = "▾";
-    for (const panel of panels) panel.hidden = false;
-    onExpandBeforeMeasure?.();
-    if (!canAnimate) {
-      onAfterFinish?.();
-      return;
-    }
-    const targets = panels.map(panel => ({ panel, height: Number(panel.scrollHeight || 0) })).filter(item => item.height > 0);
-    if (!targets.length) {
-      onAfterFinish?.();
-      return;
-    }
-    let remaining = targets.length;
-    const handleDone = (panel, anim, notify) => {
-      if (previewCardAnimations.get(panel) === anim) previewCardAnimations.delete(panel);
-      panel.style.overflow = "";
-      if (notify && --remaining === 0) onAfterFinish?.();
-    };
-    for (const { panel, height } of targets) {
-      panel.style.overflow = "hidden";
-      let anim = null;
-      try {
-        anim = panel.animate(
-          [
-            { height: "0px", opacity: 0, transform: "translate3d(0, -4px, 0)" },
-            { height: `${height}px`, opacity: 1, transform: "translate3d(0, 0, 0)" },
-          ],
-          { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" },
-        );
-      } catch {
-        panel.style.overflow = "";
-        if (--remaining === 0) onAfterFinish?.();
-        continue;
-      }
-      previewCardAnimations.set(panel, anim);
-      anim.addEventListener?.("finish", () => handleDone(panel, anim, true), { once: true });
-      anim.addEventListener?.("cancel", () => handleDone(panel, anim, false), { once: true });
-    }
-    return;
-  }
-
-  const starts = canAnimate
-    ? panels.map(panel => ({ panel, height: Number(panel.getBoundingClientRect?.().height || panel.scrollHeight || 0) })).filter(item => item.height > 0)
-    : [];
-  toggleBtn?.setAttribute?.("aria-expanded", "false");
-  if (chevron) chevron.textContent = "▸";
-  if (!canAnimate || !starts.length) {
-    card.dataset.previewExpanded = "false";
-    for (const panel of panels) panel.hidden = true;
-    onAfterFinish?.();
-    return;
-  }
-  let remaining = starts.length;
-  const finishCollapse = (panel, anim, commit) => {
-    if (previewCardAnimations.get(panel) === anim) previewCardAnimations.delete(panel);
-    panel.style.overflow = "";
-    if (!commit) return;
-    panel.hidden = true;
-    if (--remaining === 0) {
-      for (const p of panels) p.hidden = true;
-      card.dataset.previewExpanded = "false";
-      onAfterFinish?.();
-    }
-  };
-  for (const { panel, height } of starts) {
-    panel.style.overflow = "hidden";
-    let anim = null;
-    try {
-      anim = panel.animate(
-        [
-          { height: `${height}px`, opacity: 1, transform: "translate3d(0, 0, 0)" },
-          { height: "0px", opacity: 0, transform: "translate3d(0, -4px, 0)" },
-        ],
-        { duration: 190, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" },
-      );
-    } catch {
-      panel.style.overflow = "";
-      panel.hidden = true;
-      if (--remaining === 0) {
-        card.dataset.previewExpanded = "false";
-        onAfterFinish?.();
-      }
-      continue;
-    }
-    previewCardAnimations.set(panel, anim);
-    anim.addEventListener?.("finish", () => finishCollapse(panel, anim, true), { once: true });
-    anim.addEventListener?.("cancel", () => finishCollapse(panel, anim, false), { once: true });
-  }
+  card.dataset.previewExpanded = String(expanded);
+  toggleBtn?.setAttribute?.("aria-expanded", String(expanded));
+  if (chevron) chevron.textContent = expanded ? "▾" : "▸";
+  if (refWrap) refWrap.hidden = !expanded;
+  if (details) details.hidden = !expanded;
+  onAfterToggle?.();
 }
 const nodeModels = new WeakMap();
 function syncPreviewGeometry(host) {
@@ -886,16 +787,11 @@ export function bindProjectPreviewPage(host, store, deps = {}) {
         } else if (event.target.closest?.("[data-preview-toggle], .project-preview-paths")) {
           const expanded = toggleProjectPreviewChromosome(key, card.dataset.previewChr);
           setPreviewCardExpandedVisual(card, expanded, {
-            animate: true,
-            onExpandBeforeMeasure: () => {
+            onAfterToggle: () => {
               const model = nodeModels.get(card);
-              if (model && card.dataset.previewMounted !== "true" && typeof card.ownerDocument?.createElement === "function") {
+              if (expanded && model && card.dataset.previewMounted !== "true" && typeof card.ownerDocument?.createElement === "function") {
                 mountCardDetails(card, model, previewLabels(binding.store.getState()));
               }
-              if (model) syncProjectPreviewSources(card, model);
-            },
-            onAfterFinish: () => {
-              const model = nodeModels.get(card);
               if (model) syncProjectPreviewSources(card, model);
               binding.viewport?.refresh();
             },

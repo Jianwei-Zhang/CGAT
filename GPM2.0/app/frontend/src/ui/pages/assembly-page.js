@@ -2042,10 +2042,10 @@ function rerenderAssemblyConfirmModal(host, store) {
 const refreshMainMembersForSubview = createMainMemberAnnotationRefresh({
   rerenderMembers: (host, store) => rerenderAssemblyMainTab(host, store, { membersOnly: true }),
 });
-function rerenderAssemblyMainTab(host, store, { preserveTrackGeometry = false, membersOnly = false } = {}) {
+function rerenderAssemblyMainTab(host, store, { preserveTrackGeometry = false, membersOnly = false, layoutOnly = false } = {}) {
   if (store.localViewRootStore) {
     const root = getSubviewWorkspaceRuntime(store)?.root;
-    return rerenderAssemblyMainTab(root || host, store.localViewRootStore, { preserveTrackGeometry, membersOnly });
+    return rerenderAssemblyMainTab(root || host, store.localViewRootStore, { preserveTrackGeometry, membersOnly, layoutOnly });
   }
   cancelDeferredRerender();
   const routeHost = resolveCurrentRouteHost(host);
@@ -2065,7 +2065,9 @@ function rerenderAssemblyMainTab(host, store, { preserveTrackGeometry = false, m
   const nextContent = template.content;
   const selectors = membersOnly ? [".assembly-members-panel"] : preserveTrackGeometry
     ? [".main-view-history-controls"]
-    : [".assembly-track-unified"];
+    : layoutOnly && routeHost.querySelector?.(".assembly-track-unified .assembly-track-layout")
+      ? [".assembly-track-unified .assembly-track-layout"]
+      : [".assembly-track-unified"];
   const replacedNodes = selectors.map((selector) =>
     replaceRenderedAssemblySection(routeHost, nextContent, selector),
   ).filter(Boolean);
@@ -2073,7 +2075,7 @@ function rerenderAssemblyMainTab(host, store, { preserveTrackGeometry = false, m
     if (!preserveTrackGeometry && !membersOnly) rerender(host, store);
     return;
   }
-  if (!membersOnly) patchAssemblyStatusToast(routeHost, nextContent);
+  if (!membersOnly && !layoutOnly) patchAssemblyStatusToast(routeHost, nextContent);
   replacedNodes.forEach((node) => {
     bindAssemblyPage(node, store, {
       scope: "main",

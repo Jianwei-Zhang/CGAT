@@ -218,7 +218,10 @@ function createController(root, store, window) {
     store.setState({ ...state, assembly: next });
     const rerender = role === "primary" ? controller.deps.rerenderAssemblyMainTab : controller.deps.rerenderSubviewPanel;
     controller.applyingRange = true;
-    try { rerender?.(root, store); } finally { controller.applyingRange = false; }
+    try {
+      if (role === "primary") rerender?.(root, store, { layoutOnly: true });
+      else rerender?.(root, store);
+    } finally { controller.applyingRange = false; }
     if (controller.gesture?.role === role) controller.gesture.scroll = scrollFor(role);
     const settlePass = Number(options.settlePass || 0);
     if (!fullRange && settlePass < 2 && (options.pinStart || options.pinEnd)) {
@@ -254,7 +257,7 @@ function createController(root, store, window) {
       if (target?.disabled) target = selection;
       target?.focus?.({ preventScroll: true });
     }
-    persist(role);
+    if (!controller.gesture) persist(role);
   }
   function flushPending() {
     if (controller.frame !== null) { cancelFrame(controller.frame); controller.frame = null; }
@@ -350,6 +353,22 @@ function createController(root, store, window) {
       sync(gesture.role);
       return;
     }
+    if (gesture.kind === "window") {
+      const scroll = scrollFor(gesture.role);
+      const metrics = readTrackViewportMetrics(scroll, gesture.role);
+      if (scroll && metrics) {
+        const startDomainSpan = gesture.domain.end - gesture.domain.start;
+        const delta = dx / gesture.axisWidth * startDomainSpan;
+        const next = moveViewRange(gesture.range, gesture.domain, delta);
+        if (next) {
+          const px = (next.start - metrics.windowStartBp) * metrics.innerWidth / metrics.domainSpanBp - metrics.viewboxMinX;
+          const maxScroll = Math.max(0, (Number(scroll.scrollWidth) || metrics.innerWidth) - metrics.viewportWidth);
+          scroll.scrollLeft = Math.max(0, Math.min(maxScroll, px));
+        }
+      }
+      sync(gesture.role);
+      return;
+    }
     const liveGeometry = geometryFor(gesture.role);
     const liveDomain = liveGeometry?.domain || gesture.domain;
     const liveSpan = liveDomain.end - liveDomain.start;
@@ -357,10 +376,7 @@ function createController(root, store, window) {
     const anchorEps = Math.max(0.5, (gesture.bpPerPx || 1) / 2);
     let next;
     let rangeOptions = {};
-    if (gesture.kind === "window") {
-      const delta = dx / gesture.axisWidth * startDomainSpan;
-      next = moveViewRange(gesture.range, liveDomain, delta);
-    } else if (gesture.kind === "left") {
+    if (gesture.kind === "left") {
       const rightAnchored = gesture.range.start + gesture.range.span >= gesture.domain.end - anchorEps;
       const end = rightAnchored ? liveDomain.end : Math.min(liveDomain.end, gesture.range.start + gesture.range.span);
       const minimum = clampViewRange({ start: liveDomain.start, span: 1 }, liveDomain).span;

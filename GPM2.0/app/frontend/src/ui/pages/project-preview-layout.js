@@ -156,7 +156,10 @@ const place = (node, layout, origin = 0) => {
 // label extents, then write visibility. No per-contig read/write layout loop.
 export function syncProjectPreviewCards(entries) {
   const measured = entries.map(([node, card]) => {
-    const plot = node.querySelector?.(".project-preview-final-plot, .project-preview-plot");
+    const plot = [...(node.querySelectorAll?.(".project-preview-final-plot, .project-preview-plot") || [])]
+      .find(el => (el?.clientWidth || 0) > 0)
+      || node.querySelector?.(".project-preview-final-plot")
+      || node.querySelector?.(".project-preview-final-plot, .project-preview-plot");
     return { node, card, width: plot?.clientWidth || 0 };
   }).filter(item => item.width > 0);
   const labels = [];
