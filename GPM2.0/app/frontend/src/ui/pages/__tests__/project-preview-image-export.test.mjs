@@ -3,7 +3,7 @@ import { getMessages } from "../../i18n/index.js";
 import { readProjectPreviewImageStyle } from "../project-preview-presentation.js";
 import { paginateProjectPreview, renderProjectPreviewPdf } from "../project-preview-pdf-export.js";
 import { PDFDocument, PDFName } from "pdf-lib";
-import { layoutProjectPreviewCard } from "../project-preview-layout.js";
+import { layoutProjectPreviewCard, syncProjectPreviewSources } from "../project-preview-layout.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -377,4 +377,92 @@ test("Home-only switches control both bars and every exported card without chang
       assert.equal(markup.match(/data-preview-mark="tel"/g).length,2);
     }
   } finally { toggle("showCentromeres"); }
+});
+
+test("Home Preview renders Reference Cen/Tel marks, flips tooltips on reverse, syncs layout, and respects toggles in SVG/PDF export", () => {
+  const state = {
+    locale: "en",
+    activeRoute: "projectExport",
+    session: { workspacePath: "D:/ws-ref-marks", projectId: 7, projectName: "ref-marks" },
+    assembly: { finalPathByChr: {} },
+  };
+  const cards = buildProjectPreviewModel({
+    chromosomes: [{
+      chrName: "Chr01",
+      chrLength: 10000,
+      refPreviewMarks: [
+        { kind: "tel", startBp: 1, endBp: 200, ctgStart: 1, ctgEnd: 200 },
+        { kind: "cen", startBp: 4800, endBp: 5200, ctgStart: 4800, ctgEnd: 5200 },
+      ],
+    }],
+    referenceGenomeId: 1,
+    project: { primaryDatasetId: 1 },
+    datasets: [{ datasetId: 1, name: "dsA" }],
+    ctgs: [{
+      assemblyCtgId: 1, datasetId: 1, datasetName: "dsA", name: "ctg1",
+      totalLength: 4000, assignedChrName: "Chr01", anchorStart: 1000, orient: "+", refOrient: "+",
+    }],
+    finalPathByChr: {
+      Chr01: {
+        segments: [{
+          type: "ctg", assemblyCtgId: 1, datasetName: "dsA", ctgName: "ctg1",
+          start: 4000, end: 1, overallLen: 4000, orient: "-",
+        }],
+      },
+    },
+  });
+  state.projectPreview = {
+    loaded: true,
+    key: previewProjectKey(state),
+    modelVersion: PREVIEW_MODEL_VERSION,
+    mutationStamp: previewMutationStamp({ workspaceRoot: "D:/ws-ref-marks", projectId: 7 }),
+    savedPathSignatures: {},
+    localSignature: previewOverrideSignature({}, {}),
+    cards,
+  };
+  const card = cards[0];
+  assert.equal(card.reference.reverse, true);
+  const rendered = renderProjectPreviewCard(card, getMessages(state, "projectPreview"));
+  const refBlock = rendered.match(/<span class="project-preview-reference"[\s\S]*?<\/span><\/span>/)?.[0] || "";
+  assert.match(refBlock, /data-preview-mark="tel"[^>]*data-app-tooltip="Telomere Marker\nRef \(Chr01\): 1–200 \(200 bp\)"/);
+  assert.match(refBlock, /data-preview-mark="cen"[^>]*data-app-tooltip="Centromere Candidate Region\nRef \(Chr01\): 4,800–5,200 \(401 bp\)"/);
+  assert.match(refBlock, /data-preview-mark="tel"[^>]*style="left:98\.00000%;width:2\.00000%"/);
+
+  // Verify layoutProjectPreviewCard & syncProjectPreviewSources place Ref marks cleanly.
+  const geometry = layoutProjectPreviewCard(card, 1000);
+  assert.equal(geometry.reference.marks.length, 2);
+  assert.ok(geometry.reference.marks.every(m => m.width >= 6 && m.x >= geometry.reference.x));
+  const markNodes = [{ style: {} }, { style: {} }];
+  const refNode = {
+    style: {},
+    classList: { contains: () => false },
+    querySelectorAll: selector => selector === "[data-preview-mark]" ? markNodes : [],
+    querySelector: () => null,
+  };
+  const cardNode = {
+    dataset: { previewExpanded: "true" },
+    querySelector: selector => selector === ".project-preview-reference" ? refNode
+      : selector === ".project-preview-final-plot, .project-preview-plot" ? { clientWidth: 1000 } : null,
+    querySelectorAll: () => [],
+  };
+  syncProjectPreviewSources(cardNode, card);
+  assert.ok(parseFloat(markNodes[0].style.width) >= 6);
+  assert.ok(parseFloat(markNodes[1].style.width) >= 6);
+
+  // Verify SVG & PDF exports include Ref marks and honor Cen/Tel toggles.
+  const page = { dataset: {} }, host = { querySelector: () => page };
+  const toggle = field => togglePreviewMarkers(host, state, { dataset: { previewMarkerToggle: field }, setAttribute() {} });
+  try {
+    const both = buildProjectPreviewSvgSnapshot(state);
+    assert.equal((both.svgMarkup.match(/data-preview-mark="tel"/g) || []).length, 1);
+    assert.equal((both.svgMarkup.match(/data-preview-mark="cen"/g) || []).length, 1);
+    toggle("showTelomeres");
+    const cenOnly = buildProjectPreviewSvgSnapshot(state);
+    for (const markup of [cenOnly.svgMarkup, ...paginateProjectPreview(cenOnly).map(p => p.snapshot.svgMarkup)]) {
+      assert.doesNotMatch(markup, /data-preview-mark="tel"/);
+      assert.equal((markup.match(/data-preview-mark="cen"/g) || []).length, 1);
+    }
+  } finally {
+    toggle("showTelomeres");
+  }
 });

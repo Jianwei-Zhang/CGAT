@@ -618,6 +618,19 @@ test("buildRefSubviewCtgPool can build a dataset-scoped ref member", () => {
   assert.equal(refCtg.hits[0].datasetId, 7);
 });
 
+test("buildRefSubviewCtgPool forwards Ref telomereMarks and centromereMarks and omits them when absent", () => {
+  const telomereMarks = [{ ruleId: "r1", motif: "TTTAGGG", repeatCount: 20, startBp: 1, endBp: 140, ctgStart: 1, ctgEnd: 140, strand: "+" }];
+  const centromereMarks = [{ cenId: "c1", queryName: "Chr01_cen", startBp: 400, endBp: 500, ctgStart: 400, ctgEnd: 500, strand: "+" }];
+  const pool = buildRefSubviewCtgPool([
+    { assemblyCtgId: 9101, name: "Chr01:1-1000", segmentStartBp: 1, segmentEndBp: 1000, totalLength: 1000, telomereMarks, centromereMarks, hits: [] },
+    { assemblyCtgId: 9102, name: "Chr01:1001-2000", segmentStartBp: 1001, segmentEndBp: 2000, totalLength: 1000, hits: [] },
+  ]);
+  assert.deepEqual(pool[0].telomereMarks, telomereMarks);
+  assert.deepEqual(pool[0].centromereMarks, centromereMarks);
+  assert.equal(pool[1].telomereMarks, undefined);
+  assert.equal(pool[1].centromereMarks, undefined);
+});
+
 test("removeSubviewTrackSelection removes a support track selection by source and dataset", () => {
   const seeded = selectSubviewTrack({
     subview: createSubview(),

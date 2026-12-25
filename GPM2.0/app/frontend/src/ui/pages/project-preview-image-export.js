@@ -128,10 +128,12 @@ export function buildProjectPreviewSvgSnapshot(state, { width = 1440, style = re
       if (name && measure(name, style.graphSize) + 6 <= w - 2) content.push(text(sx + 4, yy + 12, name,
         `fill="${xml(colors.text)}" font-size="${style.graphSize}"`));
     };
-    const endMarks = (layout, yy) => {
+    const endMarks = (layout, yy, barHeight = 16) => {
+      const insetY = barHeight > 8 ? 1 : 0;
+      const markHeight = Math.max(1, barHeight - insetY * 2);
       const ordered = [...(layout.marks || [])].sort((a, b) => (a.kind === "tel" ? 1 : 0) - (b.kind === "tel" ? 1 : 0));
       for (const m of ordered) if (visibility[markerFields[m.kind]] && m.width > 0) {
-        content.push(rect(left + m.x, yy + 1, m.width, 14, markerColors[m.kind], "none", `rx="1.5" ry="1.5" fill-opacity="0.92" data-preview-mark="${m.kind}"`));
+        content.push(rect(left + m.x, yy + insetY, m.width, markHeight, markerColors[m.kind], "none", `rx="1.5" ry="1.5" fill-opacity="0.92" data-preview-mark="${m.kind}"`));
       }
     };
     const used = (layout, yy, role, height) => {
@@ -158,6 +160,7 @@ export function buildProjectPreviewSvgSnapshot(state, { width = 1440, style = re
       content.push(label(y, "Ref"));
       bar(geometry.reference, y + 6, roleColors("ref"), "", 6, style.referenceRadius);
       geometry.reference.highlights.forEach(patch => used(patch, y + 6, patch.patch.part.role, 6));
+      endMarks(geometry.reference, y + 6, 6);
       y += rowHeight;
     }
     card.tracks.forEach((track, trackIndex) => {

@@ -302,6 +302,23 @@ export function buildProjectPreviewModel({ chromosomes = [], referenceGenomeId =
     }).sort((a, b) => (b.alignment.usedEnd - b.alignment.usedStart) - (a.alignment.usedEnd - a.alignment.usedStart));
     const candidates = [...tracks.values()].map(track => ({ positioned: track.items.flatMap(placements) }));
     const reference = referencePlacement(candidates, refHighlights, chrName, refLength, project.primaryDatasetId);
+    if (hasReference && Array.isArray(chr.refPreviewMarks) && chr.refPreviewMarks.length) {
+      const normalizedRefPreviewMarks = chr.refPreviewMarks
+        .filter(mark => mark && typeof mark === "object")
+        .map(mark => {
+          const startBp = positive(mark.ctgStart ?? mark.ctg_start ?? mark.startBp ?? mark.start_bp);
+          const endBp = positive(mark.ctgEnd ?? mark.ctg_end ?? mark.endBp ?? mark.end_bp);
+          return {
+            ...mark,
+            startBp: positive(mark.startBp ?? mark.start_bp) || startBp,
+            endBp: positive(mark.endBp ?? mark.end_bp) || endBp,
+            ctgStart: startBp,
+            ctgEnd: endBp,
+          };
+        });
+      const refMarks = sourceBarMarks({ previewMarks: normalizedRefPreviewMarks }, refLength, reference.reverse);
+      if (refMarks.length) reference.marks = refMarks;
+    }
     const rows = [...tracks.values()].map(track => {
       const aliases = new Set();
       const items = track.items.flatMap(item => {

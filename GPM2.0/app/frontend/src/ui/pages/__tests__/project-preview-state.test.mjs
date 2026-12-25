@@ -195,3 +195,37 @@ test("a reverse-oriented assembly source keeps its complete body and nine adopte
   assert.equal(item.highlights.reduce((sum, patch) => sum + patch.end - patch.start, 0), 900);
   assert.ok(card.domain.start <= item.start && card.domain.end >= item.start + length);
 });
+
+test("reference preview marks project into card.reference.marks, flip on reference.reverse, and omit when absent", () => {
+  const [withoutMarks] = buildProjectPreviewModel({ ...base, finalPathByChr: { Chr1: { segments: [] } } });
+  assert.equal(withoutMarks.reference.marks, undefined);
+
+  const refPreviewMarks = [
+    { kind: "tel", startBp: 1, endBp: 150, ctgStart: 1, ctgEnd: 150 },
+    { kind: "cen", startBp: 1100, endBp: 1300, ctgStart: 1100, ctgEnd: 1300 },
+    { kind: "tel", startBp: 2351, endBp: 2500, ctgStart: 2351, ctgEnd: 2500 },
+  ];
+  const [forwardCard] = buildProjectPreviewModel({
+    ...base,
+    chromosomes: [{ chrName: "Chr1", chrOrder: 1, chrLength: 2500, refPreviewMarks }],
+    finalPathByChr: { Chr1: { segments: [] } },
+  });
+  assert.equal(forwardCard.reference.reverse, false);
+  assert.deepEqual(forwardCard.reference.marks, [
+    { kind: "tel", start: 0, end: 150 },
+    { kind: "cen", start: 1099, end: 1300 },
+    { kind: "tel", start: 2350, end: 2500 },
+  ]);
+
+  const [reversedCard] = buildProjectPreviewModel({
+    ...base,
+    chromosomes: [{ chrName: "Chr1", chrOrder: 1, chrLength: 2500, refPreviewMarks }],
+    finalPathByChr: { Chr1: { segments: [sourceSegment] } },
+  });
+  assert.equal(reversedCard.reference.reverse, true);
+  assert.deepEqual(reversedCard.reference.marks, [
+    { kind: "tel", start: 2350, end: 2500 },
+    { kind: "cen", start: 1200, end: 1401 },
+    { kind: "tel", start: 0, end: 150 },
+  ]);
+});

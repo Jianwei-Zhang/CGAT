@@ -3,7 +3,7 @@ import { getDenovoColorMode } from "../../services/app-settings.js";
 import { normalizeFinalPathByChr } from "./assembly/final-path-state.js";
 import { previewProjectKey, previewSourceRange } from "./project-preview-state.js";
 
-export const PREVIEW_MODEL_VERSION = 13;
+export const PREVIEW_MODEL_VERSION = 14;
 const sessions = new WeakMap();
 const domEntries = new Map();
 const DOM = Symbol("previewDom");
@@ -147,6 +147,7 @@ export function isPreviewSnapshot(snapshot) {
       && finite(card.domain?.start) && card.domain.start <= 0 && finite(card.domain.end) && card.domain.end > card.domain.start
       && finite(card.refLength) && typeof card.hasReference === "boolean"
       && object(card.reference) && finite(card.reference.start) && typeof card.reference.reverse === "boolean"
+      && validMarks({ marks: card.reference.marks, length: card.refLength })
       && (card.reference.alignment === null || (object(card.reference.alignment)
         && typeof card.reference.alignment.pathName === "string" && Number.isInteger(card.reference.alignment.index)
         && finite(card.reference.alignment.offset)))

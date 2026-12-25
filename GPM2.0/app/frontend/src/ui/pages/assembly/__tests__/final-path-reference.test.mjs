@@ -690,3 +690,19 @@ test("normalizeFinalPathReferenceMembers filters by parent chromosome and produc
   assert.equal(explicit.hasExplicitMembers, true);
   assert.deepEqual(explicit.members.map((m) => [m.segmentStartBp, m.segmentEndBp]), [[1, 15000], [20001, 40000]]);
 });
+
+test("normalizeFinalPathReferenceMembers preserves telomereMarks and centromereMarks when present", () => {
+  const telomereMarks = [{ ruleId: "r1", motif: "TTTAGGG", repeatCount: 20, startBp: 1, endBp: 140, ctgStart: 1, ctgEnd: 140, strand: "+" }];
+  const centromereMarks = [{ cenId: "c1", queryName: "Chr01_cen", startBp: 24000, endBp: 26000, ctgStart: 24000, ctgEnd: 26000, strand: "+" }];
+  const normalized = normalizeFinalPathReferenceMembers(
+    [
+      { referenceChrName: "Chr01", segmentStartBp: 1, segmentEndBp: 50000, telomereMarks, centromereMarks },
+      { referenceChrName: "Chr01", segmentStartBp: 50001, segmentEndBp: 100000 },
+    ],
+    { parentChrName: "Chr01", chrLength: 100000 },
+  );
+  assert.deepEqual(normalized.members[0].telomereMarks, telomereMarks);
+  assert.deepEqual(normalized.members[0].centromereMarks, centromereMarks);
+  assert.equal(normalized.members[1].telomereMarks, undefined);
+  assert.equal(normalized.members[1].centromereMarks, undefined);
+});

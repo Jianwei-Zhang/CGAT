@@ -17,7 +17,7 @@ import { PREVIEW_MODEL_VERSION, previewSession, rememberPreviewEntry, previewLoc
   previewPathParents, affectedPreviewChromosomes, persistentPreviewPayload, isPreviewSnapshot,
   markPreviewDom, restoreProjectPreviewDom } from "./project-preview-cache.js";
 import { getMessages } from "../i18n/index.js";
-import { getGrtProjectView, getProjectAssemblyViewState, listChrViewCtgs,
+import { getGrtProjectView, getProjectAssemblyViewState, getProjectOverviewSources, listChrViewCtgs,
   listPhasedChrTracks, listProjectChromosomes } from "../../services/workflow-api.js";
 import { normalizeGrtProjectView } from "./assembly/grt-state.js";
 import { canonicalizeFinalPathOverallLengths, normalizeFinalPathByChr,
@@ -235,6 +235,16 @@ function previewMarkTooltip(mark, context, labels) {
       ctgName: item.name,
     });
     lines.push(`${itemDisplayName}: ${number(ctgStart)}–${number(ctgEnd)} (${number(markLength)} bp)`);
+  } else if (context?.reference) {
+    const { reference, chrName, refLength } = context;
+    const refStart = reference.reverse
+      ? Math.max(1, Number(refLength || 0) - Number(mark.end) + 1)
+      : Math.max(1, Number(mark.start) + 1);
+    const refEnd = reference.reverse
+      ? Math.max(refStart, Number(refLength || 0) - Number(mark.start))
+      : Math.max(refStart, Number(mark.end));
+    const refDisplayName = chrName ? `Ref (${chrName})` : "Ref";
+    lines.push(`${refDisplayName}: ${number(refStart)}–${number(refEnd)} (${number(markLength)} bp)`);
   }
   return lines.filter(Boolean).join("\n");
 }
@@ -277,11 +287,25 @@ function renderReference(card, labels) {
   const { domain } = card;
   const reference = card.reference || { start: 0, reverse: false };
   const refStart = Math.max(domain.start, reference.start), refEnd = Math.min(domain.end, reference.start + card.refLength);
+  const visibleLength = Math.max(1, refEnd - refStart);
+  const visibleStartLocal = refStart - reference.start;
+  const visibleEndLocal = refEnd - reference.start;
   const refPatches = card.refHighlights.map(patch => ({ ...patch,
     start: reference.reverse ? card.refLength - patch.end : patch.start,
     end: reference.reverse ? card.refLength - patch.start : patch.end }));
+  const refMarksMarkup = refEnd > refStart && Array.isArray(reference.marks) && reference.marks.length
+    ? reference.marks
+      .filter(mark => mark.end > visibleStartLocal && mark.start < visibleEndLocal)
+      .map(mark => {
+        const clippedStart = Math.max(visibleStartLocal, mark.start);
+        const clippedEnd = Math.min(visibleEndLocal, mark.end);
+        return `<i data-preview-mark="${html(mark.kind)}" data-app-tooltip="${html(previewMarkTooltip(mark, { reference, chrName: card.chrName, refLength: card.refLength }, labels))}" style="left:${percent((clippedStart - visibleStartLocal) / visibleLength * 100)}%;width:${percent((clippedEnd - clippedStart) / visibleLength * 100)}%"></i>`;
+      })
+      .join("")
+    : "";
   return card.hasReference ? `<div class="project-preview-row"><span class="project-preview-track-label">Ref</span>
     <span class="project-preview-plot" style="height:18px"><span class="project-preview-reference" style="left:${percent((refStart - domain.start) / (domain.end - domain.start) * 100)}%;width:${percent(Math.max(0, refEnd - refStart) / (domain.end - domain.start) * 100)}%" data-app-tooltip="${html(`${labels.referenceHint}: ${card.chrName}\n${labels.length}: ${number(card.refLength)} bp`)}">
+      ${refMarksMarkup}
       ${refPatches.map(patch => {
         const start = Math.max(refStart, reference.start + patch.start);
         const end = Math.min(refEnd, reference.start + patch.end);
@@ -597,11 +621,48 @@ async function readPreviewSources(state, args, metadata, deps, deltaBase = null)
     (deps.getProjectAssemblyViewState || getProjectAssemblyViewState)(args),
     (deps.getGrtProjectView || getGrtProjectView)(args),
   ]);
+  let chromosomeItems = Array.isArray(chromosomes.items) ? chromosomes.items : [];
+  const hasRefMarksOnList = chromosomeItems.some(chr => Array.isArray(chr?.refPreviewMarks));
+  if (Number(chromosomes.referenceGenomeId) > 0 && chromosomeItems.length > 0 && !hasRefMarksOnList) {
+    let overviewChromosomes = null;
+    const projectExport = state?.projectExport;
+    const exportMatchesProject = projectExport?.loaded
+      && Number(projectExport.projectId) === Number(args.projectId)
+      && String(projectExport.workspacePath || "").trim() === String(args.workspaceRoot || "").trim()
+      && (!projectExport.mutationStamp || projectExport.mutationStamp === previewMutationStamp(args))
+      && Array.isArray(projectExport.chromosomes) && projectExport.chromosomes.length > 0;
+    if (exportMatchesProject) {
+      overviewChromosomes = projectExport.chromosomes;
+    } else if (typeof deps.getProjectOverviewSources === "function" || !deps.listProjectChromosomes) {
+      try {
+        const overviewSources = await (deps.getProjectOverviewSources || getProjectOverviewSources)(args);
+        if (Array.isArray(overviewSources?.chromosomes)) {
+          overviewChromosomes = overviewSources.chromosomes;
+        }
+      } catch {
+        // Older backends or optional overview read failures must never break preview.
+      }
+    }
+    if (overviewChromosomes) {
+      const refMarksByChr = new Map(
+        overviewChromosomes
+          .filter(chr => chr && typeof chr.chrName === "string" && Array.isArray(chr.refPreviewMarks) && chr.refPreviewMarks.length > 0)
+          .map(chr => [chr.chrName, chr.refPreviewMarks]),
+      );
+      if (refMarksByChr.size > 0) {
+        chromosomeItems = chromosomeItems.map(chr => (
+          refMarksByChr.has(chr?.chrName)
+            ? { ...chr, refPreviewMarks: refMarksByChr.get(chr.chrName) }
+            : chr
+        ));
+      }
+    }
+  }
   const project = metadata?.sourceMetadata?.project
     || state.initializer?.existingProjects?.find(item => Number(item.projectId) === Number(args.projectId)) || {};
   const phasedChrTracksByChr = {};
   if (project.phasedAssemblyEnabled) {
-    const pending = (chromosomes.items || []).slice();
+    const pending = chromosomeItems.slice();
     // Bounded concurrency rather than a serial roundtrip for every chromosome.
     await Promise.all(Array.from({ length: Math.min(3, pending.length) }, async () => {
       while (pending.length) {
@@ -614,7 +675,7 @@ async function readPreviewSources(state, args, metadata, deps, deltaBase = null)
   const grt = normalizeGrtProjectView(rawGrt);
   const baseline = grt.baselineFinalPathByChr;
   const savedPaths = canonicalizeFinalPathOverallLengths({ ...baseline, ...normalizeFinalPathByChr(view?.finalPathByChr) }, baseline);
-  return compactPreviewInputs({ chromosomes: chromosomes.items || [], referenceGenomeId: chromosomes.referenceGenomeId,
+  return compactPreviewInputs({ chromosomes: chromosomeItems, referenceGenomeId: chromosomes.referenceGenomeId,
     ctgs: ctgResult.items || [], datasets: metadata?.sourceMetadata?.datasets || state.initializer?.datasets || [],
     project, phasedChrTracksByChr, baseline, savedPaths, backbone: grt.backbone ? { entry: {backbone_mode: grt.backbone.entry.backbone_mode, entry_mode: grt.backbone.entry.entry_mode, reference_mode: grt.backbone.entry.reference_mode, target_order: grt.backbone.entry.target_order}, fasta_available: grt.backbone.fasta_available } : null });
 }

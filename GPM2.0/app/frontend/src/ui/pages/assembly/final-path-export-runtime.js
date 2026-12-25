@@ -689,7 +689,10 @@ export function buildViewportScopedSvgMarkup(snapshot) {
   const openTag = openTagEnd >= 0 ? sanitizedMarkup.slice(0, openTagEnd + 1) : "";
   for (const [kind, attr] of [["tel", "telomeres"], ["cen", "centromeres"]]) {
     if (openTag.includes(`data-show-${attr}="false"`)) {
-      sanitizedMarkup = sanitizedMarkup.replace(new RegExp(`<rect\\b[^>]*data-path-mark="${kind}"[^>]*(?:/>|></rect>)`, "g"), "");
+      sanitizedMarkup = sanitizedMarkup.replace(
+        new RegExp(`<rect\\b[^>]*data-path-mark="${kind}"[^>]*\\/>|<rect\\b[^>]*data-path-mark="${kind}"[^>]*>[\\s\\S]*?<\\/rect>`, "g"),
+        "",
+      );
     }
   }
 

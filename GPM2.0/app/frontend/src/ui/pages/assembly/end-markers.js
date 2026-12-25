@@ -30,6 +30,37 @@ function annotationProvenanceTooltip(mark) {
   }
 }
 
+export function buildTelomereMarkerTooltip(mark, { ctgStart = null, ctgEnd = null } = {}) {
+  const ruleId = String(mark?.ruleId ?? mark?.rule_id ?? "");
+  const motif = String(mark?.motif ?? "");
+  const strand = String(mark?.strand ?? "");
+  const repeatCount = normalizePositiveInt(mark?.repeatCount ?? mark?.repeat_count) ?? "";
+  return [
+    motif || ruleId || "tel",
+    repeatCount ? `repeat=${repeatCount}` : "",
+    ctgStart && ctgEnd ? `range=${ctgStart}-${ctgEnd}` : "",
+    strand ? `strand=${strand}` : "",
+    ...annotationProvenanceTooltip(mark),
+  ].filter(Boolean).join("|");
+}
+
+export function buildCentromereMarkerTooltip(mark, { ctgStart = null, ctgEnd = null, i18n = null } = {}) {
+  const cenId = String(mark?.cenId ?? mark?.cen_id ?? "cen");
+  const queryName = String(mark?.queryName ?? mark?.query_name ?? "");
+  const strand = String(mark?.strand ?? "");
+  const identityValue = Number(mark?.identity);
+  const identity = Number.isFinite(identityValue) ? String(identityValue) : String(mark?.identity ?? "");
+  const evidence = annotationProvenanceTooltip(mark);
+  return [
+    i18n?.trackControls?.centromereMarkers || "Cen",
+    evidence.length ? "" : queryName || cenId || "cen",
+    ctgStart && ctgEnd ? `range=${ctgStart}-${ctgEnd}` : "",
+    identity ? `identity=${identity}` : "",
+    strand ? `strand=${strand}` : "",
+    ...evidence,
+  ].filter(Boolean).join("|");
+}
+
 export function renderTelomereMarkersForTrackCtg({ ctg, rect, y, barHeight, flipped = false, escapeHtml, escapeAttr }) {
   if (!Array.isArray(ctg?.telomereMarks) || ctg.telomereMarks.length === 0) {
     return "";
@@ -44,20 +75,13 @@ export function renderTelomereMarkersForTrackCtg({ ctg, rect, y, barHeight, flip
       const ruleId = String(mark?.ruleId ?? mark?.rule_id ?? "");
       const motif = String(mark?.motif ?? "");
       const strand = String(mark?.strand ?? "");
-      const repeatCount = normalizePositiveInt(mark?.repeatCount ?? mark?.repeat_count) ?? "";
-      const tooltip = [
-        motif || ruleId || "tel",
-        repeatCount ? `repeat=${repeatCount}` : "",
-        ctgStart && ctgEnd ? `range=${ctgStart}-${ctgEnd}` : "",
-        strand ? `strand=${strand}` : "",
-        ...annotationProvenanceTooltip(mark),
-      ].filter(Boolean).join("|");
+      const tooltip = buildTelomereMarkerTooltip(mark, { ctgStart, ctgEnd });
       return `<rect
             class="track-telomere-marker ${resolveTelomereRuleClass(ruleId)}"
             data-telomere-marker="1"
             data-telomere-rule-id="${escapeAttr(ruleId)}"
             data-telomere-motif="${escapeAttr(motif)}"
-            data-telomere-contig-id="${escapeAttr(String(ctg.assemblyCtgId))}"
+            data-telomere-contig-id="${escapeAttr(String(ctg.assemblyCtgId ?? ""))}"
             data-telomere-ctg-start="${escapeAttr(String(ctgStart ?? ""))}"
             data-telomere-ctg-end="${escapeAttr(String(ctgEnd ?? ""))}"
             data-telomere-strand="${escapeAttr(strand)}"
@@ -88,23 +112,13 @@ export function renderCentromereMarkersForTrackCtg({ ctg, rect, y, barHeight, fl
       const cenId = String(mark?.cenId ?? mark?.cen_id ?? "cen");
       const queryName = String(mark?.queryName ?? mark?.query_name ?? "");
       const strand = String(mark?.strand ?? "");
-      const identityValue = Number(mark?.identity);
-      const identity = Number.isFinite(identityValue) ? String(identityValue) : String(mark?.identity ?? "");
-      const evidence = annotationProvenanceTooltip(mark);
-      const tooltip = [
-        i18n?.trackControls?.centromereMarkers || "Cen",
-        evidence.length ? "" : queryName || cenId || "cen",
-        ctgStart && ctgEnd ? `range=${ctgStart}-${ctgEnd}` : "",
-        identity ? `identity=${identity}` : "",
-        strand ? `strand=${strand}` : "",
-        ...evidence,
-      ].filter(Boolean).join("|");
+      const tooltip = buildCentromereMarkerTooltip(mark, { ctgStart, ctgEnd, i18n });
       return `<rect
             class="track-centromere-marker"
             data-centromere-marker="1"
             data-centromere-cen-id="${escapeAttr(cenId)}"
             data-centromere-query-name="${escapeAttr(queryName)}"
-            data-centromere-contig-id="${escapeAttr(String(ctg.assemblyCtgId))}"
+            data-centromere-contig-id="${escapeAttr(String(ctg.assemblyCtgId ?? ""))}"
             data-centromere-ctg-start="${escapeAttr(String(ctgStart ?? ""))}"
             data-centromere-ctg-end="${escapeAttr(String(ctgEnd ?? ""))}"
             data-centromere-strand="${escapeAttr(strand)}"

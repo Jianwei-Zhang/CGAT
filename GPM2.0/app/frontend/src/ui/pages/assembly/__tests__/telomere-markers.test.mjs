@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { renderAssemblyPage } from "../../assembly-page.js";
+import { renderEndMarkers } from "../end-markers.js";
 
 function createState(overrides = {}) {
   return {
@@ -298,4 +299,74 @@ test("assembly track filters out low-repeat and interior telomere marks while ke
   assert.doesNotMatch(html, /data-telomere-rule-id="tel_weak"/);
   assert.doesNotMatch(html, /data-telomere-rule-id="tel_its"/);
   assert.match(html, /data-centromere-cen-id="cen"/);
+});
+
+test("assembly main view renders Cen and Tel markers on Reference track members with tooltips and visibility attrs", () => {
+  const state = createState();
+  state.assembly.refTrackMembers = [
+    {
+      assemblyCtgId: 9001,
+      name: "Chr01:1-1000",
+      referenceChrName: "Chr01",
+      segmentStartBp: 1,
+      segmentEndBp: 1000,
+      anchorStart: 1,
+      totalLength: 1000,
+      refOrient: "+",
+      telomereMarks: [
+        {
+          ruleId: "ref_tel_1",
+          motif: "TTTAGGG",
+          minRepeat: 15,
+          repeatCount: 25,
+          startBp: 1,
+          endBp: 175,
+          ctgStart: 1,
+          ctgEnd: 175,
+          strand: "+",
+          provenanceJson: JSON.stringify([{ source: "official", id: "plant_tel", note: "ref telomere" }]),
+        },
+      ],
+      centromereMarks: [
+        {
+          cenId: "ref_cen_1",
+          queryName: "Chr01_cen",
+          startBp: 450,
+          endBp: 550,
+          ctgStart: 450,
+          ctgEnd: 550,
+          strand: "+",
+          alignLength: 101,
+          identity: 98.4,
+          mapq: 60,
+        },
+      ],
+      hits: [],
+    },
+  ];
+  state.assembly.trackView = { showTelomeres: true, showCentromeres: false };
+  const html = renderAssemblyPage(state);
+  assert.match(html, /data-show-telomeres="true" data-show-centromeres="false"/);
+  const refGroup = html.match(/<g[\s\S]*?data-track-role="ref"[\s\S]*?<\/g>\s*<\/g>|<g[^>]*data-track-role="ref"[\s\S]*?data-track-annotation-markers="1"[\s\S]*?<\/g>\s*<\/g>/)?.[0] || "";
+  assert.match(refGroup, /data-telomere-marker="1"[\s\S]*?data-telomere-rule-id="ref_tel_1"[\s\S]*?data-telomere-contig-id="9001"/);
+  assert.match(refGroup, /TTTAGGG\|repeat=25\|range=1-175\|strand=\+\|official: plant_tel: ref telomere/);
+  assert.match(refGroup, /data-centromere-marker="1"[\s\S]*?data-centromere-cen-id="ref_cen_1"[\s\S]*?data-centromere-contig-id="9001"/);
+  assert.match(refGroup, /Chr01_cen\|range=450-550\|identity=98\.4\|strand=\+/);
+
+  // Verify end-markers handles Ref members cleanly when assemblyCtgId is omitted and totalLength is used.
+  const direct = renderEndMarkers({
+    ctg: {
+      totalLength: 1000,
+      telomereMarks: [{ ruleId: "r1", motif: "TTTAGGG", repeatCount: 20, ctgStart: 1, ctgEnd: 140, strand: "+" }],
+      centromereMarks: [{ cenId: "c1", queryName: "cenQ", ctgStart: 400, ctgEnd: 500, strand: "+" }],
+    },
+    rect: { x: 0, width: 200 },
+    y: 10,
+    barHeight: 14,
+    escapeHtml: v => String(v),
+    escapeAttr: v => String(v),
+  });
+  assert.match(direct, /data-telomere-contig-id=""/);
+  assert.match(direct, /data-centromere-contig-id=""/);
+  assert.doesNotMatch(direct, /undefined/);
 });

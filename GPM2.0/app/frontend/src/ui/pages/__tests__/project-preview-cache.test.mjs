@@ -434,3 +434,33 @@ test("multi-row source snapshots and nonzero source lanes cannot reintroduce the
   const lane = structuredClone(value.db.snapshot); lane.cards[0].tracks[0].positioned[0].lane = 1;
   assert.equal(isPreviewSnapshot(lane), false);
 });
+
+test("reference preview marks roundtrip through persistent cache snapshots and merge from overview sources", async () => {
+  const value = fixture();
+  const refMarks = [
+    { kind: "tel", startBp: 1, endBp: 150, ctgStart: 1, ctgEnd: 150 },
+    { kind: "cen", startBp: 900, endBp: 1100, ctgStart: 900, ctgEnd: 1100 },
+  ];
+  value.deps.getProjectOverviewSources = async () => ({
+    chromosomes: [
+      { chrName: "Chr1", chrLength: 2000, refPreviewMarks: refMarks },
+      { chrName: "Chr2", chrLength: 2000 },
+    ],
+  });
+  const first = await load(value);
+  assert.deepEqual(first.cards[0].reference.marks, [
+    { kind: "tel", start: 0, end: 150 },
+    { kind: "cen", start: 899, end: 1100 },
+  ]);
+  assert.equal(first.cards[1].reference.marks, undefined);
+  assert.equal(isPreviewSnapshot(value.db.snapshot), true);
+
+  const corrupt = structuredClone(value.db.snapshot);
+  corrupt.cards[0].reference.marks.push({ kind: "cen", start: 100, end: 99999 });
+  assert.equal(isPreviewSnapshot(corrupt), false);
+
+  value.store = createStore(value.state);
+  const restored = await load(value);
+  assert.equal(restored.cacheSource, "project");
+  assert.deepEqual(restored.cards[0].reference.marks, first.cards[0].reference.marks);
+});
