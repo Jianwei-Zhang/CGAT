@@ -257,3 +257,12 @@ code, pre { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
   background: var(--end-marker-cen-color, #0b62a4);
   opacity: 0.92;
 }
+
+:root[data-animations="off"] *,
+:root[data-animations="off"] *::before,
+:root[data-animations="off"] *::after {
+  transition-duration: 0.01ms !important;
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  scroll-behavior: auto !important;
+}

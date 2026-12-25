@@ -57,6 +57,8 @@ export const APP_SETTINGS_COPY = {
     system: "跟随系统",
     light: "浅色",
     dark: "深色",
+    animations: "界面过渡动画",
+    animationsDesc: "开启主题切换、页面导航、侧边栏与预览展开等动效。",
     trackColorsGroup: "轨道与条带配色",
     trackColorsDesc: "自定义条带颜色，同步应用于深色模式与图片导出。",
     denovoColorMode: "De novo 配色方式",
@@ -156,6 +158,8 @@ export const APP_SETTINGS_COPY = {
     system: "Follow System",
     light: "Light",
     dark: "Dark",
+    animations: "Interface animations",
+    animationsDesc: "Smooth transitions for theme switches, navigation, sidebar, and previews.",
     trackColorsGroup: "Track & Strip Colors",
     trackColorsDesc: "Customize strip colors; adapts to dark mode and figure exports.",
     denovoColorMode: "De novo coloring",
@@ -494,6 +498,15 @@ export function renderSettingsContent(locale, settings = getAppSettings(), activ
               <span class="settings-group-head-hint">${c.themeDesc}</span>
             </div>
             ${renderThemeCards(c, settings.theme)}
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <label class="settings-row-title" for="settings-animations">${c.animations}</label>
+                <p class="settings-row-desc">${c.animationsDesc}</p>
+              </div>
+              <div class="settings-row-control">
+                ${renderSwitch("settings-animations", "animations", settings.animations !== false)}
+              </div>
+            </div>
           </div>
           ${renderTrackColorsGroup(c, settings.trackColors, settings.denovoColorMode)}
           <div class="settings-group">
@@ -941,6 +954,7 @@ export function bindAppSettings(root, {
       const { name, type, value, checked } = target;
       if (type === "checkbox") {
         if (name === "restoreLastWorkspace") save({ restoreLastWorkspace: checked });
+        if (name === "animations") save({ animations: checked });
         if (name === "localViewDefaultPinned") save({ localViewDefaultPinned: checked });
         if (name === "deleteHotkeyEnabled") save({ deleteHotkeyEnabled: checked });
         if (name === "autoCheckUpdates") save({ autoCheckUpdates: checked });

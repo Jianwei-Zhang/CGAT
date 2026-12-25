@@ -1,3 +1,5 @@
+import { areAppAnimationsEnabled } from "../../services/app-settings.js";
+
 const ROUTE_ORDER = new Map([
   ["importer", 0],
   ["workspace", 0],
@@ -14,6 +16,7 @@ const activeAnimations = new WeakMap();
 const navIndicatorBindings = new WeakMap();
 
 export function prefersReducedMotion(win = globalThis.window || globalThis) {
+  if (!areAppAnimationsEnabled()) return true;
   try {
     return win?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
   } catch {

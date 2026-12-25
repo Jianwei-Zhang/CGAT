@@ -280,3 +280,36 @@ test("theme switching runs a center-out circular View Transition and respects pr
     setAppSettings(DEFAULT_APP_SETTINGS, { persist: false, animateTheme: false });
   }
 });
+
+test("animations default on and disabling animations suppresses radial theme reveal and marks root data-animations=off", () => {
+  const root = { dataset: {} };
+  try {
+    assert.equal(DEFAULT_APP_SETTINGS.animations, true);
+    assert.equal(normalizeAppSettings({ animations: "no" }).animations, true);
+    assert.equal(normalizeAppSettings({ animations: false }).animations, false);
+
+    setAppSettings({ ...DEFAULT_APP_SETTINGS, animations: false }, { persist: false, animateTheme: false });
+    applyAppTheme(root, false);
+    assert.equal(root.dataset.animations, "off");
+
+    let startCalls = 0;
+    let applied = 0;
+    const ran = runThemeRadialTransition(() => { applied += 1; }, {
+      doc: {
+        documentElement: { dataset: {}, animate() {} },
+        startViewTransition(cb) { startCalls += 1; cb(); return { ready: Promise.resolve(), finished: Promise.resolve() }; },
+      },
+      win: { innerWidth: 1200, innerHeight: 800 },
+      matchMedia: () => ({ matches: false }),
+    });
+    assert.equal(ran, false);
+    assert.equal(applied, 1);
+    assert.equal(startCalls, 0);
+
+    setAppSettings({ ...DEFAULT_APP_SETTINGS, animations: true }, { persist: false, animateTheme: false });
+    applyAppTheme(root, false);
+    assert.equal(root.dataset.animations, "on");
+  } finally {
+    setAppSettings(DEFAULT_APP_SETTINGS, { persist: false, animateTheme: false });
+  }
+});

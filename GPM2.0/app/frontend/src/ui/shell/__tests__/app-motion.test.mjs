@@ -10,6 +10,8 @@ import {
   syncRouteNavIndicator,
 } from "../app-motion.js";
 import { renderAppBrandLogo } from "../app-shell.js";
+import { renderSettingsContent } from "../app-settings-panel.js";
+import { DEFAULT_APP_SETTINGS, setAppSettings } from "../../../services/app-settings.js";
 
 function createClassList(initial = []) {
   const set = new Set(initial);
@@ -209,7 +211,29 @@ test("playAppLaunchLogoIntro computes center-to-top-left FLIP flight, hides targ
 
 test("shell stylesheet defines sliding route indicator and launch logo intro rules", () => {
   const shellCss = readFileSync(new URL("../../../styles/shell.css", import.meta.url), "utf8");
+  const baseCss = readFileSync(new URL("../../../styles/base.css", import.meta.url), "utf8");
   assert.match(shellCss, /\.route-nav-indicator\s*\{[^}]*transition:\s*transform 240ms/);
   assert.match(shellCss, /\.app-launch-intro\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*pointer-events:\s*none;/);
   assert.match(shellCss, /\.app-brand-logo\.is-launch-hidden\s*\{[^}]*opacity:\s*0;/);
+  assert.match(baseCss, /:root\[data-animations="off"\] \*/);
+});
+
+test("settings animations toggle defaults on and disables route and launch animations when turned off", () => {
+  const zhHtml = renderSettingsContent("zh", DEFAULT_APP_SETTINGS, "appearance");
+  assert.match(zhHtml, /id="settings-animations"[^>]*name="animations"[^>]*checked/);
+  const enOffHtml = renderSettingsContent("en", { ...DEFAULT_APP_SETTINGS, animations: false }, "appearance");
+  assert.match(enOffHtml, /id="settings-animations"[^>]*name="animations"/);
+  assert.doesNotMatch(enOffHtml, /id="settings-animations"[^>]*checked/);
+
+  try {
+    setAppSettings({ ...DEFAULT_APP_SETTINGS, animations: false }, { persist: false, animateTheme: false });
+    const host = {
+      ownerDocument: { defaultView: { matchMedia: () => ({ matches: false }) } },
+      animate() { throw new Error("should not animate when animations setting is off"); },
+    };
+    assert.equal(animateRouteTransition(host, "importer", "assembly"), null);
+    assert.equal(animateAssemblyNavigationEnter(host), null);
+  } finally {
+    setAppSettings(DEFAULT_APP_SETTINGS, { persist: false, animateTheme: false });
+  }
 });

@@ -15,6 +15,7 @@ export const SUBVIEW_TOOLS_PREFS_KEY = "gpm.subviewTools.v1";
 
 export const DEFAULT_APP_SETTINGS = Object.freeze({
   theme: "system",
+  animations: true,
   fontSize: 14,
   graphFontSize: null,
   trackColors: DEFAULT_TRACK_COLOR_OVERRIDES,
@@ -44,6 +45,7 @@ function normalizeImportParallelismSetting(value) {
 export function normalizeAppSettings(value = {}) {
   return {
     theme: ["system", "light", "dark"].includes(value?.theme) ? value.theme : "system",
+    animations: typeof value?.animations === "boolean" ? value.animations : true,
     fontSize: [12, 14, 16, 18].includes(value?.fontSize) ? value.fontSize : 14,
     graphFontSize: [10, 12, 14, 16].includes(value?.graphFontSize) ? value.graphFontSize : null,
     trackColors: normalizeTrackColors(value?.trackColors),
@@ -73,6 +75,7 @@ function readSettings() {
 let current = readSettings();
 export function getAppSettings() { return { ...current, trackColors: { ...current.trackColors } }; }
 export function getDenovoColorMode() { return current.denovoColorMode; }
+export function areAppAnimationsEnabled() { return current.animations !== false; }
 export function setAppSettings(value, { persist = true, animateTheme = true } = {}) {
   const next = normalizeAppSettings(value);
   const trackColorsChanged = !trackColorsEqual(current.trackColors, next.trackColors);
@@ -80,6 +83,7 @@ export function setAppSettings(value, { persist = true, animateTheme = true } = 
   const systemDark = globalThis.matchMedia?.("(prefers-color-scheme: dark)")?.matches ?? false;
   const nextResolvedTheme = resolveAppTheme(next.theme, systemDark);
   const shouldAnimateTheme = animateTheme
+    && next.animations !== false
     && appliedTheme !== null
     && nextResolvedTheme !== appliedTheme;
   // Persist before changing runtime state: storage failures must remain visible to the user.
@@ -140,7 +144,8 @@ export function runThemeRadialTransition(
   } = {},
 ) {
   const root = doc?.documentElement;
-  const reducedMotion = Boolean(matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+  const reducedMotion = !areAppAnimationsEnabled()
+    || Boolean(matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
   if (
     reducedMotion
     || !root
@@ -234,6 +239,7 @@ export function applyAppTheme(root = globalThis.document?.documentElement, syste
   if (root) {
     root.dataset.theme = theme;
     root.dataset.denovoColorMode = current.denovoColorMode;
+    root.dataset.animations = current.animations === false ? "off" : "on";
   }
   applyAppTrackColors(root, theme);
   syncNativeWindowTheme(current.theme);
