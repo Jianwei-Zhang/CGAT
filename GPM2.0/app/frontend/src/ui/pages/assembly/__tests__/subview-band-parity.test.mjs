@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { tooltipFixture } from "../../../__tests__/tooltip-fixture.mjs";
 import { createIdentityRenderState } from "./identity-render-fixture.mjs";
-import { bindBandCanvasRuntime, registerBandCanvasScene } from "../band-canvas-runtime.js";
+import { bindBandCanvasRuntime, registerBandCanvasScene, syncBandCanvasViewport } from "../band-canvas-runtime.js";
 import { readDenseBandRecords, readDenseAnchorScene } from "../subview-dense-hit-runtime.js";
 import { renderAssemblySubviewPanel } from "../render-tracks.js";
 import { renderSubviewInWorker } from "../subview-render-worker.js";
@@ -195,14 +195,28 @@ test("scoped native Local layout patch preserves panel, toolbar and navigation a
   peer.append(panel); panel.append(head, nav, old);
   old.replaceWith = node => { old.remove(); panel.append(node); };
   h.doc.createElement = () => ({ content: { querySelector: selector => selector === ".subview-track-layout" ? next : null } });
-  let bound;
+  let bound, bindOptions;
   const runtime = createAssemblyDomPatchController({
     renderAssemblySubviewPanel: (_state, _store, options) => { assert.equal(options.layoutOnly, true); return "layout"; },
-    bindBandCanvasRuntime: node => { assert.ok(node.isConnected); bound = node; },
+    bindBandCanvasRuntime: (node, options) => { assert.ok(node.isConnected); bound = node; bindOptions = options; },
   });
   runtime.patchSubviewPanelDom(peer, { localViewRootStore: {}, getState: () => ({}) }, { layoutOnly: true });
   assert.deepEqual(panel.children, [head, nav, next]);
   assert.equal(bound, next);
+  assert.equal(bindOptions, undefined);
+});
+
+test("provisional zero-width windowed Canvas repaints at scrollLeft=0 once connected with live clientWidth", () => {
+  const id = registerBandCanvasScene({ width: 14000, height: 100, kind: "subview-track-pair", bands: [{
+    points: [[100, 20], [200, 20], [200, 80], [100, 80]], identityPct: 98,
+    tooltipText: "left-edge", hitKey: "left-1", contigId: 1, tone: "primary",
+  }] });
+  const h = mount({ main: false, script: { "data-track-band-canvas-scene-id": id }, width: 0 });
+  assert.equal(h.draws.length, 1);
+  h.scroll.clientWidth = 1850;
+  h.scroll.scrollLeft = 0;
+  syncBandCanvasViewport(h.scroll);
+  assert.equal(h.draws.length, 2);
 });
 
 for (const mode of ["2-contig", "track-pair", "composition"]) {

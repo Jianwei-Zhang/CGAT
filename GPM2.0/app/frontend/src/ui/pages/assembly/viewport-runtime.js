@@ -1,3 +1,4 @@
+import { syncBandCanvasViewport } from "./band-canvas-runtime.js";
 import {
   areViewportScrollStatesEqual,
   buildFinalPathTrackViewportKey,
@@ -295,6 +296,7 @@ export function createAssemblyViewportController({
         return;
       }
       element.scrollLeft = scrollLeft;
+      syncBandCanvasViewport(element);
     });
   }
 

@@ -1,4 +1,4 @@
-import { removeDensePrimaryBands } from "./band-canvas-runtime.js";
+import { removeDensePrimaryBands, syncBandCanvasViewport } from "./band-canvas-runtime.js";
 
 // Scope popovers now live inside the track header. A same-scope graph/member
 // patch retains scroll/focus by owner key: project for the chromosome picker,
@@ -196,7 +196,9 @@ export function createAssemblyDomPatchController({
       if (!current?.replaceWith || !next) return null;
       current.replaceWith(next);
       livePanel.removeAttribute?.("data-subview-render-incomplete");
-      bindBandCanvasRuntime?.(next, { synchronous: true });
+      // Defer canvas paint to the animation frame (matching Main View) so
+      // layout, scrollLeft restoration, and WebView2 compositing finish first.
+      bindBandCanvasRuntime?.(next);
       return [next];
     }
     const nextPanel = nextContent?.querySelector?.("[data-subview-panel='1']") || null;
@@ -221,7 +223,11 @@ export function createAssemblyDomPatchController({
     });
     if (!replaced.length) return null;
     const nextScroll = livePanel.querySelector(".subview-track-scroll");
-    if (nextScroll) { nextScroll.scrollLeft = scrollLeft; nextScroll.scrollTop = scrollTop; }
+    if (nextScroll) {
+      nextScroll.scrollLeft = scrollLeft;
+      nextScroll.scrollTop = scrollTop;
+      syncBandCanvasViewport(nextScroll);
+    }
     patchGrtResultToastNode(livePanel, nextPanel);
     const liveError = livePanel.querySelector(":scope > .error-text");
     const nextError = nextPanel.querySelector(":scope > .error-text");

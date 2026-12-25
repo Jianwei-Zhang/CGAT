@@ -1,6 +1,6 @@
 import { createSubviewRenderCover, blockSubviewRenderInput } from "./subview-drag-render-preview.js";
 import { createSubviewBackgroundRenderer, prepareSubviewRenderPacket, yieldSubviewRender, disposeSubviewRenderPacket, retireSubviewDragProxies } from "./subview-background-render.js";
-import { bindBandCanvasRuntime, adoptBandCanvasRaster } from "./band-canvas-runtime.js";
+import { bindBandCanvasRuntime, adoptBandCanvasRaster, syncBandCanvasViewport } from "./band-canvas-runtime.js";
 import { getAppSettings } from "../../../services/app-settings.js";
 import { getAssemblyI18n } from "./i18n.js";
 import { resolveCurrentSubviewHistory, formatSubviewHistoryActionLabel } from "./subview-history-state.js";
@@ -136,6 +136,7 @@ export function createSubviewDragRenderController({
                 // Navigation wraps/reparents the layout and restores scroll.
                 // Do this while it is sparse, not after 30,000 nodes exist.
                 needsRebind = onBind(host, store, nextCard) === false;
+                syncBandCanvasViewport(nextScroll);
                 state = store.getState(); // binding may normalize derived viewport preferences
               },
             });

@@ -237,6 +237,7 @@ export function paintBandCanvasScene(canvas, scene, {
 function resolveCanvasWindowForScroll(scene, trackScroll, dpr) {
   // Detached templates and hidden tabs have no measured width. Seed a bounded
   // window and recheck on mount/resize rather than allocating the entire chromosome.
+  const provisional = trackScroll?.clientWidth === 0 || trackScroll?.isConnected === false;
   const viewportWidth = trackScroll?.clientWidth === 0 ? 1200 : Number(trackScroll?.clientWidth || 0);
   const sceneWidth = Number(scene?.width || 0);
   if (!(viewportWidth > 0) || !(sceneWidth > 0)) return null;
@@ -251,9 +252,9 @@ function resolveCanvasWindowForScroll(scene, trackScroll, dpr) {
   const left = Math.max(minBound, Math.floor(viewBoxMinX + scrollLeft - overscan));
   const right = Math.min(maxBound, Math.ceil(viewBoxMinX + scrollLeft + viewportWidth + overscan));
   const width = Math.max(1, right - left);
-  if (canAllocateCanvasBitmap(width, scene?.height, dpr)) return { left, width };
+  if (canAllocateCanvasBitmap(width, scene?.height, dpr)) return { left, width, provisional };
   return canAllocateCanvasBitmap(viewportWidth, scene.height, dpr)
-    ? { left: viewBoxMinX + scrollLeft, width: viewportWidth } : null;
+    ? { left: viewBoxMinX + scrollLeft, width: viewportWidth, provisional } : null;
 }
 
 export function syncBandCanvasViewport(scroll) {
@@ -284,8 +285,8 @@ function ensureWindowedCanvasScrollSync(trackScroll, layer) {
         const guard = !painted || painted.width <= viewportWidth ? 0 : Math.min(240, Math.floor(viewportWidth * 0.2));
         const minBound = viewBoxMinX;
         const maxBound = viewBoxMinX + Number(scene.width || 0);
-        const coveredLeft = painted && (painted.left <= minBound || visibleLeft >= painted.left + guard);
-        const coveredRight = painted && (painted.left + painted.width >= maxBound || visibleRight <= painted.left + painted.width - guard);
+        const coveredLeft = painted && !painted.provisional && (painted.left <= minBound || visibleLeft >= painted.left + guard);
+        const coveredRight = painted && !painted.provisional && (painted.left + painted.width >= maxBound || visibleRight <= painted.left + painted.width - guard);
         if (coveredLeft && coveredRight) continue;
         let nextDrew;
         try { nextDrew = drawTrackBandCanvasLayer(activeLayer, scene, trackScroll); } catch { /* restore SVG below */ }
@@ -352,6 +353,7 @@ function drawTrackBandCanvasLayer(layer, scene, trackScroll = null) {
     ...(windowSpec ? { windowLeft: windowSpec.left, windowWidth: windowSpec.width } : {}),
   });
   if (painted) {
+    painted.provisional = Boolean(windowSpec?.provisional);
     layer.style.overflow = "hidden";
     if (canvas.style) {
       canvas.style.width = `${painted.width}px`;
