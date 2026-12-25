@@ -91,7 +91,7 @@ for (const locale of ["zh", "en"]) {
     assert.match(html, /id="settings-panel-general"[^>]+hidden>/);
   });
 
-  test(`perDataset denovoColorMode updates settings preview, reveals palette swatches, and enables color reset in ${locale}`, () => {
+  test(`perDataset denovoColorMode updates settings preview, reveals palette swatches, marks auxiliary picker auto, and enables color reset in ${locale}`, () => {
     const html = renderSettingsContent(locale, { ...DEFAULT_APP_SETTINGS, denovoColorMode: "perDataset" }, "appearance");
     assert.match(html, /data-settings-radio="denovoColorMode" data-settings-value="perDataset" aria-checked="true"/);
     assert.match(html, /data-settings-track-preview-mode="perDataset"/);
@@ -101,6 +101,11 @@ for (const locale of ["zh", "en"]) {
     assert.match(html, /\[A\] DS4/);
     assert.doesNotMatch(html, /data-settings-denovo-swatches[^>]+hidden>/);
     assert.doesNotMatch(html, /data-settings-reset-track-colors disabled/);
+    assert.match(
+      html,
+      new RegExp(`data-settings-track-color-hex="companion">${APP_SETTINGS_COPY[locale].trackColorCompanionAuto}<`),
+    );
+    assert.doesNotMatch(html, /settings-panel-desc/);
   });
 }
 
