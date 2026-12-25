@@ -113,16 +113,31 @@
   --helper-hint-bg: #fff7ed;
   --helper-hint-border: #f59e0b;
   --helper-hint-text: #92400e;
+  --scrollbar-size: 9px;
+  --scrollbar-track: transparent;
+  --scrollbar-thumb: rgba(100, 116, 139, 0.34);
+  --scrollbar-thumb-hover: rgba(71, 85, 105, 0.54);
+  --scrollbar-thumb-active: rgba(51, 65, 85, 0.72);
 }
 
 * {
   box-sizing: border-box;
 }
 
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+}
+
 body {
   margin: 0;
   background: var(--surface-app);
   color: var(--text-primary);
+}
+
+#app {
+  height: 100%;
 }
 
 h1,

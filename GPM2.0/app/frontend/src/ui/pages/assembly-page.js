@@ -1041,6 +1041,7 @@ function scrollAssemblyToBottomIfRequested(host, store) {
     || routeHost?.querySelector?.("[data-final-path-graph-viewport]")
     || routeHost;
   const scrollContainers = [
+    routeHost?.closest?.(".main-stage"),
     routeHost?.closest?.(".stage-panel"),
     doc?.scrollingElement,
     doc?.documentElement,

@@ -1,22 +1,49 @@
 .desktop-shell {
+  position: relative;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  min-height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
   gap: 6px;
   padding: 8px;
 }
 
+.desktop-shell[data-window-chrome-mode="custom"],
+.desktop-shell[data-window-chrome-mode="macos-overlay"] {
+  gap: 0;
+  padding: 0;
+}
+
+.desktop-shell[data-window-chrome-mode="custom"] {
+  border: 1px solid var(--border-subtle, #dbe3ec);
+}
+
+.desktop-shell[data-window-chrome-mode="custom"][data-window-maximized="true"] {
+  border-width: 0;
+}
+
 .main-stage {
   display: grid;
+  grid-template-rows: minmax(100%, auto);
   align-content: start;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
   gap: 6px;
+}
+
+.desktop-shell[data-window-chrome-mode="custom"] > .main-stage,
+.desktop-shell[data-window-chrome-mode="macos-overlay"] > .main-stage {
+  padding: 6px 6px 8px 8px;
 }
 
 
 .stage-panel {
   /* Project Export's existing outer inset is the shared route boundary. */
   --route-content-inset: 8px;
-  min-height: calc(100vh - 70px);
+  min-height: 100%;
 }
 
 .panel.stage-panel {

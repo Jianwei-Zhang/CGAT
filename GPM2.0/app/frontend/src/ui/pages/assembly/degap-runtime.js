@@ -125,6 +125,7 @@ function scrollDegapJobsToBottom(host, chrName = "") {
     || host?.querySelector?.("[data-degap-panel]")
     || host;
   const scrollContainers = [
+    scrollTarget?.closest?.(".main-stage"),
     scrollTarget?.closest?.(".stage-panel"),
     doc?.scrollingElement,
     doc?.documentElement,

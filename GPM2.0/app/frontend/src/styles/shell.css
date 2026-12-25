@@ -4,6 +4,116 @@
   padding: 6px 10px;
 }
 
+.app-nav[data-window-chrome-mode="custom"],
+.app-nav[data-window-chrome-mode="macos-overlay"] {
+  align-items: center;
+  border-top: 0;
+  border-left: 0;
+  border-right: 0;
+  padding: 5px 8px 5px 10px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.app-nav[data-window-chrome-mode="macos-overlay"] {
+  padding-left: 78px;
+}
+
+.app-nav[data-window-chrome-mode="custom"] > .nav-session-controls {
+  flex-wrap: nowrap;
+}
+
+.app-window-controls-divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: var(--border-subtle, #dbe3ec);
+  flex: 0 0 auto;
+}
+
+.app-window-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.app-window-control {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--control-radius, 5px);
+  background: transparent;
+  color: var(--text-secondary, #334155);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.app-window-control:hover:not(:disabled) {
+  background: var(--surface-muted, #eef2f6);
+  color: var(--text-primary, #1e293b);
+}
+
+.app-window-control:active:not(:disabled) {
+  background: var(--border-subtle, #dbe3ec);
+}
+
+.app-window-control:focus-visible {
+  outline: 2px solid var(--focus-ring, #4f82b5);
+  outline-offset: -2px;
+}
+
+.app-window-control.is-close:hover:not(:disabled) {
+  background: #e81123;
+  color: #ffffff;
+}
+
+.app-window-control.is-close:active:not(:disabled) {
+  background: #c50f1f;
+  color: #ffffff;
+}
+
+.app-window-control-icon {
+  width: 12px;
+  height: 12px;
+  display: block;
+  pointer-events: none;
+}
+
+.app-window-resize-handles {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 90;
+}
+
+.desktop-shell[data-window-maximized="true"] .app-window-resize-handles,
+.desktop-shell[data-window-maximized="true"] .app-window-resize-handle {
+  display: none;
+}
+
+.app-window-resize-handle {
+  position: absolute;
+  pointer-events: auto;
+  background: transparent;
+  user-select: none;
+  touch-action: none;
+}
+
+.app-window-resize-handle.is-north { top: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
+.app-window-resize-handle.is-south { bottom: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
+.app-window-resize-handle.is-west { top: 10px; bottom: 10px; left: 0; width: 5px; cursor: ew-resize; }
+.app-window-resize-handle.is-east { top: 10px; bottom: 10px; right: 0; width: 5px; cursor: ew-resize; }
+.app-window-resize-handle.is-north-west { top: 0; left: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+.app-window-resize-handle.is-north-east { top: 0; right: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+.app-window-resize-handle.is-south-west { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+.app-window-resize-handle.is-south-east { bottom: 0; right: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+
 .route-nav {
   display: inline-flex;
   gap: 3px;

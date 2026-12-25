@@ -117,8 +117,10 @@ function assemblyDomIdentity(state) {
 
 function captureAssemblyScroll(host) {
   const nodes = [...(host?.querySelectorAll?.(".assembly-track-scroll, .subview-window-content") || [])];
+  const mainStage = host?.closest?.(".main-stage");
+  if (mainStage && !nodes.includes(mainStage)) nodes.push(mainStage);
   const page = host?.ownerDocument?.scrollingElement;
-  if (page) nodes.push(page);
+  if (page && !nodes.includes(page)) nodes.push(page);
   return nodes.map(node => ({ node, left: Number(node.scrollLeft) || 0, top: Number(node.scrollTop) || 0 }));
 }
 
