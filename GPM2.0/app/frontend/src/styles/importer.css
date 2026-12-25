@@ -874,6 +874,9 @@
 .project-dataset-role[data-dataset-role="support"] {
   background: var(--ctg-companion-fill); border-color: var(--ctg-companion-stroke); color: var(--ctg-companion-text);
 }
+.project-dataset-role[data-ctg-ds-slot]:not([data-dataset-role="reference"]) {
+  background: var(--ctg-slot-fill); border-color: var(--ctg-slot-stroke); color: var(--ctg-slot-text);
+}
 
 .project-information, .project-path-overview { min-width: 0; }
 .project-path-overview { margin-top: 18px; }

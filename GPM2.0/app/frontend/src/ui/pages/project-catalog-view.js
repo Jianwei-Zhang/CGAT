@@ -3,6 +3,7 @@ import { backboneRoles, projectBackbone } from "../../services/backbone-entry.js
 import { projectIcon } from "./project-icons.js";
 import { clearAssemblySessionCache } from "../shell/assembly-session-cache.js";
 import { isInternalRefinementPatchDataset } from "./assembly/support-dataset-options.js";
+import { contigDatasetSlotAttr, createDatasetColorCatalog } from "./assembly/contig-colors.js";
 import { isOverviewSectionExpanded, toggleOverviewSection } from "./project-overview-sections.js";
 
 const messages = {
@@ -99,14 +100,87 @@ function summarizeCatalogRows(rows, state, l) {
   return parts.join(" · ");
 }
 
-function renderDetails(row, catalog, state) {
+function buildCatalogDatasetColorCatalog(state, catalogDatasets = []) {
+  const projectId = Number(state?.session?.projectId || 0);
+  const project = (state?.initializer?.existingProjects || [])
+    .find((item) => Number(item?.projectId) === projectId);
+  const mergedDatasets = [];
+  const indexByDatasetId = new Map();
+  for (const ds of Array.isArray(state?.initializer?.datasets) ? state.initializer.datasets : []) {
+    const id = Number(ds?.datasetId);
+    if (Number.isSafeInteger(id) && id > 0) indexByDatasetId.set(id, mergedDatasets.length);
+    mergedDatasets.push(ds);
+  }
+  for (const row of Array.isArray(catalogDatasets) ? catalogDatasets : []) {
+    const id = Number(row?.objectId);
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
+    const catalogEntry = {
+      datasetId: id,
+      name: row.originalName || row.displayName || "",
+      displayName: row.displayName || "",
+      originalName: row.originalName || "",
+      role: row.role,
+    };
+    const existingIndex = indexByDatasetId.get(id);
+    if (existingIndex === undefined) {
+      indexByDatasetId.set(id, mergedDatasets.length);
+      mergedDatasets.push(catalogEntry);
+    } else {
+      mergedDatasets[existingIndex] = { ...catalogEntry, ...mergedDatasets[existingIndex] };
+    }
+  }
+  const primaryRow = (Array.isArray(catalogDatasets) ? catalogDatasets : [])
+    .find((row) => row?.role === "primary");
+  const primaryDatasetId = project?.primaryDatasetId ?? primaryRow?.objectId ?? null;
+  const primaryDatasetName = project?.primaryDatasetName
+    || primaryRow?.originalName
+    || primaryRow?.displayName
+    || "";
+  const supportDatasetIds = Array.isArray(project?.supportDatasetIds) && project.supportDatasetIds.length
+    ? project.supportDatasetIds
+    : (Array.isArray(catalogDatasets) ? catalogDatasets : [])
+        .filter((row) => row?.role === "support")
+        .map((row) => row.objectId);
+  const sourceCtgs = (Array.isArray(catalogDatasets) ? catalogDatasets : []).map((row) => ({
+    datasetId: row?.objectId,
+    datasetName: row?.originalName || row?.displayName || "",
+    role: row?.role === "reference" ? "ref" : (row?.role === "primary" ? "primary" : "support"),
+  }));
+  return createDatasetColorCatalog({
+    primaryDatasetId,
+    primaryDatasetName,
+    supportDatasetIds,
+    datasets: mergedDatasets,
+    sourceCtgs,
+  });
+}
+
+function catalogRowDatasetSlotAttr(row, datasetColorCatalog) {
+  if (!row || row.role === "reference" || !datasetColorCatalog) return "";
+  const resolved = datasetColorCatalog.resolve(
+    {
+      datasetId: row.objectId,
+      datasetName: row.originalName || row.displayName || "",
+      role: row.role === "primary" ? "primary" : "companion",
+    },
+    {
+      datasetId: row.objectId,
+      datasetName: row.originalName || row.displayName || "",
+      role: row.role === "primary" ? "primary" : "companion",
+    },
+  );
+  return contigDatasetSlotAttr(resolved.slot, { role: resolved.role });
+}
+
+function renderDetails(row, catalog, state, datasetColorCatalog) {
   const l = labels(state);
   const editor = catalog.editor;
   const busy = catalog.saving || state.importer?.inFlight || state.initializer?.autoPipelineRunning ? "disabled" : "";
   const paths = row.locations || [];
+  const dsSlotAttr = catalogRowDatasetSlotAttr(row, datasetColorCatalog);
   return `<dialog class="project-catalog-dialog" data-catalog-dialog aria-labelledby="catalog-dialog-title" aria-modal="true" tabindex="-1">
     <header class="project-catalog-dialog-head"><h3 id="catalog-dialog-title">${l.details}</h3>
-      <span class="project-dataset-role" data-dataset-role="${escape(row.role)}">${roleLabel(row.role, state, l)}</span>
+      <span class="project-dataset-role" data-dataset-role="${escape(row.role)}"${dsSlotAttr}>${roleLabel(row.role, state, l)}</span>
       <button type="button" data-catalog-close class="button project-icon-button" aria-label="${l.close}" ${busy}>${projectIcon("close")}</button></header>
     <form data-catalog-form class="project-dataset-editor">
       <div class="project-dataset-editor-body">
@@ -130,7 +204,7 @@ function renderDetails(row, catalog, state) {
   </dialog>`;
 }
 
-function renderTable(rows, title, catalog, state) {
+function renderTable(rows, title, catalog, state, datasetColorCatalog) {
   const l = labels(state);
   const columns = [
     { label: l.role, numeric: false },
@@ -151,11 +225,12 @@ function renderTable(rows, title, catalog, state) {
         const editing = catalog.editor?.key === key;
         const disabled = catalog.saving || state.importer?.inFlight || state.initializer?.autoPipelineRunning || (catalog.editor && !editing) ? "disabled" : "";
         const stats = row.statistics || {};
+        const dsSlotAttr = catalogRowDatasetSlotAttr(row, datasetColorCatalog);
         const noteMarkup = row.note
           ? escape(row.note)
           : `<span class="project-dataset-note-dash" aria-hidden="true">—</span><span class="project-dataset-note-placeholder">${escape(l.emptyNote)}</span>`;
         return `<tr data-catalog-object="${escape(key)}">
-          <td><span class="project-dataset-role" data-dataset-role="${escape(row.role)}">${roleLabel(row.role, state, l)}</span></td>
+          <td><span class="project-dataset-role" data-dataset-role="${escape(row.role)}"${dsSlotAttr}>${roleLabel(row.role, state, l)}</span></td>
           <th scope="row"><span class="project-dataset-name">${escape(row.displayName)}</span>${row.derived && row.role !== "derived" ? `<small class="muted">${l.includesDerived}</small>` : ""}</th>
           <td class="numeric">${number(stats.sequenceCount, state)}</td><td class="numeric">${length(stats.totalLengthBp, state)}</td>
           <td class="numeric">${length(stats.n50, state)}</td><td class="numeric">${length(stats.n90, state)}</td>
@@ -181,6 +256,7 @@ export function renderProjectCatalog(state) {
   const datasets = (catalog.data?.datasets || []).filter(
     (row) => !isInternalRefinementPatchDataset(row, refinementDatasetNames),
   );
+  const datasetColorCatalog = buildCatalogDatasetColorCatalog(state, datasets);
   const rows = [...(catalog.data?.references || []), ...datasets];
   const selected = rows.find(row => objectKey(row) === catalog.editor?.key);
   const defaultExpanded = true;
@@ -196,11 +272,11 @@ export function renderProjectCatalog(state) {
       ${summary ? `<span class="project-section-summary" data-app-tooltip="${escape(summary)}" data-app-tooltip-overflow>${escape(summary)}</span>` : ""}
     </header>
     <div id="project-data-catalog-body" class="project-section-body"${expanded ? "" : " hidden"}>
-      ${catalog.data ? renderTable(rows, l.datasets, catalog, state) : `<p role="status" class="muted">${catalog.error ? l.failure : l.loading}</p>`}
+      ${catalog.data ? renderTable(rows, l.datasets, catalog, state, datasetColorCatalog) : `<p role="status" class="muted">${catalog.error ? l.failure : l.loading}</p>`}
       ${catalog.error && !catalog.editor ? `<p class="error-text" role="alert">${escape(catalog.error)}</p>` : ""}
       ${catalog.error && !catalog.editor ? `<button type="button" class="button ghost" data-catalog-retry ${catalog.loading || state.importer?.inFlight || state.initializer?.autoPipelineRunning ? "disabled" : ""}>${l.retry}</button>` : ""}
     </div>
-  </section>${selected ? renderDetails(selected, catalog, state) : ""}`;
+  </section>${selected ? renderDetails(selected, catalog, state, datasetColorCatalog) : ""}`;
 }
 
 export function bindProjectCatalog(host, store, rerender, deps = {}) {
