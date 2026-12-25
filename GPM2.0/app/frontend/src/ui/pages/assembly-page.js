@@ -443,7 +443,8 @@ const {
   getAssemblyI18n,
   normalizeTrackSelectionCtgIds,
   renderAssemblyMainTrackSections,
-  renderAssemblySubviewPanel: (state, store) => renderAssemblySubviewPanelImpl(state, localRenderDeps(store)),
+  renderAssemblySubviewPanel: (state, store, { layoutOnly = false } = {}) =>
+    renderAssemblySubviewPanelImpl(state, { ...localRenderDeps(store), subviewLayoutOnly: layoutOnly }),
 });
 const {
   clearSubviewTrackPairHiddenCtgs,
@@ -1102,6 +1103,7 @@ function createAssemblyPageBindingDeps(options = {}) {
       { rerender: rerenderImpl },
     ),
     toggleMainAlignmentAnchor,
+    toggleSubviewAnchorEdge,
     bindAssemblyContextMenu: (host, store) => bindAssemblyContextMenuImpl(host, store, contextMenuRuntimeDeps),
     bindCtgActions: (host, store) => bindCtgActionsImpl(host, store, {
       ...ctgActionsRuntimeDeps,
@@ -2336,7 +2338,7 @@ function renderCommittedSubviewDrag(host, store, preview) {
   rerenderSubviewPanel(host, store);
 }
 
-function rerenderSubviewPanel(host, store) {
+function rerenderSubviewPanel(host, store, { layoutOnly = false } = {}) {
   subviewDragRenderControllers.get(store)?.cancel();
   const workspace = getSubviewWorkspaceRuntime(store);
   if (!store.localViewRootStore && workspace && store.getState().assembly?.subviewWorkspace) {
@@ -2353,6 +2355,14 @@ function rerenderSubviewPanel(host, store) {
   if (typeof routeHost.querySelector !== "function") {
     rerender(host, store);
     return;
+  }
+  if (layoutOnly) {
+    const layout = patchSubviewPanelDom(routeHost, store, { layoutOnly: true })?.[0];
+    if (layout) {
+      bindAssemblyPage(layout, store, { scope: "subview", rerender: rerenderSubviewPanel });
+      if (store.localViewWindowId) workspace?.markRendered(store.localViewWindowId);
+      return;
+    }
   }
   const replacedNodes = patchSubviewPanelDom(routeHost, store);
   if (!replacedNodes?.length) {
@@ -2922,8 +2932,8 @@ export function __testApplySubviewTrackDragOffset(host, store, offset, options) 
   return applySubviewTrackDragOffset(host, store, offset, options);
 }
 
-export function __testRerenderSubviewPanel(host, store) {
-  return rerenderSubviewPanel(host, store);
+export function __testRerenderSubviewPanel(host, store, options) {
+  return rerenderSubviewPanel(host, store, options);
 }
 
 export function __testRerenderBatchDeleteProgress(host, store) {

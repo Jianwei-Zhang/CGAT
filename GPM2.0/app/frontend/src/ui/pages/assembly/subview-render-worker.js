@@ -1,5 +1,5 @@
 import { normalizeSupportDatasetId } from "./selection-state.js";
-import { paintBandCanvasScene } from "./band-canvas-runtime.js";
+import { paintBandCanvasScene, WINDOWED_CANVAS_MIN_SCENE_WIDTH } from "./band-canvas-runtime.js";
 import { renderAssemblySubviewPanel } from "./render-tracks.js";
 import { getAssemblyI18n } from "./i18n.js";
 import { buildMainTrackDatasetOptions, buildSupportDatasetOptions } from "./support-dataset-options.js";
@@ -15,6 +15,8 @@ export function renderSubviewInWorker(state, { settings, widths, theme = "light"
       ? state.initializer.existingProjects.find(project => Number(project.projectId) === id) || null : null;
   };
   const html = renderAssemblySubviewPanel(state, {
+    // A registry ID would only be valid inside this Worker.
+    registerSubviewScenes: false,
     escapeHtml, escapeAttr: value => escapeHtml(value).replaceAll('"', "&quot;"),
     formatBp: value => `${Number(value || 0).toLocaleString("en-US")} bp`,
     getAssemblyI18n, getCurrentProject,
@@ -33,7 +35,10 @@ export function renderSubviewInWorker(state, { settings, widths, theme = "light"
   if (typeof OffscreenCanvas === "function") {
     for (const [index, match] of [...html.matchAll(/<script[^>]*data-track-band-canvas-scene[^>]*>([\s\S]*?)<\/script>/g)].entries()) {
       try {
-        const sceneText = match[1], scene = JSON.parse(sceneText), canvas = new OffscreenCanvas(1, 1);
+        const sceneText = match[1], scene = JSON.parse(sceneText);
+        // Only the live scroller knows the restored viewport of a wide scene.
+        if (scene.width > WINDOWED_CANVAS_MIN_SCENE_WIDTH) continue;
+        const canvas = new OffscreenCanvas(1, 1);
         const painted = paintBandCanvasScene(canvas, scene, { theme, dpr });
         if (painted) packet.rasters.push({ index, sceneText, scene, theme, dpr,
           left: painted.left, width: painted.width, height: painted.height, bitmap: canvas.transferToImageBitmap() });

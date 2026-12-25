@@ -183,13 +183,22 @@ export function createAssemblyDomPatchController({
   // Local edits update the panel head and plot as sibling replacements. Keeping
   // the mounted panel node prevents WebView2 from flashing the whole window and
   // preserves the scroll container until its replacement is ready.
-  function patchSubviewPanelDom(host, store) {
+  function patchSubviewPanelDom(host, store, { layoutOnly = false } = {}) {
     const routeHost = store.localViewRootStore
       ? host?.closest?.("[data-local-view-window]") || host
       : host?.closest?.("#route-host") || host;
     const livePanel = routeHost?.querySelector?.("[data-subview-panel='1']") || null;
     if (!livePanel || typeof renderAssemblySubviewPanel !== "function") return null;
-    const nextContent = createRenderedContent(routeHost, renderAssemblySubviewPanel(store.getState(), store));
+    const nextContent = createRenderedContent(routeHost, renderAssemblySubviewPanel(store.getState(), store, { layoutOnly }));
+    if (layoutOnly) {
+      const current = livePanel.querySelector(".subview-track-layout");
+      const next = nextContent?.querySelector?.(".subview-track-layout");
+      if (!current?.replaceWith || !next) return null;
+      current.replaceWith(next);
+      livePanel.removeAttribute?.("data-subview-render-incomplete");
+      bindBandCanvasRuntime?.(next, { synchronous: true });
+      return [next];
+    }
     const nextPanel = nextContent?.querySelector?.("[data-subview-panel='1']") || null;
     if (!nextPanel) return null;
     const selectors = [".subview-panel-head", ":scope > .subview-candidate-row", ".subview-alignment-card"];

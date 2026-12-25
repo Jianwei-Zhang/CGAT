@@ -1,4 +1,4 @@
-import { createBandZoomPreview } from "./band-canvas-runtime.js";
+import { createBandZoomPreview, syncBandCanvasViewport, WINDOWED_CANVAS_MIN_SCENE_WIDTH } from "./band-canvas-runtime.js";
 import { resolveMainAlignmentContextTarget } from "./main-alignment-anchors.js";
 import { hideAppTooltips } from "../../app-tooltip-runtime.js";
 import { bindDelegatedDelayedFloatingClose, cancelDelayedFloatingClose } from "../floating-menu-runtime.js";
@@ -223,8 +223,7 @@ function createController(root, store, window) {
     const rerender = role === "primary" ? controller.deps.rerenderAssemblyMainTab : controller.deps.rerenderSubviewPanel;
     controller.applyingRange = true;
     try {
-      if (role === "primary") rerender?.(root, store, { layoutOnly: true });
-      else rerender?.(root, store);
+      rerender?.(root, store, { layoutOnly: true });
     } finally { controller.applyingRange = false; }
     if (controller.gesture?.role === role) controller.gesture.scroll = scrollFor(role);
     const settlePass = Number(options.settlePass || 0);
@@ -250,6 +249,7 @@ function createController(root, store, window) {
     if (metrics && currentScroll) {
       const px = (range.start - metrics.windowStartBp) * metrics.innerWidth / metrics.domainSpanBp - metrics.viewboxMinX;
       currentScroll.scrollLeft = fullRange ? 0 : Math.max(0, px);
+      syncBandCanvasViewport(currentScroll);
     }
     sync(role);
     if (focusSelector) {
@@ -290,13 +290,18 @@ function createController(root, store, window) {
       applyRange(pending.role, pending.range, pending.options);
     }
   }
+  function previewEnabled(role, scroll) {
+    return role === "primary" ? scroll?.dataset.mainBandRendering === "dense"
+      : role === "subview" && (scroll?.dataset.subviewBandRendering === "dense"
+        || scroll?.scrollWidth > WINDOWED_CANVAS_MIN_SCENE_WIDTH);
+  }
   function previewRange() {
     controller.frame = null;
     const pending = controller.pending;
     if (!pending) return;
     const { role, scroll, key, range } = pending;
     if (!root.isConnected || key !== contextKey(role) || scroll !== scrollFor(role)) return clearPending();
-    if (role !== "primary" || scroll.dataset.mainBandRendering !== "dense") return flushPending();
+    if (!previewEnabled(role, scroll)) return flushPending();
     if (!preview) {
       const geometry = geometryFor(role);
       const layers = [...scroll.querySelectorAll("[data-track-band-canvas-layer], svg.assembly-track-svg")]
@@ -319,9 +324,11 @@ function createController(root, store, window) {
   function queueRange(role, range, options = {}) {
     if (controller.pending && controller.pending.role !== role) flushPending();
     const scroll = scrollFor(role);
-    controller.pending = { role, range, options, scroll, key: contextKey(role) };
+    const key = contextKey(role);
+    if (controller.pending && (controller.pending.scroll !== scroll || controller.pending.key !== key)) clearPending();
+    controller.pending = { role, range, options, scroll, key };
     if (controller.frame === null) controller.frame = requestFrame(previewRange);
-    if (!controller.gesture && scroll?.dataset.mainBandRendering === "dense") {
+    if (!controller.gesture && previewEnabled(role, scroll)) {
       clearTimeout(idleCommit);
       idleCommit = setTimeout(flushPending, 90);
     }
@@ -468,7 +475,8 @@ function createController(root, store, window) {
     const tap = gesture.anchor?.edge && !gesture.moved && gesture.scroll === scrollFor(gesture.role)
       && Math.abs(event.clientX - gesture.clientX) < 3 && Math.abs((event.clientY || 0) - gesture.clientY) < 3;
     endGesture();
-    if (tap) void controller.deps.toggleMainAlignmentAnchor?.(root, store, gesture.anchor);
+    if (tap && gesture.role === "subview") void controller.deps.toggleSubviewAnchorEdge?.(root, store, gesture.anchor);
+    else if (tap) void controller.deps.toggleMainAlignmentAnchor?.(root, store, gesture.anchor);
   }
   function onPointerCancel(event) { if (event.pointerId === controller.gesture?.pointerId) endGesture(true); }
   // Capture the cancellable DOM menu event on custom navigation surfaces,
@@ -496,8 +504,14 @@ function createController(root, store, window) {
     const geometry = geometryFor(role), scroll = scrollFor(role);
     if (!geometry || !scroll) return;
     event.preventDefault(); event.stopPropagation();
-    const anchor = role === "primary" && kind === "pan" && plot === scroll
-      ? resolveMainAlignmentContextTarget(event.target) : null;
+    let anchor = null;
+    if (kind === "pan" && plot === scroll) {
+      if (role === "primary") anchor = resolveMainAlignmentContextTarget(event.target);
+      else {
+        const node = event.target.closest('[data-subview-anchor-kind="evidence"][data-subview-anchor-hit-key]');
+        if (node) anchor = { hitKey: node.getAttribute("data-subview-anchor-hit-key"), edge: node.getAttribute("data-subview-anchor-edge") };
+      }
+    }
     controller.gesture = { role, kind, scroll, anchor, clientY: event.clientY || 0, pointerId: event.pointerId, clientX: event.clientX,
       scrollLeft: scroll.scrollLeft, ...geometry, axisWidth: Math.max(1, controller.roles[role].bar.querySelector("[data-view-nav-axis]").clientWidth), moved: false };
     // Capture stays on the stable route host, so its cursor must own the gesture too.

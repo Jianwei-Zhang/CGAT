@@ -204,6 +204,9 @@ export function bindFinalPathGraphDrag(host, store, deps = {}) {
     const baseLeft = Number(segment.dataset.finalPathBaseLeft ?? left);
     if (!wrap || !Number.isFinite(left) || !Number.isFinite(baseLeft)) return;
     event.preventDefault();
+    // The preview mutates only SVG paths. Pause picking against the committed
+    // scene until cancellation restores them or rerender installs a new scene.
+    segment.ownerSVGElement?.setAttribute?.("data-fp-segment-drag", "1");
     const startX = event.clientX, startY = event.clientY;
     const scrollLeft = Number(wrap.scrollLeft || 0);
     const label = resolveGraphSegmentDisplayLabel(segment, segmentId);
@@ -260,6 +263,7 @@ export function bindFinalPathGraphDrag(host, store, deps = {}) {
       preview(shift);
     }
     function detach() {
+      segment.ownerSVGElement?.removeAttribute?.("data-fp-segment-drag");
       win?.removeEventListener?.("pointermove", move, true);
       win?.removeEventListener?.("pointerup", up, true);
       win?.removeEventListener?.("pointercancel", cancel, true);

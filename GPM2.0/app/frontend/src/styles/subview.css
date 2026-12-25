@@ -880,11 +880,12 @@
 [data-zoom-preview="1"] .track-sticky-label-layer { display: none; }
 [data-zoom-preview="1"] .track-ctg-label.is-sticky-hidden { display: inline; }
 
-[data-zoom-preview="1"] .main-dense-hit-surface,
+[data-zoom-preview="1"] .subview-dense-hit-surface,
 .is-track-drag-preview .main-dense-hit-surface {
   pointer-events: none;
 }
 
+[data-zoom-preview="1"] [data-subview-dense-hover-proxy="1"],
 [data-zoom-preview="1"] [data-main-dense-hover-proxy="1"],
 .is-track-drag-preview [data-main-dense-hover-proxy="1"] {
   display: none;
@@ -905,13 +906,15 @@
 }
 
 .is-subview-track-drag-preview [data-track-band-canvas-scene-kind="subview-ctg"],
-.is-subview-track-drag-preview [data-track-band-canvas-scene-kind="subview-track-pair"] {
+.is-subview-track-drag-preview [data-track-band-canvas-scene-kind="subview-track-pair"],
+.is-subview-track-drag-preview [data-track-band-canvas-scene-kind="subview-composition"] {
   visibility: hidden;
 }
 
 /* Dense mode keeps the raster visible if a gesture Canvas cannot be allocated. */
 .is-subview-track-drag-preview[data-subview-band-rendering="dense"]:not(.is-subview-band-canvas-drag-preview) [data-track-band-canvas-scene-kind="subview-ctg"],
-.is-subview-track-drag-preview[data-subview-band-rendering="dense"]:not(.is-subview-band-canvas-drag-preview) [data-track-band-canvas-scene-kind="subview-track-pair"] {
+.is-subview-track-drag-preview[data-subview-band-rendering="dense"]:not(.is-subview-band-canvas-drag-preview) [data-track-band-canvas-scene-kind="subview-track-pair"],
+.is-subview-track-drag-preview[data-subview-band-rendering="dense"]:not(.is-subview-band-canvas-drag-preview) [data-track-band-canvas-scene-kind="subview-composition"] {
   visibility: visible;
 }
 

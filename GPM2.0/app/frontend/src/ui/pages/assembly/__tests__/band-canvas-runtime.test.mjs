@@ -321,7 +321,8 @@ test("deep Main canvas culls outside its overscan, repaints on scroll and binds 
   scrollNode.scrollLeft = 19500; listeners[0]();
   assert.deepEqual(draws(), [66, 1050]);
   assert.equal(canvas.style.width, "2500px");
-  assert.equal(canvas.style.transform, "translateX(18750px)");
+  assert.equal(canvas.style.left, "18750px");
+  assert.equal(canvas.style.transform, "");
   scrollNode.scrollLeft = 49000; listeners[0](); listeners[0]();
   assert.deepEqual(draws(), [66, 1050, 1700]);
   assert.equal(listeners.length, 1);

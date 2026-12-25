@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createSubviewBandCanvasDragPreview, compileBandDragBitmapRuns, bindBandCanvasRuntime } from "../band-canvas-runtime.js";
+import { registerBandCanvasScene, createSubviewBandCanvasDragPreview, compileBandDragBitmapRuns, bindBandCanvasRuntime } from "../band-canvas-runtime.js";
 import { resolveAlignmentBandStyle, resolveDarkAlignmentBandStyle } from "../alignment-band-style.js";
 
 function fixture({ count = 1, dark = false, contextAvailable = true, clip = false } = {}) {
@@ -275,5 +275,22 @@ for (const reason of ["theme", "scene", "points", "identity", "hit-key", "bitmap
     } finally {
       globalThis.devicePixelRatio = previousDpr; globalThis.requestAnimationFrame = previousRequest;
     }
+  });
+}
+
+for (const key of ["compositionEntityKey", "entityKey"]) {
+  test(`registered composition drag uses ${key} to distinguish fragments with the same contig ID`, () => {
+    const f = fixture({ count: 0 });
+    const id = registerBandCanvasScene({ bands: ["first", "second"].map(topEntityKey => ({
+      topEntityKey, topContigId: 11, points: [[10, 20], [20, 20], [30, 60], [10, 60]],
+    })) });
+    const layer = { querySelector: () => ({ dataset: { trackBandCanvasSceneId: id }, textContent: "" }) };
+    const svg = { querySelectorAll: () => [], querySelector: () => null };
+    f.scroll.querySelector = selector => selector === "[data-track-band-canvas-layer='1']" ? layer : svg;
+    const handle = f.create({ denseTargets: [{ slot: "top", contigId: 11, [key]: "second" }] });
+    handle.draw(20, [0, 0, 100, 80]);
+    assert.deepEqual(f.paints.at(-2).points, [[10, 20], [20, 20], [30, 60], [10, 60]]);
+    assert.deepEqual(f.paints.at(-1).points, [[30, 20], [40, 20], [30, 60], [10, 60]]);
+    handle.restore();
   });
 }

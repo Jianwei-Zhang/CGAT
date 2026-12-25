@@ -21,7 +21,7 @@ function fixture() {
     const scroll = node(), layout = node(), card = node();
     scroll.parentElement = layout; card.layout = layout;
     scroll.querySelector = selector => selector === "[data-subview-band-drag-canvas]" && f.canvas !== false ? node() : null;
-    scroll.querySelectorAll = selector => selector === "[data-track-band-proxy='1']" ? Array(1000).fill(null) : [];
+    scroll.querySelectorAll = selector => selector === "polygon[data-track-band-proxy='1']" ? Array(1000).fill(null) : [];
     card.scroll = scroll;
     card.querySelector = selector => selector === ".subview-track-scroll" ? scroll : null;
     card.replaceWith = next => { card.isConnected = false; f.card = next; };

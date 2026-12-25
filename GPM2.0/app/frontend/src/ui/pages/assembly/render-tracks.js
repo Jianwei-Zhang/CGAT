@@ -216,6 +216,8 @@ function createRenderTracksRenderer(deps = {}) {
     resolveTrackHitDisplayReversed,
     resolveTrackRenderableHits,
   } = createAssemblySubviewRenderer({
+    registerSubviewScenes: deps.registerSubviewScenes,
+    layoutOnly: deps.subviewLayoutOnly,
     escapeAttr,
     escapeHtml,
     formatBpInterval,
@@ -759,6 +761,7 @@ function createRenderTracksRenderer(deps = {}) {
 }
 
   function renderAssemblySubviewPanel(state) {
+    if (deps.subviewLayoutOnly) return renderSingleSubviewPanel(state);
     return renderSubviewWorkspace(state, getAssemblyI18n(state).subview, renderSingleSubviewPanel);
   }
 

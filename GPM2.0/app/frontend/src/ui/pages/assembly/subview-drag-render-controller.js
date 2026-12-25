@@ -52,7 +52,7 @@ export function createSubviewDragRenderController({
     const denseBands = scroll?.getAttribute?.("data-subview-band-rendering") === "dense";
     if (!preview?.prepareCommit || !supported() || !scroll
       || !scroll.querySelector("[data-subview-band-drag-canvas]")
-      || (!denseBands && (scroll.querySelectorAll?.("[data-track-band-proxy='1']")?.length || 0) < 1000)) return null;
+      || (!denseBands && (scroll.querySelectorAll?.("polygon[data-track-band-proxy='1']")?.length || 0) < 1000)) return null;
     if (active) cancel();
     const initial = store.getState(), document = panel.ownerDocument;
     const marker = document.createElement("div");

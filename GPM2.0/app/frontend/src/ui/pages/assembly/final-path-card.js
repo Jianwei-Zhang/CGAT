@@ -1,3 +1,4 @@
+import { registerFinalPathDenseScene } from "./final-path-dense-hit-runtime.js";
 import { createSegmentMarkerProjector, filterTerminalMarksOnSpan, isDisplayableTelomereMark, markerBarRect, markerCheckboxes, markerColors, markerVisibilityAttrs } from "./end-marker-projection.js";
 import { buildCentromereMarkerTooltip, buildTelomereMarkerTooltip } from "./end-markers.js";
 import { buildFinalPathTooltip, describeFinalPathRefinement } from "./final-path-presentation.js";
@@ -1521,7 +1522,11 @@ export function renderFinalPathGraph({
           return `<path class="${batch.className}" data-fp-ref-batch="1" data-fp-ref-batch-count="${batch.count}" data-fp-ref-direction="${batch.direction}" data-fp-ref-segment-indices="${segmentIndices}" d="${batch.d}" ${batch.svgAttrs} pointer-events="none" />`;
         })
         .join("");
-      refRibbonNodes = `<g class="final-path-ref-ribbons is-dense" data-final-path-ref-ribbons="1" data-final-path-ref-mode="dense" data-final-path-ref-count="${renderShapes.shapes.length}">${batchNodes}</g>`;
+      const sceneId = registerFinalPathDenseScene(renderShapes.shapes, indices);
+      refRibbonNodes = `<g class="final-path-ref-ribbons is-dense" data-final-path-ref-ribbons="1" data-final-path-ref-mode="dense" data-final-path-ref-count="${renderShapes.shapes.length}" data-fp-ref-scene-id="${sceneId}">
+        ${batchNodes}
+        <rect class="final-path-dense-hit-surface" data-final-path-dense-hit-surface="1" x="0" y="${graphMetrics.ribbonTopY}" width="${renderInnerWidth}" height="${graphMetrics.barY - graphMetrics.ribbonTopY}" fill="transparent" pointer-events="all" aria-hidden="true" />
+      </g>`;
     } else {
       const polygonNodes = renderShapes.shapes
         .map((shape) => {
@@ -1544,14 +1549,7 @@ export function renderFinalPathGraph({
     } else if (referenceView.status === "error") {
       statusNotes.push(String(referenceLabels.error || "Failed to load reference synteny evidence"));
     } else {
-      if (renderShapes.mode === "dense") {
-        statusNotes.push(
-          String(referenceLabels.denseSummary || "Rendered {shown} synteny ribbons in {batches} batches ({total} total)")
-            .replace("{shown}", String(renderShapes.shapes.length))
-            .replace("{total}", String(bandResult.totalAlignmentBands + bandResult.directRefBands))
-            .replace("{batches}", String(renderShapes.batches.length)),
-        );
-      } else if (bandResult.totalAlignmentBands === 0 && bandResult.directRefBands === 0 && bandResult.queryCount > 0) {
+      if (bandResult.totalAlignmentBands === 0 && bandResult.directRefBands === 0 && bandResult.queryCount > 0) {
         statusKind = "empty";
         statusNotes.push(String(referenceLabels.empty || "No reference alignment evidence for the current path"));
       } else if (bandResult.totalAlignmentBands > 0 && bandResult.visibleAlignmentBands === 0 && bandResult.directRefBands === 0) {
