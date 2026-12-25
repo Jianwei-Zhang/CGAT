@@ -1,5 +1,5 @@
 import { alignmentBandTooltipMetrics } from "./alignment-band-style.js";
-import { distanceToSegment, eventPoint, setDenseBandColors, topBandAt } from "./dense-band-geometry.js";
+import { distanceToSegment, eventPoint, resolveBandHoverStroke, setDenseBandColors, topBandAt } from "./dense-band-geometry.js";
 import { formatBandPointsAttr, resolveMainBandHitKey, resolveMainBandAnchors } from "./main-alignment-anchors.js";
 
 export const DENSE_MAIN_BAND_THRESHOLD = 400;
@@ -107,13 +107,10 @@ function paintMainBandHoverProxy(surface, record) {
       svg.append(proxy);
     }
   }
-  const strokeColor = record?.tone === "companion"
-    ? "rgba(124, 100, 64, 0.88)"
-    : "rgba(46, 86, 127, 0.88)";
   proxy.setAttribute("class", `subview-dense-hover-proxy${record?.tone === "companion" ? " is-companion" : ""}`);
   proxy.setAttribute("points", formatBandPointsAttr(record?.points));
   proxy.setAttribute("fill", "none");
-  proxy.setAttribute("stroke", strokeColor);
+  proxy.setAttribute("stroke", resolveBandHoverStroke(record?.tone));
   proxy.setAttribute("stroke-width", "2");
   proxy.style.display = "";
 }

@@ -1,5 +1,37 @@
 import { resolveAlignmentBandStyle, resolveDarkAlignmentBandStyle } from "./alignment-band-style.js";
 
+export const BAND_HOVER_STROKE_PRIMARY = "rgba(46, 86, 127, 0.88)";
+export const BAND_HOVER_STROKE_COMPANION = "rgba(124, 100, 64, 0.88)";
+
+export function resolveBandHoverStroke(tone) {
+  return tone === "companion" ? BAND_HOVER_STROKE_COMPANION : BAND_HOVER_STROKE_PRIMARY;
+}
+
+// Local and Final Path each have one surface per ribbon layer. Keep the
+// outline in that layer, below the contig bars and out of pointer picking.
+export function paintDenseHoverProxy(surface, record, attribute) {
+  const svg = surface.ownerSVGElement;
+  if (!svg?.ownerDocument?.createElementNS) return;
+  const layer = surface.parentNode || surface.parentElement || svg;
+  let proxy = layer.querySelector?.(`[${attribute}="1"]`);
+  if (!proxy) {
+    proxy = svg.ownerDocument.createElementNS("http://www.w3.org/2000/svg", "polygon");
+    proxy.setAttribute(attribute, "1");
+    proxy.setAttribute("aria-hidden", "true");
+    proxy.setAttribute("pointer-events", "none");
+    proxy.setAttribute("fill", "none");
+    proxy.setAttribute("stroke-width", "2");
+    if (surface.insertAdjacentElement) surface.insertAdjacentElement("afterend", proxy);
+    else if (layer.append) layer.append(proxy);
+    else svg.append(proxy);
+  }
+  proxy.setAttribute("class", `subview-dense-hover-proxy${record?.tone === "companion" ? " is-companion" : ""}`);
+  proxy.setAttribute("points", Array.isArray(record.points) ? record.points.map(([x, y]) => `${x},${y}`).join(" ") : "");
+  proxy.setAttribute("stroke", resolveBandHoverStroke(record?.tone));
+  proxy.style.display = "";
+  return proxy;
+}
+
 const SPATIAL_BIN_PX = 64;
 const indices = new WeakMap();
 

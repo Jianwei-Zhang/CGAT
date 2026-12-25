@@ -1,4 +1,5 @@
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { bindAssemblyViewNavigation, unbindAssemblyViewNavigation } from "../view-navigation-runtime.js";
 import { viewNavText } from "../view-navigation-ui.js";
@@ -838,7 +839,7 @@ function denseLayers(h, role) {
   const { scroll } = h.views[role];
   const layers = [{ style: { transform: "", transformOrigin: "" } }, { style: { transform: "", transformOrigin: "" } }];
   scroll.dataset[role === "primary" ? "mainBandRendering" : "subviewBandRendering"] = "dense";
-  scroll.querySelectorAll = () => layers;
+  scroll.querySelectorAll = selector => selector === "svg.assembly-track-svg" ? [layers[1]] : layers;
   return layers;
 }
 
@@ -848,18 +849,23 @@ for (const role of ["primary", "subview"]) {
     const commits = [];
     h.deps[role === "primary" ? "rerenderAssemblyMainTab" : "rerenderSubviewPanel"] = (_root, _store, options) => commits.push(options);
     const initial = view.selection.style.width;
+    const label = { style: { transform: "", transformOrigin: "", visibility: "" }, getAttribute: key => key === "x" ? "24" : null };
+    layers[1].querySelectorAll = () => [label];
     try {
       for (let i = 0; i < 4; i++) {
         h.root.emit("wheel", h.event(view.scroll, { ctrlKey: true, deltaY: -24 })); h.flush();
         assert.equal(h.writes, 0);
         assert.match(layers[0].style.transform, /translate3d.*scaleX/);
         assert.equal(layers[1].style.transform, layers[0].style.transform);
+        const inverse = 1 / Number(layers[1].style.transform.match(/scaleX\((.+)\)/)[1]);
+        assertTextMatrix(label, [inverse, 0, 0, 1, 24 * (1 - inverse), 0]);
       }
       assert.ok(parseFloat(view.selection.style.width) < parseFloat(initial));
       await new Promise(resolve => setTimeout(resolve, 125));
       assert.deepEqual(commits, [{ layoutOnly: true }]);
       assert.equal(h.writes, 1);
       assert.equal(layers[0].style.transform, "");
+      assert.deepEqual(label.style, { transform: "", transformOrigin: "", visibility: "" });
       assert.equal(view.scroll.dataset.zoomPreview, undefined);
     } finally { h.dispose(); }
   });
@@ -885,6 +891,94 @@ for (const role of ["primary", "subview"]) {
       } finally { h.dispose(); }
     });
   }
+}
+
+function assertTextMatrix(node, expected) {
+  const values = node.style.transform.match(/^matrix\((.*)\)$/)[1].split(",").map(Number);
+  assert.equal(values.length, 6);
+  values.forEach((value, i) => assert.ok(Math.abs(value - expected[i]) < 1e-9, `${value} != ${expected[i]}`));
+}
+
+test("zoom preview keeps SVG strokes at screen width", () => {
+  const css = readFileSync(new URL("../../../../styles/subview.css", import.meta.url), "utf8");
+  assert.match(css, /\[data-zoom-preview="1"\] svg :is\(rect, line, polygon, polyline, path\)\s*\{\s*vector-effect:\s*non-scaling-stroke;/);
+});
+
+for (const role of ["primary", "subview"]) {
+  test(`${role} zoom measures once, counter-scales labels, culls overflow and restores on ${role === "primary" ? "release" : "cancel"}`, () => {
+    const h = harness(), layers = denseLayers(h, role), { scroll, bar } = h.views[role];
+    const svg = layers[1];
+    const barGroup = { querySelector: () => ({ getAttribute: name => name === "width" ? "70" : null }) };
+    let reads = 0;
+    const texts = [];
+    function text(classes, x, anchor = "start", width = 20) {
+      const node = {
+        style: { transform: "", transformOrigin: "", visibility: "visible" },
+        classList: { contains: name => classes.split(" ").includes(name) },
+        getAttribute(name) {
+          reads++;
+          return { x, y: 10, "text-anchor": anchor, "data-subview-label-slot": "top" }[name];
+        },
+        closest: selector => selector.includes(".track-ctg-group") && role === "primary" ? barGroup : null,
+        getComputedTextLength() {
+          assert.equal(scroll.dataset.zoomPreview, "1", "sticky labels must be visible before measurement");
+          reads++;
+          return width;
+        },
+      };
+      texts.push(node);
+      return node;
+    }
+    const inline = text("track-ctg-label is-sticky-hidden", 50, "middle", 40);
+    const outside = text("track-ctg-label is-outside", 50, "middle", 55);
+    const fits = text("track-ctg-label", 100);
+    const rotated = text("track-slot-badge", 10);
+    rotated.style = { transform: "translateX(5px)", transformOrigin: "4px 2px", visibility: "" };
+    const last = text("track-tick-label", 100, "end");
+    const end = text("track-tick-label", 75, "end");
+    const middle = text("track-tick-label", 60, "middle");
+    const first = text("track-tick-label", 0);
+    const masked = text("track-ctg-label", 10);
+    masked.closest = selector => selector.includes("mask") ? {} : null;
+    masked.getComputedTextLength = () => assert.fail("masked text must not be measured");
+    const originals = texts.map(node => ({ ...node.style }));
+    svg.querySelectorAll = selector => { assert.equal(selector, "text"); reads++; return texts; };
+    svg.querySelector = selector => selector === '[data-subview-track-slot="top"]' ? barGroup : null;
+    svg.getCTM = () => ({ a: 2, b: 0, c: 0, d: 2, e: 10, f: 20 });
+    // A 90-degree parent turns the screen's x counter-scale into a local y counter-scale.
+    rotated.parentNode = { getCTM: () => ({ a: 0, b: 2, c: -2, d: 0, e: 30, f: 60 }) };
+    rotated.getCTM = () => { reads++; return { ...rotated.parentNode.getCTM(), f: 70 }; };
+    fits.getCTM = () => { throw new Error("no CTM"); };
+    inline.parentNode = { getCTM: () => ({ a: 0, b: 0, c: 0, d: 0, e: 0, f: 0 }) };
+    inline.getCTM = svg.getCTM;
+    const edge = { dataset: { viewNavEdge: "right" }, closest(selector) {
+      return selector === "[data-view-navigation]" ? bar : selector === "[data-view-nav-edge]" ? this : null;
+    } };
+    const move = clientX => { h.win.emit("pointermove", h.event(h.root, { clientX })); h.flush(); };
+    try {
+      h.root.emit("pointerdown", h.event(edge));
+      move(350); // 500 bp -> 800 bp: scale 0.625, 43.75px bar, 40px label + 6px padding.
+      const initialReads = reads;
+      assert.ok(Math.abs(Number(svg.style.transform.match(/scaleX\((.+)\)/)[1]) - 0.625) < 1e-9);
+      assert.equal(inline.style.transformOrigin, "0 0");
+      assertTextMatrix(inline, [1.6, 0, 0, 1, -30, 0]);
+      assert.equal(inline.style.visibility, "hidden");
+      assert.equal(outside.style.visibility, "visible");
+      assert.equal(fits.style.visibility, "visible");
+      assert.deepEqual([first, middle, end, last].map(node => node.style.visibility), ["visible", "hidden", "hidden", "visible"]);
+      assertTextMatrix(rotated, [1, 0, 0, 1.6, 5, -6]);
+      assert.deepEqual(masked.style, originals.at(-1));
+      move(75); // zoom in: all original visibilities must return before the gesture ends.
+      assertTextMatrix(inline, [0.5, 0, 0, 1, 25, 0]);
+      assertTextMatrix(rotated, [1, 0, 0, 0.5, 5, 5]);
+      assert.deepEqual(texts.map(node => node.style.visibility), originals.map(style => style.visibility));
+      move(350);
+      assert.equal(reads, initialReads);
+      h.win.emit(role === "primary" ? "pointerup" : "pointercancel", h.event(h.root, { clientX: 350 }));
+      assert.deepEqual(texts.map(node => node.style), originals);
+      assert.equal(scroll.dataset.zoomPreview, undefined);
+    } finally { h.dispose(); }
+  });
 }
 
 for (const change of ["chromosome", "subview", "dispose"]) {

@@ -1,4 +1,5 @@
 import { createBandZoomPreview, syncBandCanvasViewport, WINDOWED_CANVAS_MIN_SCENE_WIDTH } from "./band-canvas-runtime.js";
+import { fullRangeTextMatrix, IDENTITY_MATRIX, inverseMatrix, multiplyMatrix } from "./full-range-drag-geometry.js";
 import { resolveMainAlignmentContextTarget } from "./main-alignment-anchors.js";
 import { hideAppTooltips } from "../../app-tooltip-runtime.js";
 import { bindDelegatedDelayedFloatingClose, cancelDelayedFloatingClose } from "../floating-menu-runtime.js";
@@ -30,6 +31,84 @@ const localViewOwner = node => {
 };
 const navigationRoot = host => localViewOwner(host) || host?.closest?.("#route-host") || host;
 const scrollSelector = (role) => `.assembly-track-scroll[data-track-role='${role}']`;
+
+function readZoomCTM(node, invert = false) {
+  try {
+    const matrix = node?.getCTM?.();
+    if (!matrix) return null;
+    const { a, b, c, d, e, f } = matrix;
+    const values = [a, b, c, d, e, f];
+    if (!values.every(Number.isFinite)) return null;
+    return invert ? inverseMatrix(values) : values;
+  } catch {
+    return null;
+  }
+}
+
+function inlineBarWidth(svg, node) {
+  if (!node.classList?.contains?.("track-ctg-label") || node.classList.contains("is-outside")) return 0;
+  let group = node.closest?.(".track-ctg-group, .subview-track-ctg-group, [data-subview-rect-width]");
+  // Pairwise Local labels are painted after the anchor lines, outside the bar groups.
+  if (!group) {
+    const slot = node.getAttribute("data-subview-label-slot");
+    if (slot === "top" || slot === "bottom") group = svg.querySelector?.(`[data-subview-track-slot="${slot}"]`);
+  }
+  const bar = group?.querySelector?.("rect.track-ctg, rect.track-reference-member, rect.track-reference-bar");
+  return Number(bar?.getAttribute?.("width") || 0);
+}
+
+// Read the unprojected SVG once per gesture. All subsequent label updates
+// use these snapshots, including for rotated text and translated groups.
+function captureZoomTexts(svg) {
+  const labels = [], ticks = [];
+  const svgInverse = readZoomCTM(svg, true);
+  for (const node of svg.querySelectorAll?.("text") || []) {
+    if (node.closest?.("defs, clipPath, mask")) continue;
+    const { style } = node;
+    const x = Number(node.getAttribute("x") || 0), y = Number(node.getAttribute("y") || 0);
+    const matrix = svgInverse && readZoomCTM(node);
+    const group = node.parentNode || node.parentElement || svg;
+    const groupCTM = matrix && group !== svg && readZoomCTM(group);
+    const parent = groupCTM ? multiplyMatrix(svgInverse, groupCTM) : IDENTITY_MATRIX;
+    let original = null;
+    if (matrix && (group === svg || groupCTM)) {
+      try {
+        original = multiplyMatrix(inverseMatrix(parent), multiplyMatrix(svgInverse, matrix));
+      } catch { /* singular parent: use the x anchor */ }
+    }
+    const textWidth = typeof node.getComputedTextLength === "function" ? Number(node.getComputedTextLength() || 0) : 0;
+    const textAnchor = node.getAttribute("text-anchor") || "start";
+    const tick = node.classList?.contains?.("track-tick-label");
+    (tick ? ticks : labels).push({
+      style, transform: style.transform, transformOrigin: style.transformOrigin, visibility: style.visibility,
+      x, y, parent, original, textWidth, barWidth: inlineBarWidth(svg, node), tick,
+      leftOffset: textAnchor === "end" ? -textWidth : textAnchor === "middle" ? -textWidth / 2 : 0,
+    });
+  }
+  return labels.concat(ticks.sort((a, b) => a.x - b.x));
+}
+
+function projectZoomTexts(texts, scale) {
+  const inverse = 1 / scale;
+  let lastRight = -Infinity;
+  for (const { style, x, y, original, parent, barWidth, textWidth, tick, leftOffset, visibility } of texts) {
+    style.transformOrigin = "0 0";
+    style.transform = original
+      ? `matrix(${fullRangeTextMatrix(original, parent, x, y, scale).join(",")})`
+      : `matrix(${inverse},0,0,1,${x * (1 - inverse)},0)`;
+    let hidden = false;
+    if (scale < 1 && textWidth > 0) {
+      if (tick) {
+        const left = x * scale + leftOffset;
+        hidden = left < lastRight + 8;
+        if (!hidden) lastRight = left + textWidth;
+      } else if (barWidth > 0) {
+        hidden = barWidth * scale < textWidth + 6;
+      }
+    }
+    style.visibility = hidden ? "hidden" : visibility;
+  }
+}
 
 // One controller per route host: partial main/local replacement must not add gesture owners.
 export function bindAssemblyViewNavigation(host, store, deps = {}) {
@@ -277,6 +356,13 @@ function createController(root, store, window) {
         style.transform = transform;
         style.transformOrigin = transformOrigin;
       }
+      for (const texts of preview.textGroups) {
+        for (const { style, transform, transformOrigin, visibility } of texts) {
+          style.transform = transform;
+          style.transformOrigin = transformOrigin;
+          style.visibility = visibility;
+        }
+      }
       preview.bands?.restore();
       delete preview.scroll.dataset.zoomPreview;
       preview = null;
@@ -307,14 +393,17 @@ function createController(root, store, window) {
       const layers = [...scroll.querySelectorAll("[data-track-band-canvas-layer], svg.assembly-track-svg")]
         .map(({ style }) => ({ style, transform: style.transform, transformOrigin: style.transformOrigin }));
       if (!geometry || !layers.length) return flushPending();
-      preview = { scroll, geometry, layers, bands: createBandZoomPreview(scroll) };
       hideAppTooltips(root);
+      // Reveal sticky-hidden SVG labels before measuring their glyphs.
       scroll.dataset.zoomPreview = "1";
+      const textGroups = [...scroll.querySelectorAll("svg.assembly-track-svg")].map(captureZoomTexts);
+      preview = { scroll, geometry, layers, textGroups, bands: createBandZoomPreview(scroll) };
     }
     const { geometry, layers } = preview;
     const scale = geometry.range.span / range.span;
     const shift = scroll.scrollLeft * (1 - scale) + (geometry.range.start - range.start) * scale / geometry.bpPerPx;
     preview.bands?.update(scale, shift);
+    for (const texts of preview.textGroups) projectZoomTexts(texts, scale);
     for (const { style } of layers) {
       style.transformOrigin = "0 0";
       style.transform = `translate3d(${shift}px,0,0) scaleX(${scale})`;

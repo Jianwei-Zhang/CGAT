@@ -122,6 +122,31 @@ for (const mode of ["2-contig", "track-pair", "composition"]) {
   });
 }
 
+test("Local dense hover follows the surface below bars and reuses the outline for both tones", () => {
+  const bands = ["primary", "companion"].map((tone, i) => ({
+    tone, tooltipText: tone, points: [[20, 20], [80, 20], [80, 60], [20, 60]].map(([x, y]) => [x + 100 * i, y]),
+  }));
+  const h = mount({ text: JSON.stringify({ width: 1200, height: 100, bands }) });
+  const bar = h.create("rect", { class: "track-ctg" }, {}, true);
+  h.svg.append(bar);
+  h.surface.insertAdjacentElement = (where, node) => {
+    assert.equal(where, "afterend");
+    h.svg.append(node, bar);
+  };
+  h.fire("pointermove", 50, 40);
+  const proxy = h.svg.querySelector("[data-subview-dense-hover-proxy]");
+  assert.deepEqual(h.svg.children, [h.surface, proxy, bar]);
+  assert.equal(proxy.getAttribute("stroke"), "rgba(46, 86, 127, 0.88)");
+  assert.equal(proxy.getAttribute("stroke-width"), "2");
+  assert.equal(proxy.getAttribute("fill"), "none");
+  h.doc.documentElement.dataset = { theme: "dark" };
+  h.fire("pointermove", 150, 40);
+  assert.equal(proxy.getAttribute("stroke"), "rgba(124, 100, 64, 0.88)");
+  assert.ok(proxy.classList.contains("is-companion"));
+  assert.equal(proxy.getAttribute("points"), "120,20 180,20 180,60 120,60");
+  assert.deepEqual(h.svg.children, [h.surface, proxy, bar]);
+});
+
 for (const kind of ["main-track", "subview-ctg", "subview-track-pair", "subview-composition"]) {
   test(`${kind}: detached 200k scene mounts and picks a crossing with both ends outside a 1200px viewport at DPR 2`, t => {
     const original = globalThis.devicePixelRatio;

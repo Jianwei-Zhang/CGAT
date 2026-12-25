@@ -1,6 +1,8 @@
 // Apply only to a detached export clone. Live objects use app-owned tooltips.
 export function restoreSvgTooltipTitles(clone) {
-  for (const node of clone.querySelectorAll("[data-final-path-dense-hit-surface], [data-subview-dense-hit-surface], [data-main-dense-hit-surface], [data-subview-dense-hover-proxy], [data-main-dense-hover-proxy]")) node.remove();
+  const transient = "[data-final-path-dense-hit-surface], [data-subview-dense-hit-surface], [data-main-dense-hit-surface], "
+    + "[data-final-path-dense-hover-proxy], [data-subview-dense-hover-proxy], [data-main-dense-hover-proxy]";
+  for (const node of clone.querySelectorAll(transient)) node.remove();
   for (const group of clone.querySelectorAll("[data-fp-ref-scene-id]")) group.removeAttribute("data-fp-ref-scene-id");
   const restored = new Set();
   const restore = (node, text) => {
