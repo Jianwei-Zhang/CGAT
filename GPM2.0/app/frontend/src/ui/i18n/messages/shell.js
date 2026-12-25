@@ -23,6 +23,11 @@ export const zh = {
   routeNotFound: "未找到页面：{route}",
   routeRenderFailed: "页面渲染失败",
   currentRoute: "当前页面：{route}",
+  windowControls: "窗口控制",
+  windowMinimize: "最小化",
+  windowMaximize: "最大化",
+  windowRestore: "还原窗口",
+  windowClose: "关闭窗口",
 };
 
 export const en = {
@@ -50,4 +55,9 @@ export const en = {
   routeNotFound: "Page not found: {route}",
   routeRenderFailed: "Page render failed",
   currentRoute: "Current page: {route}",
+  windowControls: "Window Controls",
+  windowMinimize: "Minimize",
+  windowMaximize: "Maximize",
+  windowRestore: "Restore",
+  windowClose: "Close",
 };

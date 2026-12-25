@@ -3,6 +3,7 @@ import { getMessages } from "../i18n/index.js";
 import { getAppliedAppTheme, getAppSettings, resolveAppTheme, setAppSettings, subscribeAppTheme } from "../../services/app-settings.js";
 import { projectIcon } from "../pages/project-icons.js";
 import { requestAppNotice } from "./app-dialog.js";
+import { getWindowChromeMode, renderWindowChromeControls, renderWindowResizeHandles } from "./app-window-chrome.js";
 
 function isDarkTheme() {
   return (getAppliedAppTheme() || resolveAppTheme(getAppSettings().theme,
@@ -70,10 +71,19 @@ export function renderAppShell(state) {
   const labels = getMessages(locale, "shell");
   const dark = isDarkTheme(), themeLabel = themeToggleLabel(labels, dark);
   const settingsTooltip = labels.settingsShortcut.replace("{shortcut}", settingsShortcutLabel());
+  const chromeMode = getWindowChromeMode();
+  const shellChromeAttrs = chromeMode === "custom"
+    ? ' data-window-chrome-mode="custom" data-window-maximized="false"'
+    : chromeMode === "macos-overlay"
+      ? ' data-window-chrome-mode="macos-overlay"'
+      : "";
+  const navChromeAttrs = chromeMode !== "none"
+    ? ` data-window-chrome-mode="${chromeMode}" data-tauri-drag-region`
+    : "";
 
   return `
-    <div class="desktop-shell">
-      <nav class="panel app-nav">
+    <div class="desktop-shell"${shellChromeAttrs}>
+      <nav class="panel app-nav"${navChromeAttrs}>
         <nav class="route-nav">
           <button class="route-button" data-route="importer">${labels.workspaceRoute}</button>
           <button class="route-button" data-route="assembly">${labels.assembly}</button>
@@ -81,14 +91,14 @@ export function renderAppShell(state) {
         ${renderAssemblyNavigation(state)}
         <div class="nav-session-controls">
           <button type="button" class="button app-shell-icon-button app-theme-toggle" data-app-theme-toggle data-app-tooltip="${themeLabel}" aria-label="${themeLabel}" aria-pressed="${dark}">${projectIcon(dark ? "sun" : "moon")}</button>
-          <button type="button" class="button app-shell-icon-button app-settings-button" data-app-settings data-app-tooltip="${settingsTooltip}" aria-label="${labels.settings}" aria-haspopup="dialog">${projectIcon("settings")}<span class="app-settings-update-dot" data-shell-update-dot hidden aria-hidden="true"></span></button>
+          <button type="button" class="button app-shell-icon-button app-settings-button" data-app-settings data-app-tooltip="${settingsTooltip}" aria-label="${labels.settings}" aria-haspopup="dialog">${projectIcon("settings")}<span class="app-settings-update-dot" data-shell-update-dot hidden aria-hidden="true"></span></button>${renderWindowChromeControls(labels, chromeMode)}
         </div>
       </nav>
       <main class="main-stage">
         <section class="panel stage-panel">
           <div id="route-host"></div>
         </section>
-      </main>
+      </main>${renderWindowResizeHandles(chromeMode)}
     </div>
   `;
 }

@@ -379,7 +379,12 @@ export function bindFinalPathAppendDrag(host, store, deps) {
     if (!isCurrent()) { cancel(); return; }
     const point = gesture.point;
     const targetDoc = point?.document;
-    const scroller = targetDoc && (gesture.target?.surface?.closest?.(".stage-panel") || targetDoc.scrollingElement);
+    const scroller = targetDoc && (
+      gesture.target?.surface?.closest?.(".main-stage")
+      || targetDoc.querySelector?.(".main-stage")
+      || gesture.target?.surface?.closest?.(".stage-panel")
+      || targetDoc.scrollingElement
+    );
     const rect = scroller === targetDoc?.scrollingElement
       ? { top: 0, bottom: targetDoc?.defaultView?.innerHeight } : scroller?.getBoundingClientRect();
     if (rect && scroller) {

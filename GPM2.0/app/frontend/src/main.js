@@ -22,6 +22,7 @@ import { createStore } from "./state/store.js";
 import { flushAssemblyProjectState, selectAssemblyChromosome } from "./ui/pages/assembly-page.js";
 import { openProjectWorkspace as openWorkspace } from "./services/project-session.js";
 import { bindAppShellUpdateIndicator, bindAppThemeToggle, renderAppShell } from "./ui/shell/app-shell.js";
+import { bindAppWindowChrome, syncAppWindowChromeLocale } from "./ui/shell/app-window-chrome.js";
 import { registerRoutes, renderCurrentRoute } from "./ui/shell/router.js";
 import {
   migrateWorkspaceHistoryToArrivalOrder,
@@ -478,6 +479,7 @@ function applyGlobalLanguageChange(root, storeRef, locale) {
   storeRef.setState(next);
   if (previous.activeRoute === "assembly") {
     patchLocaleMarkup(root, renderAppShell(previous), renderAppShell(next));
+    syncAppWindowChromeLocale(root, { getLocale: () => storeRef.getState().locale });
     const routeHost = root.querySelector("#route-host");
     patchLocaleMarkup(routeHost, renderAssemblyPage(previous), renderAssemblyPage(next));
     retagAssemblyDomLocale(routeHost, next);
@@ -661,6 +663,7 @@ function appendWorkspaceHistory(workspacePath, projectName = "") {
 
 function bindSettings(root, storeRef) {
   bindShellSelects(root);
+  bindAppWindowChrome(root, { getLocale: () => storeRef.getState().locale });
   bindAppThemeToggle(root, { getLocale: () => storeRef.getState().locale });
   bindAppShellUpdateIndicator(root, updater);
   return bindAppSettings(root, {
