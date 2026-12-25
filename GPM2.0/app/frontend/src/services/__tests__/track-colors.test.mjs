@@ -145,10 +145,15 @@ test("denovoColorMode normalization, >10 dataset wraparound, and slot 0 primary 
   assert.ok(seenWrap.size >= 9, "wrapped auxiliary slots remain visually distinct");
 
   // All 10 built-in CVD-safe dataset slots pass WCAG AA (>= 4.5:1) text contrast in both light and dark themes,
-  // and stay well separated from borderless Tel (#b33f4a / #d65a66) and Cen (#0f766e / #14b8a6) markers.
+  // maintain calm moderate saturation (C* <= 25, HSL S <= 0.52), and stay clearly separated from CVD-safe
+  // borderless Tel (#b84323 / #fb923c) and Cen (#0b62a4 / #38bdf8) markers (which themselves stay clearly distinct under CVD).
   const toLinear = (v) => {
     const c = v / 255;
     return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const fromLinear = (c) => {
+    const clamped = Math.max(0, Math.min(1, c));
+    return (clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * (clamped ** (1 / 2.4)) - 0.055) * 255;
   };
   const luminance = (hex) => {
     const [r, g, b] = hexToRgb(hex).map(toLinear);
@@ -159,31 +164,52 @@ test("denovoColorMode normalization, >10 dataset wraparound, and slot 0 primary 
     const lb = luminance(b);
     return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
   };
-  const lab = (hex) => {
-    const [r, g, b] = hexToRgb(hex).map(toLinear);
+  const cvdMatrices = {
+    normal: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+    deut: [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]],
+    prot: [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]],
+    trit: [[1.255528, -0.076749, -0.178779], [-0.078411, 0.930809, 0.147602], [0.004733, 0.691367, 0.303900]],
+  };
+  const lab = (hex, mode = "normal") => {
+    const [lr, lg, lb] = hexToRgb(hex).map(toLinear);
+    const m = cvdMatrices[mode];
+    const [r, g, b] = [
+      toLinear(fromLinear(m[0][0] * lr + m[0][1] * lg + m[0][2] * lb)),
+      toLinear(fromLinear(m[1][0] * lr + m[1][1] * lg + m[1][2] * lb)),
+      toLinear(fromLinear(m[2][0] * lr + m[2][1] * lg + m[2][2] * lb)),
+    ];
     const f = (t) => (t > 0.008856 ? t ** (1 / 3) : 7.787 * t + 16 / 116);
     const x = f((0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047);
     const y = f((0.2126729 * r + 0.7151522 * g + 0.0721750 * b) / 1.00000);
     const z = f((0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883);
     return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
   };
-  const deltaE = (hexA, hexB) => {
-    const a = lab(hexA);
-    const b = lab(hexB);
+  const deltaE = (hexA, hexB, mode = "normal") => {
+    const a = lab(hexA, mode);
+    const b = lab(hexB, mode);
     return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
   };
+  for (const mode of ["normal", "deut", "prot", "trit"]) {
+    assert.ok(deltaE("#0b62a4", "#b84323", mode) >= 70, `light Cen vs Tel distinct under ${mode}`);
+    assert.ok(deltaE("#38bdf8", "#fb923c", mode) >= 90, `dark Cen vs Tel distinct under ${mode}`);
+  }
   for (let slot = 0; slot < DENOVO_DATASET_SLOT_COUNT; slot += 1) {
     const light = deriveDenovoDatasetSlotColors(slot, { dark: false });
     const dark = deriveDenovoDatasetSlotColors(slot, { dark: true });
     assert.ok(ratio(light.fill, light.text) >= 4.5, `slot ${slot} light contrast >= 4.5`);
     assert.ok(ratio(dark.fill, dark.text) >= 4.5, `slot ${slot} dark contrast >= 4.5`);
-    const [hue] = rgbToHsl(...hexToRgb(light.fill));
-    assert.ok(!(hue >= 305 || hue <= 28), `slot ${slot} hue ${hue.toFixed(1)} avoids Tel red/rose/coral range`);
-    assert.ok(!(hue >= 130 && hue <= 195), `slot ${slot} hue ${hue.toFixed(1)} avoids Cen teal/green range`);
-    assert.ok(deltaE(light.fill, "#b33f4a") >= 55, `slot ${slot} light fill clear of Tel marker`);
-    assert.ok(deltaE(light.fill, "#0f766e") >= 44, `slot ${slot} light fill clear of Cen marker`);
-    assert.ok(deltaE(dark.fill, "#d65a66") >= 40, `slot ${slot} dark fill clear of Tel marker`);
-    assert.ok(deltaE(dark.fill, "#14b8a6") >= 48, `slot ${slot} dark fill clear of Cen marker`);
+    const [, sat] = rgbToHsl(...hexToRgb(light.fill));
+    const [, labA, labB] = lab(light.fill);
+    const chroma = Math.hypot(labA, labB);
+    assert.ok(sat <= 0.52, `slot ${slot} HSL saturation ${sat.toFixed(2)} stays calm (<= 0.52)`);
+    assert.ok(chroma <= 25, `slot ${slot} CIELAB chroma ${chroma.toFixed(1)} stays calm (<= 25)`);
+    if (slot > 0) assert.ok(chroma >= 12, `slot ${slot} CIELAB chroma ${chroma.toFixed(1)} stays distinct (>= 12)`);
+    for (const mode of ["normal", "deut", "prot"]) {
+      assert.ok(deltaE(light.fill, "#b84323", mode) >= 38, `slot ${slot} light fill clear of Tel (${mode})`);
+      assert.ok(deltaE(light.fill, "#0b62a4", mode) >= 38, `slot ${slot} light fill clear of Cen (${mode})`);
+      assert.ok(deltaE(dark.fill, "#fb923c", mode) >= 34, `slot ${slot} dark fill clear of Tel (${mode})`);
+      assert.ok(deltaE(dark.fill, "#38bdf8", mode) >= 35, `slot ${slot} dark fill clear of Cen (${mode})`);
+    }
   }
 });
 

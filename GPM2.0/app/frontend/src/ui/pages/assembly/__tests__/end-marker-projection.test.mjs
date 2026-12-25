@@ -86,8 +86,8 @@ test("markerBarRect enforces a 6px minimum visible width bounded by bar width an
   const baseCss = readFileSync(new URL("../../../../styles/base.css", import.meta.url), "utf8");
   const assemblyCss = readFileSync(new URL("../../../../styles/assembly.css", import.meta.url), "utf8");
   const previewCss = readFileSync(new URL("../../../../styles/project-preview.css", import.meta.url), "utf8");
-  assert.match(baseCss, /--end-marker-tel-color:\s*#b33f4a;/);
-  assert.match(baseCss, /--end-marker-cen-color:\s*#0f766e;/);
+  assert.match(baseCss, /--end-marker-tel-color:\s*#b84323;/);
+  assert.match(baseCss, /--end-marker-cen-color:\s*#0b62a4;/);
   assert.doesNotMatch(assemblyCss, /\.track-telomere-marker\.is-rule-/);
   assert.match(assemblyCss, /\.track-telomere-marker\s*\{[^}]*fill:\s*var\(--end-marker-tel-color/);
   assert.match(assemblyCss, /\.track-telomere-marker\s*\{[^}]*stroke:\s*none;/);

@@ -1557,7 +1557,7 @@
 [data-show-centromeres="false"] [data-path-mark="cen"] { display: none; }
 
 .track-telomere-marker {
-  fill: var(--end-marker-tel-color, #b33f4a);
+  fill: var(--end-marker-tel-color, #b84323);
   stroke: none;
   opacity: 0.92;
   pointer-events: all;
@@ -1574,7 +1574,7 @@
 }
 
 .track-centromere-marker {
-  fill: var(--end-marker-cen-color, #0f766e);
+  fill: var(--end-marker-cen-color, #0b62a4);
   stroke: none;
   opacity: 0.92;
   pointer-events: all;
@@ -1583,11 +1583,11 @@
 }
 
 [data-path-mark="tel"] {
-  fill: var(--end-marker-tel-color, #b33f4a);
+  fill: var(--end-marker-tel-color, #b84323);
 }
 
 [data-path-mark="cen"] {
-  fill: var(--end-marker-cen-color, #0f766e);
+  fill: var(--end-marker-cen-color, #0b62a4);
 }
 
 .track-centromere-marker:hover {

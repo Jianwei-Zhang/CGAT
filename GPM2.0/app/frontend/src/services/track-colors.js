@@ -10,15 +10,15 @@ export const DEFAULT_DENOVO_COLOR_MODE = "role";
 
 export const DENOVO_DATASET_BASE_COLORS = Object.freeze([
   "#d2dfef", // Slot 0 ([P] Primary — respects trackColors.primary override)
-  "#e7c47e", // Slot 1 (Warm Honey Amber — CVD & Cen/Tel-safe)
-  "#a890ea", // Slot 2 (Lavender Indigo — CVD & Cen/Tel-safe)
-  "#e5e2d1", // Slot 3 (Warm Ivory Parchment — CVD & Cen/Tel-safe)
-  "#dfacec", // Slot 4 (Soft Wisteria Orchid — CVD & Cen/Tel-safe)
-  "#8d9ddd", // Slot 5 (Cornflower Periwinkle — CVD & Cen/Tel-safe)
-  "#e7c9a6", // Slot 6 (Warm Apricot Sand — CVD & Cen/Tel-safe)
-  "#b3cfe6", // Slot 7 (Pale Sky Blue — CVD & Cen/Tel-safe)
-  "#d9cab5", // Slot 8 (Warm Sandstone — CVD & Cen/Tel-safe)
-  "#c2c0e3", // Slot 9 (Dusty Lilac — CVD & Cen/Tel-safe)
+  "#e0cca3", // Slot 1 (Warm Sand — calm moderate-saturation, CVD & Cen/Tel-safe)
+  "#c6bce6", // Slot 2 (Soft Lavender — calm moderate-saturation, CVD & Cen/Tel-safe)
+  "#b7d7b7", // Slot 3 (Soft Sage — calm moderate-saturation, CVD & Cen/Tel-safe)
+  "#d7b7d3", // Slot 4 (Soft Dusty Mauve — calm moderate-saturation, CVD & Cen/Tel-safe)
+  "#dbb499", // Slot 5 (Soft Warm Clay — calm moderate-saturation, CVD & Cen/Tel-safe)
+  "#add0e1", // Slot 6 (Soft Powder Sky — calm moderate-saturation, CVD & Cen/Tel-safe)
+  "#e8e0c9", // Slot 7 (Warm Parchment Ivory — calm moderate-saturation, CVD & Cen/Tel-safe)
+  "#acb8d8", // Slot 8 (Soft Periwinkle Slate — calm moderate-saturation, CVD & Cen/Tel-safe)
+  "#d6a8b0", // Slot 9 (Soft Rose-Clay — calm moderate-saturation, CVD & Cen/Tel-safe)
 ]);
 
 export const DENOVO_DATASET_SLOT_COUNT = DENOVO_DATASET_BASE_COLORS.length;

@@ -138,7 +138,7 @@ export function createSegmentMarkerProjector(ctgs = []) {
 
 export const DEFAULT_END_MARKER_MIN_WIDTH_PX = 6;
 export const markerFields = { cen: "showCentromeres", tel: "showTelomeres" };
-export const markerColors = { tel: "#b33f4a", cen: "#0f766e" };
+export const markerColors = { tel: "#b84323", cen: "#0b62a4" };
 export function markerVisibilityAttrs(prefs) {
   return `data-show-centromeres="${prefs?.showCentromeres !== false}" data-show-telomeres="${prefs?.showTelomeres !== false}"`;
 }
