@@ -274,6 +274,7 @@ import {
 import {
   areViewportScrollStatesEqual,
   buildFinalPathTrackViewportKey,
+  buildMainTrackViewportKey,
   normalizeViewportScrollState,
 } from "./assembly/scroll-position-state.js";
 import {
@@ -2130,7 +2131,11 @@ function rerenderAssemblyForDatasetSwitch(host, store) {
       });
     }
   }
-  markNextTrackAutoFocusSuppressed();
+  // Only a changed viewport key consumes the one-shot suppression. A primary-only
+  // switch keeps its key and must not suppress the next chromosome focus.
+  if (buildMainTrackViewportKey(store.getState()) !== assemblyPageSession.lastTrackViewportKey) {
+    assemblyPageSession.suppressNextTrackAutoFocus = true;
+  }
   bindAssemblyPage(patchedLayout, store, {
     scope: "main",
     rerender: rerenderAssemblyForDatasetSwitch,
