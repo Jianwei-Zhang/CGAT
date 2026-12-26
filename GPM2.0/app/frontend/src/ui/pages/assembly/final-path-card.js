@@ -4,6 +4,7 @@ import { buildCentromereMarkerTooltip, buildTelomereMarkerTooltip } from "./end-
 import { buildFinalPathTooltip, describeFinalPathRefinement } from "./final-path-presentation.js";
 import { contigDatasetSlotAttr, createDatasetColorCatalog } from "./contig-colors.js";
 import { FINAL_PATH_SEGMENT_MIN_WIDTH_PX, resolveFinalPathVisualLayouts } from "./final-path-visual-layout.js";
+import { renderFilterField, renderToolbarGroup } from "./toolbar-groups.js";
 import { renderViewTickControl } from "./view-navigation-ui.js";
 import { renderTrackIdentity, resolveTrackRoleTooltips } from "./track-identity.js";
 import {
@@ -15,8 +16,10 @@ import { estimateGraphTextWidth, getGraphFontSize } from "../../../services/app-
 import {
   DEFAULT_MAX_TICK_COUNT,
   DEFAULT_MIN_TICK_UNIT_KB,
-  MAX_TICK_COUNT_OPTIONS,
-  MIN_TICK_UNIT_KB_OPTIONS,
+  ALIGNMENT_LENGTH_OPTIONS,
+  IDENTITY_PCT_OPTIONS,
+  isNonzeroHighlightTrackPrefField,
+  normalizeNonNegativeInt,
   normalizePositiveInt,
   resolveTickBpFromScale,
   resolveTrackInnerWidthFromScale,
@@ -448,10 +451,10 @@ function renderTrackNumberInput({
   openOptionLabel = "",
   value,
   options,
-  extraComboFieldAttr = "",
-  inputFieldAttr = "",
+  allowZero = false,
 }) {
-  const normalized = normalizePositiveInt(value) ?? 1;
+  const normalizedRaw = allowZero ? normalizeNonNegativeInt(value) : normalizePositiveInt(value);
+  const normalized = normalizedRaw ?? (allowZero ? 0 : 1);
   const menuId = `${id}-menu`;
   const optionButtons = options
     .map((optionValue) => {
@@ -460,10 +463,8 @@ function renderTrackNumberInput({
       return `<button type="button" class="assembly-track-combo-option${active}" data-track-combo-option data-track-combo-value="${optionValue}" role="option" aria-selected="${selected}">${escapeHtml(String(optionValue))}</button>`;
     })
     .join("");
-  const inputFieldMarkup = inputFieldAttr ? ` ${inputFieldAttr}="${escapeAttr(field)}"` : "";
-  const extraComboFieldMarkup = extraComboFieldAttr ? ` ${extraComboFieldAttr}="${escapeAttr(field)}"` : "";
   return `
-    <div class="assembly-track-combo" data-track-combo-field="${escapeAttr(field)}"${extraComboFieldMarkup}>
+    <div class="assembly-track-combo" data-track-combo-field="${escapeAttr(field)}">
       <input
         id="${id}"
         class="assembly-track-combo-input"
@@ -472,7 +473,7 @@ function renderTrackNumberInput({
         pattern="[0-9]*"
         value="${escapeAttr(String(normalized))}"
         autocomplete="off"
-        ${inputFieldMarkup}
+        ${isNonzeroHighlightTrackPrefField(field) ? `data-track-nonzero="${normalized > 0}"` : ""}
         aria-controls="${escapeAttr(menuId)}"
         aria-expanded="false"
       >
@@ -532,67 +533,34 @@ function renderFinalPathHistoryControls({ escapeAttr, history = null, i18n = {},
 }
 
 function renderFinalPathHeadControls({
-  escapeAttr,
-  escapeHtml,
-  ariaLabel,
-  labels,
-  trackControls,
-  historyControls = "",
-  exportMenu = "",
-  restoreAction = "",
-  extraComboFieldAttr = "",
-  inputFieldAttr = "",
-  idPrefix = "final-path-track",
+  escapeAttr, escapeHtml, i18n, fullTitle, graph, showFilter, trackControls, historyControls, restoreAction,
 }) {
+  const labels = i18n.trackControls || {};
+  const scope = { scope: "finalPath" };
+  const markerControls = graph ? `
+    <span class="end-marker-controls" role="group" aria-label="${escapeAttr(labels.markerDisplay || "Markers")}">
+      ${markerCheckboxes(trackControls, labels, escapeHtml)}
+    </span>` : "";
+  const filterField = (field, id, label, hint, options, allowZero = false) => renderFilterField(
+    id, label, hint || label, renderTrackNumberInput({
+      escapeAttr, escapeHtml, field, id, label, options, allowZero, value: trackControls[field],
+      openOptionLabel: (labels.openOptionCandidates || "Open {label} candidates").replace("{label}", label),
+    }),
+  );
+  const filters = graph && showFilter ? [
+    renderViewTickControl(trackControls, i18n, "finalPathTrackView", true),
+    filterField("alignmentLength", "final-path-track-alignment-length",
+      labels.alignmentLengthBp || "Alignment length (bp)", labels.alignmentLengthHint, ALIGNMENT_LENGTH_OPTIONS),
+    filterField("minIdentityPct", "final-path-track-identity-pct",
+      labels.identityPct || "Identity (%)", labels.identityHint, IDENTITY_PCT_OPTIONS, true),
+  ] : [];
+  // The secondary toolbar hook opts into shared combo sizing and anchored menus.
   return `
-    <div class="final-path-card-head-controls">
-      <div class="assembly-track-inline-controls final-path-track-inline-controls" role="group" aria-label="${escapeAttr(ariaLabel)}">
-        ${renderViewTickControl(trackControls, { trackControls: { minTickUnitKb: labels.minTickUnitLabel } }, "finalPathTrackView", true)}
-      </div>
-      ${historyControls}
-      ${restoreAction}
-      ${exportMenu}
-    </div>
-  `;
-}
-
-function renderFinalPathExportMenu({
-  escapeHtml,
-  labels,
-  canExportFasta = true,
-  canExportManualRefinement = false,
-}) {
-  const fastaItem = canExportFasta
-    ? `
-        <button type="button" class="final-path-export-item" data-final-path-export-action="fasta">${escapeHtml(labels.finalPathExportFasta || "序列(.fasta)")}</button>`
-    : "";
-  const refinementItems = canExportManualRefinement
-    ? `
-        <button type="button" class="final-path-export-item" data-final-path-export-action="refine-jobs">${escapeHtml(labels.finalPathExportRefineJobs || "refine-jobs")}</button>`
-    : "";
-  const extraDivider = canExportManualRefinement
-    ? `
-        <div class="final-path-export-divider" role="separator" aria-hidden="true"></div>`
-    : "";
-  return `
-    <div class="final-path-export" data-final-path-export>
-      <button
-        type="button"
-        class="button ghost tiny final-path-export-toggle"
-        data-final-path-export-toggle="true"
-        aria-expanded="false"
-      >${escapeHtml(labels.finalPathExport || "Export")}</button>
-      <div class="final-path-export-menu is-hidden" data-final-path-export-menu>
-        <button type="button" class="final-path-export-item" data-final-path-export-action="png">${escapeHtml(labels.finalPathExportPng || "图(.png)")}</button>
-        <button type="button" class="final-path-export-item" data-final-path-export-action="svg">${escapeHtml(labels.finalPathExportSvg || "图(.svg)")}</button>
-        <button type="button" class="final-path-export-item" data-final-path-export-action="pdf">${escapeHtml(labels.finalPathExportPdf || "图(.pdf)")}</button>
-        <button type="button" class="final-path-export-item" data-final-path-export-action="tsv">${escapeHtml(labels.finalPathExportTsv || "表(.tsv)")}</button>
-        ${fastaItem}
-        <button type="button" class="final-path-export-item" data-final-path-export-action="agp">${escapeHtml((canExportFasta ? labels.finalPathExportAgp : labels.finalPathExportAgpOnly) || "AGP")}</button>
-        <button type="button" class="final-path-export-item" data-final-path-export-action="all">${escapeHtml(labels.finalPathExportAll || "All")}</button>
-        ${extraDivider}
-        ${refinementItems}
-      </div>
+    <div class="final-path-card-head-controls" data-final-path-toolbar data-subview-toolbar="finalPath"
+      role="group" aria-label="${escapeAttr(fullTitle)} controls">
+      ${renderToolbarGroup("display", markerControls, i18n, scope)}
+      ${renderToolbarGroup("filter", filters, i18n, scope)}
+      ${renderToolbarGroup("edit", [historyControls, restoreAction], i18n, scope)}
     </div>
   `;
 }
@@ -1989,9 +1957,6 @@ export function renderFinalPathCard(
     degapRuntimeBody = "",
     finalPathToastBody = "",
     manualRefinementBody = "",
-    canExportFasta = true,
-    canExportManualRefinement = false,
-    canExportDegapJobs = false,
     finalPathLogModel = null,
     phasedFinalPathOptions = [],
     finalPathEntries = [],
@@ -2033,7 +1998,8 @@ export function renderFinalPathCard(
     })
     .filter(Boolean);
   const normalizedViewMode = normalizeViewMode(viewMode);
-  const title = `${normalizedProjectName}_${normalizedChrName} Final Path`;
+  const shortTitle = `${normalizedChrName} Final Path`;
+  const fullTitle = `${normalizedProjectName}_${shortTitle}`;
   const graphLabel = String(labels.finalPathGraph || "Graph");
   const tableLabel = String(labels.finalPathTable || "Table");
   const phasedSelector = renderPhasedFinalPathSelector({
@@ -2042,25 +2008,6 @@ export function renderFinalPathCard(
     labels,
     options: phasedFinalPathOptions,
   });
-  const exportMenu = renderFinalPathExportMenu({
-    escapeHtml,
-    labels,
-    canExportFasta,
-    canExportManualRefinement,
-    canExportDegapJobs,
-  });
-  const trackControlLabels = {
-    minTickUnitLabel: String(trackLabels.minTickUnitKb || "Min Tick Unit (kb)"),
-    maxTickCountLabel: String(trackLabels.maxTickCount || "Max Tick Count"),
-    openMinTickUnitLabel: String(trackLabels.openOptionCandidates || "Open {label} candidates").replace(
-      "{label}",
-      String(trackLabels.minTickUnitKb || "Min Tick Unit (kb)"),
-    ),
-    openMaxTickCountLabel: String(trackLabels.openOptionCandidates || "Open {label} candidates").replace(
-      "{label}",
-      String(trackLabels.maxTickCount || "Max Tick Count"),
-    ),
-  };
   const trackControls = resolveTrackPrefs({
     minTickUnitKb: DEFAULT_MIN_TICK_UNIT_KB,
     maxTickCount: DEFAULT_MAX_TICK_COUNT,
@@ -2097,18 +2044,11 @@ export function renderFinalPathCard(
     i18n,
     targetChrNames: displayEntries.length ? displayEntries.map((entry) => entry.chrName) : [singleEntry.chrName],
   });
-  const headControls = normalizedViewMode === "graph"
-    ? renderFinalPathHeadControls({
-      escapeAttr,
-      escapeHtml,
-      ariaLabel: `${title} controls`,
-      labels: trackControlLabels,
-      trackControls,
-      historyControls,
-      restoreAction,
-      exportMenu,
-    })
-    : `<div class="final-path-card-head-controls is-table-mode">${historyControls}${restoreAction}${exportMenu}</div>`;
+  const headControls = renderFinalPathHeadControls({
+    escapeAttr, escapeHtml, i18n, fullTitle, trackControls, historyControls, restoreAction,
+    graph: normalizedViewMode === "graph",
+    showFilter: !isAllMode && referenceView?.available !== false,
+  });
 
   const renderSingleBody = (entry, { allMode = false } = {}) => {
     const entryLogModel = normalizedViewMode === "table" && canUseFinalPathLog(entry.finalPathEntry)
@@ -2173,10 +2113,9 @@ export function renderFinalPathCard(
     <article class="card final-path-card" data-final-path-view-mode="${escapeAttr(normalizedViewMode)}" data-final-path-target-chr-name="${escapeAttr(singleEntry.chrName)}">
       <div class="assembly-members-panel-head final-path-card-head">
         <div class="final-path-card-title-row">
-          <strong>${escapeHtml(title)}</strong>
+          <strong class="final-path-card-title" data-app-tooltip="${escapeAttr(fullTitle)}" aria-label="${escapeAttr(fullTitle)}">${escapeHtml(shortTitle)}</strong>
           ${phasedSelector}
-          ${normalizedViewMode === "graph" ? `<span class="end-marker-controls">${markerCheckboxes(trackControls, trackLabels, escapeHtml)}</span>` : ""}
-          <div class="final-path-card-toggle" role="tablist" aria-label="${escapeAttr(title)}">
+          <div class="final-path-card-toggle" role="tablist" aria-label="${escapeAttr(fullTitle)}">
             <button
               type="button"
               class="button ghost tiny${normalizedViewMode === "graph" ? " is-active" : ""} final-path-card-toggle-button"

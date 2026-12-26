@@ -1889,8 +1889,9 @@ test("dual-track SVG export shares the scene builder between live Graph and Tabl
       referenceGenomeId: 2,
       chromosomes: [{ chrName: "Chr01", chrLength: 100000, referenceChrId: 4 }],
       finalPathViewMode: viewMode,
-      trackView: { alignmentLength: 10000, minIdentityPct: 0 },
-      finalPathTrackView: {},
+      // Main filters would discard this ribbon; both export paths must use Final Path.
+      trackView: { alignmentLength: 100000, minIdentityPct: 99 },
+      finalPathTrackView: { alignmentLength: 40000, minIdentityPct: 95 },
       finalPathByChr: { Chr01: entry },
       refTrackMembers: [{ referenceChrName: "Chr01", segmentStartBp: 1, segmentEndBp: 100000 }],
       chrCtgs: [],

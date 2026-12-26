@@ -32,12 +32,6 @@ function createI18n() {
       finalPathTable: "表",
       finalPathDegap: "DEGAP",
       finalPathDegapControls: "DEGAP 图控件",
-      finalPathExport: "导出",
-      finalPathExportPng: "图(.png)",
-      finalPathExportTsv: "表(.tsv)",
-      finalPathExportFasta: "序列(.fasta)",
-      finalPathExportDegapJobs: "DEGAP-JOBS",
-      finalPathExportAll: "全部",
       finalPathIndexCol: "#",
       finalPathCtgCol: "Ctg",
       finalPathOriginIdCol: "Origin ID",
@@ -134,7 +128,6 @@ test("renderFinalPathCard migrates the legacy DEGAP view to Graph and embeds DEG
         { degap },
         { ...deps, i18n: createI18n() },
       ),
-      canExportManualRefinement: true,
     },
     {
       ...deps,
@@ -156,10 +149,7 @@ test("renderFinalPathCard migrates the legacy DEGAP view to Graph and embeds DEG
   assert.match(html, /<input type="text" data-degap-setting-field="ontReads" value="" placeholder="\/server\/reads\/ont.fastq.gz">/);
   assert.doesNotMatch(html, /<textarea[^>]+data-degap-setting-field="(?:hifiReads|ontReads)"/);
   assert.match(html, /<p class="helper-hint degap-form-help">READS path 为服务器端原始测序数据；HiFi 或 ONT 至少填写一个。<\/p>/);
-  assert.match(html, /refine-jobs/);
-  assert.match(html, /data-final-path-export-action="all"[\s\S]*final-path-export-divider[\s\S]*data-final-path-export-action="refine-jobs"/);
-  assert.doesNotMatch(html, /data-final-path-export-action="degap-jobs"/);
-  assert.match(html, /class="final-path-card-head-controls"[\s\S]*导出/);
+  assert.doesNotMatch(html, /data-final-path-export|refine-jobs/);
   assert.doesNotMatch(html, /data-view-tick-control|data-view-tick-interval|刻度间隔/);
   assert.doesNotMatch(html, /data-track-combo-field="(?:minTickUnitKb|maxTickCount)"/);
   assert.doesNotMatch(html, /data-view-navigation|data-view-nav-span/);
@@ -169,18 +159,39 @@ test("renderFinalPathCard migrates the legacy DEGAP view to Graph and embeds DEG
   assert.doesNotMatch(html, /DEGAP job added/);
 });
 
-test("Assembly Final Path exports current-chromosome refinement tasks as refine-jobs, not all project tasks", () => {
-  const html = renderFinalPathCard({
-    projectName: "Demo",
-    chrName: "Chr01",
-    finalPathEntry: createEntry(),
-    viewMode: "graph",
-    canExportManualRefinement: true,
-  }, { ...createDeps(), i18n: createI18n() });
-  assert.match(html, /data-final-path-export-action="refine-jobs">refine-jobs</);
-  assert.doesNotMatch(html, /data-final-path-export-action="degap-jobs"/);
-  assert.doesNotMatch(html, /data-final-path-export-action="refinement-all"/);
-  assert.match(html, /data-final-path-export-action="all"/); // Ordinary path files.
+test("Final Path keeps the short title and mode toggle together, then groups markers, filters and edits", () => {
+  const props = {
+    projectName: " Demo ", chrName: " Chr01 ", finalPathEntry: createEntry(),
+    grtBaselineRestore: { available: true, targetChrName: "Chr01" },
+  };
+  const deps = { ...createDeps(), i18n: createI18n() };
+  for (const viewMode of ["graph", "table"]) {
+    const html = renderFinalPathCard({ ...props, viewMode }, deps);
+    const head = html.split('<div class="final-path-card-body">')[0];
+    assert.match(head, /<strong class="final-path-card-title" data-app-tooltip="Demo_Chr01 Final Path" aria-label="Demo_Chr01 Final Path">Chr01 Final Path<\/strong>\s*<div class="final-path-card-toggle"/);
+    assert.doesNotMatch(head, /data-final-path-export/);
+    const graphControls = [
+      'data-toolbar-group="display"', 'data-track-marker-visibility="showCentromeres"',
+      'data-track-marker-visibility="showTelomeres"', 'data-toolbar-group="filter"',
+      'id="final-path-track-alignment-length"', 'id="final-path-track-identity-pct"',
+    ];
+    if (viewMode === "table") {
+      for (const field of graphControls) assert.ok(!head.includes(field), field);
+    } else {
+      assert.match(head, /id="final-path-track-alignment-length"[^>]*value="10000"[^>]*data-track-nonzero="true"/);
+      assert.match(head, /id="final-path-track-identity-pct"[^>]*value="0"[^>]*data-track-nonzero="false"/);
+    }
+    let position = head.indexOf('class="final-path-card-toggle"');
+    for (const field of [
+      'data-final-path-view-mode="graph"', 'data-final-path-view-mode="table"', 'data-final-path-toolbar',
+      ...(viewMode === "graph" ? graphControls : []), 'data-toolbar-group="edit"',
+      'data-final-path-history-action="undo"', 'data-final-path-history-action="redo"',
+      'data-final-path-history-action="reset"', 'data-final-path-restore-grt-baseline="Chr01"',
+    ]) {
+      position = head.indexOf(field, position + 1);
+      assert.notEqual(position, -1, `missing or out of order: ${field}`);
+    }
+  }
 });
 
 test("DEGAP reads help uses reusable helper hint styling", () => {
@@ -395,7 +406,6 @@ test("renderFinalPathCard exposes LGZ baseline restore only for the current sing
     trackView: { minTickUnitKb: 500, maxTickCount: 15 },
     graphAddonByChr: {},
     degapRuntimeBody: "",
-    canExportDegapJobs: false,
   };
 
   const availableHtml = renderFinalPathCard(
@@ -424,7 +434,7 @@ test("renderFinalPathCard exposes LGZ baseline restore only for the current sing
     },
     { ...deps, i18n },
   );
-  assert.doesNotMatch(allHtml, /data-final-path-restore-grt-baseline=/);
+  assert.doesNotMatch(allHtml, /data-final-path-restore-grt-baseline=|data-toolbar-group="filter"|final-path-track-alignment-length/);
 });
 
 function createRefEntry() {
@@ -479,12 +489,7 @@ test("renderFinalPathCard respects the requested graph mode when current chr has
   assert.match(html, /projA_Chr01 Final Path/);
   assert.match(html, /data-final-path-view-mode="graph"/);
   assert.match(html, /assembly-final-path-svg/);
-  assert.match(html, /data-final-path-export-toggle="true"/);
-  assert.match(html, /data-final-path-export-action="png"/);
-  assert.match(html, /data-final-path-export-action="tsv"/);
-  assert.match(html, /data-final-path-export-action="fasta"/);
-  assert.match(html, /data-final-path-export-action="all"/);
-  assert.match(html, /data-final-path-export-action="agp"/);
+  assert.doesNotMatch(html, /data-final-path-export/);
   assert.doesNotMatch(html, /data-final-path-view-mode="log"/);
   assert.doesNotMatch(html, /data-final-path-export-action="log"/);
 });
@@ -517,30 +522,17 @@ test("renderFinalPathCard integrates phased haplotype switching as an upper-left
     html.indexOf("projA_Chr01B Final Path") < html.indexOf("data-phased-final-path-menu"),
     "expected selector to be placed beside the final path title",
   );
+  assert.match(html, /data-phased-final-path-menu[\s\S]*class="final-path-card-toggle"[\s\S]*data-final-path-toolbar/);
   assert.doesNotMatch(html, /role="tablist" aria-label="Haplotype path"/);
 });
 
-test("renderFinalPathCard keeps all export while hiding fasta when fasta is unavailable", () => {
-  const html = renderFinalPathCard(
-    {
-      projectName: "projA",
-      chrName: "Chr01",
-      finalPathEntry: null,
-      viewMode: "graph",
-      trackViewportPx: 800,
-      canExportFasta: false,
-    },
-    {
-      ...createDeps(),
-      i18n: createI18n(),
-    },
-  );
-
-  assert.match(html, /data-final-path-export-action="png"/);
-  assert.match(html, /data-final-path-export-action="tsv"/);
-  assert.doesNotMatch(html, /data-final-path-export-action="fasta"/);
-  assert.match(html, /data-final-path-export-action="all"/);
-  assert.match(html, /data-final-path-export-action="agp"/);
+test("reference-free Final Path graphs keep Display and Edit but omit alignment controls", () => {
+  const html = renderFinalPathCard({
+    projectName: "Demo", chrName: "Chr01", finalPathEntry: createEntry(), viewMode: "graph",
+    referenceView: { available: false },
+  }, { ...createDeps(), i18n: createI18n() });
+  assert.match(html, /data-toolbar-group="display"[\s\S]*data-toolbar-group="edit"/);
+  assert.doesNotMatch(html, /data-toolbar-group="filter"|data-track-combo-field|data-final-path-export/);
 });
 
 test("renderFinalPathCard shows an editable draft row in table mode when current chr has no final path", () => {
@@ -561,7 +553,7 @@ test("renderFinalPathCard shows an editable draft row in table mode when current
   assert.match(html, /data-final-path-view-mode="table"/);
   assert.match(html, /class="final-path-card-table-body"/);
   assert.match(html, /data-final-path-empty-row="true"/);
-  assert.match(html, /data-final-path-export-toggle="true"/);
+  assert.doesNotMatch(html, /data-final-path-export/);
   assert.match(html, /<input type="text" data-final-path-empty-cell="ctg" value="" autocomplete="off" \/>/);
   assert.match(html, /<input type="text" data-final-path-empty-cell="overall-len" value="" disabled \/>/);
   assert.doesNotMatch(html, /data-final-path-segment-id=/);

@@ -2099,7 +2099,7 @@ test("homepage chromosome navigation is repeatable without clearing live assembl
   assert.deepEqual(calls.at(-1), ["load", "Chr02", { keepCurrentChr: true, keepCurrentCtg: false }]);
 });
 
-test("bindings retry Final Path reference errors and refresh Final Path on Main alignment filter edits", () => {
+test("bindings retry reference errors but isolate both Main and Final Path filter edits", () => {
   let state = createState();
   state.assembly.referenceGenomeId = 2;
   state.assembly.selectedChrName = "Chr01";
@@ -2113,18 +2113,25 @@ test("bindings retry Final Path reference errors and refresh Final Path on Main 
     dataset: { finalPathReferenceRetry: "1" },
     addEventListener(type, fn) { retryListeners.set(type, fn); },
   };
-  const alignListeners = new Map();
-  const alignInput = {
-    value: "20000",
-    readOnly: false,
-    addEventListener(type, fn) { alignListeners.set(type, fn); },
-    closest() { return null; },
-  };
+  const inputs = new Map();
+  for (const prefix of ["assembly", "final-path"]) {
+    for (const suffix of ["alignment-length", "identity-pct"]) {
+      const listeners = new Map();
+      const input = {
+        value: suffix === "identity-pct" ? "0" : "10000",
+        addEventListener(type, fn) { listeners.set(type, fn); },
+        closest() { return null; },
+        setAttribute(name, value) { this[name] = value; },
+        enter(value) {
+          this.value = String(value);
+          listeners.get("keydown")({ key: "Enter", target: this, preventDefault() {} });
+        },
+      };
+      inputs.set(`#${prefix}-track-${suffix}`, input);
+    }
+  }
   const host = {
-    querySelector(selector) {
-      if (selector === "#assembly-track-alignment-length") return alignInput;
-      return null;
-    },
+    querySelector(selector) { return inputs.get(selector) || null; },
     querySelectorAll(selector) {
       if (selector === "[data-final-path-reference-retry='1']") return [retryBtn];
       return [];
@@ -2152,11 +2159,32 @@ test("bindings retry Final Path reference errors and refresh Final Path on Main 
   assert.equal(ensureCalls.length, 2);
   assert.equal(ensureCalls[1].forceRetry, true);
 
-  // Changing Main View alignmentLength refreshes both Main and Final Path without extra IPC.
-  alignInput.value = "25000";
-  alignListeners.get("keydown")?.({ key: "Enter", target: alignInput, preventDefault() {} });
+  const originalMain = store.getState().assembly.trackView;
+  const length = inputs.get("#final-path-track-alignment-length");
+  const identity = inputs.get("#final-path-track-identity-pct");
+  length.enter(15001);
+  identity.enter(93);
+  const finalPrefs = store.getState().assembly.finalPathTrackView;
+  assert.equal(finalPrefs.alignmentLength, 15001);
+  assert.equal(finalPrefs.minIdentityPct, 93);
+  assert.equal(identity["data-track-nonzero"], "true");
+  length.enter(0);
+  identity.enter(101);
+  assert.equal(length.value, "15001");
+  assert.equal(identity.value, "93");
+  assert.equal(store.getState().assembly.trackView, originalMain);
+  assert.deepEqual([mainRerenders, fpRerenders], [0, 2]);
+
+  inputs.get("#assembly-track-alignment-length").enter(25000);
+  inputs.get("#assembly-track-identity-pct").enter(95);
   assert.equal(store.getState().assembly.trackView.alignmentLength, 25000);
-  assert.equal(mainRerenders, 1);
-  assert.equal(fpRerenders, 1);
-  assert.equal(ensureCalls.length, 2, "Main filter change must not trigger new IPC");
+  assert.equal(store.getState().assembly.trackView.minIdentityPct, 95);
+  assert.equal(store.getState().assembly.finalPathTrackView, finalPrefs);
+  assert.deepEqual([mainRerenders, fpRerenders], [2, 2]);
+  identity.enter(0);
+  assert.equal(identity["data-track-nonzero"], "false");
+  assert.equal(store.getState().assembly.finalPathTrackView.minIdentityPct, 0);
+  assert.equal(store.getState().assembly.trackView.minIdentityPct, 95);
+  assert.deepEqual([mainRerenders, fpRerenders], [2, 3]);
+  assert.equal(ensureCalls.length, 2, "filter edits must not request reference evidence");
 });

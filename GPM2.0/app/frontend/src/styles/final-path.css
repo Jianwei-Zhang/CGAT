@@ -6,28 +6,56 @@
 
 .final-path-card-head {
   justify-content: space-between;
-  gap: 12px;
+  gap: 6px 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .final-path-card-title-row {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px 10px;
   flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.final-path-card-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .final-path-card-head-controls {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 10px;
+  gap: 6px 8px;
+  flex-wrap: wrap;
   flex: 1 1 auto;
   min-width: 0;
 }
 
-.final-path-card-head-controls.is-table-mode {
-  justify-content: flex-end;
+/* Keep the compact Local width until the shared sizing runtime measures the input. */
+.final-path-card-head-controls .assembly-toolbar-group .assembly-track-inline-field :is(
+  [data-track-combo-field="alignmentLength"], [data-track-combo-field="minIdentityPct"]) {
+  width: var(--toolbar-combo-width, 86px);
+  max-width: 86px;
+}
+
+@media (max-width: 1360px) {
+  [data-final-path-toolbar] .end-marker-pill,
+  [data-final-path-toolbar] .assembly-track-inline-field > label {
+    padding-inline: 5px;
+  }
+}
+
+.final-path-card-head :is(.final-path-card-toggle-button, .final-path-phased-selector-toggle) {
+  height: var(--toolbar-control-size);
+  min-height: 0;
+}
+
+[data-final-path-toolbar] .final-path-restore-grt-baseline {
+  white-space: nowrap;
 }
 
 .final-path-card-body {
@@ -477,7 +505,17 @@
 .final-path-card-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+}
+
+.final-path-card-toggle .button:first-child {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+
+.final-path-card-toggle .button:last-child {
+  margin-inline-start: -1px;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
 }
 
 .final-path-card-toggle-button {
@@ -485,6 +523,7 @@
 }
 
 .final-path-card-toggle-button.is-active {
+  z-index: 1;
   border-color: var(--theme-line, #7da2c8);
   background: var(--theme-blue-surface, #eff6ff);
   color: var(--theme-ink, #1e3a5f);
@@ -618,11 +657,6 @@
   justify-content: flex-end;
   padding-right: 10px;
   font-size: var(--font-body);
-}
-
-.final-path-track-inline-controls {
-  justify-content: flex-end;
-  margin-left: auto;
 }
 
 .assembly-final-path-graph {

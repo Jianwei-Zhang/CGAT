@@ -217,6 +217,8 @@ const store = createStore({
     finalPathTrackView: {
       minTickUnitKb: 10000,
       maxTickCount: 10,
+      alignmentLength: 10000,
+      minIdentityPct: 0,
     },
     trackSelectedCtgIds: [],
     hiddenPrimaryCtgIds: [],
