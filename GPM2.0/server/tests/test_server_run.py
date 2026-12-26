@@ -20,7 +20,7 @@ from grt_core.stage_alignment import build_candidates
 
 class ServerRunTests(unittest.TestCase):
     def test_prepare_once_failure_resume_and_reference_cache(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
             root = Path(temporary)
             fixture = runner_fixture.RunAllRunnerTests()
             template_root = root / "template"
@@ -156,7 +156,7 @@ class ServerRunTests(unittest.TestCase):
         self.assertNotIn("-sn", options)
 
     def test_interrupted_preparation_does_not_inject_supplement_scope(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
             ref = root / "ref.fa"
             ref.write_text(">a\nACGT\n")
