@@ -52,11 +52,7 @@ test("assembly main view renders the persisted final path card for the current c
   assert.match(html, /track-tick-guide/);
   assert.match(html, /track-ctg-group/);
   assert.match(html, /flye_ctg9/);
-  assert.match(html, /data-final-path-export-toggle="true"/);
-  assert.match(html, /data-final-path-export-action="png"/);
-  assert.match(html, /data-final-path-export-action="tsv"/);
-  assert.match(html, /data-final-path-export-action="fasta"/);
-  assert.match(html, /data-final-path-export-action="all"/);
+  assert.doesNotMatch(html, /data-final-path-export-(?:toggle|menu|action)/);
 });
 
 test("final path graph hides overflowing labels and keeps immediate controlled tooltip descriptions", () => {
@@ -101,7 +97,7 @@ test("final path graph hides overflowing labels and keeps immediate controlled t
   assert.doesNotMatch(html, /<title>final-path-very-long-segment-label/);
 });
 
-test("assembly main view keeps final path all export while hiding fasta when project dataset fasta is unavailable", () => {
+test("assembly main view omits single-chromosome export when project FASTA is unavailable", () => {
   const html = renderAssemblyPage(
     createState({
       session: {
@@ -145,13 +141,10 @@ test("assembly main view keeps final path all export while hiding fasta when pro
     }),
   );
 
-  assert.match(html, /data-final-path-export-action="png"/);
-  assert.match(html, /data-final-path-export-action="tsv"/);
-  assert.doesNotMatch(html, /data-final-path-export-action="fasta"/);
-  assert.match(html, /data-final-path-export-action="all"/);
+  assert.doesNotMatch(html, /data-final-path-export-(?:toggle|menu|action)/);
 });
 
-test("assembly main view keeps final path fasta export visible for full partitioned delivery packages", () => {
+test("assembly main view omits single-chromosome export for full partitioned delivery packages", () => {
   const html = renderAssemblyPage(
     createState({
       session: {
@@ -203,10 +196,7 @@ test("assembly main view keeps final path fasta export visible for full partitio
     }),
   );
 
-  assert.match(html, /data-final-path-export-action="png"/);
-  assert.match(html, /data-final-path-export-action="tsv"/);
-  assert.match(html, /data-final-path-export-action="fasta"/);
-  assert.match(html, /data-final-path-export-action="all"/);
+  assert.doesNotMatch(html, /data-final-path-export-(?:toggle|menu|action)/);
 });
 
 test("assembly main view renders an empty final path card for the current chr without persisted rows", () => {
@@ -225,7 +215,7 @@ test("assembly main view renders an empty final path card for the current chr wi
   assert.match(html, /projA_Chr01 Final Path/);
   assert.match(html, /data-final-path-view-mode="graph"/);
   assert.match(html, /assembly-final-path-svg-wrap/);
-  assert.match(html, /data-final-path-export-toggle="true"/);
+  assert.doesNotMatch(html, /data-final-path-export-(?:toggle|menu|action)/);
 });
 
 test("phased mode final path card defaults to all haplotypes and omits the parent path card", () => {
@@ -580,7 +570,7 @@ test("assembly main view renders a placeholder row for an empty final path in ta
   assert.match(html, /projA_Chr01 Final Path/);
   assert.match(html, /data-final-path-view-mode="table"/);
   assert.match(html, /data-final-path-empty-row="true"/);
-  assert.match(html, /data-final-path-export-toggle="true"/);
+  assert.doesNotMatch(html, /data-final-path-export-(?:toggle|menu|action)/);
 });
 
 test("assembly main view renders ref final-path rows as fixed-name bounded segments in table mode", () => {

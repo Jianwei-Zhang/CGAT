@@ -399,7 +399,6 @@ function buildFallbackFinalPathGraphCardHtml({
       viewMode: "graph",
       trackView: { ...assembly.finalPathTrackView, showTelomeres: assembly.trackView?.showTelomeres,
         showCentromeres: assembly.trackView?.showCentromeres },
-      alignmentTrackView: assembly.trackView,
       referenceView,
       trackViewportPx,
       primaryDatasetName,

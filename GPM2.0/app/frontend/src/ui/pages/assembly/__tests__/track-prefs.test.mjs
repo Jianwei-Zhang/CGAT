@@ -206,3 +206,19 @@ test("resolveTrackPrefs and chromosome view strip legacy showReference overrides
   const restoredChr1 = restoreChromosomeView(store, "Chr01", state);
   assert.equal(Object.hasOwn(restoredChr1.trackView, "showReference"), false);
 });
+
+test("restoring a chromosome keeps the live Final Path filters, not the older snapshot", () => {
+  const store = {};
+  const session = { workspacePath: "/ws", projectId: 7 };
+  rememberChromosomeView(store, { session, assembly: {
+    selectedChrName: "Chr01", trackView: { alignmentLength: 20000 },
+    finalPathTrackView: { alignmentLength: 10000, minIdentityPct: 0 },
+  } });
+  const assembly = {
+    selectedChrName: "Chr02", trackView: { alignmentLength: 30000 },
+    finalPathTrackView: { alignmentLength: 15001, minIdentityPct: 94 },
+  };
+  const restored = { ...assembly, ...restoreChromosomeView(store, "Chr01", { session, assembly }) };
+  assert.equal(restored.trackView.alignmentLength, 20000);
+  assert.deepEqual(restored.finalPathTrackView, { alignmentLength: 15001, minIdentityPct: 94 });
+});

@@ -348,7 +348,8 @@ test("final path header css places the mode toggle after title and highlights th
 
   assert.match(css, /\.final-path-card-head\s*\{[^}]*justify-content:\s*space-between;/);
   assert.match(css, /\.final-path-card-title-row\s*\{[^}]*display:\s*inline-flex;/);
-  assert.match(css, /\.final-path-card-head-controls\s*\{[^}]*justify-content:\s*flex-end;/);
+  assert.match(css, /\.final-path-card-head-controls\s*\{[^}]*justify-content:\s*flex-end;[^}]*flex-wrap:\s*wrap;/);
+  assert.match(css, /\.final-path-card-head-controls [^{]*alignmentLength[^{]*minIdentityPct[^}]*width: var\(--toolbar-combo-width, 86px\);[^}]*max-width: 86px;/);
   assert.match(css, /\.final-path-card-toggle-button\.is-active\s*\{[^}]*font-weight:\s*700;/);
   assert.match(css, /\.final-path-export\s*\{[^}]*position:\s*relative;/);
   assert.match(css, /\.final-path-export-menu\s*\{[^}]*position:\s*absolute;/);

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { renderAssemblyFinalPathCard } from "../render-final-path.js";
+import { getMessages } from "../../../i18n/index.js";
 import { beginAssemblyViewRequest } from "../assembly-view-request.js";
 import {
   ensureFinalPathReferenceEvidence,
@@ -104,6 +106,46 @@ function createState(overrides = {}) {
     },
   };
 }
+
+test("Final Path rerenders filter cached reference ribbons without Main thresholds or new IPC", async () => {
+  const store = createStore(createState());
+  const host = createMountedHost();
+  beginAssemblyViewRequest(store);
+  let requests = 0;
+  const deps = {
+    store, escapeAttr: String, escapeHtml: String,
+    getAssemblyI18n: () => getMessages("en", "assembly"),
+    getCurrentProject: () => null, getDatasetNameById: () => "DS3",
+    async listFinalPathReferenceHits() {
+      requests += 1;
+      return {
+        projectId: 7, chrName: "Chr01", referenceChrId: 4, chrLength: 90000,
+        items: [{ sourceIndex: 0, status: "resolved", hits: [{
+          hitId: 53, sourceSeqId: 88, queryStart: 121, queryEnd: 150, queryOffset: 0,
+          refStart: 501, refEnd: 530, strand: "+", identityPct: 97.5, alignLength: 12000,
+        }] }],
+      };
+    },
+  };
+  await ensureFinalPathReferenceEvidence(host, store, deps);
+  const render = (alignmentLength, minIdentityPct) => {
+    store.setState({ assembly: {
+      ...store.getState().assembly,
+      trackView: { alignmentLength: 100000, minIdentityPct: 100 },
+      finalPathTrackView: { alignmentLength, minIdentityPct },
+    } });
+    const html = renderAssemblyFinalPathCard(store.getState(), deps);
+    assert.match(html, /data-toolbar-group="filter"/);
+    assert.equal(ensureFinalPathReferenceEvidence(host, store, deps), null);
+    return html.includes('data-fp-ref-segment-id="seg-1"');
+  };
+  assert.equal(render(12000, 97), true);
+  assert.equal(render(12001, 97), false);
+  assert.equal(render(12000, 98), false);
+  assert.equal(render(10000, 0), true);
+  assert.equal(requests, 1);
+  resetFinalPathReferenceRuntime(store);
+});
 
 test("ensureFinalPathReferenceEvidence fetches once, caches within generation, and dedupes concurrent calls", async () => {
   const store = createStore(createState());

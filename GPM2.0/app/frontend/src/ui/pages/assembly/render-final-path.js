@@ -1,6 +1,5 @@
 import { isPrecomputedPathCurrent, resolvePrecomputedPath } from "./grt-result-state.js";
 import { collectFinalPathSourceCtgs } from "./final-path-presentation.js";
-import { normalizeSupportDatasetId } from "./selection-state.js";
 import { renderFinalPathCard } from "./final-path-card.js";
 import { renderDegapJobCard, renderDegapRuntime } from "./degap-card.js";
 import {
@@ -111,36 +110,6 @@ function buildFinalPathDisplayEntries(assembly) {
       };
     })
     .filter(Boolean);
-}
-
-function isDatasetFastaAvailable(datasets, datasetId) {
-  const normalizedDatasetId = normalizeSupportDatasetId(datasetId);
-  if (normalizedDatasetId === null || !Array.isArray(datasets)) {
-    return false;
-  }
-  const matched = datasets.find((dataset) => Number(dataset?.datasetId || 0) === normalizedDatasetId);
-  if (!matched) {
-    return true;
-  }
-  return matched.fastaAvailable !== false;
-}
-
-function canProjectExportFinalPathFasta(state, currentProject) {
-  if (state?.assembly?.grtProjectView?.backbone?.fasta_available === false) return false;
-  if (!currentProject) {
-    return true;
-  }
-  const datasetIds = [
-    normalizeSupportDatasetId(currentProject.primaryDatasetId),
-    ...(Array.isArray(currentProject.supportDatasetIds) ? currentProject.supportDatasetIds : [])
-      .map((datasetId) => normalizeSupportDatasetId(datasetId)),
-  ].filter((datasetId) => datasetId !== null);
-  if (!datasetIds.length) {
-    return false;
-  }
-  return datasetIds.every((datasetId) =>
-    isDatasetFastaAvailable(state.initializer?.datasets || [], datasetId),
-  );
 }
 
 export function renderAssemblyFinalPathCard(state, deps = {}) {
@@ -274,7 +243,6 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
       viewMode: assembly.finalPathViewMode,
       trackView: { ...assembly.finalPathTrackView, showTelomeres: assembly.trackView?.showTelomeres,
         showCentromeres: assembly.trackView?.showCentromeres },
-      alignmentTrackView: assembly.trackView,
       referenceView,
       trackViewportPx: getMeasuredTrackViewportPx("final-path"),
       primaryDatasetName,
@@ -306,9 +274,6 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
           },
           { escapeAttr, escapeHtml },
         ),
-      canExportFasta: canProjectExportFinalPathFasta(state, currentProject),
-      canExportManualRefinement: true,
-      canExportDegapJobs: false,
       finalPathLogModel,
       phasedFinalPathOptions,
       finalPathEntries: finalPathEntriesWithLog,

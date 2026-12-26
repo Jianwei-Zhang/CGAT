@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { renderToolbarGroup } from "../toolbar-groups.js";
 import { renderTrackIdentity } from "../track-identity.js";
 import { getMessages } from "../../../i18n/index.js";
+import { createIdentityRenderState } from "./identity-render-fixture.mjs";
 import { renderAssemblyPage, createState } from "./tabs-semantics-harness.mjs";
 
 const css = readFileSync(new URL("../../../../styles/assembly-toolbar.css", import.meta.url), "utf8");
@@ -70,6 +71,9 @@ test("bilingual group captions explain purpose without adding headings or input 
       assert.doesNotMatch(html, /<h[1-6]/);
       const local = renderToolbarGroup(kind, '<input value="5">', i18n, { local: true });
       assert.doesNotMatch(local, /创建分相轨道|Create phased tracks/);
+      const finalPath = renderToolbarGroup(kind, '<input value="5">', i18n, { scope: "finalPath" });
+      assert.match(finalPath, /data-app-tooltip="[^"]*Final Path/);
+      assert.match(finalPath, locale === "zh" ? /aria-label="(?:显示|筛选|编辑)"/ : /aria-label="(?:Display|Filter|Edit)"/);
     }
     assert.equal(renderToolbarGroup("display", "", i18n), "");
   }
@@ -136,4 +140,24 @@ test("local view toolbar groups Cen and Tel toggles inside the display group jus
   assert.ok(display >= 0 && filter > display && edit > filter, "subview toolbar must render display, filter, and edit groups in order");
   assert.ok(cen > display && cen < filter, "Cen toggle must sit inside the Local View display group");
   assert.ok(tel > cen && tel < filter, "Tel toggle must follow Cen inside the Local View display group");
+});
+
+test("Final Path and Local View render identical bilingual filter fields with distinct IDs", () => {
+  for (const locale of ["zh", "en"]) {
+    const state = createIdentityRenderState();
+    state.locale = locale;
+    state.assembly.referenceGenomeId = 2;
+    state.assembly.chromosomes[0].chrLength = 16000;
+    state.assembly.finalPathViewMode = "graph";
+    state.assembly.finalPathTrackView = { ...state.assembly.subviewTrackView };
+    const html = renderAssemblyPage(state);
+    const fields = prefix => {
+      const start = html.indexOf(`<label for="${prefix}-track-alignment-length"`);
+      const menu = html.indexOf(`id="${prefix}-track-identity-pct-menu"`, start);
+      const end = html.indexOf("</div>", menu);
+      assert.ok(start > 0 && menu > start && end > menu);
+      return html.slice(start, end).replaceAll(`${prefix}-track-`, "track-").replace(/\s+/g, " ");
+    };
+    assert.equal(fields("final-path"), fields("subview"));
+  }
 });

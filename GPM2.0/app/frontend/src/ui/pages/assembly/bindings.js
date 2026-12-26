@@ -4,7 +4,7 @@ import { syncToolbarControlWidth } from "./toolbar-control-sizing.js";
 import { bindAssemblyScopePopovers } from "./scope-popover-runtime.js";
 import { bindFinalPathSelection } from "./final-path-selection-runtime.js";
 import { bindFinalPathTooltips } from "./final-path-tooltip-runtime.js";
-import { FLOATING_MENU_CLOSE_DELAY_MS } from "../floating-menu-runtime.js";
+import { bindDelayedFloatingClose, FLOATING_MENU_CLOSE_DELAY_MS } from "../floating-menu-runtime.js";
 import { bindSupportDatasetPicker, clearPersistedTrackPickerOpen } from "./support-dataset-picker-runtime.js";
 import { bindAssemblyViewNavigation } from "./view-navigation-runtime.js";
 import { normalizeNonNegativeInt, normalizePositiveInt, normalizeTrackPrefInputValue, resolveTrackPrefs } from "./track-prefs.js";
@@ -18,7 +18,6 @@ import {
 import { bindFinalPathCardDrag } from "./final-path-card-drag-runtime.js";
 import { bindFinalPathExport } from "./final-path-export-runtime.js";
 import { bindFinalPathGraphDrag } from "./final-path-graph-drag-runtime.js";
-import { resolveFinalPathReferenceEligibility } from "./final-path-reference.js";
 import { ensureFinalPathReferenceEvidence } from "./final-path-reference-runtime.js";
 import { normalizeFinalPathViewMode } from "./final-path-state.js";
 import {
@@ -587,6 +586,8 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   const subviewTrackIdentityInput = queryHost(`#${store.localViewWindowId ? `${store.localViewWindowId}-` : ""}subview-track-identity-pct`);
   const finalPathTrackMinTickUnitKbInput = queryHost("#final-path-track-min-tick-unit-kb");
   const finalPathTrackMaxTickCountInput = queryHost("#final-path-track-max-tick-count");
+  const finalPathTrackAlignmentLengthInput = queryHost("#final-path-track-alignment-length");
+  const finalPathTrackIdentityInput = queryHost("#final-path-track-identity-pct");
   const restoreAllDeletedCtgsButton = queryHost("[data-restore-all-deleted-ctgs='1']");
   const resetMembersStateButton = queryHost("[data-reset-members-state='1']");
   const assemblyConfirmButtons = queryHostAll("[data-assembly-confirm-action][data-assembly-confirm-id]");
@@ -1510,14 +1511,6 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
       rerenderSubviewPanel(host, store);
     } else {
       rerenderAssemblyMainTab(host, store);
-      if (
-        (field === "alignmentLength" || field === "minIdentityPct")
-        && rerenderFinalPathCard !== rerenderAssemblyMainTab
-        && normalizeFinalPathViewMode(nextAssembly.finalPathViewMode) === "graph"
-        && resolveFinalPathReferenceEligibility(nextAssembly).enabled
-      ) {
-        rerenderFinalPathCard(host, store);
-      }
     }
     if (viewKey === "trackView") {
       void persistMainTrackViewState(host, store);
@@ -1597,6 +1590,13 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   bindTrackNumberInput("minIdentityPct", subviewTrackIdentityInput, "subviewTrackView");
   bindTrackNumberInput("minTickUnitKb", finalPathTrackMinTickUnitKbInput, "finalPathTrackView");
   bindTrackNumberInput("maxTickCount", finalPathTrackMaxTickCountInput, "finalPathTrackView");
+  bindTrackNumberInput("alignmentLength", finalPathTrackAlignmentLengthInput, "finalPathTrackView");
+  bindTrackNumberInput("minIdentityPct", finalPathTrackIdentityInput, "finalPathTrackView");
+  queryHostAll("[data-final-path-toolbar] [data-track-combo-field]").forEach((combo) => {
+    if (combo[ASSEMBLY_TRACK_COMBO_BOUND]) return;
+    combo[ASSEMBLY_TRACK_COMBO_BOUND] = true;
+    bindDelayedFloatingClose(combo, () => setTrackComboOpenState(combo, false));
+  });
   bindSupportDatasetPicker({
     select: supportDatasetSelect,
     setOpen: setTrackComboOpenState,
