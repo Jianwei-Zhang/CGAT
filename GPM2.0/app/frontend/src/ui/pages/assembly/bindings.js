@@ -44,7 +44,6 @@ import { getSubviewComposition } from "./subview-composition-state.js";
 const ASSEMBLY_TRACK_COMBO_BOUND = Symbol("assemblyTrackComboBound");
 const DATASET_SELECT_BOUND = Symbol("datasetSelectBound");
 const MARKER_VISIBILITY_BOUND = Symbol("markerVisibilityBound");
-const FINAL_PATH_REF_TOGGLE_BOUND = Symbol("finalPathRefToggleBound");
 const FINAL_PATH_REF_RETRY_BOUND = Symbol("finalPathRefRetryBound");
 const TRACK_LABEL_BOUND = Symbol("trackLabelBound");
 const REQUIRED_BINDING_DEPS = [
@@ -529,31 +528,6 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
       input.addEventListener("change", () => input[MARKER_VISIBILITY_BOUND]());
     }
     input[MARKER_VISIBILITY_BOUND] = onChange;
-  });
-  queryHostAll("[data-final-path-reference-toggle='1']").forEach((button) => {
-    const onClick = (event) => {
-      event.preventDefault();
-      const current = rootStore.getState();
-      const currentTrackView = current.assembly?.trackView || {};
-      const nextShowReference = currentTrackView.showReference === false;
-      const nextPrefs = resolveTrackPrefs({
-        ...currentTrackView,
-        showReference: nextShowReference,
-      });
-      rootStore.setState({
-        ...current,
-        assembly: {
-          ...current.assembly,
-          trackView: nextPrefs,
-        },
-      });
-      rerenderFinalPathCard(host, rootStore);
-      void persistMainTrackViewState(host, rootStore);
-    };
-    if (!button[FINAL_PATH_REF_TOGGLE_BOUND]) {
-      button.addEventListener("click", (event) => button[FINAL_PATH_REF_TOGGLE_BOUND](event));
-    }
-    button[FINAL_PATH_REF_TOGGLE_BOUND] = onClick;
   });
   queryHostAll("[data-final-path-reference-retry='1']").forEach((button) => {
     const onClick = (event) => {

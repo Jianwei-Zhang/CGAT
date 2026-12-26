@@ -1191,13 +1191,6 @@
 }
 
 /* Final Path dual-track Reference [R] synteny comparison */
-.end-marker-pill.is-ref-synteny.is-active .end-marker-pill-dot,
-.end-marker-pill.is-ref-synteny[aria-pressed="true"] .end-marker-pill-dot {
-  border-color: var(--ctg-ref-stroke, #8e8e8e);
-  background: var(--ctg-ref-fill, #cfcfcf);
-  opacity: 0.95;
-}
-
 .assembly-final-path-label-spacer.is-dual-reference {
   position: relative;
   display: block;

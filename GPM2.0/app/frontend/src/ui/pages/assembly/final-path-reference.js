@@ -73,8 +73,9 @@ export function resolveFinalPathReferenceEligibility(assembly) {
   const hasReference = !explicitFalse && referenceGenomeId > 0 && Boolean(selectedChromosome) && chrLength > 0;
   const isAllPhased = isFinalPathAllSelection(assembly);
   const available = hasReference && !isAllPhased;
-  const showReference = assembly?.trackView?.showReference !== false;
-  const enabled = available && showReference;
+  // Final Path keeps Reference [R] always visible whenever reference evidence is available.
+  const showReference = true;
+  const enabled = available;
   const targetChrName = resolveCurrentFinalPathChrName(assembly) || parentChrName;
   const referenceChrId = positiveSafeInt(
     selectedChromosome?.referenceChrId ?? selectedChromosome?.chrId,

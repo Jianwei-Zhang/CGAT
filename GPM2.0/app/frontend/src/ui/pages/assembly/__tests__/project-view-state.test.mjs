@@ -514,7 +514,7 @@ test("loadProjectAssemblyViewState falls back legacy finalPathViewMode log to gr
   assert.deepEqual(result.finalPathByChr, { Chr01: rawEntry });
 });
 
-test("trackView.showReference false persists across project reload while default ON stays omitted", async () => {
+test("legacy trackView.showReference false is omitted across project persistence and reload", async () => {
   let saved;
   const request = { workspaceRoot: "/tmp/ws", projectId: 7 };
   await persistProjectAssemblyViewState(
@@ -526,28 +526,11 @@ test("trackView.showReference false persists across project reload while default
       },
     },
   );
-  assert.equal(saved.trackView.showReference, false);
-  const reloadedOff = await loadProjectAssemblyViewState(request, {
-    async getProjectAssemblyViewState() {
-      return saved;
-    },
-  });
-  assert.equal(reloadedOff.trackView.showReference, false);
-
-  await persistProjectAssemblyViewState(
-    { ...request, trackView: { showReference: true } },
-    {
-      async setProjectAssemblyViewState(value) {
-        saved = structuredClone(value);
-        return saved;
-      },
-    },
-  );
   assert.equal(Object.hasOwn(saved.trackView, "showReference"), false);
-  const reloadedOn = await loadProjectAssemblyViewState(request, {
+  const reloaded = await loadProjectAssemblyViewState(request, {
     async getProjectAssemblyViewState() {
-      return saved;
+      return { ...saved, trackView: { ...saved.trackView, showReference: false } };
     },
   });
-  assert.equal(Object.hasOwn(reloadedOn.trackView, "showReference"), false);
+  assert.equal(Object.hasOwn(reloaded.trackView, "showReference"), false);
 });

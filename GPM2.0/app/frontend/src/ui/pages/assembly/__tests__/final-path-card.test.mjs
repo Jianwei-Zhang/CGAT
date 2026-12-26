@@ -1941,7 +1941,7 @@ test("dual-track Final Path renders Ref [R] bar, synteny ribbons, true-to-scale 
     controlledTooltips: true,
   }, { ...createDeps(), i18n: createI18n() });
 
-  assert.match(dualHtml, /data-final-path-reference-toggle="1"[^>]*aria-pressed="true"/);
+  assert.doesNotMatch(dualHtml, /data-final-path-reference-toggle="1"/);
   assert.match(dualHtml, /data-final-path-dual-reference="1"/);
   assert.match(dualHtml, /height="216"/);
   assert.match(dualHtml, /class="final-path-ref-bar" x="0\.00" y="46\.00" width="1000\.00" height="14\.00"/);
@@ -2093,16 +2093,16 @@ test("dual-track Final Path renders Ref [R] bar, synteny ribbons, true-to-scale 
   assert.ok(tinySlot);
   assert.equal(Number(tinySlot[2]) - Number(tinySlot[1]), 8);
 
-  // Turning Ref OFF restores exact single-track layout (height=154, barY=70) and aria-pressed="false".
+  // Unavailable reference renders exact single-track layout (height=154, barY=70) without any Ref toggle.
   const offHtml = renderFinalPathCard({
     projectName: "Demo",
     chrName: "Chr01",
     finalPathEntry: entry,
     viewMode: "graph",
     trackViewportPx: 1000,
-    referenceView: { available: true, enabled: false, showReference: false, chrLength: 100000 },
+    referenceView: { available: false, enabled: false, chrLength: 0 },
   }, { ...createDeps(), i18n: createI18n() });
-  assert.match(offHtml, /data-final-path-reference-toggle="1"[^>]*aria-pressed="false"/);
+  assert.doesNotMatch(offHtml, /data-final-path-reference-toggle="1"/);
   assert.match(offHtml, /height="154"/);
   assert.doesNotMatch(offHtml, /data-final-path-dual-reference="1"/);
   assert.doesNotMatch(offHtml, /final-path-ref-bar/);

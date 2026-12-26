@@ -40,9 +40,6 @@ export function restoreChromosomeView(store, chrName, state = store.getState()) 
   } = snapshot.trackView;
   const liveTrackView = state.assembly?.trackView || {};
   const stickyPatch = {};
-  if (liveTrackView.showReference === false) {
-    stickyPatch.showReference = false;
-  }
   if (liveTrackView.hiddenSupportCtgs) {
     stickyPatch.hiddenSupportCtgs = liveTrackView.hiddenSupportCtgs;
   }

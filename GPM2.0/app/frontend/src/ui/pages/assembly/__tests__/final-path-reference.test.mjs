@@ -30,10 +30,11 @@ test("resolveFinalPathReferenceEligibility enforces exact chr match, real chrLen
   assert.equal(ok.parentChrName, "Chr01");
   assert.equal(ok.targetChrName, "Chr01");
 
-  // Explicit showReference=false disables dual-track while keeping toggle available.
-  const off = resolveFinalPathReferenceEligibility({ ...base, trackView: { showReference: false } });
-  assert.equal(off.available, true);
-  assert.equal(off.enabled, false);
+  // Legacy showReference=false in persisted trackView is ignored; Ref stays always enabled when available.
+  const legacyOff = resolveFinalPathReferenceEligibility({ ...base, trackView: { showReference: false } });
+  assert.equal(legacyOff.available, true);
+  assert.equal(legacyOff.enabled, true);
+  assert.equal(legacyOff.showReference, true);
 
   // Missing reference genome ID, zero/missing chrLength, explicit hasReference=false, or non-exact chrName -> unavailable.
   assert.equal(resolveFinalPathReferenceEligibility({ ...base, referenceGenomeId: 0 }).available, false);

@@ -2169,20 +2169,13 @@ export function renderFinalPathCard(
     ? `<div class="final-path-all-card-stack" data-final-path-all-stack="true">${displayEntries.map((entry) => renderSingleBody(entry, { allMode: true })).join("")}</div>`
     : renderSingleBody(singleEntry);
 
-  const showReferenceToggle = normalizedViewMode === "graph" && !isAllMode && referenceView?.available === true;
-  const referenceToggleActive = referenceView?.enabled === true;
-  const referenceToggleHint = String(referenceLabels.toggleHint || "Reference synteny track");
-  const referenceTogglePill = showReferenceToggle
-    ? `<button type="button" class="end-marker-pill is-ref-synteny${referenceToggleActive ? " is-active" : ""}" data-final-path-reference-toggle="1" aria-pressed="${referenceToggleActive ? "true" : "false"}" data-app-tooltip="${escapeAttr(referenceToggleHint)}" aria-label="${escapeAttr(referenceToggleHint)}"><span class="end-marker-pill-dot" aria-hidden="true"></span><span class="end-marker-pill-text">Ref [R]</span></button>`
-    : "";
-
   return `
     <article class="card final-path-card" data-final-path-view-mode="${escapeAttr(normalizedViewMode)}" data-final-path-target-chr-name="${escapeAttr(singleEntry.chrName)}">
       <div class="assembly-members-panel-head final-path-card-head">
         <div class="final-path-card-title-row">
           <strong>${escapeHtml(title)}</strong>
           ${phasedSelector}
-          ${normalizedViewMode === "graph" ? `<span class="end-marker-controls">${markerCheckboxes(trackControls, trackLabels, escapeHtml)}${referenceTogglePill}</span>` : ""}
+          ${normalizedViewMode === "graph" ? `<span class="end-marker-controls">${markerCheckboxes(trackControls, trackLabels, escapeHtml)}</span>` : ""}
           <div class="final-path-card-toggle" role="tablist" aria-label="${escapeAttr(title)}">
             <button
               type="button"

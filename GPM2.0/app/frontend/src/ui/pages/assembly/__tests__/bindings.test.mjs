@@ -2099,7 +2099,7 @@ test("homepage chromosome navigation is repeatable without clearing live assembl
   assert.deepEqual(calls.at(-1), ["load", "Chr02", { keepCurrentChr: true, keepCurrentCtg: false }]);
 });
 
-test("bindings toggle showReference, persist preference, retry errors, and refresh Final Path on Main alignment filter edits", () => {
+test("bindings retry Final Path reference errors and refresh Final Path on Main alignment filter edits", () => {
   let state = createState();
   state.assembly.referenceGenomeId = 2;
   state.assembly.selectedChrName = "Chr01";
@@ -2108,12 +2108,7 @@ test("bindings toggle showReference, persist preference, retry errors, and refre
   state.assembly.trackView = { alignmentLength: 10000, minIdentityPct: 0 };
   const store = createStore(state);
 
-  const toggleListeners = new Map();
   const retryListeners = new Map();
-  const toggleBtn = {
-    dataset: { finalPathReferenceToggle: "1" },
-    addEventListener(type, fn) { toggleListeners.set(type, fn); },
-  };
   const retryBtn = {
     dataset: { finalPathReferenceRetry: "1" },
     addEventListener(type, fn) { retryListeners.set(type, fn); },
@@ -2131,7 +2126,6 @@ test("bindings toggle showReference, persist preference, retry errors, and refre
       return null;
     },
     querySelectorAll(selector) {
-      if (selector === "[data-final-path-reference-toggle='1']") return [toggleBtn];
       if (selector === "[data-final-path-reference-retry='1']") return [retryBtn];
       return [];
     },
@@ -2140,12 +2134,10 @@ test("bindings toggle showReference, persist preference, retry errors, and refre
 
   let fpRerenders = 0;
   let mainRerenders = 0;
-  let persists = 0;
   const ensureCalls = [];
   const deps = createBindingDeps({
     rerenderAssemblyMainTab() { mainRerenders += 1; },
     rerenderFinalPathCard() { fpRerenders += 1; },
-    persistMainTrackViewState() { persists += 1; },
     ensureFinalPathReferenceEvidence(_host, _store, _deps, opts) {
       ensureCalls.push(opts || {});
     },
@@ -2154,18 +2146,6 @@ test("bindings toggle showReference, persist preference, retry errors, and refre
   bindAssemblyPageImpl(host, store, deps);
   assert.equal(ensureCalls.length, 1);
   assert.equal(Boolean(ensureCalls[0].forceRetry), false);
-
-  // Clicking Ref toggle OFF sets showReference=false, rerenders Final Path, and persists.
-  toggleListeners.get("click")({ preventDefault() {} });
-  assert.equal(store.getState().assembly.trackView.showReference, false);
-  assert.equal(fpRerenders, 1);
-  assert.equal(persists, 1);
-
-  // Clicking Ref toggle ON removes false override.
-  toggleListeners.get("click")({ preventDefault() {} });
-  assert.equal(Object.hasOwn(store.getState().assembly.trackView, "showReference"), false);
-  assert.equal(fpRerenders, 2);
-  assert.equal(persists, 2);
 
   // Clicking Retry calls ensureFinalPathReferenceEvidence with forceRetry: true.
   retryListeners.get("click")({ preventDefault() {} });
@@ -2177,6 +2157,6 @@ test("bindings toggle showReference, persist preference, retry errors, and refre
   alignListeners.get("keydown")?.({ key: "Enter", target: alignInput, preventDefault() {} });
   assert.equal(store.getState().assembly.trackView.alignmentLength, 25000);
   assert.equal(mainRerenders, 1);
-  assert.equal(fpRerenders, 3);
+  assert.equal(fpRerenders, 1);
   assert.equal(ensureCalls.length, 2, "Main filter change must not trigger new IPC");
 });
