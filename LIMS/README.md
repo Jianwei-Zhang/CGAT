@@ -1,4 +1,5 @@
-# ![Pangu](docs/images/logo.png) LIMS -- Laboratory Information Management System
+# ![Pangu](docs/images/logo.png) LIMS
+# Laboratory Information Management System
 ## This legacy version of GPM is no longer actively maintained or supported.
 ## Please Try the latest [CGAT](https://github.com/Jianwei-Zhang/CGAT/) = GPM2.0 + DEGAP2.0 + ...
 
