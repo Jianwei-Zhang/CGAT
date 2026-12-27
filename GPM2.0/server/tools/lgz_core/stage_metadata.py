@@ -270,7 +270,7 @@ def published_repair_freeze(root, stage_row, recipe, q0_rows, sources, threads, 
             hasher=sha256_file,
         ):
             fail(f"LGZ repair frozen input changed: {name}")
-    evidence = [r for r in read_tsv(workspace_join(root, "metadata/grt_evidence_registry.tsv"), EVIDENCE_FIELDS)
+    evidence = [r for r in iter_tsv(workspace_join(root, "metadata/grt_evidence_registry.tsv"), EVIDENCE_FIELDS)
                 if r["stage"] == "q0_construction"]
     if row_hash(q0_rows, Q_SEGMENT_FIELDS) != frozen["q0_rows_sha256"] or row_hash(evidence, EVIDENCE_FIELDS) != frozen["q0_evidence_sha256"]:
         fail("LGZ repair frozen Q0 segment or evidence rows changed")

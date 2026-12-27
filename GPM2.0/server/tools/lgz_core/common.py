@@ -349,6 +349,10 @@ def donor_fragment_rows(
     return rows
 
 def read_tsv(path: Path, expected_header: list[str] | None = None) -> list[dict[str, str]]:
+    return list(iter_tsv(path, expected_header))
+
+
+def iter_tsv(path: Path, expected_header: list[str] | None = None):
     if not path.is_file():
         fail(f"required TSV is missing: {path}")
     with path.open(newline="", encoding="utf-8") as handle:
@@ -356,7 +360,7 @@ def read_tsv(path: Path, expected_header: list[str] | None = None) -> list[dict[
         header = list(reader.fieldnames or [])
         if expected_header is not None and header != expected_header:
             fail(f"unexpected header in {path}: expected {expected_header}, got {header}")
-        return list(reader)
+        yield from reader
 
 def read_key_values(path: Path) -> dict[str, str]:
     rows = read_tsv(path, ["key", "value"])
@@ -423,6 +427,18 @@ def write_fasta(path: Path, records: Iterable[tuple[str, str]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as handle:
         write_fasta_records(handle, records)
+
+
+def wrapped_fasta_sha256(records):
+    digest = hashlib.sha256()
+
+    class Sink:
+        def write(self, text):
+            digest.update(text.encode("utf-8"))
+            return len(text)
+
+    write_fasta_records(Sink(), records)
+    return digest.hexdigest()
 
 
 def write_fasta_and_sha256(path: Path, records: Iterable[tuple[str, str]]) -> str:

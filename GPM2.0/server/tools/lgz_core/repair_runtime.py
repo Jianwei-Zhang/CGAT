@@ -15,6 +15,7 @@ except ModuleNotFoundError:
     from ..project_minimap import project_policy
     from ..run_resources import execution_threads
 
+from itertools import chain
 from .repair_common import *
 from .source_intervals import SourceAuthorization
 from .stage_metadata import published_repair_freeze
@@ -32,14 +33,15 @@ def publish_repair_metadata(
         for row in read_tsv(metadata / "grt_q_segments.tsv", Q_SEGMENT_FIELDS)
         if row["q_version"] == "q0"
     ]
-    evidence_rows = [
+    q0_evidence = (
         row
-        for row in read_tsv(metadata / "grt_evidence_registry.tsv", EVIDENCE_FIELDS)
+        for row in iter_tsv(metadata / "grt_evidence_registry.tsv", EVIDENCE_FIELDS)
         if row["stage"] in {"assignment", "q0_construction"}
-    ]
+    )
     # q0 selection is provenance, not a repair event. Publish actual edits only;
     # there is no preceding identity stage that initializes these output tables.
-    usage_rows = []
+    evidence_rows = chain(q0_evidence, *(r["evidence_rows"] for r in results))
+    usage_rows = chain.from_iterable(r["usage_rows"] for r in results)
     events = []
     attempts = []
     stage_rows = [
@@ -49,8 +51,6 @@ def publish_repair_metadata(
     ]
     for result in results:
         q_rows.extend(result["q_rows"])
-        evidence_rows.extend(result["evidence_rows"])
-        usage_rows.extend(result["usage_rows"])
         events.extend(result["events"])
         attempts.extend(result["attempts"])
         stage_rows.append(stage_status_row(server_dir, result))
@@ -123,6 +123,8 @@ def publish_repair_metadata(
     atomic_write_tsv(metadata / "grt_donor_usage.tsv", USAGE_FIELDS, usage_rows)
     atomic_write_jsonl(metadata / "grt_events.jsonl", events)
     atomic_write_tsv(metadata / "grt_gap_attempts.tsv", ATTEMPT_FIELDS, attempts)
+    if results[-1]["stage"] == "step2":
+        stage_rows[-1]["checkpoint_sha256"] = seal_reconciled_baseline(server_dir)
     atomic_write_tsv(metadata / "grt_stage_status.tsv", STAGE_FIELDS, stage_rows)
     atomic_write_tsv(metadata / "grt_tool_versions.tsv", TOOL_FIELDS, tool_rows)
     atomic_write_tsv(

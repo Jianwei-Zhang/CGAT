@@ -79,7 +79,13 @@ def validate_contract_fast(root, schema_path=DEFAULT_SCHEMA_PATH, *, publication
         spec = {**spec, **ext.get("tables", {}).get(name, {})}
         if name == "metadata/grt_stage_status.tsv":
             spec.update(min_rows=len(transitions), max_rows=len(transitions))
-        tables[Path(name).name] = read_tsv(root, ext.get("table_paths", {}).get(name, name), spec)
+        path = ext.get("table_paths", {}).get(name, name)
+        if name == "metadata/grt_evidence_registry.tsv":
+            evidence, evidence_count = _scan_registry(root, path, spec, ids=True)
+        elif name == "metadata/grt_donor_usage.tsv":
+            _scan_registry(root, path, spec)
+        else:
+            tables[Path(name).name] = read_tsv(root, path, spec)
     stages = tables["grt_stage_status.tsv"]
     if ([[r["stage"], r["q_input_version"], r["q_output_version"]] for r in stages] != transitions
             or any(r["status"] != "success" for r in stages)):
@@ -103,8 +109,7 @@ def validate_contract_fast(root, schema_path=DEFAULT_SCHEMA_PATH, *, publication
             fail("FINAL_PATH_MISMATCH", "segment lengths differ from chromosome length")
     events = read_jsonl(root, "metadata/grt_events.jsonl")
     event_ids = {r["event_id"] for r in events}
-    evidence = {r["evidence_id"] for r in tables["grt_evidence_registry.tsv"]}
-    if len(evidence) != len(tables["grt_evidence_registry.tsv"]) or len(events) != len(event_ids):
+    if len(evidence) != evidence_count or len(events) != len(event_ids):
         fail("DUPLICATE_ID", "duplicate evidence or event ID")
     for row in tables["grt_used_contigs.tsv"]:
         for field, allowed in (("final_path_segment_ids_json", segments), ("accepted_event_ids_json", event_ids),
@@ -127,6 +132,7 @@ def validate_contract_fast(root, schema_path=DEFAULT_SCHEMA_PATH, *, publication
             repair_ledger_required = "assignment_policy" in cp.get("fingerprint_payload", {})
         if (version == "4" or mode_b) and row["stage"] == "step2":
             validate_step2_receipt(root, cp, events)
+            validate_refill_storage(root, cp, events)
         if (version == "4" or mode_b) and row["stage"] == "step1":
             validate_step1_ledger(root, cp, events, required=repair_ledger_required)
     if version == "4" or mode_b:
@@ -149,10 +155,85 @@ def validate_contract_fast(root, schema_path=DEFAULT_SCHEMA_PATH, *, publication
         return dict(workflow=package["workflow"], schema_version=version, q0_sha256=first, q4_sha256=last,
                     entry_mode=entry["entry_mode"], reference_mode=entry["reference_mode"])
     counts = {k:len(tables[v]) for k,v in (("datasets", "datasets.tsv"), ("sources", "source_seq_locator.tsv"),
-              ("donor_sets", "grt_donor_sets.tsv"), ("evidence", "grt_evidence_registry.tsv"))}
+              ("donor_sets", "grt_donor_sets.tsv"))}
+    counts["evidence"] = evidence_count
     if publication:
         cards = tables["grt_used_contigs.tsv"]
         counts.update(used_contigs=len(cards), supplemented_contigs=sum(r["placement_mode"] in
                       {"grt_promoted", "cross_chr_grt_usage"} for r in cards))
     return dict(counts, workflow=package["workflow"], schema_version=version, q0_sha256=first, q4_sha256=last,
                 events=len(events), segments=len(segments))
+
+
+def validate_refill_storage(root, checkpoint, events):
+    """Public v2 rows are unchanged. Only producers declaring compact storage owe sidecars."""
+    from ..common import sha256_file, stable_id
+    from ..flank_pairs import PAIR_SCHEMA
+    from ..stage_io import RefillArchive, BASELINE_FILES, RECONCILED_SCHEMA
+
+    policy = checkpoint.get('fingerprint_payload', {}).get('refill_storage')
+    if policy is None:
+        return []
+
+    def require(ok, message):
+        if not ok:
+            fail('INVALID_REPAIR_AUTHORITY', message)
+
+    def sealed(name):
+        logical = 'grt/evidence/step2/' + name
+        path = bundle_path(root, logical, 'refill audit')
+        hashes = checkpoint['output_hashes']
+        require(hashes.get(logical, hashes.get(path.relative_to(root).as_posix())) == sha256_file(path),
+                'unsealed refill audit: ' + name)
+        return path
+
+    require(policy == 'indexed_alternatives_v1', 'unknown refill storage policy')
+    baseline = checkpoint.get('reconciled', {})
+    require(baseline.get('schema') == RECONCILED_SCHEMA, 'missing post-Step2 baseline')
+    for name in BASELINE_FILES:
+        path = bundle_path(root, 'grt/evidence/step2/reconciled/' + name, 'reconciled baseline')
+        require(sha256_file(path) == baseline['hashes'][name], 'changed post-Step2 baseline')
+    with sealed('refill_rejections.tsv').open('rb') as stream:
+        require(stream.readline() == PAIR_SCHEMA, 'invalid refill rejection schema')
+    expected = {e['event_id']: e for e in events if e['stage'] == 'step2' and e['action'] == 'refill' and e['usage_ids']
+                and 'corrected_object_id' in e}
+    archives = []
+    try:
+        for name in ('round1', 'round2'):
+            prefix = 'refill/' + name + '/alternatives.'
+            directory = sealed(prefix + 'json').parent
+            sealed(prefix + 'bin')
+            archive = RefillArchive(directory)
+            archives.append(archive)
+            for obj, entry in archive.gaps.items():
+                event = expected.pop(entry['event_id'], None)
+                cid = entry['public']
+                eid = stable_id('ev-step2-refill' if name == 'round1' else 'ev-step2-refill-round2', cid, 22)
+                require(event and event['corrected_object_id'] == obj and eid in event['evidence_ids']
+                        and event['usage_ids'] == [stable_id(k, ['step2', cid], 22)
+                                                   for k in ('usage-candidate', 'usage-outcome')],
+                        'refill alternative index differs from public links')
+        require(not expected, 'missing refill alternative coverage')
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        fail('INVALID_REPAIR_AUTHORITY', f'invalid refill index: {exc}')
+    return archives
+
+
+def _scan_registry(root, path, spec, *, ids=False):
+    import csv
+    keys = set()
+    count = 0
+    try:
+        with bundle_path(root, path, path).open(encoding='utf-8', newline='') as handle:
+            reader = csv.DictReader(handle, delimiter='\t')
+            if reader.fieldnames != spec['header']:
+                fail('INVALID_TSV', f'{path} header mismatch')
+            for row in reader:
+                count += 1
+                if ids:
+                    keys.add(row['evidence_id'])
+    except UnicodeDecodeError as exc:
+        fail('INVALID_TSV', f'{path} is not UTF-8: {exc}')
+    if count < spec.get('min_rows', 0) or (spec.get('max_rows') is not None and count > spec['max_rows']):
+        fail('INVALID_TSV', f'{path} row count mismatch')
+    return keys, count

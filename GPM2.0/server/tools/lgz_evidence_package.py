@@ -21,6 +21,7 @@ except ModuleNotFoundError:
     from .project_minimap import project_policy, mapping_flags
 
 import argparse
+from itertools import chain
 import json
 import os
 import re
@@ -828,11 +829,12 @@ def _execute(args: argparse.Namespace) -> None:
         visible = visible_members(supplement, members, sources)
     cleanup_stale_display_dirs(server_dir, cards)
 
-    evidence_rows = [
+    evidence_rows = []
+    retained = (
         row
-        for row in read_tsv(workspace_join(server_dir, "metadata/grt_evidence_registry.tsv"), EVIDENCE_FIELDS)
+        for row in iter_tsv(workspace_join(server_dir, "metadata/grt_evidence_registry.tsv"), EVIDENCE_FIELDS)
         if row["evidence_type"] not in {"grt_usage_ref_profile", "grt_usage_display_pairwise"}
-    ]
+    )
     minimap = {**executable_identity(args.minimap2), **project_policy(server_dir)} if needs_supplement else None
     supplements = supplemental_rows_by_card(server_dir, cards, sources, dataset_rows, visible, minimap, args.threads)
     wanted = defaultdict(dict)
@@ -901,7 +903,7 @@ def _execute(args: argparse.Namespace) -> None:
         )
 
     metadata = workspace_join(server_dir, "metadata")
-    atomic_write_tsv(metadata / "grt_evidence_registry.tsv", EVIDENCE_FIELDS, evidence_rows)
+    atomic_write_tsv(metadata / "grt_evidence_registry.tsv", EVIDENCE_FIELDS, chain(retained, evidence_rows))
     atomic_write_tsv(metadata / "grt_used_contigs.tsv", USED_CONTIG_FIELDS, output_cards)
     tool_rows = [
         row

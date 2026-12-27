@@ -33,10 +33,9 @@ import subprocess
 import tempfile
 import time
 
-from .common import fail, sha256_bytes, sha256_file
+from .common import fail, wrapped_fasta_sha256, write_fasta, sha256_file
 from .stage_io import json_hash
 from .stage_alignment import validate_paf
-from .stage_cache import fasta_bytes
 from .stage_schema import PRESET
 
 
@@ -119,7 +118,6 @@ class RefillBatchAlignment:
         self.provenance = None
 
     def _prepare(self, *, cache_only=False):
-        query_payload = fasta_bytes(self.flank_records)
         names = [name for name, _sequence in self.flank_records]
         if len(names) != len(set(names)) or set(names) != set(self.query_map):
             fail("refill batch requires unique original query IDs and a complete query map")
@@ -128,7 +126,7 @@ class RefillBatchAlignment:
         tool["sha256"] = sha256_file(executable)
         payload = {"schema_version": 2, "stage": self.stage, "tool": tool,
                    "target_sha256": self.donor_set["fasta_sha256"],
-                   "query_sha256": sha256_bytes(query_payload),
+                   "query_sha256": wrapped_fasta_sha256(self.flank_records),
                    "mapping": {"preset": PRESET, "cigar": True, "keep_all_chains": True, "threads": self.threads}}
         key = json_hash(payload)
         parent = workspace_join(self.server_dir, f"grt/cache/step12/raw_refill_batch/v1/{self.stage}")
@@ -148,7 +146,7 @@ class RefillBatchAlignment:
                     return False
                 temporary = Path(tempfile.mkdtemp(prefix=f".{key}.", dir=parent))
                 try:
-                    (temporary / "flanks.fa").write_bytes(query_payload)
+                    write_fasta(temporary / "flanks.fa", self.flank_records)
                     target = workspace_join(self.server_dir, self.donor_set["fasta_relpath"])
                     try:
                         from runtime_verification import load_donor_freeze_seal, verify_sealed_file
@@ -271,3 +269,37 @@ class RefillBatchAlignment:
         for name in ("command.txt", "stdout.log", "stderr.log"):
             shutil.copyfile(self.cache_dir / name, stage_dir / name)
         (stage_dir / "batch_provenance.json").write_text(json.dumps(self.provenance, indent=2, sort_keys=True) + "\n")
+
+
+def rebind_runner(previous, records):
+    """Reuse only an ordered, identical raw query vector; never copy decisions."""
+    path, digest, old_records = previous
+    if len(records) != len(old_records) or any(
+        a != b or old.rsplit('__', 1)[-1] != new.rsplit('__', 1)[-1]
+        for (old, a), (new, b) in zip(old_records, records)
+    ):
+        return None
+    names = {old: new for (old, _), (new, _) in zip(old_records, records)}
+    if len(names) != len(records) or len(set(names.values())) != len(records):
+        fail('non-bijective raw query rebind')
+
+    def run(query, paf, directory):
+        import hashlib
+        actual = hashlib.sha256()
+        with path.open('rb') as raw, paf.open('wb') as out:
+            for line in raw:
+                actual.update(line)
+                if not line.strip():
+                    out.write(line)
+                    continue
+                name, rest = line.split(b'\t', 1)
+                out.write(names[name.decode()].encode() + b'\t' + rest)
+        if actual.hexdigest() != digest:
+            fail('refill raw PAF changed before query rebind')
+        (directory / 'command.txt').write_text('query rebind from round1; see batch_provenance.json\n')
+        for stream in ('stdout.log', 'stderr.log'):
+            (directory / stream).touch()
+        (directory / 'batch_provenance.json').write_text(json.dumps(dict(
+            schema='lgz_query_rebind_v1', source_sha256=digest, query_names=names,
+            source_query_sha256=wrapped_fasta_sha256(old_records), query_sha256=sha256_file(query)), sort_keys=True))
+    return run
