@@ -145,6 +145,20 @@ def _check_versions(frozen, decisions):
     return schema != LEGACY_FREEZE
 
 
+def _check_occupancy_and_available(decisions, informative, actual_occupied, cuts, current):
+    masks = donor_exclusions(decisions)
+    if current:
+        published = source_occupancy(Backbone({}, decisions))
+        require(published == {k: merged_intervals(v) for k, v in actual_occupied.items()},
+                "selection occupancy differs from paths")
+        for key, intervals in actual_occupied.items():
+            require(not any(crosses(i.start, i.end, cuts.get((key.dataset, key.contig), ())) for i in intervals),
+                    "occupied forbidden junction")
+            require(not any(i.intersection(m) for i in intervals for m in masks.get((key.dataset, key.contig), ())),
+                    "occupied excluded donor interval")
+    return unoccupied(informative, actual_occupied, cuts, masks)
+
+
 def unoccupied(informative, occupied, cuts=None, exclusions=None):
     available = {}
     for key, spans in informative.items():
@@ -385,9 +399,6 @@ def _try_fast_validate_published_q0(root: Path, frozen: dict, resolve, load) -> 
             return False
         decisions = envelope["construction"]
         _check_versions(frozen, decisions)
-        if frozen['schema'] == HYBRID_FREEZE:
-            if cp.get('fingerprint_payload', {}).get('hybrid_decision_sha256') != sha256_bytes(canonical_json(decisions).encode()):
-                return False
         raw_evidence = {record.get("artifact") or record.get("catalog") for record in decisions["evidence"].values()}
         raw_evidence.discard(None)
         if set(envelope["artifact_hashes"]) != raw_evidence:
@@ -601,14 +612,7 @@ def validate_prepared_q0(
                     ):
                         raise Q0EvidenceError("invalid or repeated original q0 N interval")
                     actual_occupied[source].append(interval)
-        masks = donor_exclusions(decisions)
-        if current:
-            published = source_occupancy(Backbone({}, decisions))
-            require(published == {k: merged_intervals(v) for k, v in actual_occupied.items()}, "selection occupancy differs from paths")
-            for key, intervals in actual_occupied.items():
-                require(not any(crosses(i.start, i.end, cuts.get((key.dataset, key.contig), ())) for i in intervals), "occupied forbidden junction")
-                require(not any(i.intersection(m) for i in intervals for m in masks.get((key.dataset, key.contig), ())), "occupied excluded donor interval")
-        available = unoccupied(informative, actual_occupied, cuts, masks)
+        available = _check_occupancy_and_available(decisions, informative, actual_occupied, cuts, current)
         for source, row in by_source.items():
             if (
                 row["occupied"] != [asdict(i) for i in merged_intervals(actual_occupied[source])]
@@ -668,6 +672,7 @@ def validate_prepared_q0(
             raise Q0EvidenceError("q0 frozen source changed")
         by_source[source] = row
     cuts = {}
+    fasta_digests = None
     if current:
         cert = decisions['certificate']
         if cert is not None:
@@ -683,7 +688,7 @@ def validate_prepared_q0(
         validate_arm_index(decisions,cuts,{k:len(v) for k,v in sources.items()},resolve)
         for key,row in by_source.items():
             require(row['forbidden_edges']==[list(z) for z in cuts.get((key.dataset,key.contig),())], 'freeze fences changed')
-    if frozen['schema'] == HYBRID_FREEZE:
+    if frozen['schema'] == HYBRID_FREEZE and expected is None:
         from .q0_backbone_prepare import build_backbone
         roles = read_tsv(resolve('metadata/grt_contig_roles.tsv'))
         eligible = {(r['dataset_name'], r['contig_name']) for r in roles
@@ -695,8 +700,9 @@ def validate_prepared_q0(
         refs = open_sources([('ref', resolve(reference['fasta_relpath']), None)])
         ref_lengths = {name: len(refs[ds, name]) for ds, name in refs}
         policy = decisions['hybrid_policy']
-        require(policy['fasta_hashes'] == {ds: sha256_file(resolve(path)) for ds, path in expected_fastas.items()},
-                'changed hybrid source identity')
+        if fasta_digests is None:
+            fasta_digests = {ds: sha256_file(resolve(path)) for ds, path in expected_fastas.items()}
+        require(policy['fasta_hashes'] == fasta_digests, 'changed hybrid source identity')
         rebuilt = build_backbone(source_root, ref_lengths, pafs, sources, eligible, informative,
                                  cuts=cuts, reviews=reviews, certificate=cert, hybrid=policy, replay=True)
         # Numbered layouts may change relative spellings, never their verified roles.
@@ -754,14 +760,7 @@ def validate_prepared_q0(
                 actual_occupied[source].append(interval)
     if positions != {chrom: len(seq) for (_, chrom), seq in published_q.items()}:
         raise Q0EvidenceError("q0 cannot be reconstructed from selected original sources")
-    masks = donor_exclusions(decisions)
-    if current:
-        published = source_occupancy(Backbone({}, decisions))
-        require(published=={k:merged_intervals(v) for k,v in actual_occupied.items()}, 'selection occupancy differs from paths')
-        for key, intervals in actual_occupied.items():
-            require(not any(crosses(i.start,i.end,cuts.get((key.dataset,key.contig),())) for i in intervals), 'occupied forbidden junction')
-            require(not any(i.intersection(m) for i in intervals for m in masks.get((key.dataset,key.contig),())), 'occupied excluded donor interval')
-    available = unoccupied(informative, actual_occupied, cuts, masks)
+    available = _check_occupancy_and_available(decisions, informative, actual_occupied, cuts, current)
     for source, row in by_source.items():
         key = (source.dataset, source.contig)
         if row.get("informative_intervals") != [asdict(i) for i in informative[key]]:

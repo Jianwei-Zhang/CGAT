@@ -863,14 +863,15 @@ class HybridSlotBackfillAndContractTests(unittest.TestCase):
             self.assertEqual(q0_records["chr1"], expected_q0)
 
             # 2. Strict publication validation passes!
+            from server.tools.lgz_core.q0_breakpoints import HYBRID_CONSTRUCTION, HYBRID_SELECTOR
             freeze = validate_prepared_q0(root, verify_mode="strict")
-            self.assertEqual(freeze["schema"], "lgz_q0_donor_freeze_v3")
+            self.assertEqual(freeze["schema"], "lgz_q0_donor_freeze_v4")
 
             # 3. Verify selection provenance schema stays compatible and records hybrid_slots cleanly
             sel = json.loads((root / SELECTION).read_text(encoding="utf-8"))
             construction = sel["construction"]
-            self.assertEqual(construction["schema"], CONSTRUCTION)
-            self.assertEqual(construction["selector_identity"], SELECTOR)
+            self.assertEqual(construction["schema"], HYBRID_CONSTRUCTION)
+            self.assertEqual(construction["selector_identity"], HYBRID_SELECTOR)
             search = construction["searches"]["chr1"]
             self.assertEqual(search["dataset"], "DS1_hifiasm")
             self.assertEqual(len(search["hybrid_slots"]), 1)

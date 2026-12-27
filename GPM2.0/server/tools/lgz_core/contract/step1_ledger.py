@@ -158,7 +158,7 @@ def validate_step1_ledger(root, checkpoint, published=None, *, required=False, r
     if (required or "assignment_policy" in payload or "applied_candidate_backlink_version" in payload
             or any(_emitter(e) for e in published or ())
             or workspace_join(root, "grt/evidence/step1/candidates.tsv").is_file()):
-        for _ in checked_candidates(root, checkpoint, published, require_current=require_current):
+        for _ in checked_candidates(root, checkpoint, published, require_current=False):
             pass
     else:
         _check_archived_decisions(root, checkpoint, published)

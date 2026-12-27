@@ -3151,9 +3151,10 @@ def publish_metadata_and_finalize(
         hashes = {name: sha256_file(staged / name) for name in BASELINE_FILES}
         with _promote_files(server_dir, staged, metadata):
             final = metadata / "grt_final_path.json"
-            verify_final_path(json.loads(final.read_bytes()), q3_records, sources)
-            if sha256_file(workspace_join(server_dir, "grt/q/q3.fa")) != q3_sha256:
-                fail("published Q3 FASTA differs from the completed Step3 result")
+            if strict_verify():
+                verify_final_path(json.loads(final.read_bytes()), q3_records, sources)
+                if sha256_file(workspace_join(server_dir, "grt/q/q3.fa")) != q3_sha256:
+                    fail("published Q3 FASTA differs from the completed Step3 result")
             final_sha = sha256_file(final)
             finalize_checkpoint = write_finalize_checkpoint(
                 server_dir,

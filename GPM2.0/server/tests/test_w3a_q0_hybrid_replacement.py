@@ -1049,18 +1049,20 @@ class PublicationQuarantineAndReportTests(unittest.TestCase):
                 assemblers={"DS3_verkko": "verkko", "DS1_hifiasm": "hifiasm", "DS2_flye": "flye"},
             )
             import subprocess
-            cmd = [sys.executable, str(TOOL), "--server-dir", str(root), "--no-auto-q0-breakpoints", "--hybrid-span-replacement"]
+            cmd = [sys.executable, str(TOOL), "--server-dir", str(root), "--no-auto-q0-breakpoints"]
             res = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stderr)
             frozen = validate_prepared_q0(root, verify_mode="strict")
             self.assertEqual(frozen["schema"], HYBRID_FREEZE)
-            # Fast validation path also passes with bound hybrid_decision_sha256
+            # Fast validation path also passes with sealed selection_sha256
             fast_frozen = validate_prepared_q0(root, verify_mode="fast")
             self.assertEqual(fast_frozen["schema"], HYBRID_FREEZE)
-            # Re-running prepare preserves the locked hybrid freeze without replay
+            # Re-running prepare hits the cache cleanly without replay
+            freeze_before = (root / "metadata/grt_q0_freeze.json").stat().st_mtime_ns
             res2 = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(res2.returncode, 0, res2.stderr)
-            self.assertIn("Preserved validated frozen Q0", res2.stdout)
+            self.assertIn("LGZ prepare inputs are current", res2.stdout)
+            self.assertEqual((root / "metadata/grt_q0_freeze.json").stat().st_mtime_ns, freeze_before)
 
 
 class SinglePassSeamTeeTests(unittest.TestCase):

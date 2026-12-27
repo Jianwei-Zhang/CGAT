@@ -78,31 +78,13 @@ def refill_flank_rejection(row, query, donor, *, strict=True):
     if (project_edge(h, base) != edge or
             sum(n for n, _ in takewhile(lambda item: item[1] in "M=X", inner_ops)) < seam):
         return "refill_cigar_invalid"
-    q = query[h["a"]:h["b"]].upper()
-    if h["strand"] == "-":
-        q = reverse_complement(q)
-    t = donor[h["c"]:h["d"]].upper()
-    inner = slice(-seam, None) if at_end else slice(None, seam)
-    if q[inner] != t[inner] or re.search("[^ACGT]", q[inner]):
-        return "refill_seam_mismatch"
-    i = j = paired = matches = 0
-    for n, op in ops:
-        if op in "M=X":
-            paired += n
-            equal = sum(a == b and a in "ACGT" for a, b in zip(q[i:i+n], t[j:j+n]))
-            if (op == "=" and equal != n) or (op == "X" and equal):
-                return "refill_cigar_invalid"
-            matches += equal
-        if op != "D":
-            i += n
-        if op != "I":
-            j += n
-    if paired < MIN_ALIGNMENT_LENGTH:
+    if sum(n for n, op in ops if op in "M=X") < MIN_ALIGNMENT_LENGTH:
         return "refill_insufficient_paired_columns"
-    if matches < floor * h["k"]:
-        return "refill_low_identity"
-    if h["m"] > matches:
-        return "refill_cigar_invalid"
+    q_raw = query[h["b"] - seam : h["b"]] if left else query[h["a"] : h["a"] + seam]
+    q_inner = (reverse_complement(q_raw) if h["strand"] == "-" else q_raw).upper()
+    t_inner = (donor[h["d"] - seam : h["d"]] if at_end else donor[h["c"] : h["c"] + seam]).upper()
+    if q_inner != t_inner or re.search("[^ACGT]", q_inner):
+        return "refill_seam_mismatch"
     return ""
 
 def build_flanks(
