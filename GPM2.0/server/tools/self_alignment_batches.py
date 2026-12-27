@@ -47,6 +47,8 @@ from pathlib import Path
 INDEX_LIMIT_BASES = 8_000_000_000
 INDEX_MAX_THREADS = 8
 STREAM_CHUNK_BYTES = 1024 * 1024
+SELF_STANDARD_MAX_SECONDARY = 10
+FAST_SHARD_PRESET = "asm20"
 OUTPUTS = ("raw.paf", "result.paf", "stderr.log")
 
 
@@ -470,12 +472,26 @@ def run_batch(manifest_path: Path, batch_index: int) -> None:
         with exclusive_lock(output.parent / ".self_batch_merge.lock"):
             (output.parent / "self_batch_result.json").unlink(missing_ok=True)
         attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=directory))
-        command = [
-            str(tool), "-c", "-x", manifest["preset"], *mapping_flags(manifest), "-X", "--no-hash-name",
-            "-m", str(manifest["min_chain_score"]),
-            "-n", str(manifest["minimizers"]),
-            "-t", str(min(threads, len(query_lengths))), str(index), str(query),
-        ]
+        tier = batch.get("tier", "standard")
+        if tier == "fast_shard":
+            command = [
+                str(tool), "-c", "-x", FAST_SHARD_PRESET, *mapping_flags(manifest),
+                "--dual=no", "--secondary=no", "--no-hash-name",
+                "-m", str(manifest["min_chain_score"]),
+                "-n", str(manifest["minimizers"]),
+                "-t", str(min(threads, len(query_lengths))), str(index), str(query),
+            ]
+        elif tier == "standard":
+            max_secondary = int(manifest.get("max_secondary", SELF_STANDARD_MAX_SECONDARY))
+            command = [
+                str(tool), "-c", "-x", manifest["preset"], *mapping_flags(manifest),
+                "--dual=no", "-N", str(max_secondary), "--no-hash-name",
+                "-m", str(manifest["min_chain_score"]),
+                "-n", str(manifest["minimizers"]),
+                "-t", str(min(threads, len(query_lengths))), str(index), str(query),
+            ]
+        else:
+            raise ValueError(f"unsupported self-alignment batch tier: {tier!r}")
         atomic_json(attempt / "command.json", command)
         try:
             with (attempt / "raw.paf").open("wb") as raw, (attempt / "stderr.log").open("wb") as stderr:
