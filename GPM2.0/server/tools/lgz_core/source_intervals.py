@@ -229,6 +229,16 @@ class SourceAuthorization:
         return EditFrame(self, paths, donor_set_id, working_version)
 
 
+def retained_context(target):
+    a, b = target
+    return ((a-2000, a), (b, b+2000))
+
+
+def context_conflict(target, reads, writes, reserved):
+    return (any(overlaps(target, context) for context in reserved) or
+            any(overlaps(write, context) for write in writes for context in reads))
+
+
 class EditFrame:
     def __init__(self, authorization, paths, donor_set_id, working_version):
         self.authorization = authorization
@@ -240,6 +250,7 @@ class EditFrame:
         self.snapshot = stable_id("source-state", [working_version, [asdict(span) for span in self.spans], self.lengths])
         self.removals = defaultdict(list)
         self.targets = defaultdict(list)
+        self.contexts = defaultdict(list)
         self.additions = defaultdict(list)
 
     def _target(self, candidate):
@@ -268,6 +279,7 @@ class EditFrame:
         if any(overlaps(target, other) for other in self.targets[chromosome]):
             return reject("source_guard_target_overlap")
         source = SourceKey(str(candidate["source_dataset"]), str(candidate["source_contig"]))
+        reads = ()
         if candidate.get('action') == 'refill' and 'overlap_bp' in candidate:
             # A donor interval shifted away from its live coordinates is
             # still incident if it belongs to either flanking component.
@@ -284,9 +296,13 @@ class EditFrame:
                     return reject('donor_interval_still_present_in_live_path')
             if any(span and source == span.source for span in sides):
                 return reject('donor_interval_still_present_in_live_path')
-            if k and (not all(sides) or self.additions[source] or
-                      target[0] - sides[0].query.start < 2000 or sides[1].query.end - target[1] < 2000):
+            if k or target != (a, b):
+                reads = retained_context(target)
+            if reads and (not all(sides) or (k and self.additions[source]) or
+                          reads[0][0] < sides[0].query.start or reads[1][1] > sides[1].query.end):
                 return reject('refill_overlap_insufficient_retained_context')
+        if context_conflict(target, reads, self.targets[chromosome], self.contexts[chromosome]):
+            return reject('refill_retained_context_conflict')
         removing_only = candidate.get("interval_edit_kind") == "remove"
         if candidate.get("source_consumable") is False and not removing_only:
             raise Q0EvidenceError("source-free edit must declare its actual removal semantics")
@@ -382,6 +398,9 @@ class EditFrame:
                         released_source_intervals=[{"source": asdict(key), "intervals": [asdict(i) for interval in merged_intervals(intervals)
                             for i in subtract_intervals(interval, (addition,) if key == source and addition else ())]}
                             for key, intervals in sorted(removed.items())])
+        if reads:
+            decision['retained_context'] = [list(pair) for pair in reads]
+            self.contexts[chromosome].extend(reads)
         self.targets[chromosome].append(target)
         self.removals[chromosome].append(target)
         if addition is not None:

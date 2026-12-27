@@ -73,7 +73,8 @@ LEGACY_PATCH_CUT_POLICY = {
 }
 PATCH_CUT_POLICY = dict(LEGACY_PATCH_CUT_POLICY,
     version="oriented_anchor_and_retained_flanks_v2", max_trim_per_flank_bp=20000,
-    displaced_bases="anchored_edit_distance_v1", tiers_bp=[500, 5000, 20000],
+    displaced_bases="all_tips_anchored_edit_distance_v2", insert_screen="exclusive_foreign_v1",
+    tiers_bp=[500, 5000, 20000],
     proof="two_discriminating_target_flanks_v2")
 STEP1_CONTROLLER = "per_gap_patch_then_fixer_v1"
 REFILL_MIN_ALIGNMENT = 1_000

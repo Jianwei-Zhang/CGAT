@@ -403,7 +403,10 @@ def _validate_pair(candidate, left, right, members_by_record, input_records):
     trim = max(s-left_cut, right_cut-e)
     if trim:
         record = (input_records or {}).get(candidate['chr'])
-        if (record is None or not conserved_ends(record[left_cut:s], record[e:right_cut], fill_sequence)):
+        # A truncated Python slice must never turn a displaced tip into an
+        # empty witness, even for a single-base cut.
+        if (record is None or left_cut < 0 or right_cut > len(record) or
+                not conserved_ends(record[left_cut:s], record[e:right_cut], fill_sequence)):
             return 'candidate_validation_unverified_flank_loss', None
         flank = int(candidate['validation_flank_length'])
         for hit, start, at_end in ((left, 0, True), (right, length-flank, False)):

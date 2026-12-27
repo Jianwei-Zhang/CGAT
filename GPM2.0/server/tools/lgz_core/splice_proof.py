@@ -101,10 +101,11 @@ def _words(locus, chrom, placements, seqs, ops):
         b += 0 if op == 'I' else n
     seeds = []
     for last in (False, True):
-        attempts = 0
-        for pos, x, y in offsets:
-            if (pos >= 2000) != last:
-                continue
+        zone = [item for item in offsets if (item[0] >= 2000) == last]
+        # One deterministic probe per stratum, including both extremes.
+        if len(zone) > 8:
+            zone = [zone[i*(len(zone)-1)//7] for i in range(8)]
+        for pos, x, y in zone:
             word = seqs[0][x:x+31]
             if word != seqs[1][y:y+31]:
                 continue
@@ -117,9 +118,6 @@ def _words(locus, chrom, placements, seqs, ops):
                 points.append(min(ends))
             if len(points) != 2 or points[0] != points[1] or locus.reference[chrom][points[0]:points[0]+31] != word:
                 continue
-            attempts += 1
-            if attempts > 8:  # bounded abstention in duplicated sequence
-                return None
             if any(not _unique([locus.sources[p['segment']['dataset_name'], p['segment']['contig_name']]], word)
                    for p, _ in placements):
                 continue
@@ -198,6 +196,7 @@ def witnesses(locus, c, path, terminal):
             return None
         seeds = _words(locus, c['chr'], placements, seqs, ops[::-1] if reverse else ops)
         if not seeds:
+            c['proof_failure'] = 'proof_v2_seed_exhausted'
             return None
         results.append(dict(placements=[p for p,_ in placements], seeds=seeds, matches=matches(q,target,ops),
                             columns=sum(n for n,_ in ops), consumed=[dn,qn]))
@@ -205,3 +204,61 @@ def witnesses(locus, c, path, terminal):
                        for a,b in zip(*(r['placements'] for r in results)))):
         return None
     return results
+
+
+def insert_screen(locus, candidate, flanks):
+    """Measure exclusive foreign support on the physical insert, not its hull.
+
+    Use the sealed, unfiltered PAF (including sub-floor arms). Only paired
+    bases between the projected donor flanks can provide target competition;
+    in particular a CIGAR insertion does not count as target support.
+    """
+    from hashlib import sha256
+    from .donor_assignment_policy import snapshot_bytes
+    from .reference_locality import union_bp
+
+    lo, hi = candidate['source_start']-1, candidate['source_end']
+    chrom = candidate['chr']
+    lower = flanks[0]['placements'][0]['projected'][1]+1
+    upper = flanks[1]['placements'][0]['projected'][0]
+    rows = [r for r in locus.alignments(candidate['source_dataset'], candidate['source_contig'])
+            if r['a'] < hi and lo < r['b'] and not r['window']]
+    foreign, target = [], []
+    # Examine foreign rows first. Only pay for local sequence checks when
+    # accepting a target placement could cancel an actual contradiction.
+    for row in sorted(rows, key=lambda r: r['t'] == chrom):
+        if not 20 <= row['mq'] <= 254 or 100*row['m'] < 95*row['k']:
+            continue
+        local = row['t'] == chrom
+        if local and (not foreign or row['strand'] != candidate['orientation']):
+            continue
+        plus = row['strand'] == '+'
+        q, t = row['a'] if plus else row['b'], row['c']
+        if not row['ops']:
+            # An unprojectable target hull cannot cancel a foreign hit.
+            if not local:
+                foreign.append((max(lo, row['a']), min(hi, row['b'])))
+            continue
+        for n, op in row['ops']:
+            if op in 'M=X':
+                a, b = (max(0, lower-t), min(n, upper-t)) if local else (0, n)
+                start, stop = (q+a, q+b) if plus else (q-b, q-a)
+                start, stop = max(start, lo), min(stop, hi)
+                if start < stop and not local:
+                    foreign.append((start, stop))
+                elif start < stop and op != 'X':
+                    original = locus.sources[candidate['source_dataset'], candidate['source_contig']]
+                    axis = t + (start-q if plus else q-stop)
+                    seq = original[start:stop] if plus else reverse_complement(original[start:stop])
+                    ref = locus.reference[chrom][axis:axis+len(seq)]
+                    if 100*sum(x == y and x in 'ACGT' for x,y in zip(seq,ref)) >= 95*len(seq):
+                        target.append((start, stop))
+            if op != 'D':
+                q += n if plus else -n
+            if op != 'I':
+                t += n
+    exclusive = union_bp(foreign+target)-union_bp(target)
+    if exclusive >= 5000 or 4*exclusive >= hi-lo:
+        return None
+    return dict(interval=[lo, hi], target=chrom, exclusive_foreign_bp=exclusive,
+                rows_sha256=sha256(snapshot_bytes(rows)).hexdigest())

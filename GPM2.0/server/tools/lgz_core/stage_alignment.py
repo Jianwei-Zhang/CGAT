@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 from collections import defaultdict
-from .splice import anchor_stats, conserved_ends, homologous, repetitive
+from .splice import anchor_stats, conserved_ends, homologous, repetitive, continuous_overlap, extra_copy
 from pathlib import Path
 from typing import Iterable
 
@@ -24,7 +24,9 @@ LEGACY_REFILL_ADMISSION = dict(policy="paired_cigar_v2", min_identity=0.90, seam
 REFILL_ADMISSION = dict(policy="paired_cigar_v3", min_identity=0.90, seam_bp=100,
                         contiguous=10, seam_identity=0.95, max_indel=10,
                         max_trim_bp=5000, trim_fractions=[0.25, 0.5],
-                        displaced_bases="anchored_edit_distance_v1", max_overlap_bp=50000,
+                        displaced_bases="all_tips_anchored_edit_distance_v2", max_overlap_bp=50000,
+                        overlap_concordance="continuous_500bp_v1", retained_context_bp=2000,
+                        local_copies="seeded_edit_distance_v1", insert_screen="exclusive_foreign_v1",
                         local_repeat_radius=50000, proof="two_discriminating_target_flanks_v2")
 REFILL_RANKING = "positive_then_overlap_tier_flush_identity_unique_locus_v3"
 
@@ -32,9 +34,9 @@ REFILL_RANKING = "positive_then_overlap_tier_flush_identity_unique_locus_v3"
 def probe_edit(frame, row):
     from copy import copy
     # Test equal rivals against the same live occupancy, without committing
-    # either one. Only the four append-only ledgers of EditFrame are mutable.
+    # either one. Only the append-only ledgers of EditFrame are mutable.
     probe = copy(frame)
-    for name in ("edits", "targets", "removals", "additions"):
+    for name in ("edits", "targets", "removals", "additions", "contexts"):
         ledger = getattr(frame, name)
         setattr(probe, name, defaultdict(list, {k: list(v) for k, v in ledger.items()}))
     return probe.try_accept(dict(row))
@@ -134,27 +136,36 @@ def _reused_working_anchor(hit, gap, query, working):
     radius = REFILL_ADMISSION['local_repeat_radius']
     lo = max(0, position-radius)
     seq = working[gap['chr']][lo:position+len(anchor)+radius].upper()
-    n = len(anchor)
-    for strand, word in (('+',anchor), ('-',reverse_complement(anchor))):
-        checked = set()
-        for i in range(n//10, n-31, max(31,n//5)):
-            seed = word[i:i+31]
-            p = seq.find(seed)
-            while p >= 0:
-                offset = p-i
-                if offset not in checked and not (strand=='+' and lo+offset == position):
-                    checked.add(offset)
-                    if len(checked) > 64:  # saturated local repeat search
-                        hit['working_rival'] = True
-                        return True
-                    a, b = max(0,-offset), min(n,len(seq)-offset)
-                    if (100*(b-a) >= 85*n and
-                            100*sum(x == y for x,y in zip(word[a:b],seq[offset+a:offset+b])) >= 98*(b-a)):
-                        hit['working_rival'] = True
-                        return True
-                p = seq.find(seed,p+1)
-    hit['working_rival'] = False
-    return False
+    hit['working_rival'] = extra_copy(anchor, seq, (position-lo,))
+    return hit['working_rival']
+
+
+def _overlap_rival(ql, qr, donor, start, stop, left, right):
+    k = stop-start
+    # Coordinates below are relative to the first base of the shared tract.
+    # Discount only the expected copies on each side of the join.
+    witnesses = [(ql[-k:], 0)]
+    for hit, seq in ((left, ql), (right, qr)):
+        n = hit['qend']-hit['qstart']
+        if n != k:
+            witnesses.append((seq[-n:], k-n) if hit is left else (seq[:n], 0))
+    spaces = [(ql, len(ql)-k), (qr, 0)]
+    if k >= 5000 and min(left['mapq'], right['mapq']) == 0:
+        # MQ0 hits can be wholly inside the shared unit. Also require both
+        # retained outer arms to discriminate copies on Q and the donor.
+        arms = [(ql[-k-2000:-k], -2000), (qr[k:k+2000], k)]
+        if any(repetitive(arm) for arm, _ in arms):
+            return True
+        witnesses.extend(arms)
+        radius = max(30000, 2*k+10000)
+        lo = max(0, start-radius)
+        window = donor[lo:stop+radius].upper()
+        cut = start-lo
+        if left['strand'] == '-':
+            cut = len(window)-(stop-lo)
+            window = reverse_complement(window)
+        spaces.append((window, cut))
+    return any(extra_copy(word, seq, (origin+offset,)) for word, offset in witnesses for seq, origin in spaces)
 
 
 def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working):
@@ -169,8 +180,6 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
             return 'refill_ambiguous_rival_locus'
         if stop-start < l+r:
             return 'refill_unverified_flank_loss'
-        if max(l, r) <= 500:
-            return ''
         fill = donor[start:stop]
         if left['strand'] == '-':
             fill = reverse_complement(fill)
@@ -187,33 +196,35 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
         return 'refill_unverified_flank_loss'
     # For an overlap the clipped tips correspond to the opposite retained
     # side, not to the shared tract itself. Check both independent witnesses.
-    if max(l,r) > 500:
+    if l or r:
         before, after = donor[max(0,start-1100):start], donor[stop:stop+1100]
         if left['strand'] == '-':
             before, after = reverse_complement(after), reverse_complement(before)
-        if ((l > 500 and not homologous(ql[-l:], after)) or
-                (r > 500 and not homologous(qr[:r][::-1], before[::-1]))):
+        if ((l and not homologous(ql[-l:], after)) or
+                (r and not homologous(qr[:r][::-1], before[::-1]))):
             return 'refill_unverified_flank_loss'
     # The mapping queries are capped at 10 kb. Read larger witnesses from
     # the SAME working chromosome; the frame checks actual component bounds.
     if working is not None:
         seq = working[gap['chr']]
         a, b = gap['start0']-l, gap['end0']+r
-        ql, qr = seq[max(0,a-k-2000):a], seq[b:b+k+2000]
+        radius = max(30000, 2*k+10000)
+        ql, qr = seq[max(0,a-radius):a].upper(), seq[b:b+radius].upper()
     else:
         ql, qr = ql[:len(ql)-l], qr[r:]
     if min(len(ql), len(qr)) < k+2000:
         return 'refill_overlap_insufficient_retained_context'
-    if ((l > 500 and not homologous(queries[left['query']][-l:], qr[k:])) or
-            (r > 500 and not homologous(queries[right['query']][:r][::-1], ql[:-k][::-1]))):
+    if ((l and not homologous(queries[left['query']][-l:], qr[k:])) or
+            (r and not homologous(queries[right['query']][:r][::-1], ql[:-k][::-1]))):
         return 'refill_unverified_flank_loss'
     x, y, z = ql[-k:], qr[:k], donor[start:stop]
     if left['strand'] == '-':
         z = reverse_complement(z)
-    if any(100*sum(u == v for u,v in zip(a,b)) < 95*k for a,b in ((x,y),(x,z),(y,z))):
+    if not continuous_overlap(x, y, z):
         return 'refill_overlap_discordant'
     if (any(repetitive(w) for w in (ql[-k-2000:], qr[:k+2000])) or
             any(repetitive(w) for w in (x,y,z) if k >= 20) or
+            _overlap_rival(ql, qr, donor, start, stop, left, right) or
             (4 <= k < 20 and any(z[p:] == z[:-p] for p in range(1,k//2+1)))):
         return 'refill_overlap_repetitive'
     return ''

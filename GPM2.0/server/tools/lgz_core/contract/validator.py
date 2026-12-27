@@ -1569,11 +1569,11 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
         return
     require(policy['admission'] == REFILL_ADMISSION and policy['ranking'] == REFILL_RANKING,
             'invalid paired CIGAR v3 recipe')
+    from .fast import emitting_refills
+    from ..source_intervals import retained_context, context_conflict, overlaps
     groups = defaultdict(list)
-    for event in events.values():
-        if (event['stage'] != 'step2' or event['action'] != 'refill' or not event.get('edit')
-                or event['status'] not in ('accepted', 'superseded') or event.get('retained_from_event_id')):
-            continue
+    writes, contexts = defaultdict(list), defaultdict(list)
+    for event in emitting_refills(events.values(), require):
         records = [evidence[k] for k in event['evidence_ids'] if evidence[k]['evidence_type'] in
                    ('corrected_gap_flank_refill', 'post_filter_gap_flank_refill')]
         require(len(records) == 1, 'missing or ambiguous refill pair')
@@ -1601,6 +1601,7 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
                              contig_name=seg['contig_name'], orientation=seg['orientation'],
                              source_start=int(seg['source_start']) if seg['source_start'] else None,
                              source_end=int(seg['source_end']) if seg['source_end'] else None,
+                             source_card_key=seg['source_card_key'],
                              evidence_ids=json.loads(seg['evidence_ids_json'])))
             cursor += n
         work = {chrom: path_sequence(path, sources)}
@@ -1655,17 +1656,148 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
                 seq = reverse_complement(seq)
             require((edit['input_start'],edit['input_end'],edit['trim_left'],edit['trim_right']) == (a+1,b,l,r)
                     and sha256_ascii(seq) == edit['replacement_sequence_sha256'], 'refill edit differs from proof')
-            fields = ('dataset_name','contig_name','source_start','source_end','orientation')
-            def lineage(parts):
-                return [tuple(p[f] for f in fields) for p in parts if p['segment_kind']=='source']
-            require(lineage(slice_path(path,a,b)) == lineage(edit['replaced_source_segments']),
-                    'refill removal lineage differs from working path')
+            removed = [part for part in slice_path(path,a,b) if part['segment_kind']=='source']
+            require(removed == edit['replaced_source_segments'], 'refill removal lineage differs from working path')
+            key = chrom, version
+            reads = retained_context((a,b)) if l or r else ()
+            require(not any(overlaps((a,b), old) for old in writes[key]) and
+                    not context_conflict((a,b), reads, writes[key], contexts[key]),
+                    'refill retained context consumed by another edit')
+            if reads:
+                reservation = params.get('source_interval_authorization')
+                if reservation is not None:
+                    require(reservation.get('retained_context') == [list(pair) for pair in reads],
+                            'refill reservation differs from retained arms')
+                require(reads[0][0] >= 0 and reads[1][1] <= cursor and
+                        all(len(parts)==1 and parts[0]['segment_kind']=='source' for parts in
+                            (slice_path(path,reads[0][0],gap['start0']), slice_path(path,gap['end0'],reads[1][1]))),
+                        'insufficient retained arms')
             if k:
-                require(a >= 2000 and b+2000 <= cursor and
-                        not any((s['dataset_name'],s['contig_name']) == (src['dataset'],src['contig']) for s in path)
-                        and all(len(parts)==1 and parts[0]['segment_kind']=='source' for parts in
-                                (slice_path(path,a-2000,gap['start0']), slice_path(path,gap['end0'],b+2000))),
-                        'overlap donor live or insufficient retained arms')
+                require(not any((s['dataset_name'],s['contig_name']) == (src['dataset'],src['contig']) for s in path),
+                        'overlap donor live')
+            writes[key].append((a,b))
+            contexts[key].extend(reads)
+
+
+def _validate_v4_terminals(payload, events, evidence, members, donors, records, artifact, require,
+                           frozen, policy=None):
+    """Replay the selected raw screen and splice even for proof-free local donors."""
+    try:
+        import lgz_step3 as tel
+    except ModuleNotFoundError:
+        from ... import lgz_step3 as tel
+    from ..mummer import iter_mummer_coords
+    from ..common import wrapped_fasta_sha256, stable_id
+    from ..source_intervals import SourceAuthorization, SourceKey
+
+    if payload.get('engine_sha256') != tel.STEP3_PROTOCOL_SHA256:
+        require(payload.get('parameters', {}).get('anchor_proof') != 'terminal_unique_anchor_v2',
+                'inconsistent terminal protocol')
+        return
+    q2, q3 = records['q2'], records['q3']
+    require(set(q2) == set(q3), 'terminal chromosome set changed')
+    ds, rules = payload['tel_donor_set_id'], payload['rules']
+    member_map = {name: m for (key, name), m in members.items() if key == ds}
+    lengths = {key: len(seq) for key, seq in donors[ds].items()}
+    fences = {SourceKey(**s['source']): s['forbidden_edges'] for s in frozen['sources'] if s.get('forbidden_edges')}
+    authorization = SourceAuthorization({}, {}, {}, fingerprint='', fences=fences)
+    authorization.assignment_policy = policy
+    accepted = {}
+    if policy:
+        audit = json.loads(artifact('step3', 'grt/evidence/step3/assignment_decisions.json').read_bytes())
+        for row in audit:
+            if row['outcome'] == 'accepted':
+                require(row['event_id'] not in accepted, 'multiple accepted terminal candidates')
+                accepted[row['event_id']] = row
+    extensions = {}
+    for event in events.values():
+        if event['stage'] != 'step3' or event['status'] != 'accepted':
+            continue
+        chrom = event['chr']
+        edit = event.get('edit') or {}
+        end = edit.get('terminal')
+        require(event['action'] == 'extend_telomere' and edit.get('operation') == 'replace_terminal' and
+                end in ('5prime', '3prime') and (chrom, end) not in extensions and
+                event['q_before']['version'] == 'q2' and event['q_after']['version'] == 'q3',
+                'invalid terminal edit')
+        left = end == '5prime'
+        original = q2[chrom]
+        offset = 0 if left else max(0, len(original)-tel.ALIGNMENT_QUERY_WINDOW)
+        target = original[offset:offset+tel.ALIGNMENT_QUERY_WINDOW]
+        name = f'{chrom}__{end}'
+        def selected(kind):
+            rows = [evidence[k] for k in event['evidence_ids'] if evidence[k]['evidence_type'] == kind
+                    and evidence[k]['status'] == 'accepted']
+            require(len(rows) == 1 and rows[0]['target_chr'] == chrom and rows[0]['q_version'] == 'q2'
+                    and rows[0]['q_source_sha256'] == payload['q2_sha256'], 'missing or relocated terminal evidence')
+            return rows[0], json.loads(rows[0]['parameters_json'])
+        screen, sp = selected('mummer_telomere_anchor')
+        mapping, params = selected('minimap2_terminal_overlap_validation')
+        require(screen['donor_set_id'] == ds and screen['query_sha256'] == wrapped_fasta_sha256([(name, target)])
+                and mapping['target_sha256'] == wrapped_fasta_sha256([(name+'__q2', target)]),
+                'terminal screen on different Q2 end')
+        hits = iter_mummer_coords(artifact('step3', screen['raw_artifact_relpath']), 'step3', name,
+                                  len(target), member_map, lengths)
+        hit = next((h for h in hits if h['line_number'] == sp['mummer_line']), None)
+        require(hit is not None, 'missing terminal screen line')
+        candidates = tel.extract_terminal_candidates(chrom, end, event['object_id'], [hit], member_map,
+                                                     donors[ds], rules, authorization=authorization)
+        require(len(candidates) == 1 and candidates[0]['outcome'] == 'candidate', 'invalid terminal extraction')
+        c = candidates[0]
+        cid = c['candidate_id']
+        require(screen['evidence_id'] == stable_id('ev-step3-mummer', cid, 22) and
+                mapping['evidence_id'] == stable_id('ev-step3-minimap', cid, 22) and
+                mapping['query_sha256'] == wrapped_fasta_sha256([(cid, c['extract_sequence'])]),
+                'terminal extraction differs from bound query')
+        c.update(mummer_target_start=offset+hit['query_min'], mummer_target_end=offset+hit['query_max'])
+        trials = [t for t in params['splice_trials'] if t['outcome'] == 'accepted']
+        require(len(trials) == 1, 'missing selected terminal splice')
+        trial = trials[0]
+        rows = tel.parse_candidate_paf(artifact('step3', mapping['raw_artifact_relpath']), c, name+'__q2',
+                                       len(target), offset, len(original))
+        tel.validate_candidate_alignment(c, [r for r in rows if r['line_number'] == trial['minimap_line']],
+                                         member_map[hit['ref_record']], lengths[hit['ref_record']], len(original),
+                                         q2_sequence=original, rules=rules)
+        require(c['outcome'] == 'candidate', 'unsafe terminal splice: '+c['reason'])
+        for record, prefix, axis in ((screen, 'extract_', 'mummer_'), (mapping, 'used_', '')):
+            require(all(record[k] == c[k] for k in ('source_dataset', 'source_contig', 'orientation')) and
+                    all(int(record[k]) == c[prefix+k] for k in ('source_start', 'source_end')) and
+                    all(int(record[k]) == c[axis+k] for k in ('target_start', 'target_end')),
+                    'terminal evidence differs from replay')
+        cut = c['q2_cut_after']
+        require(all(trial[k] == c[k] for k in ('q2_cut_after','used_source_start','used_source_end')) and
+                params['max_terminal_displacement'] == tel.MAX_TERMINAL_DISPLACEMENT and
+                params['q2_displaced_bp'] == c['q2_displaced_bp'] and params['q2_cut_after'] == cut and
+                edit['q2_cut_after'] == cut and edit['alignment_target_start'] == c['target_start'] and
+                edit['alignment_target_end'] == c['target_end'] and
+                edit['replacement_sequence_sha256'] == c['used_sequence_sha256'], 'terminal edit differs from splice')
+        src = event['source']
+        require((src['dataset'],src['contig'],src['orientation'],src['start'],src['end']) ==
+                (c['source_dataset'],c['source_contig'],c['orientation'],c['used_source_start'],c['used_source_end']),
+                'terminal source differs from splice')
+        if policy and chrom in policy.axes:
+            row = accepted.pop(event['event_id'], None)
+            require(row and row['mummer_evidence_id'] == screen['evidence_id'] and
+                    row['minimap_evidence_id'] == mapping['evidence_id'] and
+                    all(row[k] == c[k] for k in ('candidate_id','chr','terminal','object_id','orientation',
+                        'extract_source_start','extract_source_end','used_source_start','used_source_end',
+                        'source_dataset','source_contig','minimap_line','target_start','target_end','q2_cut_after')),
+                    'terminal assignment differs from splice')
+        start = c['used_record_start']-c['extract_record_start']
+        used = c['extract_sequence'][start:start+src['end']-src['start']+1]
+        expect = 1 if left else len(q3[chrom])-len(used)+1
+        require((event['q_after']['start'], event['q_after']['end']) == (expect, expect+len(used)-1),
+                'terminal placement differs from splice')
+        extensions[chrom, end] = cut, used
+    require(not accepted, 'orphan accepted terminal splice')
+    for chrom, seq in q2.items():
+        a, prefix = extensions.get((chrom, '5prime'), (0, ''))
+        b, suffix = extensions.get((chrom, '3prime'), (len(seq), ''))
+        out = q3[chrom]
+        require(a <= b and len(out) == len(prefix)+b-a+len(suffix) and out[:len(prefix)] == prefix and
+                out[len(out)-len(suffix):] == suffix and all(
+                    seq[a+i:a+min(i+1048576,b-a)] == out[len(prefix)+i:len(prefix)+min(i+1048576,b-a)]
+                    for i in range(0, b-a, 1048576)), 'terminal edits do not reconstruct Q3')
 
 
 def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, evidence, q_records, *, publication=False, donors=None):
@@ -1709,9 +1841,14 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
 
     members = {(m['donor_set_id'],m['fasta_record_name']):m for m in tables['metadata/grt_donor_members.tsv']}
     _validate_v3_refills(cps['step2']['fingerprint_payload'], events, evidence, members, donors, sources, artifact, require)
+    def replay_terminals(policy=None):
+        _validate_v4_terminals(cps['step3']['fingerprint_payload'], events, evidence, members, donors,
+                               q_records, artifact, require, frozen, policy)
+
     prepare = cps["donor_freeze"].get("fingerprint_payload", {})
     binding = prepare.get("assignment_policy")
     if binding is None and not cps["step1"].get("fingerprint_payload", {}).get("assignment_policy"):
+        replay_terminals()
         validate_step1_ledger(root, cps["step1"], events.values(), require_current=publication)
         require(
             not workspace_join(root, SNAPSHOT).exists()
@@ -1739,6 +1876,7 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
         artifact("step1", SNAPSHOT).read_bytes() == policy.payload,
         "assignment snapshot differs from original recipe",
     )
+    replay_terminals(policy)
     locus = LocusEvidence(root, sources, prepare["inputs"])
     locus.reference = refs
     locus.receipt_v2 = cls is LocusAssignmentPolicy
@@ -1954,6 +2092,12 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                     if refill:
                         require(numbers == params['paf_lines'], 'relocated splice proof')
                     candidate['anchor_lines'] = raw
+                if kind == 'two_discriminating_target_flanks_v2':
+                    screen = bound.get('insert_screen') or {}
+                    require(screen.get('interval') == [row['source_start']-1, row['source_end']] and
+                            screen.get('target') == chrom, 'missing or relocated insert screen')
+                # Recompute the entire proof, including the native row digest
+                # and exclusive support, from the sealed full-reference PAF.
                 proof = locus.prove(candidate, role, {chrom: working})
                 require(
                     proof and candidate["assignment_anchor_proof"] == bound,
@@ -2015,8 +2159,9 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                             r["source_contig"],
                             r.get("used_source_start", r.get("source_start")),
                             r.get("used_source_end", r.get("source_end")),
+                            r.get("orientation", src["orientation"]),
                         )
-                        == (e["chr"], src["dataset"], src["contig"], src["start"], src["end"])
+                        == (e["chr"], src["dataset"], src["contig"], src["start"], src["end"], src["orientation"])
                         for r in rows
                     ),
                     "donor edit differs from authorized source",

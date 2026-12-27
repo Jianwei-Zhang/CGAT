@@ -8,7 +8,7 @@ import sys
 
 # The v16 alignment wire identity also keys raw MUMmer/PAF artifacts. New
 # decision semantics are pinned separately in both stages, even in full mode.
-REPAIR_DECISION_VERSION = "repair_decisions_v17"
+REPAIR_DECISION_VERSION = "repair_decisions_v18"
 
 ENGINE_PROTOCOL_SHA256 = "59b3cdf48bdd0a1b7cd616e73cee0c9eaae4c0afe2418eb9e91ad03bb9205f83"
 

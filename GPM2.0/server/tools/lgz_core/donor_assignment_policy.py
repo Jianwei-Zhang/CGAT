@@ -705,14 +705,20 @@ class LocusEvidence:
             retry.add('proof_incomplete_flank')
         if proof or role == 'guide' or c.get('proof_failure') not in retry:
             return proof
-        from .splice_proof import witnesses
+        from .splice_proof import witnesses, insert_screen
         flanks = witnesses(self, c, paths[c['chr']], terminal)
         if not flanks:
             return None
+        if not terminal:
+            screen = insert_screen(self, c, flanks)
+            if screen is None:
+                return _proof_failure(c, 'proof_v2_foreign_insert')
         kind = 'terminal_unique_anchor_v2' if terminal else 'two_discriminating_target_flanks_v2'
         c.pop('proof_failure', None)
         c['assignment_anchor_proof'] = dict(schema=kind, flanks=flanks,
             alignment=c['terminal_alignment'] if terminal else c['anchor_lines'])
+        if not terminal:
+            c['assignment_anchor_proof']['insert_screen'] = screen
         return AnchorProof(c['chr'], kind, tuple(sha256(snapshot_bytes(f)).hexdigest() for f in flanks))
 
     def _prove_v1(self, c, role, paths):

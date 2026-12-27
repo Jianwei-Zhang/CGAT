@@ -161,11 +161,161 @@ class Splices(unittest.TestCase):
                 self.assertEqual([p['length'] for p in edit['replaced_source_segments']],[k,k])
                 self.assertEqual((edit['input_start'],edit['input_end']),(6001,6100+2*k))
 
-    def test_sealed_overlap_replay_rejects_relocated_cuts(self):
+    def test_private_overlap_block_outside_both_hits(self):
+        a, b, t = dna(6000,111), dna(6000,112), dna(30000,554)
+        left = a+t
+        hits = [(0,0,10000,26000,36000,10000,'10000M',0), (1,0,10000,6000,16000,10000,'10000M',0)]
+        for reverse in (False, True):
+            private = left[:20000]+dna(1450,178)+left[21450:]
+            rows, reasons, _ = self.pairs(private,t+b,a+t+b,hits,reverse=reverse,compact=True)
+            self.assertFalse(rows)
+            self.assertEqual(reasons,['refill_overlap_discordant'])
+            self.assertTrue(self.pairs(left,t+b,a+t+b,hits,reverse=reverse,compact=True)[0])
+
+    def test_indel_tandem_positive_and_overlap(self):
+        u,b = dna(9660,554),dna(10000,112)
+        rival = u[:4600]+'G'+u[4600:]
+        hits = [(0,0,9660,0,9660,9660,'9660M',0),(1,0,10000,10000,20000,10000,'10000M',0)]
+        for reverse in (False,True):
+            for seed in (2,3):  # also isolate ambiguity from the new tip guard
+                suffix = u+dna(340,seed)
+                donor = u+dna(340,3)+b
+                rows, reasons, _ = self.pairs(rival+suffix,b,donor,hits,reverse=reverse,compact=True)
+                self.assertFalse(rows)
+                self.assertEqual(reasons,['refill_ambiguous_rival_locus'])
+            self.assertTrue(self.pairs(suffix,b,donor,hits,reverse=reverse,compact=True)[0])
+        a,b,u = dna(6000,111),dna(6000,112),dna(11800,554)
+        rival = u[:-1000]+'G'+u[-1000:]
+        hits = [(0,0,10000,7800,17800,10000,'10000M',0),(1,0,10000,6000,16000,10000,'10000M',0)]
+        for reverse in (False,True):
+            for extra in (rival, aln.reverse_complement(rival)):
+                rows,reasons,_ = self.pairs(a+extra+u,u+b,a+u+b,hits,reverse=reverse,compact=True)
+                self.assertFalse(rows)
+                self.assertEqual(reasons,['refill_overlap_repetitive'])
+            self.assertFalse(self.pairs(a+u,u+b,a+u+b+a[-2000:],hits,reverse=reverse,compact=True)[0])
+            self.assertTrue(self.pairs(a+u,u+b,a+u+b,hits,reverse=reverse,compact=True)[0])
+
+    def test_every_nonempty_tip_on_both_splice_types(self):
+        a,b = dna(6000,111),dna(6000,112)
+        for k in (0,2200):
+            t = dna(k,554)
+            for n in (1,100,500,501):
+                for l,r in ((n,n),(n,0),(0,n),(n,501)):
+                    x,y = b[:l],a[len(a)-r:]
+                    fill = t or x+'AG'+y
+                    start = len(a)+len(fill)-k
+                    hits = [(0,0,6000+k,0,6000+k,6000+k,f'{6000+k}M',60),
+                            (1,r,r+6000+k,start,start+6000+k,6000+k,f'{6000+k}M',60)]
+                    for bad in ('', 'L', 'R', 'LR'):
+                        def tip(seq,side,seed):
+                            if not seq or side not in bad:
+                                return seq
+                            return change(seq,0) if len(seq)==1 else dna(len(seq),seed)
+                        left,right = a+t+tip(x,'L',5),tip(y,'R',6)+t+b
+                        with self.subTest(k=k,l=l,r=r,bad=bad):
+                            rows,reasons,_ = self.pairs(left,right,a+fill+b,hits,compact=True)
+                            self.assertEqual(bool(rows), not (('L' in bad and l) or ('R' in bad and r)),reasons)
+
+    def test_adjacent_overlap_reservations_and_composed_replay(self):
         from server.tools.lgz_core.contract.validator import _validate_v3_refills
         from server.tools.lgz_core.stage_io import q_rows_for_paths
-        k = 2700
-        ((c,),_,_),l,r,d = self.overlap(dna(k,12))
+        a,x,y,b = dna(6000,1),dna(3000,2),dna(3000,3),dna(6000,4)
+        for extra in (0,2000):
+            middle = x+dna(extra,5)+y
+            sources = {('ds',key):seq for key,seq in zip('lmrde',(a+x,middle,y+b,a+middle,middle+b))}
+            def part(key):
+                return dict(segment(SourceKey('ds',key),0,len(sources['ds',key])),source_card_key=key)
+            paths = {'C':[part('l'),gap(),part('m'),gap(),part('r')]}
+            inputs = {'C':('N'*100).join((a+x,middle,y+b))}
+            donors = {key:sources['ds',key] for key in 'de'}
+            members = {key:dict(member('ds',key,len(seq)),member_id=key) for key,seq in donors.items()}
+            flanks,gaps,mapping = aln.build_flanks('q1_corrected_round1',['C'],inputs)
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)/'refill/round1/by_chr/C'
+                base.mkdir(parents=True)
+                aln.write_fasta(base/'flanks.fa',flanks)
+                raw = base/'result.paf'
+                raw.write_text(''.join(paf(name,len(q),0,len(q),key,len(donors[key]),p,p+len(q),len(q),f'{len(q)}M')+'\n'
+                    for (name,q),key,p in zip(flanks,'ddee',(0,6000,0,len(middle)-3000))))
+                table = aln.RejectionTable(s2.REJECTION_FIELDS,compact=True)
+                candidates,_ = aln.build_candidates('step2',aln.parse_paf(raw,mapping,{k:len(v) for k,v in donors.items()}),
+                    gaps,members,donors,refill_queries=dict(flanks),working_records=inputs,rejection_table=table,
+                    paf_bindings={'C':{}})
+                self.assertEqual(len(candidates),2)
+                for i,c in enumerate(candidates):
+                    s2._initialize_refill(c,'round1',set())
+                    c['evidence_id'] = str(i)
+                for first,second in (candidates,candidates[::-1]):
+                    guard = policy_fixture.frame(paths,sources,['d','e'])
+                    self.assertIsNone(guard.try_accept(first))
+                    self.assertEqual(guard.try_accept(second),None if extra else 'refill_retained_context_conflict')
+                guard = policy_fixture.frame(paths,sources,['d','e'])
+                s2.arbitrate_refills(candidates,guard,table)
+                self.assertEqual(sum(c['outcome']=='accepted' for c in candidates),2 if extra else 1)
+                def apply():
+                    return stage_replay.apply_round('run','step2','q1','q2',['C'],paths,inputs,gaps,candidates,{},
+                                                    '0'*64,sources,action='refill')
+                out = apply()[0]['C']
+                self.assertEqual(sum(p['length'] for p in out if p['contig_name']=='m'),extra or 3000)
+                # Force both winners to exercise independent replay, bypassing arbitration.
+                for c in candidates:
+                    c.update(outcome='accepted',validation_passed=True)
+                events = apply()[2]
+                projection = s2.write_refill_projection(base,'C',inputs['C'],
+                    q_rows_for_paths('q1_corrected',['C'],paths),flanks,mapping)
+                recipe = dict(admission=aln.REFILL_ADMISSION,ranking=aln.REFILL_RANKING,max_fill_length=1000000)
+                evidence = {}
+                for i,event in enumerate(events):
+                    event['corrected_object_id'] = event['object_id']
+                    params = dict(recipe,flank_projection_relpath=str(projection),flank_projection_sha256=s2.sha256_file(projection),
+                        overlap_bp=3000,flush_required=False,paf_lines=[2*i+1,2*i+2],working_query_space='q1_after_mummer_corrections')
+                    evidence[event['evidence_ids'][0]] = dict(evidence_type='corrected_gap_flank_refill',donor_set_id='D',
+                        raw_artifact_relpath=str(raw),parameters_json=json.dumps(params))
+                with contextlib.nullcontext() if extra else self.assertRaisesRegex(AssertionError,'retained context'):
+                    _validate_v3_refills({'refill_parameters':recipe},dict(enumerate(events)),evidence,
+                        {('D',k):v for k,v in members.items()},{'D':donors},sources,lambda stage,p:Path(p),self.assertTrue)
+
+    def test_sealed_overlap_replay_rejects_relocated_cuts(self):
+        self._sealed_replay()
+
+    def test_mandatory_refill_edit_and_complete_removed_slice(self):
+        from copy import deepcopy
+        from server.tools.lgz_core.contract.fast import emitting_refills
+        def tamper(event,replay):
+            original = deepcopy(event['edit'])
+            for mutation in ('omit','retain','length_and_evidence','evidence_only'):
+                with self.subTest(mutation=mutation):
+                    edit = event['edit'] = deepcopy(original)
+                    if mutation == 'omit':
+                        del event['edit']
+                    elif mutation == 'retain':
+                        edit.update(operation='retain_components',replacement_kind='none')
+                    else:
+                        part = edit['replaced_source_segments'][0]
+                        part['evidence_ids'] = ['unknown']
+                        if mutation == 'length_and_evidence':
+                            part['length'] = 1
+                    with self.assertRaises(AssertionError):
+                        replay()
+                    if mutation != 'evidence_only':
+                        with self.assertRaises(AssertionError):
+                            list(emitting_refills([event], self.assertTrue))
+        self._sealed_replay(tamper)
+
+    def test_sealed_replay_rejects_private_block(self):
+        for reverse in (False, True):
+            with self.assertRaisesRegex(AssertionError, 'unsafe refill splice'):
+                self._sealed_replay(private=True, reverse=reverse)
+
+    def _sealed_replay(self, tamper=None, *, private=False, reverse=False):
+        from server.tools.lgz_core.contract.validator import _validate_v3_refills
+        from server.tools.lgz_core.stage_io import q_rows_for_paths
+        k = 30000 if private else 2700
+        ((c,),_,_),l,r,d = self.overlap(dna(k,554 if private else 12), reverse=reverse)
+        if private:
+            l = l[:20000]+dna(1450,178)+l[21450:]
+        if reverse:
+            d = aln.reverse_complement(d)
         sources = {('ds','x'):l,('ds','y'):r,('ds','d'):d}
         paths = {'C':[dict(segment(SourceKey('ds','x'),0,len(l)),source_card_key='x'),gap(),
                       dict(segment(SourceKey('ds','y'),0,len(r)),source_card_key='y')]}
@@ -196,6 +346,8 @@ class Splices(unittest.TestCase):
                 _validate_v3_refills({'refill_parameters':recipe},{'e':event},{'eid':record},{('D','d'):m},
                                      {'D':{'d':d}},sources,lambda stage,p:Path(p),self.assertTrue)
             replay()
+            if tamper:
+                return tamper(event,replay)
             event['edit']['input_end'] += 1
             with self.assertRaisesRegex(AssertionError,'edit differs'):
                 replay()
@@ -239,7 +391,9 @@ class PatchCuts(unittest.TestCase):
     def patch(self,n,*,mq=60,loss=False,unrelated=False,rival=False):
         l,r,tip = dna(10000,1),dna(10000,2),dna(n,3)
         q = l+tip+'N'*100+r
-        fill = dna(n,44) if unrelated else change(tip,15)
+        fill = dna(n,44) if unrelated else change(tip,15) if n > 15 else tip
+        if unrelated and n == 1:
+            fill = change(tip,0)
         fill = fill[:-1] if loss else fill+'AAG'
         donor = l+fill+r
         m = {'guide':member(size=len(donor))}
@@ -268,6 +422,11 @@ class PatchCuts(unittest.TestCase):
             self.assertFalse(self.patch(15000,**kw)['validation_passed'])
         self.assertEqual(s1.PATCH_CUT_POLICY['max_anchor_displacement_bp'],100)
 
+    def test_no_short_patch_tip_bypass(self):
+        for n in (1,100,500,501):
+            self.assertTrue(self.patch(n)['validation_passed'])
+            self.assertFalse(self.patch(n,unrelated=True)['validation_passed'])
+
     def test_anchored_edit_distance(self):
         s = dna(5000,71)
         self.assertTrue(homologous(s,s[:50]+'AGT'+s[50:]))
@@ -285,7 +444,136 @@ def locus_fixture(sources, ref, placements):
 
 
 class GappedProofs(unittest.TestCase):
+    def test_subfloor_foreign_insert_and_novel_control(self):
+        from server.tools.lgz_core import reference_locality as rl
+        from server.tools.lgz_core.donor_assignment_policy import snapshot, LocusAssignmentPolicy
+        p,a,b,x = dna(65000,55),dna(3000,301),dna(3000,302),dna(31000,303)
+        ref,donor = p+a+dna(31000,999)+b,aln.reverse_complement(p)+a+x+b
+        left = a[:2750]+'G'+a[2750:]
+        sources = {('ds','d'):donor,('ds','x'):left,('ds','y'):b}
+        paths = {'C':[segment(SourceKey('ds','x'),0,3001),gap(),segment(SourceKey('ds','y'),0,3000)]}
+        n = len(donor)
+        hits = [(0,0,3001,65000,68000,3000,'2750M1I250M',60),(1,0,3000,99000,n,3000,'3000M',60)]
+        (candidate,),_,gaps = Splices().pairs(left,b,donor,hits,compact=True)
+        doc = snapshot([dict(dataset_name='ds',seq_name='d',assigned_chr_name='C',seq_length_bp=n,
+            support_bp=65000,source_orientation='-',orientation_source='ref_alignment')],{('ds','d'):n},['C','X'])
+        for foreign in (True,False):
+            lines = [paf('d',n,0,65000,'C',n,0,65000,65000,'65000M','-'),
+                     paf('d',n,65000,68000,'C',n,65000,68000,3000,'3000M')]
+            if foreign:
+                lines.append(paf('d',n,68000,99000,'X',31000,0,31000,31000,'31000M'))
+            lines.append(paf('d',n,99000,n,'C',n,99000,n,3000,'3000M'))
+            profile = rl.classify_contig('ds','d',n,[rl.parse_paf_row(line.encode())[2] for line in lines])
+            self.assertEqual(profile.cls,'unique_single_arm')
+            self.assertFalse(profile.junctions)
+            loc = rl.ReferenceLocality(dict(schema=rl.SCHEMA,kernel=rl.KERNEL,axes=['C','X'],contigs=[profile.doc()]))
+            policy = LocusAssignmentPolicy(doc,lambda:loc)
+            refs = {'d':list(map(paf_fields,lines)),
+                    'x':[paf_fields(paf('x',3001,0,3001,'C',n,65000,68000,3000,'2750M1I250M'))],
+                    'y':[paf_fields(paf('y',3000,0,3000,'C',n,99000,n,3000,'3000M'))]}
+            policy.locus = locus_fixture(sources,ref,refs)
+            policy.locus.reference['X'] = x
+            policy.paths = paths
+            guard = policy_fixture.frame(paths,sources,['d'])
+            guard.authorization.assignment_policy = policy
+            c = dict(candidate)
+            reason = guard.try_accept(c)
+            if foreign:
+                self.assertEqual(c.get('proof_failure'),'proof_v2_foreign_insert')
+                self.assertEqual(reason,'unlocalized_interval_without_proof')
+            else:
+                self.assertIsNone(reason)
+                self.assertEqual(c['assignment_decision']['reason'],'unlocalized_interval_with_proof')
+                screen = c['assignment_anchor_proof']['insert_screen']
+                self.assertEqual(screen['interval'],[68000,99000])
+                self.assertEqual(screen['exclusive_foreign_bp'],0)
+                c.update(outcome='accepted',validation_passed=True)
+                output = stage_replay.apply_round('run','step2','q1','q2',['C'],paths,{'C':left+'N'*100+b},
+                    gaps,[c],{},'0'*64,sources,action='refill')[1]
+                self.assertEqual(output['C'],left+x+b)
+                # A recorded proof cannot survive re-projection with the extra row.
+                refs['d'].append(paf_fields(paf('d',n,68000,99000,'X',31000,0,31000,31000,'31000M')))
+                self.assertIsNone(policy.locus.prove(c,'addition',paths))
+                # A target label alone is not competitive. A real collinear
+                # copy spanning the same interval removes exclusivity.
+                refs['d'].append(paf_fields(paf('d',n,68000,99000,'C',n,68000,99000,31000,'31000M')))
+                self.assertIsNone(policy.locus.prove(c,'addition',paths))
+                policy.locus.reference['C'] = p+a+x+b
+                self.assertIsNotNone(policy.locus.prove(c,'addition',paths))
+
+    def test_v4_terminal_replay_displaced_tip_and_public_cut(self):
+        from server.tools.lgz_core.contract.validator import _validate_v4_terminals
+        from server.tools.lgz_core.donor_assignment_policy import audit_rows
+        from types import SimpleNamespace
+        fixture = policy_fixture.TerminalTests()
+        s = dna(15000,71)
+        tip = fixture.tip+'G'*500
+        overlap = s[:71]+'T'+s[71:]
+        f = fixture.fixture('5prime',s,tip,tail=500,donor_overlap=overlap)
+        c = fixture.validate(f,cigar='71M1I14929M')
+        _,m,q2,donor = f
+        # The retained placement starts after the 500 displaced bases. Both
+        # alleles have the same valid anchor; the proof alone cannot decide.
+        n = len(donor)
+        refs = {'5prime':[paf_fields(paf('5prime',n,0,n,'C',n,0,n,n,f'{n}M'))],
+                'x':[paf_fields(paf('x',15500,500,15500,'C',n,len(tip),n,15000,'71M1D14929M'))]}
+        for allele in 'GA':
+            locus = locus_fixture({('ds','5prime'):donor,('ds','x'):allele*500+s},donor,refs)
+            proof = locus.prove(dict(c),'terminal_addition',{'C':[segment(SourceKey('ds','x'),0,15500)]})
+            self.assertEqual(proof.kind,'terminal_unique_anchor_v2')
+        cid = c['candidate_id']
+        mum,mm = (tel.stable_id('ev-step3-'+kind,cid,22) for kind in ('mummer','minimap'))
+        c.update(outcome='accepted',event_id='event',assignment_decision={'tier':0},mummer_evidence_id=mum,
+                 minimap_evidence_id=mm)
+        edit = dict(operation='replace_terminal',terminal='5prime',q2_cut_after=500,
+                    alignment_target_start=501,alignment_target_end=15500,replacement_sequence_sha256=c['used_sequence_sha256'])
+        event = dict(event_id='event',object_id='5prime',stage='step3',action='extend_telomere',status='accepted',
+            chr='C',edit=edit,evidence_ids=[mum,mm],q_before=dict(version='q2'),q_after=dict(version='q3',start=1,end=len(tip)),
+            source=dict(dataset='ds',contig='5prime',start=1,end=len(tip),orientation='+'))
+        payload = dict(engine_sha256=tel.STEP3_PROTOCOL_SHA256,tel_donor_set_id='D',rules=fixture.rules,q2_sha256='q2')
+        records = {'q2':{'C':q2},'q3':{'C':tip+s}}
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base/'audit').write_text(json.dumps(audit_rows([c])))
+            (base/'hits').write_text(f'{len(tip)+1} {len(donor)} 501 15500 15001 15000 99.99 {len(donor)} 15500 r C__5prime\n')
+            (base/'paf').write_text(c['terminal_alignment']+'\n')
+            shared = dict(status='accepted',target_chr='C',q_version='q2',q_source_sha256='q2',target_start=501,
+                target_end=15500,source_dataset='ds',source_contig='5prime',source_start=1,orientation='+')
+            params = dict(q2_cut_after=500,q2_displaced_bp=500,max_terminal_displacement=500,
+                splice_trials=[dict(outcome='accepted',minimap_line=1,q2_cut_after=500,used_source_start=1,used_source_end=len(tip))])
+            evidence = {mum:dict(shared,evidence_id=mum,evidence_type='mummer_telomere_anchor',donor_set_id='D',
+                            raw_artifact_relpath='hits',parameters_json=json.dumps(dict(mummer_line=1)),source_end=len(donor)),
+                        mm:dict(shared,evidence_id=mm,evidence_type='minimap2_terminal_overlap_validation',
+                            raw_artifact_relpath='paf',parameters_json=json.dumps(params),source_end=len(tip),
+                            query_sha256=tel.wrapped_fasta_sha256([(cid,donor)]))}
+            def replay():
+                evidence[mum]['query_sha256'] = tel.wrapped_fasta_sha256([('C__5prime',records['q2']['C'])])
+                evidence[mm]['target_sha256'] = tel.wrapped_fasta_sha256([('C__5prime__q2',records['q2']['C'])])
+                _validate_v4_terminals(payload,{'event':event},evidence,{('D','r'):m},{'D':{'r':donor}},records,
+                    lambda stage,p:base/('audit' if p.endswith('.json') else p),self.assertTrue,{'sources':[]},
+                    SimpleNamespace(axes={'C'},locality_active=False))
+            replay()
+            edit['q2_cut_after'] = 499
+            with self.assertRaisesRegex(AssertionError,'edit differs'):
+                replay()
+            edit['q2_cut_after'] = 500
+            records['q3']['C'] = change(tip+s,900)
+            with self.assertRaisesRegex(AssertionError,'reconstruct Q3'):
+                replay()
+            records['q3']['C'] = tip+s
+            records['q2']['C'] = 'A'*500+s
+            with self.assertRaisesRegex(AssertionError,'unsafe terminal splice'):
+                replay()
+            payload['engine_sha256'] = 'historical'
+            replay()
+
     def test_solanum_minority_97189_indel_and_duplicate_word(self):
+        self._solanum(False)
+
+    def test_spread_probes_past_duplicated_first_38_bases(self):
+        self._solanum(True)
+
+    def _solanum(self, duplicate):
         a,b = dna(3000,301),dna(3000,302)
         a = a[:1000]+a[200:231]+a[1031:]
         left = a[:2750]+'G'+a[2750:]
@@ -297,6 +585,8 @@ class GappedProofs(unittest.TestCase):
                 for name,seq,lo,hi,ops in [('d',donor,0,n,f'{n}M'),('x',left,0,3000,'2750M1I250M'),
                                             ('y',b,n-3000,n,'3000M')]}
         locus = locus_fixture(sources,donor,refs)
+        if duplicate:
+            locus.reference['X'] = a[:38]
         lines = [paf('flank__g__L',3001,0,3001,'d',n,0,3000,3000,'2750M1I250M'),
                  paf('flank__g__R',3000,0,3000,'d',n,n-3000,n,3000,'3000M')]
         c = dict(source_dataset='ds',source_contig='d',source_start=3001,source_end=n-3000,chr='C',
@@ -321,6 +611,7 @@ class GappedProofs(unittest.TestCase):
         second = locus_fixture(sources,donor,refs)
         second.reference['other'] = aln.reverse_complement(a)
         self.assertIsNone(second.prove(c,'addition',paths))
+        self.assertEqual(c['proof_failure'],'proof_v2_seed_exhausted')
         refs['x'].append(dict(refs['x'][0],secondary=True))
         locus.secondary_limit = lambda ds: 1
         self.assertIsNone(locus.prove(c,'addition',paths))
@@ -410,6 +701,39 @@ class TinyGrant(unittest.TestCase):
             self.assertRaises(RuntimeError,f.result)
             self.assertIsNotNone(mm.native_cap_error(tiny._replace(limit=256<<20),512<<20))
             self.assertEqual(warnings.getvalue().count('WARNING'),1)
+
+    def test_late_refresh_tiny_cap_probes_cache_first(self):
+        from types import SimpleNamespace
+        unknown = job_headroom.Sample(None,'unknown',None,None,'unknown')
+        gate = mm.MemoryGate(None,1,[1],unknown)
+        gate.retry_at = 0
+        called = []
+        with patch.object(mm,'mummer_memory_sample',return_value=unknown._replace(limit=128<<20,own_source='donau')):
+            future = mm.MummerExecution.submit_part(SimpleNamespace(gate=gate),1,1,
+                lambda: called.append('hit') or 'cache hit')
+            self.assertEqual(future.result(timeout=2),'cache hit')
+        self.assertEqual(called,['hit'])
+        self.assertIsNone(gate.failure)
+
+    def test_queued_cache_hit_and_fenced_miss_after_cap_discovery(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+        unknown = job_headroom.Sample(None,'unknown',None,None,'unknown')
+        with ThreadPoolExecutor(1) as pool, patch.object(mm,'_warned_caps',set()), contextlib.redirect_stderr(io.StringIO()):
+            gate = mm.MemoryGate(pool,1,[1],unknown)
+            gate.probing = True
+            execution = SimpleNamespace(gate=gate)
+            hit = mm.MummerExecution.submit_part(execution,1,1,lambda: 'cache hit')
+            miss = mm.MummerExecution.submit_part(execution,1,1,mm._require_native_capacity,execution,1,1)
+            self.assertEqual(len(gate.pending),2)
+            with gate.lock:
+                gate.probing = False
+                gate._set_sample(unknown._replace(limit=128<<20,own_source='donau'))
+                gate.dispatch()
+            self.assertEqual(hit.result(timeout=2),'cache hit')
+            with self.assertRaisesRegex(RuntimeError,'cannot fit uncached work'):
+                miss.result(timeout=2)
+            self.assertFalse(gate.running)
 
     def test_verified_donau_128_no_native_dispatch(self):
         node = socket.gethostname()

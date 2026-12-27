@@ -83,6 +83,10 @@ def homologous(tip, donor, *, strict=False):
     if not n:
         return True
     budget = n * (7 if strict else 10) // 100
+    if n <= 10:
+        budget = 0
+    elif n < 20:
+        budget = min(2, n * 15 // 100)
     donor = donor[:n+budget].upper()
     tip = tip.upper()
     if len(donor) < n-budget or set(tip+donor[:n]) - set('ACGT'):
@@ -113,12 +117,12 @@ def conserved_ends(left, right, fill):
     if len(fill) < len(left) + len(right):
         return False
     # The windows cannot borrow sequence reserved for the opposite tip.
-    if len(left) > 500:
-        stop = min(len(fill)-len(right), len(left)*11//10)
+    if left:
+        stop = min(len(fill)-len(right), len(left)+max(2,len(left)//10))
         if not homologous(left, fill[:stop], strict=len(left) > 5000):
             return False
-    if len(right) > 500:
-        start = max(len(left), len(fill)-len(right)*11//10)
+    if right:
+        start = max(len(left), len(fill)-len(right)-max(2,len(right)//10))
         if not homologous(right[::-1], fill[start:][::-1], strict=len(right) > 5000):
             return False
     return True
@@ -140,5 +144,67 @@ def repetitive(seq):
     for shift, hits in shifts.most_common(8):
         if (shift <= .8*n or n-shift >= 1000) and hits >= .03*(n-shift):
             if sum(a == b for a, b in zip(seq, seq[shift:])) >= .85*(n-shift):
+                return True
+    return False
+
+
+def continuous_overlap(left, right, replacement):
+    """All three equal-length copies must agree globally and at every seam.
+
+    The splice removes exactly k positions on each axis. Charge a shifted
+    diagonal as unsupported rather than assuming an unobserved indel rescue.
+    """
+    n = len(left)
+    if not n or len(right) != n or len(replacement) != n:
+        return False
+    width = min(500, n)
+    for a, b in ((left, right), (left, replacement), (right, replacement)):
+        if a == b:
+            continue
+        errors = bytes(x != y for x, y in zip(a, b))
+        if 20 * sum(errors) > n or b'\x01' * 101 in errors:
+            return False
+        count = sum(errors[:width])
+        if 10 * count > width:
+            return False
+        for i in range(width, n):
+            count += errors[i] - errors[i-width]
+            if 10 * count > width:
+                return False
+    return True
+
+
+def extra_copy(anchor, sequence, expected=()):
+    """Seed both strands, then verify candidate diagonals with anchored edits.
+
+    Expected starts are local to sequence on the forward strand. Bound work
+    on saturated seeds by abstaining, not by declaring uniqueness.
+    """
+    n = len(anchor)
+    if n < 31 or len(sequence) < n * .9:
+        return False
+    for reverse, word in ((False, anchor), (True, reverse_complement(anchor))):
+        votes = Counter()
+        for i in range(0, n-12, max(13, n//128)):
+            seed = word[i:i+13]
+            p = sequence.find(seed)
+            while p >= 0:
+                offset = p-i
+                if (-n//10 <= offset <= len(sequence)-n+n//10 and
+                        (reverse or all(abs(offset-x) > n//10 for x in expected))):
+                    votes[offset] += 1
+                    if len(votes) > 64:
+                        return True
+                p = sequence.find(seed, p+1)
+        for offset, count in votes.most_common():
+            # A single chance seed in a large window is not evidence of a
+            # copy. Neighboring diagonals can differ across an indel.
+            if count < 2 and n >= 500 and not any(0 < abs(offset-x) <= n//10 for x in votes):
+                continue
+            # A deletion before the first seed can place the extrapolated
+            # start just inside a gap. Start from the first available base.
+            start = max(0, offset)
+            region = sequence[start:start+n+n//10].lstrip('N').split('N', 1)[0]
+            if homologous(word, region):
                 return True
     return False

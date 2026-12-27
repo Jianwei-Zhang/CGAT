@@ -166,19 +166,55 @@ def validate_contract_fast(root, schema_path=DEFAULT_SCHEMA_PATH, *, publication
                 events=len(events), segments=len(segments))
 
 
+def emitting_refills(events, require):
+    """Identify winners before reading edit. Retained children are patch events."""
+    for event in events:
+        if (event['stage'] != 'step2' or event['action'] != 'refill' or
+                event['status'] not in ('accepted', 'superseded')):
+            continue
+        edit, src = event.get('edit'), event.get('source')
+        require(not event.get('retained_from_event_id') and isinstance(edit, dict) and
+                edit.get('operation') == 'replace_interval' and edit.get('replacement_kind') == 'source' and
+                isinstance(src, dict) and type(src.get('start')) is int and type(src.get('end')) is int and
+                1 <= src['start'] <= src['end'] and
+                edit.get('replacement_length', src['end']-src['start']+1) == src['end']-src['start']+1 and
+                event['q_before']['version'] == 'q1' and
+                event['q_after']['version'] == 'q2' and
+                all(obj.get(key, 'step2_corrected_1_based_closed') == 'step2_corrected_1_based_closed'
+                    for obj, key in ((edit, 'input_coordinate_space'), (event, 'edit_coordinate_space'))) and
+                all(type(edit.get(k)) is int for k in ('input_start', 'input_end', 'trim_left', 'trim_right')) and
+                1 <= edit['input_start'] <= edit['input_end'] and min(edit['trim_left'], edit['trim_right']) >= 0 and
+                isinstance(edit.get('replacement_sequence_sha256'), str) and
+                SHA256_RE.fullmatch(edit['replacement_sequence_sha256']), 'invalid emitting refill edit')
+        parts = edit.get('replaced_source_segments')
+        require(isinstance(parts, list) and all(
+            isinstance(p, dict) and p.get('segment_kind') == 'source' and p.get('orientation') in ('+', '-') and
+            all(type(p.get(k)) is int for k in ('length', 'source_start', 'source_end')) and
+            p['length'] == p['source_end']-p['source_start']+1 > 0 and isinstance(p.get('evidence_ids'), list)
+            and all(isinstance(k, str) and k for k in p['evidence_ids'])
+            for p in parts) and sum(p['length'] for p in parts) == edit['trim_left']+edit['trim_right'],
+            'invalid refill removal lineage')
+        yield event
+
+
 def validate_refill_storage(root, checkpoint, events):
     """Public v2 rows are unchanged. Only producers declaring compact storage owe sidecars."""
     from ..common import sha256_file, stable_id
     from ..flank_pairs import PAIR_SCHEMA
     from ..stage_io import RefillArchive, BASELINE_FILES, RECONCILED_SCHEMA
 
-    policy = checkpoint.get('fingerprint_payload', {}).get('refill_storage')
-    if policy is None:
-        return []
-
     def require(ok, message):
         if not ok:
             fail('INVALID_REPAIR_AUTHORITY', message)
+
+    payload = checkpoint.get('fingerprint_payload', {})
+    if payload.get('refill_parameters', {}).get('admission', {}).get('policy') == 'paired_cigar_v3':
+        events = list(events)
+        for _ in emitting_refills(events, require):
+            pass
+    policy = payload.get('refill_storage')
+    if policy is None:
+        return []
 
     def sealed(name):
         logical = 'grt/evidence/step2/' + name

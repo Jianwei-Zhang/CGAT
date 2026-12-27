@@ -403,13 +403,7 @@ class MummerExecution:
             charge = admit_base or MemoryGate.base(size, query_bp)
             if charge + _job_reserve(cap) > cap:
                 result = Future()
-                token = _cache_only.set((sample, charge))
-                try:
-                    result.set_result(fn(*args))
-                except Exception as exc:
-                    result.set_exception(exc)
-                finally:
-                    _cache_only.reset(token)
+                _probe_cache(result, sample, charge, fn, args)
                 return result
         if isinstance(self.gate, mummer_controller.Controller):
             if mm2_screen:
@@ -429,11 +423,11 @@ class MummerExecution:
                 probe = (cohort_kind, key, paths)
             return self.gate.submit_task(admit_size, query_bp, fn, args, key,
                                          (cohort_kind, json_hash(recipe), query_digest, size.bit_length()),
-                                         probe=probe, base=admit_base)
+                                         probe=probe, base=admit_base, cache_probe=True)
         if mm2_screen:
             return self.gate.submit(admit_size, query_bp, fn, args, query_scope=query_digest,
-                                    work_class="mm2_screen", base=admit_base)
-        return self.gate.submit(size, query_bp, fn, args, query_scope=query_digest)
+                                    work_class="mm2_screen", base=admit_base, cache_probe=True)
+        return self.gate.submit(size, query_bp, fn, args, query_scope=query_digest, cache_probe=True)
 
     def validation(self, target_bp, query_bp, identity, fn, args):
         """One native CPU slot and a target/query-sized memory reservation, like a partition."""
@@ -789,6 +783,18 @@ _cap_warning_lock = Lock()
 _warned_caps = set()
 
 
+def _probe_cache(future, sample, charge, fn, args):
+    if not future.set_running_or_notify_cancel():
+        return
+    token = _cache_only.set((sample, charge))
+    try:
+        future.set_result(fn(*args))
+    except BaseException as exc:
+        future.set_exception(exc)
+    finally:
+        _cache_only.reset(token)
+
+
 def _total_cap(sample):
     return min((cap for cap in (sample.limit, sample.cgroup_limit) if cap), default=None)
 
@@ -823,6 +829,7 @@ class WorkerCharge:
     pilot_reserve: int = 0
     query_scope: object = None
     work_class: str = "nucmer"
+    cache_probe: bool = False
 
 
 def _growth_debt(history, now, used, window, interval):
@@ -1067,7 +1074,7 @@ class MemoryGate:
                     self._set_sample(sample)
                     self._apply_native(readings, self.live_checked_at)
 
-    def submit(self, size, query, fn, args, *, query_scope=None, work_class="nucmer", base=None):
+    def submit(self, size, query, fn, args, *, query_scope=None, work_class="nucmer", base=None, cache_probe=False):
         if work_class not in {"nucmer", "resolver", "mm2_screen"}:
             raise ValueError(f"unknown native work class: {work_class}")
         self._refresh_live()
@@ -1075,7 +1082,7 @@ class MemoryGate:
         with self.lock:
             if self.failure is None:
                 charge = WorkerCharge(size, self.base(size, query) if base is None else base,
-                                      query_scope=query_scope or query, work_class=work_class)
+                                      query_scope=query_scope or query, work_class=work_class, cache_probe=cache_probe)
                 self.pending.append((charge, future, fn, args))
                 self.dispatch()
             else:
@@ -1118,6 +1125,22 @@ class MemoryGate:
             self._set_sample(mummer_memory_sample())
             self.live_checked_at = now
             self.retry_at = now + job_headroom.RETRY_SECONDS
+        # A verified cap can appear on any refresh, even after queuing.
+        # Only partition callbacks have fenced misses. Run them off-lock
+        # without admission, retaining the sample that proved no-fit.
+        sample = self.sample._replace(limit=self.job_limit)
+        cap = _total_cap(sample)
+        if cap and self.pending:
+            pending, self.pending = self.pending, []
+            for charge, future, fn, args in pending:
+                if charge.cache_probe and charge.base + _job_reserve(cap) > cap:
+                    params = future, sample, charge.base, fn, args
+                    if self.pool is None:
+                        Timer(0, _probe_cache, params).start()
+                    else:
+                        self.pool.submit(_probe_cache, *params)
+                else:
+                    self.pending.append((charge, future, fn, args))
         if (self.pending and not self.running and (self.job_limit or self.sample.cgroup_limit)
                 and all(c.work_class != 'resolver' for c, *_ in self.pending)):
             sample = self.sample._replace(limit=self.job_limit)

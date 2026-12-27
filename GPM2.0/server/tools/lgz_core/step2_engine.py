@@ -18,7 +18,7 @@ except ModuleNotFoundError:
 
 from .repair_common import *
 from .source_store import IndexedSourceCatalog, LazyDonorRecords
-from .source_intervals import SourceAuthorization, attach_authorizations
+from .source_intervals import SourceAuthorization, attach_authorizations, retained_context
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
 from .refill_batch import RefillBatchAlignment, rebind_runner
 from .stage_cache import materialize_chromosome_alignment, plan_chromosome_alignment
@@ -1315,7 +1315,7 @@ def run_step2(
             "min_identity": REFILL_MIN_IDENTITY,
             "admission": REFILL_ADMISSION,
             "ranking": REFILL_RANKING,
-            "locality": "anchor_hull_and_abstention_proof_v2",
+            "locality": "anchor_hull_and_insert_screen_v3",
             "max_fill_length": refill_max_length,
             "rounds": 2,
             "post_round1_filter_min_component_length": MIN_COMPONENT_LENGTH,
@@ -2700,6 +2700,11 @@ def _compact_round(spool, gaps, guard, table, directory, name, run_id, donor_rec
                 row = _refill_evidence(candidate, gap, *context)
                 if candidate['candidate_id'] == representative['candidate_id']:
                     if candidate['outcome'] == 'accepted':
+                        if candidate['trim_left'] or candidate['trim_right']:
+                            target = candidate['input_start']-1, candidate['input_end']
+                            context = candidate['source_interval_authorization'].get('retained_context')
+                            if context != [list(pair) for pair in retained_context(target)]:
+                                fail('refill winner lost its retained arms during arbitration')
                         materialize_fill(candidate, donor_records)
                     kept.append(candidate)
                     evidence.append(row)
