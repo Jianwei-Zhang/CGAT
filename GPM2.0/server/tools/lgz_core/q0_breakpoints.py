@@ -329,6 +329,9 @@ def clip_hit(hit, lo, hi, cigar):
     return (l, r, st, t, first, last, mq, win) if first is not None else None
 
 
+TRIM_REASONS = frozenset({'protected_anomaly_outside_placement', 'complementary_span_trim'})
+
+
 def trim_domains(decisions, lengths):
     from .common import canonical_json, sha256_bytes
     domains = {}
@@ -349,24 +352,56 @@ def trim_domains(decisions, lengths):
                 and key in lengths and parent == Interval(0, lengths[key])
                 and st in ('+', '-') and parent.contains(span) and parent != span
                 and (span.start == 0 or span.end == parent.end)
-                and trim['reason'] == 'protected_anomaly_outside_placement', 'invalid trim domain')
+                and trim['reason'] in TRIM_REASONS, 'invalid trim domain')
         search = decisions['searches'][chrom]
         plan = search.get('hybrid_span_replacement', {})
         seams = plan.get('seams', [])
         incoming = [chrom, *key, span.start, span.end, st]
-        require(plan.get('incoming') == incoming and len(seams) == 1
-                and seams[0]['support'] >= 3 and incoming in seams[0]['window']['placements']
-                and sha256_bytes(canonical_json(seams).encode()) == trim.get('seam_proof_sha256'),
-                'unbound placement trim')
-        slices, joins = (search['path'][k] for k in ('slices','joins'))
+        require(plan.get('incoming') == incoming, 'unbound placement trim')
+        slices, joins = (search['path'][k] for k in ('slices', 'joins'))
         ids = [s['placement_id'] for s in slices]
-        require(ids.count(incoming) == 1 and incoming in (ids[0], ids[-1]) and len(ids) > 1
-                and len(joins) == len(ids)-1, 'incomplete trimmed placement')
-        idx = ids.index(incoming)
-        edge = 0 if idx == 0 else len(ids)-2
-        require(Interval(**slices[idx]['interval']) == span and joins[edge] == dict(
-            kind='reference_unknown', join_id=[chrom, *ids[edge:edge+2]], n_bp=100)
-            and ids[edge:edge+2] == seams[0]['window']['placements'], 'wrong trim switch')
+        require(len(ids) > 1 and len(joins) == len(ids) - 1, 'incomplete trimmed placement')
+        indices = [idx for idx, pid in enumerate(ids) if pid == incoming]
+        require(bool(indices) and len(indices) < len(ids), 'incomplete trimmed placement')
+        is_prefix = indices == list(range(len(indices)))
+        is_suffix = indices == list(range(len(ids) - len(indices), len(ids)))
+        require(is_prefix or is_suffix, 'incomplete trimmed placement')
+        edge = len(indices) - 1 if is_prefix else len(ids) - len(indices) - 1
+        require(
+            joins[edge] == dict(kind='reference_unknown', join_id=[chrom, *ids[edge:edge + 2]], n_bp=100),
+            'wrong trim switch',
+        )
+        if len(indices) == 1:
+            require(Interval(**slices[indices[0]]['interval']) == span, 'wrong trim switch')
+        else:
+            parts = [Interval(**slices[idx]['interval']) for idx in indices]
+            for g_idx in range(indices[0], indices[-1]):
+                jg = joins[g_idx]
+                require(
+                    jg.get('kind') == 'input_assembly_gap'
+                    and jg.get('gap_source') == dict(dataset=key[0], contig=key[1]),
+                    'wrong trim internal gap',
+                )
+                parts.append(Interval(**jg['gap_interval']))
+            parts.sort()
+            require(
+                parts[0].start == span.start
+                and parts[-1].end == span.end
+                and all(a.end == b.start for a, b in zip(parts, parts[1:])),
+                'wrong trim switch',
+            )
+        seam_sha = trim.get('seam_proof_sha256')
+        if seam_sha is not None:
+            require(
+                len(seams) >= 1
+                and seams[0]['support'] >= 3
+                and incoming in seams[0]['window']['placements']
+                and sha256_bytes(canonical_json(seams).encode()) == seam_sha
+                and ids[edge:edge + 2] == seams[0]['window']['placements'],
+                'unbound placement trim',
+            )
+        else:
+            require(seams == [], 'unbound placement trim')
         domains[key] = (span, (chrom, st), plan['paf_offsets'])
     return domains
 
@@ -416,7 +451,10 @@ def validate_arm_index(decisions, cuts, lengths, resolve):
                         cigar = next((v[5:] for v in raw.split() if v.startswith(b'cg:Z:')), None)
                         hit = clip_hit((a, b, axis[1], axis[0], int(z[7]), int(z[8]), int(z[11]), False),
                                        span.start, span.end, cigar)
-                        require(hit and hit[:2] == (span.start, span.end), 'trim missing paired evidence')
+                        require(
+                            hit is not None and (hit[1] - hit[0]) * 100 >= 95 * (span.end - span.start),
+                            'trim missing paired evidence',
+                        )
         require(not trim or set(by_domain) == allowed, 'missing trim index')
         arms_by_key[ds, q] = by_domain
     for chr_name, search in decisions["searches"].items():

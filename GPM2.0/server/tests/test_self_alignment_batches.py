@@ -172,7 +172,7 @@ class SelfAlignmentBatchTests(unittest.TestCase):
             baseline_raw = run_dir / "baseline.raw.paf"
             with baseline_raw.open("wb") as output:
                 subprocess.run(
-                    ["minimap2", "-c", "-x", "asm10", "-X", "--no-hash-name",
+                    ["minimap2", "-c", "-x", "asm10", "--dual=no", "-N", "10", "--no-hash-name",
                      "-m", "10", "-n", "1", "-t", "2", str(target), str(query)],
                     check=True, stdout=output, stderr=subprocess.DEVNULL,
                 )
@@ -226,6 +226,145 @@ class SelfAlignmentBatchTests(unittest.TestCase):
             counts = [len(batch["entries"]) for batch in manifest["batches"]]
             self.assertEqual(counts, [64, 64, 2])
             self.assertEqual(len(tasks), 3)
+
+    def test_tandem_repeat_self_alignment_bounds_cardinality_for_standard_and_fast_shard(self):
+        import json
+        import random
+        import shutil
+        if not shutil.which("minimap2"):
+            self.skipTest("requires minimap2")
+        rng = random.Random(2026)
+        unit = "".join(rng.choices("ACGT", k=1500))
+        # Two 24 kb tandem-repeat contigs (16x 1.5 kb) + one 6 kb shard carrying 4x copies.
+        long1 = unit * 16
+        long2_chars = list(unit * 16)
+        for pos in range(75, len(long2_chars), 400):
+            long2_chars[pos] = "A" if long2_chars[pos] != "A" else "T"
+        long2 = "".join(long2_chars)
+        shard = unit * 4
+
+        namespace = load_generator()
+        namespace["SELF_BATCH_BASES"] = 20_000_000
+        namespace["threads"] = "2"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = root / "operation"
+            run_dir.mkdir()
+            source = root / "source.fa"
+            source.write_text(
+                f">ctg_long1\n{long1}\n>ctg_long2\n{long2}\n>ctg_shard\n{shard}\n",
+                encoding="utf-8",
+            )
+            target, query, name_map, restore = namespace["write_self_pair_inputs"](run_dir, source)
+
+            # Contrast: legacy -X explodes quadratically across shifted tandem copies.
+            legacy = subprocess.run(
+                ["minimap2", "-c", "-x", "asm10", "-X", "--no-hash-name",
+                 "-m", "200", "-n", "50", "-t", "2", str(target), str(query)],
+                check=True, capture_output=True, text=True,
+            )
+            legacy_long_pair_rows = [
+                line for line in legacy.stdout.splitlines()
+                if line.startswith("gpm_pair_000000001b\t") and "\tgpm_pair_000000002a\t" in line
+            ]
+            self.assertGreater(len(legacy_long_pair_rows), 20)
+
+            # Tiered batching with fast_shard_max_bp=10_000 puts long1/long2 in standard and shard in fast_shard.
+            _master, tasks = namespace["write_self_batch_scripts"](
+                run_dir,
+                target,
+                query,
+                name_map,
+                restore,
+                TOOLS / "self_alignment_batches.py",
+                threads="2",
+                minimap_preset="asm10",
+                self_min_chain_score=200,
+                self_minimizers=50,
+                fast_shard_max_bp=10_000,
+            )
+            manifest = json.loads((run_dir / "self_batch_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["fast_shard_max_bp"], 10_000)
+            self.assertEqual(manifest["max_secondary"], 10)
+            self.assertEqual([b["tier"] for b in manifest["batches"]], ["standard", "fast_shard"])
+
+            env = {**os.environ, "GPM_TASK_THREADS": "2"}
+            for command, *_rest in tasks:
+                subprocess.run(["bash", str(command)], check=True, env=env, capture_output=True, text=True)
+
+            rows = [line.split("\t") for line in (run_dir / "result.paf").read_text(encoding="utf-8").splitlines() if line]
+            self.assertTrue(rows)
+            for fields in rows:
+                self.assertNotEqual(fields[0], fields[5], "same-contig alignment must be excluded")
+                self.assertLess(fields[0].encode("utf-8"), fields[5].encode("utf-8"), "distinct pairs keep one direction")
+                self.assertTrue(any(tag.startswith("cg:Z:") for tag in fields[12:]), "CIGAR tag required")
+
+            long_pair_rows = [f for f in rows if (f[0], f[5]) == ("ctg_long1", "ctg_long2")]
+            self.assertGreaterEqual(len(long_pair_rows), 1)
+            self.assertLessEqual(len(long_pair_rows), 11, "standard tier must bound tandem repeats to <= 1 + N")
+            self.assertLess(len(long_pair_rows), len(legacy_long_pair_rows))
+
+            # Fast shard batch (query=ctg_shard, alias 3b > 1a/2a; wait: ctg_long1 < ctg_long2 < ctg_shard,
+            # so test shard as lexicographically smallest name as well below).
+            fast_batch_rows = [
+                line.split("\t")
+                for line in (Path(manifest["batches"][1]["directory"]) / "result.paf").read_text(encoding="utf-8").splitlines()
+                if line
+            ]
+            self.assertTrue(all("tp:A:S" not in f[12:] for f in fast_batch_rows))
+
+            # Also verify fast_shard emits a primary-only hit when the shard sorts before a long target.
+            run_dir2 = root / "operation_shard_first"
+            run_dir2.mkdir()
+            source2 = root / "source2.fa"
+            source2.write_text(
+                f">a_shard\n{shard}\n>z_long\n{long1}\n",
+                encoding="utf-8",
+            )
+            t2, q2, nm2, rs2 = namespace["write_self_pair_inputs"](run_dir2, source2)
+            _m2, tasks2 = namespace["write_self_batch_scripts"](
+                run_dir2, t2, q2, nm2, rs2, TOOLS / "self_alignment_batches.py",
+                threads="2", minimap_preset="asm10", self_min_chain_score=200, self_minimizers=50,
+                fast_shard_max_bp=10_000,
+            )
+            for command, *_rest in tasks2:
+                subprocess.run(["bash", str(command)], check=True, env=env, capture_output=True, text=True)
+            shard_rows = [
+                line.split("\t")
+                for line in (run_dir2 / "result.paf").read_text(encoding="utf-8").splitlines()
+                if line
+            ]
+            self.assertEqual(len(shard_rows), 1, "fast_shard --secondary=no must emit exactly 1 primary hit")
+            self.assertEqual((shard_rows[0][0], shard_rows[0][5]), ("a_shard", "z_long"))
+            self.assertIn("tp:A:P", shard_rows[0][12:])
+            self.assertTrue(any(tag.startswith("cg:Z:") for tag in shard_rows[0][12:]))
+
+            # P2-2 regression: legacy manifest without tier/max_secondary preserves -X on cache miss.
+            import self_alignment_batches as sab
+            legacy_dir = root / "legacy_op"
+            legacy_dir.mkdir()
+            lt, lq, lnm, lrs = namespace["write_self_pair_inputs"](legacy_dir, source)
+            namespace["write_self_batch_scripts"](
+                legacy_dir, lt, lq, lnm, lrs, TOOLS / "self_alignment_batches.py",
+                threads="2", minimap_preset="asm10", self_min_chain_score=200, self_minimizers=50,
+                fast_shard_max_bp=0,
+            )
+            lmp = legacy_dir / "self_batch_manifest.json"
+            lm = json.loads(lmp.read_text(encoding="utf-8"))
+            lm.pop("max_secondary", None)
+            lm.pop("fast_shard_max_bp", None)
+            for b in lm["batches"]:
+                b.pop("tier", None)
+            lmp.write_text(json.dumps(lm), encoding="utf-8")
+            with patch.dict(os.environ, {"GPM_TASK_THREADS": "2"}):
+                sab.run_batch(lmp, 0)
+            b0_rows = [
+                line.split("\t")
+                for line in (Path(lm["batches"][0]["directory"]) / "result.paf").read_text(encoding="utf-8").splitlines()
+                if line
+            ]
+            b0_long = [f for f in b0_rows if (f[0], f[5]) == ("ctg_long1", "ctg_long2")]
+            self.assertEqual(len(b0_long), len(legacy_long_pair_rows))
 
 
 if __name__ == "__main__":

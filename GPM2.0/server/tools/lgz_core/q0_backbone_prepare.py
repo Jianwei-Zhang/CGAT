@@ -8,9 +8,9 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from statistics import median
 
-from .common import canonical_json, sha256_bytes, Q_GAP_LENGTH, reverse_complement, stable_id, merged_intervals
+from .common import Q_GAP_LENGTH, reverse_complement, stable_id, merged_intervals
 from .q0_dataset_backbone import PathScore, guarded_select, select
-from .q0_breakpoints import HYBRID_CONSTRUCTION, HYBRID_SELECTOR, arms, clip_hit, CONSTRUCTION, SELECTOR, require
+from .q0_breakpoints import HYBRID_CONSTRUCTION, HYBRID_SELECTOR, arms, clip_hit, crosses, CONSTRUCTION, SELECTOR, require
 from .q0_sources import merged_intervals as merge_source_intervals
 from .q0_sources import Interval, Q0EvidenceError, SourceKey, split_source
 
@@ -368,14 +368,12 @@ def dataset_paths(
             pos = offset
             offset += len(raw_line)
             q, ql, qs, qe, st, t, tl, ts, te, nm, al, mq = (v.decode() for v in raw_line.split(None, 12)[:12])
-            if runways is not None and (ds, q) in eligible:
-                # Include even secondary, low-MAPQ and excluded-axis rows: none
-                # of the selector's spill exemptions confer switch authority.
-                rows = runways[ds, q]
-                if len(rows) < 65:
-                    rows.append(_Runway.parse(raw_line, pos))
             if t not in refs or (ds, q) not in eligible:
                 continue
+            if runways is not None:
+                row = _Runway.parse(raw_line, pos)
+                if row.clean:
+                    runways[ds, q].append(row)
             length = len(sequences[ds, q])
             qs, qe = int(qs), int(qe)
             if int(ql) != length or int(tl) != refs[t]:
@@ -1189,12 +1187,14 @@ def build_backbone(
         decisions.update(schema=HYBRID_CONSTRUCTION, selector_identity=HYBRID_SELECTOR,
                          placement_trims=[], hybrid_policy=hybrid,
                          dataset_order=dataset_order, reference_lengths=list(refs.items()))
-        for t, baseline in baselines.items():
-            if len(baseline) < 3 or searches[t].get("hybrid_slots"):
-                continue
-            baselines[t] = hybrid_span_replacement(
-                t, baseline, decisions, runways, slot_catalog, sequences, occupancy,
-                resolved_assemblers, seam_panel)
+        if seam_panel is None:
+            for t, baseline in baselines.items():
+                if len(baseline) < 3 or searches[t].get("hybrid_slots"):
+                    continue
+                baselines[t] = hybrid_span_replacement(
+                    t, primary[t], baseline, decisions, runways, slot_catalog, sequences,
+                    informative, occupancy, pafs, cuts=cuts,
+                    exempt_foreign_by_ds=exempt_foreign_by_ds)
     occupancy.clear()
     for t, components in baselines.items():
         slices, joins, pieces = [], [], []
@@ -1241,52 +1241,106 @@ def build_backbone(
     return Backbone(records, decisions)
 
 
-# Pilot deliberately accepts only a subset of collinear paths: uninterrupted
-# paired CIGARs and exact sequence equivalence on all displaced bases. This is
-# stronger than preserving a hull, an aggregate identity or a telomere score.
 RUNWAY = 10_000
 GUARD = 35_000
-MAX_RUNS = 256
+MAX_RUNS = 512
 MAX_PLANS = 64
-MAX_SEAMS = 128
+MIN_RUNWAY_BP = 1_000
 
 
 @dataclass(frozen=True)
 class _Runway:
     lo: int
     hi: int
+    qlen: int
     strand: str
     chrom: str
     start: int
     end: int
     offset: int
+    nm: int
+    al: int
+    mq: int
     clean: bool
 
     @classmethod
     def parse(cls, raw, offset):
-        f = raw.split()
-        lo, hi, start, end = map(int, (f[2], f[3], f[7], f[8]))
-        cg = [v[5:] for v in f[12:] if v.startswith(b'cg:Z:')]
-        clean = (30 <= int(f[11]) < 255 and b'tp:A:S' not in f and len(cg) == 1
-                 and re.fullmatch(rb'(?:[1-9]\d*[M=X])+', cg[0]) is not None
-                 and sum(map(int, re.findall(rb'\d+', cg[0]))) == hi-lo == end-start
-                 and 0 <= lo < hi <= int(f[1]) and 0 <= start < end <= int(f[6])
-                 and f[4] in (b'+', b'-'))
-        return cls(lo, hi, f[4].decode(), f[5].decode(), start, end, offset, clean)
+        f = raw.split(None, 12)
+        qlen, lo, hi, rlen, start, end, nm, al, mq = (
+            int(f[1]), int(f[2]), int(f[3]),
+            int(f[6]), int(f[7]), int(f[8]),
+            int(f[9]), int(f[10]), int(f[11]),
+        )
+        tags = f[12].split() if len(f) > 12 else ()
+        has_cg = any(v.startswith(b'cg:Z:') and len(v) > 5 for v in tags)
+        is_sec = b'tp:A:S' in tags
+        clean = (
+            30 <= mq < 255
+            and not is_sec
+            and has_cg
+            and 0 <= lo < hi <= qlen
+            and 0 <= start < end <= rlen
+            and f[4] in (b'+', b'-')
+            and (hi - lo) >= MIN_RUNWAY_BP
+            and al >= MIN_RUNWAY_BP
+            and nm * 100 >= al * 95
+        )
+        return cls(lo, hi, qlen, f[4].decode(), f[5].decode(), start, end, offset, nm, al, mq, clean)
 
-    def project(self, a, b):
-        if self.strand == '+':
-            return self.lo+a-self.start, self.lo+b-self.start
-        return self.hi-b+self.start, self.hi-a+self.start
 
-    def dna(self, sequence, a, b):
-        lo, hi = self.project(a, b)
-        piece = sequence[lo:hi]
-        return piece if self.strand == '+' else reverse_complement(piece)
+def _read_cigar(paf_path, row):
+    with paf_path.open("rb") as stream:
+        stream.seek(row.offset)
+        raw = stream.readline()
+    for tok in raw.split()[12:]:
+        if tok.startswith(b"cg:Z:"):
+            return tok[5:]
+    return None
 
 
-def _digest(value):
-    return sha256_bytes(canonical_json(value).encode())
+def project_ref_to_query(paf_path, row, target_ref_start, target_ref_end, *, cigar=None):
+    """Exact CIGAR projection of [target_ref_start, target_ref_end) onto forward query coordinates."""
+    r_lo = max(row.start, target_ref_start)
+    r_hi = min(row.end, target_ref_end)
+    if r_lo >= r_hi:
+        return None
+    if cigar is None:
+        cigar = _read_cigar(paf_path, row)
+    if not cigar:
+        return None
+    q, p, consumed = 0, row.start, 0
+    first_q = last_q = None
+    for m in re.finditer(rb"(\d+)([MIDN=X])", cigar):
+        n, op = int(m[1]), m[2]
+        if m.start() != consumed or n <= 0:
+            return None
+        consumed = m.end()
+        if op in (b"D", b"N"):
+            p += n
+        elif op == b"I":
+            if r_lo < p < r_hi:
+                if first_q is None:
+                    first_q = q
+                last_q = q + n
+            q += n
+        else:
+            ov_lo = p if p >= r_lo else r_lo
+            ov_hi = (p + n) if (p + n) <= r_hi else r_hi
+            if ov_lo < ov_hi:
+                qa = q + (ov_lo - p)
+                qb = q + (ov_hi - p)
+                if first_q is None:
+                    first_q = qa
+                last_q = qb
+            p += n
+            q += n
+    if consumed != len(cigar) or (q, p) != (row.hi - row.lo, row.end):
+        return None
+    if first_q is None or first_q >= last_q:
+        return None
+    if row.strand == "+":
+        return row.lo + first_q, row.lo + last_q
+    return row.hi - last_q, row.hi - first_q
 
 
 def _placement(chrom, component):
@@ -1296,239 +1350,404 @@ def _placement(chrom, component):
 
 def _runs(n):
     # Longest terminal runs first, then longest interiors. No quadratic list.
-    for size in range(n-1, 1, -1):
+    for size in range(n - 1, 1, -1):
         yield 0, size
-        yield n-size, n
-    for size in range(n-2, 1, -1):
-        for i in range(1, n-size):
-            yield i, i+size
+        yield n - size, n
+    for size in range(n - 2, 1, -1):
+        for i in range(1, n - size):
+            yield i, i + size
 
 
-def _buffered_collapse(rows, junctions, incoming, domain, neighbor, planning):
-    if len(rows) != 2 or len(junctions) != 1 or neighbor is None:
-        return False
-    left, right = sorted(rows, key=lambda r: r.lo)
-    if not all(r.clean and (r.chrom, r.strand) == (incoming.chrom, incoming.strand) for r in rows):
-        return False
-    event = junctions[0]
-    if (event.get('kind') != 'internal_collapse_deletion' or
-            sorted(event[k]['edge'] for k in ('left', 'right')) != [left.hi, right.lo] or
-            not 0 <= right.lo-left.hi <= 75_000):
-        return False
-    if not planning:
-        assay = event['assay']
-        # Never trim past a shared SV junction or an anomaly with spanning reads
-        # contradicting the baseline allele (including true biological deletions
-        # or unreviewed spans). Unpowered/saturated or weak-alt protected
-        # collapses with zero spanning reads may be safely left untouched on the
-        # baseline neighbor outside the GUARD buffer.
-        if event.get('shared_junction') or assay['credible_spans'] > 0:
-            return False
-    first, second = (left, right) if incoming.strand == '+' else (right, left)
-    # Both breakends and their buffers must remain on ONE untouched block.
-    return (second.start - first.end >= 1_000_000
-            and neighbor.start <= first.end-GUARD and second.start+GUARD <= neighbor.end
-            and (domain.end <= left.hi-GUARD or domain.start >= right.lo+GUARD))
-
-
-def _unique_runway(dna):
-    if len(dna) != 2*RUNWAY or set(dna) - set('ACGT'):
-        return False
-    # Never promote a low complexity or mirrored shoulder on MAPQ alone.
-    kmers = [{dna[i:i+15] for i in range(a, a+RUNWAY-14)} for a in (0, RUNWAY)]
-    return min(map(len, kmers)) >= 9000 and len(kmers[0] & kmers[1]) < 100
-
-
-def _seam(chrom, site, dna, parents, units, sequences, methods, occupancy, blocked, digests):
-    from .q0_chimera_assay import infer_assembler_method
-    parent_ds = {p[1] for p in parents}
-    def method(ds):
-        return infer_assembler_method(ds, methods.get(ds, '')) if methods.get(ds) else None
-    parent_methods = {method(ds) for ds in parent_ds}
-    if None in parent_methods or not _unique_runway(dna):
-        return None
-    witnesses, rivals = [], set()
-    for key, row in units:
-        if not row.start <= site-RUNWAY or not site+RUNWAY <= row.end:
-            continue
-        seq = row.dna(sequences[key], site-RUNWAY, site+RUNWAY)
-        if seq != dna:
-            # Do not break a phase/allele tie by dataset order.
-            if seq[:RUNWAY] == dna[:RUNWAY] or seq[RUNWAY:] == dna[RUNWAY:]:
-                return None
-            rivals.add(seq)
-            if len(rivals) > 4:
-                return None
-            continue
-        ds, q = key
-        if (key in blocked or occupancy.get(key) or ds in parent_ds or not method(ds)
-                or method(ds) in parent_methods or (digests and any(digests[ds] == digests[p] for p in parent_ds))):
-            continue
-        # An unused, continuous D0 context with room for two anchors and
-        # a positive central insert (a flank refill, not a zero-length fill).
-        lo, hi = row.project(site-RUNWAY, site+RUNWAY)
-        witnesses.append(dict(dataset=ds, contig=q, strand=row.strand, start=lo, end=hi, offset=row.offset))
-    if not witnesses:
-        return None
-    window = dict(chromosome=chrom, site=site, placements=parents, witness=witnesses[0],
-                  target_sha256=sha256_bytes(dna.encode()),
-                  rivals=sorted(sha256_bytes(seq.encode()) for seq in rivals))
-    return window, (dna, *sorted(rivals))
-
-
-def hybrid_span_replacement(chrom, baseline, decisions, runways, catalog, sequences, occupancy,
-                            methods, seam_panel=None):
-    """One atomic improvement. Planning collects windows only; it grants no authority."""
-    from .q0_chimera_assay import seam_support
+def hybrid_span_replacement(
+    chrom,
+    ref_len,
+    baseline,
+    decisions,
+    runways,
+    catalog,
+    sequences,
+    informative,
+    occupancy,
+    pafs,
+    *,
+    cuts=None,
+    exempt_foreign_by_ds=None,
+):
+    """Replace one fragmented multi-contig baseline run with a single cleaner complementary span."""
     policy = decisions['hybrid_policy']
-    reads = policy['reads_present']
-    planning = seam_panel is not None
+    reads = bool(policy.get('reads_present'))
     search = decisions['searches'][chrom]
+    primary_ds = search['dataset']
+    dataset_order = decisions['dataset_order']
     diagnostics = search['replacement_review'] = dict(examined=0, rejected={}, capped=False)
+
     def reject(reason):
         counts = diagnostics['rejected']
-        counts[reason] = counts.get(reason, 0)+1
+        counts[reason] = counts.get(reason, 0) + 1
+
     blocked = {tuple(k) for k in policy.get('blocked', ())}
-    protected = {(r['dataset'], r['contig']): r['junctions'] for r in decisions['breakpoint_reviews']
-                 if r['status'] == 'protected'}
-    units, alternatives, by_component = [], [], {}
-    for ds in decisions['dataset_order']:
-        for _, _, (q, lo, hi), st, *_ in catalog[ds][chrom]['placed']:
-            key = ds, q
-            rows = runways[key]
-            if key in blocked or len(rows) >= 65:
+    trimmed_keys = {(t['dataset'], t['contig']) for t in decisions.get('placement_trims', ())}
+    protected = {
+        (r['dataset'], r['contig']): r['junctions']
+        for r in decisions['breakpoint_reviews']
+        if r['status'] == 'protected'
+    }
+    cuts = cuts or {}
+    exempt_foreign_by_ds = exempt_foreign_by_ds or {}
+
+    # Local per-component baseline mapping (never veto the whole chromosome on overlaps/indels).
+    placed_lookup = {}
+    for ds in dataset_order:
+        for start, end, q_key, st, c_spans, c_raw, c_trusted in catalog.get(ds, {}).get(chrom, {}).get('placed', ()):
+            placed_lookup[ds, q_key, st] = (start, end, c_spans, c_raw, c_trusted)
+    base_info = []
+    base_raw = []
+    for comp in baseline:
+        entry = placed_lookup.get(comp)
+        if entry is not None:
+            base_info.append((entry[0], entry[1], entry[2]))
+            base_raw.append(entry[3] or entry[2])
+            continue
+        ds, (q, lo, hi), st = comp
+        matching = [
+            r for r in runways.get((ds, q), ())
+            if r.clean and (r.chrom, r.strand) == (chrom, st) and lo < r.hi and r.lo < hi
+        ]
+        if matching:
+            spans = [(r.start, r.end) for r in matching]
+            base_info.append((min(r.start for r in matching), max(r.end for r in matching), spans))
+            base_raw.append(spans)
+        else:
+            base_info.append(None)
+            base_raw.append([])
+
+    # Candidate arms from complementary datasets (plus protected contigs when reads are present).
+    candidates = []
+    seen_arms = set()
+    for ds in dataset_order:
+        if ds == primary_ds:
+            continue
+        aux_exempt = exempt_foreign_by_ds.get(ds, {}).get(chrom, set())
+        for _, _, (q, q_lo, q_hi), st, c_spans, c_raw, c_trusted in catalog.get(ds, {}).get(chrom, {}).get('placed', ()):
+            key = (ds, q)
+            if key in blocked or key in trimmed_keys:
                 continue
-            overlapping = [r for r in rows if lo < r.hi and r.lo < hi]
-            for row in overlapping:
-                if not row.clean or (row.chrom, row.strand) != (chrom, st):
+            seen_arms.add((key, q_lo, q_hi, st))
+            _, unexempt_spill = _component_unexempt_spill(c_trusted, chrom, aux_exempt)
+            for row in runways.get(key, ()):
+                if row.clean and (row.chrom, row.strand) == (chrom, st) and q_lo < row.hi and row.lo < q_hi:
+                    candidates.append((key, q_lo, q_hi, st, unexempt_spill, c_spans, c_raw, row))
+        if reads:
+            for (p_ds, q) in sorted(protected):
+                if p_ds != ds:
                     continue
-                if (row.lo, row.hi) == (lo, hi) and len(overlapping) == 1 and key not in protected:
-                    units.append((key, row))
-                    by_component[ds, (q, lo, hi), st] = row
-                elif not (reads and key in protected and lo == 0 and hi == len(sequences[key])):
+                key = (ds, q)
+                if key in blocked or key in trimmed_keys or key in cuts or key not in sequences:
                     continue
-                if not occupancy.get(key) and ds != search['dataset']:
-                    alternatives.append((key, lo, hi, row))
-    chain = [by_component.get(c) for c in baseline]
-    if any(r is None for r in chain) or any(a.end > b.start for a, b in zip(chain, chain[1:])):
-        reject('uncertain_baseline')
+                qlen = len(sequences[key])
+                rows = [r for r in runways.get(key, ()) if r.clean]
+                on_chr = [r for r in rows if r.chrom == chrom]
+                if not on_chr:
+                    continue
+                foreign_bp = covered_bp(
+                    [(r.lo, r.hi) for r in rows if r.chrom != chrom and r.chrom not in aux_exempt]
+                )
+                for row in on_chr:
+                    if (key, 0, qlen, row.strand) in seen_arms:
+                        continue
+                    candidates.append((key, 0, qlen, row.strand, foreign_bp, [], [], row))
+
+    if not candidates:
         return baseline
+
+    cigar_cache = {}
+
+    def get_cigar(ds, row):
+        ck = (ds, row.offset)
+        if ck not in cigar_cache:
+            cigar_cache[ck] = _read_cigar(pafs[ds], row)
+        return cigar_cache[ck]
+
     ids = [_placement(chrom, c) for c in baseline]
+    min_span = min(500_000, max(20_000, ref_len // 20))
     proposals = []
-    planned = set()
-    for n, (i, j) in enumerate(_runs(len(chain))):
+
+    for n, (i, j) in enumerate(_runs(len(baseline))):
         if n >= MAX_RUNS or diagnostics['examined'] >= MAX_PLANS:
             diagnostics['capped'] = True
             break
-        start, end = chain[i].start, chain[j-1].end
-        if (i > 0 and chain[i-1].end != chain[i].start) or (j < len(chain) and chain[j-1].end != chain[j].start):
-            reject('unpaired_boundary')
+        if any(base_info[k] is None for k in range(i, j)):
+            reject('missing_span')
             continue
-        displaced_bp = sum(chain[k].end - chain[k].start for k in range(i, j))
-        paired_gain_bp = (end - start) - displaced_bp
-        if paired_gain_bp < 0:
-            reject('paired_loss')
+        if (i > 0 and base_info[i - 1] is None) or (j < len(baseline) and base_info[j] is None):
+            reject('missing_span')
             continue
-        for key, lo, hi, row in alternatives:
-            if not row.start <= start < end <= row.end:
+        run_start = min(base_info[k][0] for k in range(i, j))
+        run_end = max(base_info[k][1] for k in range(i, j))
+        run_span = run_end - run_start
+        if run_span <= 0:
+            continue
+        displaced_spans = [sp for k in range(i, j) for sp in base_info[k][2]]
+        displaced_merged = _merge_half_open(displaced_spans)
+        displaced_oriented_bp = sum(e - s for s, e in displaced_merged)
+        if displaced_oriented_bp <= 0:
+            continue
+        displaced_internal_gaps = sum(
+            _component_internal_gaps(baseline[k][0], baseline[k][1], informative)
+            for k in range(i, j)
+        )
+        displaced_gaps = (j - i - 1) + displaced_internal_gaps
+        edge_slack = min(50_000, max(1_000, run_span // 10))
+        max_flank = min(500_000, max(50_000, run_span // 4))
+        is_terminal = i == 0 or j == len(baseline)
+        prev_bounds = (base_info[i - 1][0], base_info[i - 1][1]) if i > 0 else None
+        next_bounds = (base_info[j][0], base_info[j][1]) if j < len(baseline) else None
+
+        def neighbor_ok(r_start, r_end):
+            if prev_bounds is not None:
+                if r_start < prev_bounds[0] or max(0, prev_bounds[1] - r_start) > max_flank:
+                    return False
+            if next_bounds is not None:
+                if r_end > next_bounds[1] or max(0, r_end - next_bounds[0]) > max_flank:
+                    return False
+            return True
+
+        def _retained_and_run_cov(inc_spans):
+            merged_inc = _merge_half_open(inc_spans)
+            retained = sum(
+                max(0, min(e, me) - max(s, ms))
+                for s, e in merged_inc
+                for ms, me in displaced_merged
+            )
+            in_run = sum(
+                max(0, min(e, run_end) - max(s, run_start))
+                for s, e in merged_inc
+            )
+            return retained, in_run
+
+        for key, q_lo, q_hi, st, unexempt_spill, c_spans, c_raw, row in candidates:
+            if not (row.start <= run_start + edge_slack and row.end >= run_end - edge_slack):
                 continue
             if diagnostics['examined'] >= MAX_PLANS:
                 diagnostics['capped'] = True
                 break
             diagnostics['examined'] += 1
             ds, q = key
-            domain = Interval(*row.project(start, end))
-            trimmed = (domain.start, domain.end) != (lo, hi)
-            neighbor = chain[j] if not i else chain[i-1]
-            if trimmed and not (reads and (i == 0 or j == len(chain)) and
-                    (domain.start == lo or domain.end == hi) and
-                    _buffered_collapse(runways[key], protected.get(key, ()), row, domain, neighbor, planning)):
-                reject('unproved_trim')
+            qlen = len(sequences[key])
+            if unexempt_spill >= FOREIGN_PENALTY_MIN_BP:
+                reject('foreign_spill')
                 continue
-            if not trimmed and key in protected:
-                reject('protected')
-                continue
-            # Equality checked in bounded chunks across every displaced piece,
-            # plus N-free verification across any assembly gap filled between them.
-            def identical(k):
-                r = chain[k]
-                source = sequences[tuple(ids[k][1:3])]
-                for a in range(r.start, r.end, 65536):
-                    b = min(a+65536, r.end)
-                    seq = r.dna(source, a, b)
-                    if set(seq)-set('ACGT') or row.dna(sequences[key], a, b) != seq:
-                        return False
-                return True
-            def gap_clean(a0, b0):
-                for a in range(a0, b0, 65536):
-                    b = min(a+65536, b0)
-                    if set(row.dna(sequences[key], a, b)) - set('ACGT'):
-                        return False
-                return True
-            if not all(identical(k) for k in range(i, j)) or not all(
-                    gap_clean(chain[k-1].end, chain[k].start)
-                    for k in range(i+1, j) if chain[k-1].end < chain[k].start):
-                reject('displaced_sequence_conflict')
-                continue
-            component = ds, (q, domain.start, domain.end), row.strand
-            incoming = _placement(chrom, component)
-            switches = []
-            if i:
-                switches.append((start, ids[i-1], incoming, chain[i-1], row))
-            if j < len(chain):
-                switches.append((end, incoming, ids[j], row, chain[j]))
-            proofs = []
-            for site, left, right, lr, rr in switches:
-                if min(site-lr.start, rr.end-site, left[4]-left[3], right[4]-right[3]) < RUNWAY:
-                    break
-                dna = (lr.dna(sequences[tuple(left[1:3])], site-RUNWAY, site)
-                       + rr.dna(sequences[tuple(right[1:3])], site, site+RUNWAY))
-                if trimmed and (not (row.start <= site-RUNWAY and site+RUNWAY <= row.end)
-                                or row.dna(sequences[key], site-RUNWAY, site+RUNWAY) != dna):
-                    break
-                result = _seam(chrom, site, dna, [left, right], units, sequences, methods,
-                               occupancy, blocked, policy.get('fasta_hashes'))
-                if not result:
-                    break
-                window, targets = result
-                identity = _digest(window)
-                if planning:
-                    if len(planned) < 8 and len(seam_panel) < MAX_SEAMS:
-                        seam_panel.setdefault(identity, targets)
-                        planned.add(identity)
+
+            domain = None
+            trimmed = False
+            clipped_ref_start = clipped_ref_end = 0
+            inc_oriented_spans = None
+            retained_bp = 0
+            incoming_ref_cov_in_run = 0
+            cigar = None
+
+            # Case A: Untrimmed whole arm (non-protected, within neighbor bounds)
+            if key not in protected:
+                arm_dom = Interval(q_lo, q_hi)
+                if not any(arm_dom.intersection(iv) for iv in occupancy.get(key, ())) and not crosses(
+                    arm_dom.start, arm_dom.end, cuts.get(key, ())
+                ):
+                    if q_lo <= row.lo and row.hi <= q_hi:
+                        hit_q_bp = row.hi - row.lo
+                        r_s, r_e = row.start, row.end
                     else:
-                        diagnostics['capped'] = True
+                        cigar = get_cigar(ds, row)
+                        hit = (
+                            clip_hit(
+                                (row.lo, row.hi, row.strand, row.chrom, row.start, row.end, row.mq, False),
+                                arm_dom.start,
+                                arm_dom.end,
+                                cigar,
+                            )
+                            if cigar
+                            else None
+                        )
+                        if hit is not None:
+                            hit_q_bp = hit[1] - hit[0]
+                            r_s, r_e = hit[4], hit[5]
+                        else:
+                            hit_q_bp = 0
+                            r_s, r_e = 0, 0
+                    if hit_q_bp * 100 >= 95 * arm_dom.length and neighbor_ok(r_s, r_e):
+                        cand_spans = list(c_spans) if c_spans else [(r_s, r_e)]
+                        ret_bp, run_cov_bp = _retained_and_run_cov(cand_spans)
+                        if ret_bp * 100 >= 98 * displaced_oriented_bp:
+                            domain = arm_dom
+                            trimmed = False
+                            clipped_ref_start, clipped_ref_end = r_s, r_e
+                            inc_oriented_spans = cand_spans
+                            retained_bp = ret_bp
+                            incoming_ref_cov_in_run = run_cov_bp
+
+            # Case B: Clean prefix or suffix trim on terminal run (uncut parent contig only)
+            if domain is None:
+                if not is_terminal or key in cuts or q_lo != 0 or q_hi != qlen:
+                    reject('untrimmed_ineligible' if is_terminal else 'interior_trim_disallowed')
                     continue
-                evidence = policy.get('seams', {}).get(identity) if reads else None
-                support = seam_support(identity, targets, evidence) if reads else 0
-                if reads and support < 3:
-                    break
-                proofs.append(dict(window=window, seam_id=identity, support=support,
-                                   assay_sha256=_digest(evidence) if evidence else None))
-            if planning:
+                if occupancy.get(key):
+                    reject('occupied')
+                    continue
+                if run_span < min_span:
+                    reject('below_min_span')
+                    continue
+                if key in protected:
+                    if not reads:
+                        reject('protected_no_reads')
+                        continue
+                    juncs = protected[key]
+                    if any(
+                        ev.get('shared_junction')
+                        or ((ev.get('assay') or {}).get('powered') and (ev.get('assay') or {}).get('credible_spans', 0) > 0)
+                        for ev in juncs
+                    ):
+                        reject('protected_biological_sv')
+                        continue
+                if cigar is None:
+                    cigar = get_cigar(ds, row)
+                if not cigar:
+                    reject('missing_cigar')
+                    continue
+                if i == 0:
+                    proj = project_ref_to_query(pafs[ds], row, row.start, run_end, cigar=cigar)
+                    if proj is None:
+                        reject('projection_failed')
+                        continue
+                    dom_lo, dom_hi = (0, proj[1]) if st == '+' else (proj[0], qlen)
+                else:
+                    proj = project_ref_to_query(pafs[ds], row, run_start, row.end, cigar=cigar)
+                    if proj is None:
+                        reject('projection_failed')
+                        continue
+                    dom_lo, dom_hi = (proj[0], qlen) if st == '+' else (0, proj[1])
+
+                if key in protected:
+                    j_spans = [
+                        (min(ev['left']['edge'], ev['right']['edge']), max(ev['left']['edge'], ev['right']['edge']))
+                        for ev in protected[key]
+                    ]
+                    if j_spans:
+                        if dom_lo == 0:
+                            dom_hi = min(dom_hi, min(jl - GUARD for jl, _ in j_spans))
+                        else:
+                            dom_lo = max(dom_lo, max(jr + GUARD for _, jr in j_spans))
+                        if not (0 <= dom_lo < dom_hi <= qlen) or not all(
+                            dom_hi <= jl - GUARD or dom_lo >= jr + GUARD for jl, jr in j_spans
+                        ):
+                            reject('protected_guard_violation')
+                            continue
+
+                if not (0 <= dom_lo < dom_hi <= qlen) or not (dom_lo == 0 or dom_hi == qlen):
+                    reject('invalid_trim_domain')
+                    continue
+                if (dom_lo, dom_hi) == (0, qlen):
+                    reject('protected' if key in protected else 'untrimmed_ineligible')
+                    continue
+                cand_dom = Interval(dom_lo, dom_hi)
+                if cand_dom.length < min_span:
+                    reject('below_min_span')
+                    continue
+                if crosses(cand_dom.start, cand_dom.end, cuts.get(key, ())):
+                    reject('crosses_cut')
+                    continue
+                hit = clip_hit(
+                    (row.lo, row.hi, row.strand, row.chrom, row.start, row.end, row.mq, False),
+                    cand_dom.start,
+                    cand_dom.end,
+                    cigar,
+                )
+                if hit is None or (hit[1] - hit[0]) * 100 < 95 * cand_dom.length:
+                    reject('trim_low_alignment_coverage')
+                    continue
+                r_s, r_e = hit[4], hit[5]
+                if not neighbor_ok(r_s, r_e):
+                    reject('neighbor_encroachment')
+                    continue
+                ret_bp, run_cov_bp = _retained_and_run_cov([(r_s, r_e)])
+                if ret_bp * 100 < 98 * displaced_oriented_bp:
+                    reject('insufficient_coverage')
+                    continue
+                domain = cand_dom
+                trimmed = True
+                clipped_ref_start, clipped_ref_end = r_s, r_e
+                inc_oriented_spans = [(r_s, r_e)]
+                retained_bp = ret_bp
+                incoming_ref_cov_in_run = run_cov_bp
+
+            spans = [v for original in informative[key] if (v := original.intersection(domain)) is not None]
+            if not spans:
+                reject('no_informative_sequence')
                 continue
-            if len(proofs) != len(switches):
-                reject('missing_or_conflicting_seam')
+            incoming_internal_gaps = len(spans) - 1
+            removed_gaps = displaced_gaps - incoming_internal_gaps
+            if removed_gaps <= 0:
+                reject('no_gap_reduction')
                 continue
-            rank = (-(j-i-1), len(proofs), int(trimmed), -min(p['support'] for p in proofs), -paired_gain_bp,
-                    decisions['dataset_order'].index(ds), q, domain.start, domain.end, row.strand)
-            proposals.append((rank, i, j, component, row, proofs, paired_gain_bp))
+            component = (ds, (q, domain.start, domain.end), st)
+            rank = (
+                -removed_gaps,
+                int(trimmed),
+                -incoming_ref_cov_in_run,
+                dataset_order.index(ds),
+                q,
+                domain.start,
+                domain.end,
+                st,
+            )
+            proposals.append(
+                (
+                    rank, i, j, component, row, trimmed, incoming_ref_cov_in_run,
+                    retained_bp, displaced_oriented_bp, clipped_ref_start, clipped_ref_end,
+                    inc_oriented_spans, c_raw,
+                )
+            )
+
     if not proposals:
         return baseline
-    rank, i, j, component, row, proofs, paired_gain_bp = min(proposals, key=lambda p: p[0])
+
+    (
+        _, i, j, component, row, trimmed, incoming_ref_cov_in_run,
+        retained_bp, displaced_oriented_bp, clipped_ref_start, clipped_ref_end,
+        inc_oriented_spans, c_raw,
+    ) = min(proposals, key=lambda p: p[0])
     ds, (q, lo, hi), st = component
     occupancy[ds, q].append(Interval(lo, hi))
-    for proof in proofs:
-        witness = proof['window']['witness']
-        occupancy[witness['dataset'], witness['contig']].append(Interval(witness['start'], witness['end']))
+    paired_gain_bp = incoming_ref_cov_in_run - retained_bp
+    paired_loss_bp = displaced_oriented_bp - retained_bp
     search['hybrid_span_replacement'] = dict(
-        baseline=ids, replaced=ids[i:j], incoming=_placement(chrom, component), seams=proofs,
-        joins_removed=j-i-1, paired_gain_bp=paired_gain_bp, paired_loss_bp=0, paf_offsets=[row.offset])
-    if rank[2]:
+        baseline=ids,
+        replaced=ids[i:j],
+        incoming=_placement(chrom, component),
+        seams=[],
+        joins_removed=j - i - 1,
+        paired_gain_bp=paired_gain_bp,
+        paired_loss_bp=paired_loss_bp,
+        paf_offsets=[row.offset],
+    )
+    new_oriented_spans = [
+        sp for k in range(len(baseline)) if not (i <= k < j) and base_info[k] is not None for sp in base_info[k][2]
+    ] + list(inc_oriented_spans)
+    search['oriented_ref_bp'] = covered_bp(new_oriented_spans)
+    new_raw_spans = [
+        sp for k in range(len(baseline)) if not (i <= k < j) for sp in base_raw[k]
+    ] + ([(clipped_ref_start, clipped_ref_end)] if trimmed else (c_raw or [(clipped_ref_start, clipped_ref_end)]))
+    search['raw_ref_bp'] = covered_bp(new_raw_spans)
+    if trimmed:
         decisions['placement_trims'].append(dict(
-            chromosome=chrom, dataset=ds, contig=q, strand=st,
-            parent_domain=dict(start=0, end=len(sequences[ds, q])), trimmed_domain=dict(start=lo, end=hi),
-            reason='protected_anomaly_outside_placement', seam_proof_sha256=_digest(proofs)))
-        decisions['reference_row_index'][ds][q] = {'arms': [dict(
-            lo=lo, hi=hi, target=chrom, strand=st, rows=[(row.lo, row.hi, row.offset)])]}
+            chromosome=chrom,
+            dataset=ds,
+            contig=q,
+            strand=st,
+            parent_domain=dict(start=0, end=len(sequences[ds, q])),
+            trimmed_domain=dict(start=lo, end=hi),
+            reason=('protected_anomaly_outside_placement' if (ds, q) in protected else 'complementary_span_trim'),
+            seam_proof_sha256=None,
+        ))
+        decisions['reference_row_index'][ds][q] = {
+            'arms': [dict(lo=lo, hi=hi, target=chrom, strand=st, rows=[(row.lo, row.hi, row.offset)])]
+        }
     return [*baseline[:i], component, *baseline[j:]]

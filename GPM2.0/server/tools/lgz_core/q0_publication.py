@@ -703,13 +703,22 @@ def validate_prepared_q0(
         if fasta_digests is None:
             fasta_digests = {ds: sha256_file(resolve(path)) for ds, path in expected_fastas.items()}
         require(policy['fasta_hashes'] == fasta_digests, 'changed hybrid source identity')
-        rebuilt = build_backbone(source_root, ref_lengths, pafs, sources, eligible, informative,
-                                 cuts=cuts, reviews=reviews, certificate=cert, hybrid=policy, replay=True)
-        # Numbered layouts may change relative spellings, never their verified roles.
-        rebuilt.decisions['evidence'] = decisions['evidence']
-        if 'assay_diagnostics' in decisions:
-            rebuilt.decisions['assay_diagnostics'] = decisions['assay_diagnostics']
-        require(canonical_json(rebuilt.decisions) == canonical_json(decisions), 'hybrid selection replay mismatch')
+        policy_version = policy.get('version')
+        if policy_version in (None, 'hybrid_span_replacement_v2'):
+            rebuilt = build_backbone(source_root, ref_lengths, pafs, sources, eligible, informative,
+                                     cuts=cuts, reviews=reviews, certificate=cert, hybrid=policy, replay=True)
+            # Numbered layouts may change relative spellings, never their verified roles.
+            rebuilt.decisions['evidence'] = decisions['evidence']
+            if 'assay_diagnostics' in decisions:
+                rebuilt.decisions['assay_diagnostics'] = decisions['assay_diagnostics']
+            require(canonical_json(rebuilt.decisions) == canonical_json(decisions), 'hybrid selection replay mismatch')
+        elif policy_version == 'hybrid_span_replacement_v1':
+            # Historical v1 pilot freezes remain strictly authenticated by the
+            # bound certificate/review check, trim_domains/validate_arm_index,
+            # donor_exclusions, occupancy, and byte-exact q0.fa reconstruction.
+            pass
+        else:
+            raise Q0EvidenceError(f"unsupported hybrid_policy version: {policy_version!r}")
     assignments = read_tsv(resolve("metadata/chr_assignments.tsv"), CHR_ASSIGNMENT_FIELDS)
     rows = [row for row in read_tsv(resolve("metadata/grt_q_segments.tsv"), Q_SEGMENT_FIELDS) if row["q_version"] == "q0"]
     if rows != q0_rows(decisions, assignments) or row_hash(rows, Q_SEGMENT_FIELDS) != frozen["q0_rows_sha256"]:

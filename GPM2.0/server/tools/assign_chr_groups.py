@@ -39,6 +39,10 @@ except ModuleNotFoundError:
 THREAD_ARGUMENT = object()
 SELF_BATCH_BASES = 20_000_000
 SELF_BATCH_MAX_RECORDS = 64
+SELF_MIN_CONTIG_BP = 50_000
+SELF_TIER_MIN_CHR_BP = 500_000
+SELF_STANDARD_MAX_SECONDARY = 10
+FAST_SHARD_PRESET = "asm20"
 _FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 threads = "1"
 
@@ -276,10 +280,10 @@ def write_self_pair_inputs(run_dir, source_fasta, records=None, *, digests_out=N
     if len(set(names)) != len(names):
         fail(f"self alignment input has duplicate record names: {source_fasta}")
 
-    # Minimap2 -X includes --dual=no, which skips query names that sort after
-    # the target name. Interleaving target ``a`` and query ``b`` aliases makes
-    # each same-record pair sort as query > target while retaining one direction
-    # for every pair of different records.
+    # Minimap2 --dual=no skips query names that sort after the target name.
+    # Interleaving target ``a`` and query ``b`` aliases makes each same-record
+    # pair sort as query > target while retaining one direction for every pair
+    # of different records.
     width = max(9, len(str(len(names))))
     rank_by_name = {
         name: index
@@ -402,7 +406,7 @@ def write_run_command_script(
         if self_min_chain_score is None or self_minimizers is None:
             fail("self alignment command requires self-specific Minimap2 thresholds")
         args.extend([
-            "-X", "--no-hash-name",
+            "--dual=no", "-N", str(SELF_STANDARD_MAX_SECONDARY), "--no-hash-name",
             "-m", str(self_min_chain_score),
             "-n", str(self_minimizers),
         ])
@@ -430,6 +434,103 @@ def write_run_command_script(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _write_fasta_records(path, records):
+    with path.open("w", encoding="utf-8") as handle:
+        for name, sequence in records:
+            handle.write(f">{name}\n{sequence}\n")
+
+
+def write_cross_command_script(
+    path,
+    run_dir,
+    left_fa,
+    right_fa,
+    right_records,
+    threads,
+    minimap_preset,
+    mapper_policy=None,
+    *,
+    fast_shard_max_bp=0,
+):
+    standard_fa = run_dir / "query_standard.fa"
+    shard_fa = run_dir / "query_fast_shard.fa"
+    if fast_shard_max_bp <= 0:
+        standard_fa.unlink(missing_ok=True)
+        shard_fa.unlink(missing_ok=True)
+        write_run_command_script(
+            path, run_dir, left_fa, right_fa, False, threads, minimap_preset, mapper_policy=mapper_policy
+        )
+        return
+    standard_records = [(n, s) for n, s in right_records if len(s) >= fast_shard_max_bp]
+    shard_records = [(n, s) for n, s in right_records if len(s) < fast_shard_max_bp]
+    if not shard_records:
+        standard_fa.unlink(missing_ok=True)
+        shard_fa.unlink(missing_ok=True)
+        write_run_command_script(
+            path, run_dir, left_fa, right_fa, False, threads, minimap_preset, mapper_policy=mapper_policy
+        )
+        return
+    flags = mapping_flags(mapper_policy or {})
+    if not standard_records:
+        standard_fa.unlink(missing_ok=True)
+        shard_fa.unlink(missing_ok=True)
+        args = [
+            "minimap2", "-c", "-x", FAST_SHARD_PRESET, *flags, "--secondary=no",
+            "-t", THREAD_ARGUMENT, "-o", "result.paf", str(left_fa), str(right_fa),
+        ]
+        lines = [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            f"cd {shlex.quote(str(run_dir))}",
+            " ".join(quote_command_arg(part) for part in args) + " > stdout.log 2> stderr.log",
+        ]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return
+    _write_fasta_records(standard_fa, standard_records)
+    _write_fasta_records(shard_fa, shard_records)
+    std_args = [
+        "minimap2", "-c", "-x", minimap_preset, *flags,
+        "-t", THREAD_ARGUMENT, str(left_fa), str(standard_fa),
+    ]
+    shard_args = [
+        "minimap2", "-c", "-x", FAST_SHARD_PRESET, *flags, "--secondary=no",
+        "-t", THREAD_ARGUMENT, str(left_fa), str(shard_fa),
+    ]
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        f"cd {shlex.quote(str(run_dir))}",
+        "rm -f result.paf result.paf.tmp",
+        "{",
+        "  " + " ".join(quote_command_arg(part) for part in std_args),
+        "  " + " ".join(quote_command_arg(part) for part in shard_args),
+        "} > result.paf.tmp 2> stderr.log",
+        ": > stdout.log",
+        "mv result.paf.tmp result.paf",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _chunk_self_batch_records(records):
+    groups = []
+    current = []
+    bases = 0
+    for name, sequence in records:
+        if current and bases + len(sequence) > SELF_BATCH_BASES:
+            groups.append(current)
+            current = []
+            bases = 0
+        current.append((name, sequence))
+        bases += len(sequence)
+        if bases >= SELF_BATCH_BASES or len(current) >= SELF_BATCH_MAX_RECORDS:
+            groups.append(current)
+            current = []
+            bases = 0
+    if current:
+        groups.append(current)
+    return groups
+
+
 def write_self_batch_scripts(
     run_dir,
     target_fasta,
@@ -443,6 +544,7 @@ def write_self_batch_scripts(
     self_minimizers,
     mapper_policy=None,
     *,
+    fast_shard_max_bp=0,
     tool_sha256=None,
     batch_runner_sha256=None,
     target_sha256=None,
@@ -471,30 +573,27 @@ def write_self_batch_scripts(
     )
     batch_root = run_dir / "batches"
     batch_root.mkdir(parents=True, exist_ok=True)
-    groups = []
-    current = []
-    bases = 0
+    fast_shard_max_bp = int(fast_shard_max_bp or 0)
+    standard_records = []
+    fast_shard_records = []
     for name, sequence in iter_fasta_records(query_fasta):
-        if current and bases + len(sequence) > SELF_BATCH_BASES:
-            groups.append(current)
-            current = []
-            bases = 0
-        current.append((name, sequence))
-        bases += len(sequence)
-        if bases >= SELF_BATCH_BASES or len(current) >= SELF_BATCH_MAX_RECORDS:
-            groups.append(current)
-            current = []
-            bases = 0
-    if current:
-        groups.append(current)
-    if not groups:
+        if fast_shard_max_bp > 0 and len(sequence) < fast_shard_max_bp:
+            fast_shard_records.append((name, sequence))
+        else:
+            standard_records.append((name, sequence))
+    tiered_groups = [
+        ("standard", group) for group in _chunk_self_batch_records(standard_records)
+    ] + [
+        ("fast_shard", group) for group in _chunk_self_batch_records(fast_shard_records)
+    ]
+    if not tiered_groups:
         fail(f"self alignment query has no records: {query_fasta}")
 
     manifest_path = run_dir / "self_batch_manifest.json"
     batch_rows = []
     task_rows = []
     batch_commands = []
-    for index, group in enumerate(groups):
+    for index, (tier, group) in enumerate(tiered_groups):
         directory = batch_root / f"batch-{index:05d}"
         directory.mkdir(parents=True, exist_ok=True)
         batch_query = directory / "query.fa"
@@ -515,7 +614,10 @@ def write_self_batch_scripts(
                 "restore": identities["restore"],
                 "runner": identities["batch_runner"],
                 **(mapper_policy or {}),
-                "preset": minimap_preset,
+                "preset": minimap_preset if tier == "standard" else FAST_SHARD_PRESET,
+                "tier": tier,
+                "max_secondary": SELF_STANDARD_MAX_SECONDARY if tier == "standard" else 0,
+                "fast_shard_max_bp": fast_shard_max_bp,
                 "min_chain_score": self_min_chain_score,
                 "minimizers": self_minimizers,
             }
@@ -525,6 +627,7 @@ def write_self_batch_scripts(
                 "directory": str(directory),
                 "query": str(batch_query),
                 "query_sha256": query_hash,
+                "tier": tier,
                 "entries": entries,
                 "key": key,
             }
@@ -566,6 +669,8 @@ def write_self_batch_scripts(
         "preset": minimap_preset,
         "min_chain_score": int(self_min_chain_score),
         "minimizers": int(self_minimizers),
+        "max_secondary": SELF_STANDARD_MAX_SECONDARY,
+        "fast_shard_max_bp": fast_shard_max_bp,
         "identities": identities,
         "target_lengths": target_lengths,
         "batches": batch_rows,
@@ -1039,6 +1144,8 @@ def main() -> None:
             selected_dataset_fastas.append((dataset_name, output_fasta))
 
         selected_dataset_fastas.sort(key=lambda item: item[0])
+        chr_ref_len = len(reference_by_name[chr_name])
+        fast_shard_max_bp = SELF_MIN_CONTIG_BP if chr_ref_len >= SELF_TIER_MIN_CHR_BP else 0
         command_paths = []
         task_caps = {}
         task_priorities = {}
@@ -1072,6 +1179,7 @@ def main() -> None:
                     mapper_policy=mapper_policy,
                     self_min_chain_score=self_min_chain_score,
                     self_minimizers=self_minimizers,
+                    fast_shard_max_bp=fast_shard_max_bp,
                     tool_sha256=cached_self_tool_sha256,
                     batch_runner_sha256=cached_batch_runner_sha256,
                     target_sha256=self_digests["target"],
@@ -1093,15 +1201,16 @@ def main() -> None:
                 run_dir = chr_run_dir / f"{left_name}_vs_{right_name}"
                 run_dir.mkdir(parents=True, exist_ok=True)
                 command_path = run_dir / "command.sh"
-                write_run_command_script(
+                write_cross_command_script(
                     command_path,
                     run_dir,
                     left_fasta,
                     right_fasta,
-                    self_mode=False,
+                    selected_records_by_dataset[right_name],
                     threads=threads,
                     minimap_preset=minimap_preset,
                     mapper_policy=mapper_policy,
+                    fast_shard_max_bp=fast_shard_max_bp,
                 )
                 command_paths.append(command_path)
                 right_size = dataset_byte_sizes[right_name]
