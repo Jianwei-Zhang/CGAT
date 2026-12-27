@@ -1352,6 +1352,7 @@ _COMPAT_BATCH_RUNNER_SHAS = frozenset({
     "915a56b2e307a2ed6c9bb1c2ac116b9dcaa7f15823ae3f79e746242581e7bc71",
     "330730916f39c0485f5139ddaeeb81a42a77bc49a4de0951fb13a7bf29509a8a",
     "3bd8cc419708cb751d3ea9fafe3343f999be83794a464b392e536c1edd2c1e99",
+    "14dfb9c0f92c2b356946b93ba9ede5d15fff3f8ece3f9afde8a1fd008ba57f55",
 })
 
 
@@ -1830,13 +1831,43 @@ def _scan_one_matrix_paf(path, qds, tds, rival_keys, self_pairs):
     return local_hits, local_pairs
 
 
-def _trusted_self_route(root, matrix, desc, p, *, stamps=None, verified=None, sizes=None, allowed_runners_cache=None):
+def _self_contig_lengths(p, batch, matrix, *, stamps=None, verified=None, sizes=None, cache=None):
+    cache_key = ("lengths", p.parent)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+    target_lengths = batch.get("target_lengths") or {}
+    name_map = p.parent / "self_name_map.tsv"
+    lengths = {}
+    if name_map in matrix and isinstance(target_lengths, dict):
+        for raw in bound_file(name_map, matrix, stamps=stamps, verified=verified, sizes=sizes).read_bytes().splitlines():
+            if not raw or b"\t" not in raw:
+                continue
+            alias_b, orig_b = raw.split(b"\t", 1)
+            alias = alias_b.decode("utf-8")
+            if alias in target_lengths:
+                lengths[orig_b.decode("utf-8")] = int(target_lengths[alias])
+    if cache is not None:
+        cache[cache_key] = lengths
+    return lengths
+
+
+def _trusted_self_route(
+    root, matrix, desc, p, *, stamps=None, verified=None, sizes=None,
+    allowed_runners_cache=None, pair=None, contig_lengths=None,
+):
     manifest = p.parent / "self_batch_manifest.json"
     if manifest not in matrix:
         return None
-    batch = json.loads(bound_file(manifest, matrix, stamps=stamps, verified=verified, sizes=sizes).read_bytes())
-    # This pinned batch runner uses -X (keep all chains) and restores
-    # both axes. An unknown or primary-only producer needs the bounded search.
+    manifest_key = ("manifest", manifest)
+    if allowed_runners_cache is not None and manifest_key in allowed_runners_cache:
+        batch = allowed_runners_cache[manifest_key]
+    else:
+        batch = json.loads(bound_file(manifest, matrix, stamps=stamps, verified=verified, sizes=sizes).read_bytes())
+        if allowed_runners_cache is not None:
+            allowed_runners_cache[manifest_key] = batch
+    # Pinned batch runners restore both axes and retain secondary alignments
+    # for standard-tier contigs. Primary-only fast_shard contigs (< fast_shard_max_bp)
+    # and unknown producers fall back to the targeted bounded search.
     if allowed_runners_cache is not None and "runners" in allowed_runners_cache:
         allowed_runners = allowed_runners_cache["runners"]
     else:
@@ -1847,6 +1878,16 @@ def _trusted_self_route(root, matrix, desc, p, *, stamps=None, verified=None, si
     if batch.get("version") == 1 and batch.get("identities", {}).get("batch_runner") in allowed_runners:
         if p not in matrix:
             fail(f"missing or changed repair evidence: {p.name}")
+        fast_shard_max_bp = int(batch.get("fast_shard_max_bp") or batch.get("min_contig_bp") or 0)
+        if fast_shard_max_bp > 0 and pair is not None:
+            lengths = contig_lengths
+            if lengths is None:
+                lengths = _self_contig_lengths(
+                    p, batch, matrix, stamps=stamps, verified=verified, sizes=sizes,
+                    cache=allowed_runners_cache,
+                )
+            if any((lengths.get(name) or 0) < fast_shard_max_bp for name in pair):
+                return None
         return dict(
             kind="bound_self",
             manifest_sha256=matrix[manifest],
@@ -1885,13 +1926,13 @@ def _scan_matrix_evidence(root, matrix, endpoints, wanted_pairs, *, stamps=None,
             if want_self:
                 if p != workspace_join(root, f"runs/chr_{chrom}/{qds}_vs_self/result.paf"):
                     fail("misdirected self alignment")
-                trusted = _trusted_self_route(
-                    root, matrix, desc, p,
-                    stamps=stamps, verified=verified, sizes=sizes,
-                    allowed_runners_cache=allowed_runners_cache,
-                )
                 for pair in wanted_pairs[chrom, qds]:
-                    routes[chrom, qds, pair] = trusted
+                    routes[chrom, qds, pair] = _trusted_self_route(
+                        root, matrix, desc, p,
+                        stamps=stamps, verified=verified, sizes=sizes,
+                        allowed_runners_cache=allowed_runners_cache,
+                        pair=pair,
+                    )
             tasks.append((chrom, qds, tds, p, ep_keys if want_rival else None, wanted_pairs[chrom, qds] if want_self else None))
     if not tasks:
         return incident, pair_rows, routes
@@ -1972,14 +2013,14 @@ def matrix_pairs(root, matrix, wanted, *, stamps=None, verified=None, sizes=None
             p = workspace_join(root, entry["paf"])
             if p != workspace_join(root, f"runs/chr_{chrom}/{ds}_vs_self/result.paf"):
                 fail("misdirected self alignment")
-            trusted = _trusted_self_route(
-                root, matrix, desc, p,
-                stamps=stamps, verified=verified, sizes=sizes,
-                allowed_runners_cache=allowed_runners_cache,
-            )
             pairs = wanted[chrom, ds]
             for pair in pairs:
-                routes[chrom, ds, pair] = trusted
+                routes[chrom, ds, pair] = _trusted_self_route(
+                    root, matrix, desc, p,
+                    stamps=stamps, verified=verified, sizes=sizes,
+                    allowed_runners_cache=allowed_runners_cache,
+                    pair=pair,
+                )
             tasks.append((chrom, ds, p, pairs))
     if not tasks:
         return pair_rows, routes

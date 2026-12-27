@@ -549,5 +549,281 @@ class SelfAlignmentBatchesSpeedupTests(unittest.TestCase):
             self.assertTrue(valid, f"OuterCheckpointManager rejected q0_chr:Chr1: {reason}")
 
 
+class Tier50kAlignmentSpeedupTests(unittest.TestCase):
+    def test_assign_tiers_50kb_on_large_chr_preserves_full_v1_and_passes_outer_checkpoint(self):
+        if not shutil.which("minimap2"):
+            self.skipTest("requires minimap2")
+        import random
+
+        rng = random.Random(50_000)
+        # Compact deterministic sequences: 520 kb big chr (>= 500 kb) and 20 kb small chr (< 500 kb).
+        big_ref = "".join(rng.choices("ACGT", k=520_000))
+        small_ref = "".join(rng.choices("ACGT", k=20_000))
+
+        # ds1 on chr_big: two >=50 kb contigs + two <50 kb shards (sharing sequence so alignments exist).
+        long_a = big_ref[10_000:64_000]  # 54 kb
+        long_b = big_ref[54_000:108_000]  # 54 kb (10 kb overlap with long_a)
+        shard_a = big_ref[12_000:20_000]  # 8 kb (< 50 kb, overlaps long_a)
+        shard_b = big_ref[15_000:23_000]  # 8 kb (< 50 kb, overlaps shard_a & long_a)
+        # ds2 on chr_big: one >=50 kb contig + one <50 kb shard (mixed cross query).
+        ds2_long = big_ref[10_000:62_000]  # 52 kb
+        ds2_shard = big_ref[14_000:22_000]  # 8 kb
+        # ds3 on chr_big: two <50 kb shards only (all-shard self + all-shard cross query).
+        ds3_s1 = big_ref[11_000:19_000]  # 8 kb
+        ds3_s2 = big_ref[13_000:21_000]  # 8 kb
+        # Small chr contigs (< 50 kb, but chr_small < 500 kb so must stay standard tier).
+        sm_1 = small_ref[0:8_000]
+        sm_2 = small_ref[4_000:12_000]
+        sm_d2 = small_ref[2_000:10_000]
+
+        def write_tsv(path: Path, header: list[str], rows: list[list[str]]) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.writer(fh, delimiter="\t", lineterminator="\n")
+                writer.writerow(header)
+                writer.writerows(rows)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in (
+                "data/reference",
+                "data/datasets",
+                "metadata",
+                ".lib/tools",
+                ".prepare_lib/tools",
+            ):
+                (root / rel).mkdir(parents=True, exist_ok=True)
+            for mod in (
+                "self_alignment_batches.py",
+                "runtime_verification.py",
+                "project_minimap.py",
+                "minimap2_diagnostics.py",
+                "run_orchestration.py",
+                "workspace_layout.py",
+                "annotation_library.py",
+            ):
+                shutil.copy2(TOOLS_DIR / mod, root / ".lib/tools" / mod)
+                shutil.copy2(TOOLS_DIR / mod, root / ".prepare_lib/tools" / mod)
+
+            (root / "data/reference/ref.fa").write_text(
+                f">chr_big\n{big_ref}\n>chr_small\n{small_ref}\n",
+                encoding="utf-8",
+            )
+            datasets_spec = {
+                "ds1": [
+                    ("ds1_long_a", long_a, "chr_big", 10_000),
+                    ("ds1_long_b", long_b, "chr_big", 54_000),
+                    ("ds1_shard_a", shard_a, "chr_big", 12_000),
+                    ("ds1_shard_b", shard_b, "chr_big", 15_000),
+                    ("ds1_sm1", sm_1, "chr_small", 0),
+                    ("ds1_sm2", sm_2, "chr_small", 4_000),
+                ],
+                "ds2": [
+                    ("ds2_long", ds2_long, "chr_big", 10_000),
+                    ("ds2_shard", ds2_shard, "chr_big", 14_000),
+                    ("ds2_sm", sm_d2, "chr_small", 2_000),
+                ],
+                "ds3": [
+                    ("ds3_s1", ds3_s1, "chr_big", 11_000),
+                    ("ds3_s2", ds3_s2, "chr_big", 13_000),
+                ],
+            }
+            ref_lens = {"chr_big": len(big_ref), "chr_small": len(small_ref)}
+            ds_rows = []
+            for ds_name, contigs in datasets_spec.items():
+                (root / f"data/datasets/{ds_name}.fa").write_text(
+                    "".join(f">{n}\n{s}\n" for n, s, _c, _off in contigs),
+                    encoding="utf-8",
+                )
+                paf_dir = root / f"runs/{ds_name}_vs_ref"
+                paf_dir.mkdir(parents=True, exist_ok=True)
+                paf_lines = [
+                    f"{n}\t{len(s)}\t0\t{len(s)}\t+\t{c}\t{ref_lens[c]}\t{off}\t{off + len(s)}\t{len(s)}\t{len(s)}\t60\tcg:Z:{len(s)}M\n"
+                    for n, s, c, off in contigs
+                ]
+                (paf_dir / "result.paf").write_text("".join(paf_lines), encoding="utf-8")
+                ds_rows.append([ds_name, ds_name, "1", f"data/datasets/{ds_name}.fa", "", "true"])
+
+            write_tsv(
+                root / "metadata/datasets.tsv",
+                ["dataset_name", "assembler", "assembler_version", "fasta_relpath", "fai_relpath", "self_alignment_available"],
+                ds_rows,
+            )
+            write_tsv(root / "metadata/reference.tsv", ["reference_name", "fasta_relpath"], [["ref", "data/reference/ref.fa"]])
+            write_tsv(
+                root / "metadata/package.tsv",
+                ["chr_assignment_min_coverage_percent", "self_alignment_scope"],
+                [["60", "chr_partition"]],
+            )
+            write_tsv(
+                root / "metadata/prepare_options.tsv",
+                ["key", "value"],
+                [
+                    ["alignment_engine", "minimap2"],
+                    ["threads", "2"],
+                    ["minimap_preset", "asm10"],
+                    ["skip_self", "false"],
+                    ["tel_enabled", "false"],
+                    ["cen_enabled", "false"],
+                ],
+            )
+            write_tsv(root / "metadata/track_member_orders.tsv", ["chr", "dataset", "contig"], [])
+
+            env = {
+                **os.environ,
+                "GPM_FAST_WORK_ROOT": str(root),
+                "GPM_FAST_THREADS": "2",
+                "GPM_FAST_MINIMAP_PRESET": "asm10",
+                "GPM_FAST_SELF_MIN_CHAIN_SCORE": "200",
+                "GPM_FAST_SELF_MINIMIZERS": "50",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            res = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "assign_chr_groups.py")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            # 1) Full v1 contig set preserved in chr_assignments.tsv and chr_big datasets/*.fa.
+            with (root / "metadata/chr_assignments.tsv").open(newline="", encoding="utf-8") as fh:
+                assigned_big = {
+                    (r["dataset_name"], r["seq_name"])
+                    for r in csv.DictReader(fh, delimiter="\t")
+                    if r["assigned_chr_name"] == "chr_big"
+                }
+            self.assertEqual(
+                assigned_big,
+                {
+                    ("ds1", "ds1_long_a"), ("ds1", "ds1_long_b"),
+                    ("ds1", "ds1_shard_a"), ("ds1", "ds1_shard_b"),
+                    ("ds2", "ds2_long"), ("ds2", "ds2_shard"),
+                    ("ds3", "ds3_s1"), ("ds3", "ds3_s2"),
+                },
+            )
+            ds1_fa_headers = [
+                line[1:].strip()
+                for line in (root / "runs/chr_chr_big/datasets/ds1.fa").read_text(encoding="utf-8").splitlines()
+                if line.startswith(">")
+            ]
+            self.assertEqual(ds1_fa_headers, ["ds1_long_a", "ds1_long_b", "ds1_shard_a", "ds1_shard_b"])
+
+            # 2) On chr_big (>= 500 kb), ds1_vs_self keeps all 4 records and splits into standard + fast_shard tiers.
+            ds1_self_manifest = json.loads(
+                (root / "runs/chr_chr_big/ds1_vs_self/self_batch_manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(ds1_self_manifest["fast_shard_max_bp"], 50_000)
+            self.assertEqual(ds1_self_manifest["max_secondary"], 10)
+            self.assertEqual(len(ds1_self_manifest["target_lengths"]), 4)
+            self.assertEqual([b["tier"] for b in ds1_self_manifest["batches"]], ["standard", "fast_shard"])
+            self.assertEqual(len(ds1_self_manifest["batches"][0]["entries"]), 2)
+            self.assertEqual(len(ds1_self_manifest["batches"][1]["entries"]), 2)
+
+            # ds3_vs_self (all < 50 kb on chr_big) runs all contigs via fast_shard tier.
+            ds3_self_manifest = json.loads(
+                (root / "runs/chr_chr_big/ds3_vs_self/self_batch_manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(ds3_self_manifest["fast_shard_max_bp"], 50_000)
+            self.assertEqual([b["tier"] for b in ds3_self_manifest["batches"]], ["fast_shard"])
+
+            # Cross-dataset on chr_big: ds1_vs_ds2 is mixed (split FASTAs), ds1_vs_ds3 is all-shard (single asm20).
+            mixed_dir = root / "runs/chr_chr_big/ds1_vs_ds2"
+            self.assertTrue((mixed_dir / "query_standard.fa").is_file())
+            self.assertTrue((mixed_dir / "query_fast_shard.fa").is_file())
+            mixed_cmd = (mixed_dir / "command.sh").read_text(encoding="utf-8")
+            self.assertIn("-x asm10", mixed_cmd)
+            self.assertIn("-x asm20 --secondary=no", mixed_cmd)
+
+            all_shard_dir = root / "runs/chr_chr_big/ds1_vs_ds3"
+            self.assertFalse((all_shard_dir / "query_standard.fa").exists())
+            self.assertFalse((all_shard_dir / "query_fast_shard.fa").exists())
+            self.assertIn("-x asm20 --secondary=no", (all_shard_dir / "command.sh").read_text(encoding="utf-8"))
+
+            # 3) On chr_small (< 500 kb), everything remains standard tier (no fast_shard split).
+            small_self_manifest = json.loads(
+                (root / "runs/chr_chr_small/ds1_vs_self/self_batch_manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(small_self_manifest["fast_shard_max_bp"], 0)
+            self.assertEqual([b["tier"] for b in small_self_manifest["batches"]], ["standard"])
+            small_cross_dir = root / "runs/chr_chr_small/ds1_vs_ds2"
+            self.assertFalse((small_cross_dir / "query_standard.fa").exists())
+            self.assertNotIn("--secondary=no", (small_cross_dir / "command.sh").read_text(encoding="utf-8"))
+
+            # 4) Execute chr_big q0_generated_command.sh end-to-end and verify PAFs + OuterCheckpointManager.
+            run_env = {**os.environ, "GPM_TASK_THREADS": "2"}
+            subprocess.run(
+                ["bash", str(root / "runs/chr_chr_big/q0_generated_command.sh")],
+                check=True,
+                env=run_env,
+                capture_output=True,
+                text=True,
+            )
+            for rel_paf in (
+                "runs/chr_chr_big/ds1_vs_self/result.paf",
+                "runs/chr_chr_big/ds2_vs_self/result.paf",
+                "runs/chr_chr_big/ds3_vs_self/result.paf",
+                "runs/chr_chr_big/ds1_vs_ds2/result.paf",
+                "runs/chr_chr_big/ds1_vs_ds3/result.paf",
+                "runs/chr_chr_big/ds2_vs_ds3/result.paf",
+            ):
+                paf_path = root / rel_paf
+                self.assertTrue(paf_path.is_file(), rel_paf)
+                rows = [l.split("\t") for l in paf_path.read_text(encoding="utf-8").splitlines() if l]
+                self.assertTrue(rows, f"expected hits in {rel_paf}")
+                self.assertTrue(all(any(t.startswith("cg:Z:") for t in f[12:]) for f in rows), rel_paf)
+            self.assertEqual([p.name for p in mixed_dir.glob("result*.paf")], ["result.paf"])
+
+            # Verify OuterCheckpointManager accepts the tiered chr_big q0_chr unit.
+            (root / "runs/chr_chr_big/q0_command.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            mgr = OuterCheckpointManager(root)
+            prepared = mgr.prepare("q0_chr:chr_big", "runs/chr_chr_big/q0_command.sh")
+            mgr.commit(prepared)
+            valid, reason = mgr.validate(prepared)
+            self.assertTrue(valid, f"OuterCheckpointManager rejected tiered chr_big: {reason}")
+
+            # 5) Verify repair_structural._trusted_self_route, _scan_matrix_evidence, and matrix_pairs:
+            #    >=50 kb pairs stay bound_self; pairs involving <50 kb fast_shard fall back to None (bounded).
+            desc = root / "runs/chr_chr_big/q0_alignment_inputs.json"
+            self_manifest = root / "runs/chr_chr_big/ds1_vs_self/self_batch_manifest.json"
+            self_paf = root / "runs/chr_chr_big/ds1_vs_self/result.paf"
+            self_name_map = root / "runs/chr_chr_big/ds1_vs_self/self_name_map.tsv"
+            matrix = {
+                path: repair_common.sha256_file(path)
+                for path in (desc, self_manifest, self_paf, self_name_map)
+            }
+            long_pair = frozenset(("ds1_long_a", "ds1_long_b"))
+            mixed_pair = frozenset(("ds1_long_a", "ds1_shard_a"))
+            shard_pair = frozenset(("ds1_shard_a", "ds1_shard_b"))
+
+            self.assertEqual(
+                repair_structural._trusted_self_route(root, matrix, desc, self_paf, pair=long_pair)["kind"],
+                "bound_self",
+            )
+            self.assertIsNone(
+                repair_structural._trusted_self_route(root, matrix, desc, self_paf, pair=mixed_pair)
+            )
+            self.assertIsNone(
+                repair_structural._trusted_self_route(root, matrix, desc, self_paf, pair=shard_pair)
+            )
+
+            wanted = {("chr_big", "ds1"): {long_pair, mixed_pair, shard_pair}}
+            _inc, _pr1, routes_scan = repair_structural._scan_matrix_evidence(
+                root, matrix, {}, wanted, threads=1
+            )
+            _pr2, routes_mp = repair_structural.matrix_pairs(root, matrix, wanted, threads=1)
+            self.assertEqual(routes_scan, routes_mp)
+            self.assertEqual(routes_scan["chr_big", "ds1", long_pair]["kind"], "bound_self")
+            self.assertIsNone(routes_scan["chr_big", "ds1", mixed_pair])
+            self.assertIsNone(routes_scan["chr_big", "ds1", shard_pair])
+
+            # Legacy pre-tiering runner SHA remains in _COMPAT_BATCH_RUNNER_SHAS.
+            self.assertIn(
+                "14dfb9c0f92c2b356946b93ba9ede5d15fff3f8ece3f9afde8a1fd008ba57f55",
+                repair_structural._COMPAT_BATCH_RUNNER_SHAS,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
