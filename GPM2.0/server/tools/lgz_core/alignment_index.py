@@ -40,7 +40,7 @@ class AlignmentCoordinateIndex:
 
 
 class Step1MemberIndex:
-    """Return exactly the original stable top-two left/right anchors."""
+    """Stable nearest-first anchors, including a bounded local expansion."""
 
     def __init__(self, rows: list[dict[str, object]]):
         self.left = sorted(enumerate(rows), key=lambda item: (
@@ -55,3 +55,19 @@ class Step1MemberIndex:
         start = bisect_left(self.right_values, gap_position - 10)
         return ([row for _, row in reversed(self.left[max(0, stop - 2):stop])],
                 [row for _, row in self.right[start:start + 2]])
+
+    def gap_anchors(self, start0: int, end0: int, reach: int, displacement: int):
+        # MUMmer is 1-based closed: its left end is already a half-open
+        # boundary, while its right start needs conversion. Keep the original
+        # two nearest observations even outside reach for rejection evidence.
+        stop = bisect_right(self.left_values, start0 + 1 + 10)
+        # Keep historical near-gap nominations inside the N run only if a
+        # legal revalidation cut can still reach the actual right boundary.
+        start = bisect_left(self.right_values, max(start0 + 1 - 10, end0 + 1 - displacement))
+        lo = max(0, min(stop - 2, bisect_left(self.left_values, start0 - reach)))
+        hi = max(start + 2, bisect_right(self.right_values, end0 + 1 + reach))
+        left = [row for _, row in reversed(self.left[lo:stop])]
+        right = [row for _, row in self.right[start:hi]]
+        left.sort(key=lambda r: (abs(start0 - int(r["query_max"])), -float(r["identity"])))
+        right.sort(key=lambda r: (abs(int(r["query_min"]) - 1 - end0), -float(r["identity"])))
+        return left, right

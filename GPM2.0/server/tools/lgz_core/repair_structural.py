@@ -2093,6 +2093,47 @@ def late_dovetails(
                           minimap, authorization, stage="step2", threads=threads)
 
 
+def _dovetail_batches(plans):
+    """Limits bound a work set, not recall. Preserve descending cut indices."""
+    pending = defaultdict(list)
+    for plan in plans:
+        pending[plan[0]].append(plan)
+    for rows in pending.values():
+        rows.sort(key=lambda p: p[1])
+    while pending:
+        batch = []
+        for chrom in sorted(pending, reverse=True):
+            rows = pending[chrom]
+            for _ in range(min(len(rows), 64, 256 - len(batch))):
+                batch.append(rows.pop())
+            if not rows:
+                del pending[chrom]
+            if len(batch) == 256:
+                break
+        yield batch
+
+
+def _has_dovetail_rival(ds, q, t, base, mapped, local, incident, placements, chrom):
+    """Observed alternate offsets, incident sources or overlapping placements."""
+    from .structural_support import paf_fields
+
+    endpoints = {(ds, q), (ds, t)}
+    if any(a not in endpoints or b not in endpoints
+           for ep in endpoints for a, b, _ in incident[chrom, ep]):
+        return True
+    offsets = set()
+    for raw in (*base, *mapped):
+        h = paf_fields(raw)
+        a, b = (h["a"], h["b"]), (h["c"], h["d"])
+        offsets.add((a, b, h["strand"]) if h["q"] == q else (b, a, h["strand"]))
+        if len(offsets) > 1:
+            return True
+    return any(key not in endpoints and h["c"] < a["d"] and b["c"] < h["d"]
+               for a in local[q] for b in local[t]
+               if a["t"] == b["t"] == chrom and a["c"] < b["c"] < a["d"] < b["d"]
+               for key, h in placements)
+
+
 def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, sources,
                    minimap, authorization, *, stage, threads=None):
     """Apply verified cuts right-to-left. Only the late adapter consults prior edits."""
@@ -2102,10 +2143,20 @@ def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, 
     }[stage]
     from .structural_support import DOVETAIL, verify_dovetail
 
+    stats = dict(eligible=0, capped=0, failed_projection=0, saturated=0, rival=0,
+                 batches=0, no_mapping=0, unverified=0, blocked_cut=0, accepted=0)
+    events, evidence = [], []
+
+    def finish():
+        stats["accepted"] = len(events)
+        atomic_write_json(temporary / "dovetail_diagnostics.json", dict(stage=stage, **stats))
+        print(f"LGZ {stage} dovetail: " + " ".join(f"{k}={v}" for k, v in stats.items()))
+        return events, evidence
+
     selection_doc = json.loads(workspace_join(root, "metadata/grt_q0_selection.json").read_bytes())
     selection = selection_doc.get("construction")
     if not selection:
-        return [], []
+        return finish()
     origins = {}
 
     def adjacencies(path):
@@ -2145,7 +2196,7 @@ def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, 
             origins[chr_name, origin(a, True), origin(b, False)] = (a, b, j)
     gaps_at = {(g["chr"], g["start0"]): g for g in gaps}
     if not origins:
-        return [], []
+        return finish()
     # An edit which normalized an original gap back to N100 is not an untouched join.
     if stage == "step2":
         events_file = workspace_join(root, "grt/evidence/step1/events.jsonl")
@@ -2184,20 +2235,20 @@ def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, 
     for chrom, start in sorted(gaps_at):
         starts_by_chr[chrom].append(start)
     plans = []
-    counts = defaultdict(int)
-    for chrom in paths:
+    for chrom in sorted(paths):
         for i, pos, l, g, r in adjacencies(paths[chrom]):
             if l["segment_kind"] != "source" or r["segment_kind"] != "source" or g["length"] != 100:
                 continue
             key = (chrom, edge(l, True), edge(r, False))
             if key not in input_joins or (stage == "step2" and g.get("origin_object_ids") != [input_joins[key][1]]):
                 continue
-            if counts[chrom] >= 64 or len(plans) >= 256:
+            # Both ends need >=2 kb overlap plus >=2 kb retained outer flank.
+            if min(l["length"], r["length"]) < 4000:
+                stats["failed_projection"] += 1
                 continue
-            counts[chrom] += 1
             plans.append((chrom, i, key))
     if not plans:
-        return [], []
+        return finish()
     receipt = json.loads(workspace_join(root, "grt/checkpoints/donor_freeze.json").read_bytes())[
         "fingerprint_payload"
     ]
@@ -2214,8 +2265,6 @@ def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, 
     )
     wanted = defaultdict(set)
     table = defaultdict(list)
-    evidence = []
-    events = []
     for chrom, i, key in plans:
         for ds, q, _, _ in key[1:]:
             wanted[ds].add(q)
@@ -2241,7 +2290,7 @@ def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, 
         for name, rows in rows_by_name.items():
             table[ds, name].extend(rows)
 
-    def _primary_hits(chrom, ds, seg):
+    def _projection_hits(chrom, ds, seg):
         return [
             h
             for h in table[ds, seg["contig_name"]]
@@ -2253,215 +2302,238 @@ def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, 
         path = paths[chrom]
         l, _g, r = path[i - 1 : i + 2]
         ds = l["dataset_name"]
-        left_primary = _primary_hits(chrom, ds, l)
-        right_primary = _primary_hits(chrom, ds, r)
-        overlaps = [
-            a["d"] - b["c"] for a in left_primary for b in right_primary if a["c"] < b["c"] < a["d"] < b["d"]
-        ]
-        if not overlaps or max(overlaps) < 1000 or min(overlaps) > 351000:
+        left_hits = _projection_hits(chrom, ds, l)
+        right_hits = _projection_hits(chrom, ds, r)
+        predicted = 0
+        feasible = False
+        for a in left_hits:
+            for b in right_hits:
+                if not a["c"] < b["c"] < a["d"] < b["d"]:
+                    continue
+                overlap = a["d"] - b["c"]
+                # Never shrink the bounded remap's competition window. Only
+                # primary, non-window projections can establish feasibility.
+                predicted = max(predicted, overlap)
+                if 1000 <= overlap <= 351000 and not any(h["window"] or h["secondary"] for h in (a, b)):
+                    feasible = True
+        if not feasible:
+            stats["failed_projection"] += 1
             continue
-        active_plans.append((chrom, i, key, overlaps))
+        active_plans.append((chrom, i, key, predicted))
+    stats["eligible"] = len(active_plans)
     if not active_plans:
-        return [], []
-    wanted_pairs = defaultdict(set)
-    windows = defaultdict(set)
-    endpoints = defaultdict(set)
-    for chrom, _i, key, _overlaps in active_plans:
-        _, left, right = key
-        wanted_pairs[chrom, left[0]].add(frozenset((left[1], right[1])))
-        endpoints[chrom].update((left[:2], right[:2]))
-        for a in table[left[:2]]:
-            for b in table[right[:2]]:
-                if a['t'] == b['t'] == chrom and a['c'] < b['c'] < a['d'] < b['d'] and 1000 <= a['d']-b['c'] <= 351000:
-                    windows[chrom].add((b['c'], a['d']))
-    incident, pair_rows, routes = _scan_matrix_evidence(
-        root,
-        matrix,
-        endpoints,
-        wanted_pairs,
-        stamps=stamps,
-        verified=verified,
-        sizes=matrix_sizes,
-        threads=workers,
-    )
-    rivals = rival_placements(
-        root,
-        selection,
-        inputs,
-        windows,
-        stamps=stamps,
-        verified=verified,
-        threads=workers,
-    )
+        return finish()
     refs = _open_reference_fasta(
         bound_file(reference_path, inputs, stamps=stamps, verified=verified),
         fai_path=reference_fai_path,
     )
     authorization.assignment_policy.locus.reference = refs
-    ordered_active = list(reversed(active_plans))
-    base_proofs = {}
-    needed = []
-    for idx, (chrom, i, key, overlaps) in enumerate(ordered_active):
-        path = paths[chrom]
-        l, _g, r = path[i - 1 : i + 2]
-        ds = l["dataset_name"]
-        q = l["contig_name"]
-        t = r["contig_name"]
-        base = pair_rows[chrom, ds, frozenset((q, t))]
-        local = {name: table[ds, name] for name in (q, t)}
-        # A restored self PAF can prove geometry, but unknown secondary limits cannot prove offset uniqueness.
-        route = routes.get((chrom, ds, frozenset((q, t))))
-        proof = (
-            verify_dovetail(
-                l, r, pair_hits=base, ref_hits=local, sources=sources, reference=refs, chromosome=chrom,
-                secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds), rival_hits=rivals[chrom],
-                incident_hits=(*incident[chrom, (ds, q)], *incident[chrom, (ds, t)]),
-            )
-            if route and base
-            else None
+
+    def process_batch(ordered_active):
+        wanted_pairs = defaultdict(set)
+        windows = defaultdict(set)
+        endpoints = defaultdict(set)
+        for chrom, _i, key, _predicted in ordered_active:
+            _, left, right = key
+            wanted_pairs[chrom, left[0]].add(frozenset((left[1], right[1])))
+            endpoints[chrom].update((left[:2], right[:2]))
+            for a in table[left[:2]]:
+                for b in table[right[:2]]:
+                    if a['t'] == b['t'] == chrom and a['c'] < b['c'] < a['d'] < b['d'] and 1000 <= a['d']-b['c'] <= 351000:
+                        windows[chrom].add((b['c'], a['d']))
+        incident, pair_rows, routes = _scan_matrix_evidence(
+            root,
+            matrix,
+            endpoints,
+            wanted_pairs,
+            stamps=stamps,
+            verified=verified,
+            sizes=matrix_sizes,
+            threads=workers,
         )
-        if proof:
-            base_proofs[idx] = (proof, route)
-        else:
+        rivals = rival_placements(
+            root,
+            selection,
+            inputs,
+            windows,
+            stamps=stamps,
+            verified=verified,
+            threads=workers,
+        )
+        base_proofs = {}
+        needed = []
+        for idx, (chrom, i, key, predicted) in enumerate(ordered_active):
+            path = paths[chrom]
+            l, _g, r = path[i - 1 : i + 2]
+            ds = l["dataset_name"]
+            q = l["contig_name"]
+            t = r["contig_name"]
+            base = pair_rows[chrom, ds, frozenset((q, t))]
+            local = {name: table[ds, name] for name in (q, t)}
+            # A restored self PAF can prove geometry, but unknown secondary limits cannot prove offset uniqueness.
+            route = routes.get((chrom, ds, frozenset((q, t))))
+            proof = (
+                verify_dovetail(
+                    l, r, pair_hits=base, ref_hits=local, sources=sources, reference=refs, chromosome=chrom,
+                    secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds), rival_hits=rivals[chrom],
+                    incident_hits=(*incident[chrom, (ds, q)], *incident[chrom, (ds, t)]),
+                )
+                if route and base
+                else None
+            )
+            if proof:
+                base_proofs[idx] = (proof, route)
+            else:
+                oid = input_joins[key][1]
+                needed.append((idx, temporary / "dovetail" / oid, l, r, predicted))
+        precomputed = {}
+        if len(needed) > 1 and workers > 1:
+            (temporary / "dovetail").mkdir(parents=True, exist_ok=True)
+            with ThreadPoolExecutor(max_workers=min(len(needed), workers)) as pool:
+                mapped_results = list(
+                    pool.map(
+                        lambda item: bounded_pair_records(item[1], minimap, item[2], item[3], sources, item[4]),
+                        needed,
+                    )
+                )
+            for item, res in zip(needed, mapped_results, strict=True):
+                precomputed[item[0]] = res
+        # Right to left keeps each pending gap index stable. Resolve final Q2 positions after all cuts.
+        for idx, (chrom, i, key, predicted) in enumerate(ordered_active):
+            path = paths[chrom]
+            l, g, r = path[i - 1 : i + 2]
+            ds = l["dataset_name"]
+            q = l["contig_name"]
+            t = r["contig_name"]
+            base = pair_rows[chrom, ds, frozenset((q, t))]
+            local = {name: table[ds, name] for name in (q, t)}
             oid = input_joins[key][1]
-            needed.append((idx, temporary / "dovetail" / oid, l, r, max(overlaps)))
-    precomputed = {}
-    if len(needed) > 1 and workers > 1:
-        (temporary / "dovetail").mkdir(parents=True, exist_ok=True)
-        with ThreadPoolExecutor(max_workers=min(len(needed), workers)) as pool:
-            mapped_results = list(
-                pool.map(
-                    lambda item: bounded_pair_records(item[1], minimap, item[2], item[3], sources, item[4]),
-                    needed,
+            directory = temporary / "dovetail" / oid
+            mapped = []
+            if idx in base_proofs:
+                proof, route = base_proofs[idx]
+                directory.mkdir(parents=True)
+            else:
+                if idx in precomputed:
+                    mapped, route = precomputed[idx]
+                else:
+                    mapped, route = bounded_pair_records(directory, minimap, l, r, sources, predicted)
+                if not mapped or len(mapped) >= 32:
+                    stats["saturated" if mapped else "no_mapping"] += 1
+                    continue
+                proof = verify_dovetail(
+                    l, r, pair_hits=[*base, *mapped], ref_hits=local, sources=sources, reference=refs, chromosome=chrom,
+                    secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds), rival_hits=rivals[chrom],
+                    incident_hits=(*incident[chrom, (ds, q)], *incident[chrom, (ds, t)]),
+                )
+            if not proof:
+                # The verifier returns no reason. Count observed competing evidence
+                # on abstentions, not every unsuccessful projection as a rival veto.
+                if _has_dovetail_rival(ds, q, t, base, mapped, local, incident, rivals[chrom], chrom):
+                    stats["rival"] += 1
+                stats["unverified"] += 1
+                continue
+            for seg in (l, r):
+                k = (ds, seg["contig_name"])
+                domain = (seg["source_start"] - 1, seg["source_end"])
+                proof.setdefault("source_slices", []).append(
+                    dict(source=k, domain=domain, sha256=sha256_interval(sources[k], *domain))
+                )
+            n = proof["right_span"]
+            start = sum(s["length"] for s in path[:i])
+            frozen_start = input_joins[key][0]
+            if stage == "step1":
+                # Never absorb a second Q0 gap object inside the discarded prefix.
+                starts = starts_by_chr[chrom]
+                following = bisect_right(starts, frozen_start)
+                if following < len(starts) and starts[following] < frozen_start + 100 + n:
+                    stats["blocked_cut"] += 1
+                    continue
+            proposed = path[:i] + [slice_segment(r, n, r["length"])] + path[i + 2 :]
+            if authorization.rejoins(proposed):
+                stats["blocked_cut"] += 1
+                continue
+            before = json_hash(q_rows_for_paths("late", [chrom], {chrom: path}))
+            paths[chrom] = proposed
+            proof.update(
+                chr=chrom,
+                origin=origins[key],
+                left=l,
+                right=r,
+                gap=g,
+                source_dataset=ds,
+                source_contig=t,
+                pre_edit_path_sha256=before,
+                route=route,
+                working_cut=[start, start + 100 + n],
+                object_id=oid,
+                reference_sha256=inputs[reference_path],
+                full_reference_paf_sha256=inputs[workspace_join(root, selection["evidence"][ds]["artifact"])],
+                pair_records=[*base, *mapped],
+            )
+            raw = directory / "witness.json"
+            atomic_write_json(raw, proof)
+            digest = sha256_file(raw)
+            eid = stable_id(f"ev-{stage}-dovetail", digest)
+            event_id = stable_id(f"{stage}-dovetail", [run_id, oid, digest])
+            events.append(
+                dict(
+                    run_id=run_id,
+                    event_id=event_id,
+                    stage=stage,
+                    chr=chrom,
+                    object_id=oid,
+                    action="correct_boundary",
+                    status="accepted",
+                    reason=DOVETAIL,
+                    source=None,
+                    source_card_key="",
+                    final_path_segment_id="",
+                    usage_ids=[],
+                    evidence_ids=[eid],
+                    q_before=dict(version=q_from, start=frozen_start + 1, end=frozen_start + 100 + n),
+                    q_after=dict(version=q_to, start=start + 1, end=start + 1),
+                    edit=dict(
+                        operation="replace_interval",
+                        input_coordinate_space=space,
+                        input_start=start + 1,
+                        input_end=start + 100 + n,
+                        replacement_length=0,
+                        replacement_kind="none",
+                        replacement_sequence_sha256=sha256_bytes(b""),
+                    ),
+                    suppressed=dict(dataset=ds, contig=t, start=proof["discarded"][0], end=proof["discarded"][1]),
                 )
             )
-        for item, res in zip(needed, mapped_results, strict=True):
-            precomputed[item[0]] = res
-    # Right to left keeps each pending gap index stable. Resolve final Q2 positions after all cuts.
-    for idx, (chrom, i, key, overlaps) in enumerate(ordered_active):
-        path = paths[chrom]
-        l, g, r = path[i - 1 : i + 2]
-        ds = l["dataset_name"]
-        q = l["contig_name"]
-        t = r["contig_name"]
-        base = pair_rows[chrom, ds, frozenset((q, t))]
-        local = {name: table[ds, name] for name in (q, t)}
-        oid = input_joins[key][1]
-        directory = temporary / "dovetail" / oid
-        mapped = []
-        if idx in base_proofs:
-            proof, route = base_proofs[idx]
-            directory.mkdir(parents=True)
-        else:
-            if idx in precomputed:
-                mapped, route = precomputed[idx]
-            else:
-                mapped, route = bounded_pair_records(directory, minimap, l, r, sources, max(overlaps))
-            if not mapped or len(mapped) >= 32:
-                continue
-            proof = verify_dovetail(
-                l, r, pair_hits=[*base, *mapped], ref_hits=local, sources=sources, reference=refs, chromosome=chrom,
-                secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds), rival_hits=rivals[chrom],
-                incident_hits=(*incident[chrom, (ds, q)], *incident[chrom, (ds, t)]),
-            )
-        if not proof:
-            continue
-        for seg in (l, r):
-            k = (ds, seg["contig_name"])
-            domain = (seg["source_start"] - 1, seg["source_end"])
-            proof.setdefault("source_slices", []).append(
-                dict(source=k, domain=domain, sha256=sha256_interval(sources[k], *domain))
-            )
-        n = proof["right_span"]
-        start = sum(s["length"] for s in path[:i])
-        frozen_start = input_joins[key][0]
-        if stage == "step1":
-            # Never absorb a second Q0 gap object inside the discarded prefix.
-            starts = starts_by_chr[chrom]
-            following = bisect_right(starts, frozen_start)
-            if following < len(starts) and starts[following] < frozen_start + 100 + n:
-                continue
-        proposed = path[:i] + [slice_segment(r, n, r["length"])] + path[i + 2 :]
-        if authorization.rejoins(proposed):
-            continue
-        before = json_hash(q_rows_for_paths("late", [chrom], {chrom: path}))
-        paths[chrom] = proposed
-        proof.update(
-            chr=chrom,
-            origin=origins[key],
-            left=l,
-            right=r,
-            gap=g,
-            source_dataset=ds,
-            source_contig=t,
-            pre_edit_path_sha256=before,
-            route=route,
-            working_cut=[start, start + 100 + n],
-            object_id=oid,
-            reference_sha256=inputs[reference_path],
-            full_reference_paf_sha256=inputs[workspace_join(root, selection["evidence"][ds]["artifact"])],
-            pair_records=[*base, *mapped],
-        )
-        raw = directory / "witness.json"
-        atomic_write_json(raw, proof)
-        digest = sha256_file(raw)
-        eid = stable_id(f"ev-{stage}-dovetail", digest)
-        event_id = stable_id(f"{stage}-dovetail", [run_id, oid, digest])
-        events.append(
-            dict(
-                run_id=run_id,
-                event_id=event_id,
+            row = dict.fromkeys(EVIDENCE_FIELDS, "")
+            row.update(
+                evidence_id=eid,
                 stage=stage,
-                chr=chrom,
-                object_id=oid,
-                action="correct_boundary",
+                evidence_type=DOVETAIL,
                 status="accepted",
-                reason=DOVETAIL,
-                source=None,
-                source_card_key="",
-                final_path_segment_id="",
-                usage_ids=[],
-                evidence_ids=[eid],
-                q_before=dict(version=q_from, start=frozen_start + 1, end=frozen_start + 100 + n),
-                q_after=dict(version=q_to, start=start + 1, end=start + 1),
-                edit=dict(
-                    operation="replace_interval",
-                    input_coordinate_space=space,
-                    input_start=start + 1,
-                    input_end=start + 100 + n,
-                    replacement_length=0,
-                    replacement_kind="none",
-                    replacement_sequence_sha256=sha256_bytes(b""),
-                ),
-                suppressed=dict(dataset=ds, contig=t, start=proof["discarded"][0], end=proof["discarded"][1]),
+                q_version=q_from,
+                target_chr=chrom,
+                target_start=frozen_start + 1,
+                target_end=frozen_start + 100 + n,
+                tool="lgz",
+                tool_version="1",
+                preset=DOVETAIL,
+                parameters_json=canonical_json({"witness_sha256": digest}),
+                raw_artifact_relpath=f"grt/evidence/{stage}/" + raw.relative_to(temporary).as_posix(),
+                raw_artifact_sha256=digest,
+                coordinate_system="paf_0_based_half_open",
+                projection_status="projected",
             )
-        )
-        row = dict.fromkeys(EVIDENCE_FIELDS, "")
-        row.update(
-            evidence_id=eid,
-            stage=stage,
-            evidence_type=DOVETAIL,
-            status="accepted",
-            q_version=q_from,
-            target_chr=chrom,
-            target_start=frozen_start + 1,
-            target_end=frozen_start + 100 + n,
-            tool="lgz",
-            tool_version="1",
-            preset=DOVETAIL,
-            parameters_json=canonical_json({"witness_sha256": digest}),
-            raw_artifact_relpath=f"grt/evidence/{stage}/" + raw.relative_to(temporary).as_posix(),
-            raw_artifact_sha256=digest,
-            coordinate_system="paf_0_based_half_open",
-            projection_status="projected",
-        )
-        evidence.append(row)
-    for j, e in enumerate(events):
-        shift = sum(
-            v["edit"]["input_end"] - v["edit"]["input_start"] + 1
-            for v in events[j + 1 :]
-            if v["chr"] == e["chr"]
-        )
-        e["q_after"]["start"] -= shift
-        e["q_after"]["end"] -= shift
-    return events, evidence
+            evidence.append(row)
+
+    for batch in _dovetail_batches(active_plans):
+        if stats["batches"]:
+            stats["capped"] += len(batch)  # deferred beyond first batch, never discarded
+        stats["batches"] += 1
+        process_batch(batch)
+    shifts = defaultdict(int)
+    for e in reversed(events):
+        e["q_after"]["start"] -= shifts[e["chr"]]
+        e["q_after"]["end"] -= shifts[e["chr"]]
+        shifts[e["chr"]] += e["edit"]["input_end"] - e["edit"]["input_start"] + 1
+    return finish()
