@@ -439,7 +439,7 @@ class ReportModalEvidenceTests(unittest.TestCase):
         self.assertIn("99.80%", html)
         self.assertIn("100.00%", html)
         self.assertIn("PAF 比对块", html)
-        self.assertIn("工作区间替换", html)
+        self.assertIn("工作区替换", html)
         self.assertIn("5,202 bp → 50,901 bp", html)
         self.assertIn("1 采纳 / 3 条记录候选 · 2 通过校验", html)
 
@@ -664,13 +664,16 @@ class ReportModalEvidenceTests(unittest.TestCase):
             "decision": {"candidates_evaluated": 3, "candidates_validated": 2},
         }
         s_html = structural_detail(detail, 1, 2)
-        self.assertIn('class="story-tip"', s_html)
-        self.assertIn('class="story-tip-pop"', s_html)
+        self.assertIn('class="story-verdict repair-summary', s_html)
         self.assertIn('<details class="story-more', s_html)
         self.assertNotIn('<details class="story-more" open', s_html)
         self.assertNotIn('repair-junction-box', s_html)
+        # Primary causal sentence must be visible OUTSIDE collapsed <details>
+        primary_part = s_html.split('<details class="story-more', 1)[0]
+        self.assertIn("100 bp N", primary_part)
+        self.assertIn("引导序列仅用于定位切点", primary_part)
 
-        # 2. Terminal story: accepted QC gate table folded in collapsed <details class="story-more"> + ? tooltip on verdict
+        # 2. Terminal story: top verdict banner sits BEFORE plot; optional ? tooltip only explains definition
         end = {
             "state": "already_present",
             "reason": "telomere_already_present",
@@ -686,16 +689,374 @@ class ReportModalEvidenceTests(unittest.TestCase):
         t_html = _inspection(end, "5prime", 100000)
         self.assertIn('class="story-tip"', t_html)
         self.assertIn('class="story-tip-pop"', t_html)
+        self.assertLess(t_html.index("tel-verdict"), t_html.index("<svg"))
+        self.assertIn('<details class="story-more">', t_html)
 
-        # 3. 07a gap story JS folds coordinate/verification grid in <details class="story-more"> and uses ? tooltip
+        # 3. 07a gap story JS folds coordinate/verification grid in <details class="story-more"> and puts verdict at top
         self.assertIn("node('details','story-more')", GAP_SCRIPT)
         self.assertIn("story-tip-pop", GAP_SCRIPT)
+        self.assertLess(GAP_SCRIPT.index("body.append(msg);"), GAP_SCRIPT.index("if(edits.length)edits.forEach"))
 
         # 4. 04_telomere detail modal uses concise summary strip + ? tooltip + collapsed <details class="story-more">
         self.assertIn(".story-tip-pop", TELOMERE_REPORT_STYLE)
         self.assertIn("tel-sum-strip", TELOMERE_INSPECTOR_JS)
         self.assertIn("story-tip", TELOMERE_INSPECTOR_JS)
         self.assertIn("det.className='story-more'", TELOMERE_INSPECTOR_JS)
+
+    def test_modal_a_crossing_alignment_honest_verdict_non_occluding_and_same_record_guard(self):
+        h0, h1 = "a" * 64, "b" * 64
+        # Exact Modal A geometry from blueprint: q0 1,161,891-1,186,693 (24,803 bp) = L 3,328 + Gap 100 + R 21,375
+        q0_parts = [
+            {"kind": "source", "dataset": "DS1_hifiasm_bp_p_ctg", "name": "ptg000028l", "start": 0, "end": 1165218},
+            {"kind": "gap", "start": 1165218, "end": 1165318},
+            {"kind": "source", "dataset": "DS1_hifiasm_bp_p_ctg", "name": "ptg000070l", "start": 1165318, "end": 2000000},
+        ]
+        q1_parts = [
+            {"kind": "source", "dataset": "DS1_hifiasm_bp_p_ctg", "name": "ptg000028l", "start": 0, "end": 1161890},
+            {"kind": "gap", "start": 1161890, "end": 1161990},
+            {"kind": "source", "dataset": "DS1_hifiasm_bp_p_ctg", "name": "ptg000070l", "start": 1161990, "end": 1975297},
+        ]
+        scene = [{
+            "chr": "C08",
+            "length_bp": 2000000,
+            "output_bp": 1975297,
+            "input_sha256": h0,
+            "events": [{
+                "id": "ev-modal-a",
+                "before": [1161890, 1186693],
+                "after": [1161890, 1161990],
+                "action": "replace",
+                "reason": "crossing_alignment_error_region",
+                "source": None,
+                "guide": {"dataset": "DS1_hifiasm_bp_p_ctg", "name": "ptg000028l"},
+                "anchors": [{
+                    "side": "single",
+                    "q": [1161890, 1186693],
+                    "source": [869321, 895532],
+                    "strand": "+",
+                    "identity": 0.9453,
+                    "aligned_length": 26211,
+                    "aligned_length_basis": "mummer_len2",
+                }],
+                "decision": {
+                    "candidates_evaluated": 11,
+                    "candidates_validated": 11,
+                    "repair_reason": "crossing alignment is an error-region anchor",
+                    "confidence_score": 0.9,
+                },
+                "detail": {
+                    "replacement_kind": "gap",
+                    "replacement_length": 100,
+                    "error_type": "type1",
+                    "error_subtype": "crossing_alignment",
+                    "error_features": ["crossing_alignment"],
+                    "repair_reason": "crossing alignment is an error-region anchor",
+                },
+            }],
+        }]
+        html = repair_card({
+            "inputs": {"assemblies": [{"name": "DS1_hifiasm_bp_p_ctg"}]},
+            "step1_scene": scene,
+            "q0_scene": [{"chr": "C08", "length_bp": 2000000, "parts": q0_parts}],
+            "q0_scene_sha256": h0,
+            "stage_paths": {"q1": {"sha256": h1, "tracks": [{"chr": "C08", "length_bp": 1975297, "parts": q1_parts}]}},
+        })
+        primary, audit = html.split('<details class="story-more repair-ev-details">', 1)
+        # Layer 1 visible outside <details> & outside ?
+        self.assertIn("一条比对跨过原缺口中点", primary)
+        self.assertIn("左 3,328 bp / 右 21,375 bp", primary)
+        self.assertIn("94.53% 为整条比对相似率，不能据此认定被裁碱基全部有误", primary)
+        self.assertIn("引导序列仅用于定位切点（未写入）", primary)
+        self.assertIn("引导与左侧为同一来源记录", primary)
+        # No raw internal codes or blank classification in primary view
+        self.assertNotIn("crossing alignment is an error-region anchor", primary)
+        self.assertNotIn("结构分类", primary)
+        # Original gap NOT occluded by opaque orange box
+        self.assertIn('fill="var(--gen-patch)" fill-opacity=".13" stroke="var(--gen-patch)"', primary)
+        self.assertNotIn('fill="var(--gen-patch)">', primary)
+        # Raw code cleanly inside audit drawer + MUMmer block humanized
+        self.assertIn("crossing alignment is an error-region anchor", audit)
+        self.assertIn("MUMmer 比对块", audit)
+
+        # Same contig name in DIFFERENT dataset must NOT claim same-record!
+        diff_ds_scene = [{
+            **scene[0],
+            "events": [{**scene[0]["events"][0], "guide": {"dataset": "DS2_other", "name": "ptg000028l"}}],
+        }]
+        diff_html = repair_card({
+            "inputs": {"assemblies": [{"name": "DS1_hifiasm_bp_p_ctg"}, {"name": "DS2_other"}]},
+            "step1_scene": diff_ds_scene,
+            "q0_scene": [{"chr": "C08", "length_bp": 2000000, "parts": q0_parts}],
+            "q0_scene_sha256": h0,
+            "stage_paths": {"q1": {"sha256": h1, "tracks": [{"chr": "C08", "length_bp": 1975297, "parts": q1_parts}]}},
+        })
+        self.assertNotIn("同一来源记录", diff_html)
+
+    def test_modal_b_type5_overlap_dual_subrows_dedup_and_option_b_fallback(self):
+        h0, h1 = "a" * 64, "b" * 64
+        # Exact Modal B geometry: guide overlap 37,975 bp vs trimmed right flank 38,072 bp; edit/full = 38,172/211,346 ≈ 18.1% -> Option A
+        q0_parts = [
+            {"kind": "source", "dataset": "DS1_hifiasm", "name": "ptg000070l", "start": 0, "end": 1972996},
+            {"kind": "gap", "start": 1972996, "end": 1973096},
+            {"kind": "source", "dataset": "DS1_hifiasm", "name": "ptg000137l", "start": 1973096, "end": 2200000},
+        ]
+        q1_parts = [
+            {"kind": "source", "dataset": "DS1_hifiasm", "name": "ptg000070l", "start": 0, "end": 1972996},
+            {"kind": "gap", "start": 1972996, "end": 1973096},
+            {"kind": "source", "dataset": "DS1_hifiasm", "name": "ptg000137l", "start": 1973096, "end": 2161928},
+        ]
+        ev_b = {
+            "id": "ev-modal-b",
+            "before": [1972996, 2011168],
+            "after": [1972996, 1973096],
+            "action": "delete",
+            "reason": "reference_overlap_with_margin",
+            "source": None,
+            "guide": {"dataset": "DS1_hifiasm", "name": "ptg000028l"},
+            "anchors": [
+                {"side": "L", "q": [1890000, 1972996], "source": [996350, 1079349], "strand": "+", "identity": 0.9978, "aligned_length": 82996, "aligned_length_basis": "mummer_len2"},
+                {"side": "R", "q": [1973096, 2101346], "source": [1041374, 1169369], "strand": "+", "identity": 0.9995, "aligned_length": 128250, "aligned_length_basis": "mummer_len2"},
+            ],
+            "decision": {
+                "candidates_evaluated": 9,
+                "candidates_validated": 9,
+                "error_features": ["ref_overlap_37975"],
+                "repair_reason": "conservative_conditions_met",
+            },
+            "detail": {
+                "replacement_kind": "gap",
+                "replacement_length": 100,
+                "error_type": "type5",
+                "error_subtype": "medium_ref_overlap",
+                "error_features": ["ref_overlap_37975"],
+                "repair_reason": "conservative_conditions_met",
+            },
+        }
+        html_b = repair_card({
+            "inputs": {"assemblies": [{"name": "DS1_hifiasm"}]},
+            "step1_scene": [{"chr": "C08", "length_bp": 2200000, "output_bp": 2161928, "input_sha256": h0, "events": [ev_b]}],
+            "q0_scene": [{"chr": "C08", "length_bp": 2200000, "parts": q0_parts}],
+            "q0_scene_sha256": h0,
+            "stage_paths": {"q1": {"sha256": h1, "tracks": [{"chr": "C08", "length_bp": 2161928, "parts": q1_parts}]}},
+        })
+        primary_b, audit_b = html_b.split('<details class="story-more repair-ev-details">', 1)
+        self.assertIn("重叠 37,975 bp", primary_b)
+        self.assertIn("裁去右侧 38,072 bp", primary_b)
+        self.assertIn("前数为引导轨重叠，后数为原路径裁剪量", primary_b)
+        self.assertIn("左侧投影", primary_b)
+        self.assertIn("右侧投影", primary_b)
+        self.assertIn("同源重叠 37,975 bp", primary_b)
+        # Modal B is ~18% >= 1/6 -> Option A unified 3-track (NOT Option B)
+        self.assertNotIn("局部放大对照（独立比例尺）", primary_b)
+        # Deduplicated overlap chip in audit drawer (never both guide overlap AND ref_overlap feature chip)
+        self.assertEqual(audit_b.count("引导轨同源重叠"), 1)
+        self.assertEqual(audit_b.count("Guide homologous overlap"), 1)
+        self.assertNotIn("参考投影重叠", audit_b)
+        self.assertNotIn("引导轨重叠 37,975 bp", audit_b)
+        self.assertNotIn("conservative_conditions_met", primary_b)
+        self.assertIn("conservative_conditions_met", audit_b)
+
+        # Option B automatic scale fallback when edit_span / full_q_span < 1/6 (e.g., 10 kb edit / 210 kb anchors = 4.8%)
+        ev_small = {
+            **ev_b,
+            "id": "ev-opt-b",
+            "before": [1972996, 1982996],
+            "anchors": [
+                {"side": "L", "q": [1860000, 1972996], "source": [960000, 1072996], "strand": "+", "identity": 0.998},
+                {"side": "R", "q": [1982996, 2070000], "source": [1062996, 1150000], "strand": "+", "identity": 0.999},
+            ],
+        }
+        html_opt_b = repair_card({
+            "inputs": {"assemblies": [{"name": "DS1_hifiasm"}]},
+            "step1_scene": [{"chr": "C08", "length_bp": 2200000, "output_bp": 2190100, "input_sha256": h0, "events": [ev_small]}],
+        })
+        self.assertIn("局部放大对照（独立比例尺）", html_opt_b)
+        self.assertIn("Local zoom (independent scale)", html_opt_b)
+        self.assertEqual(html_opt_b.count("<polygon"), 2)
+
+    def test_step2_multistep_superseded_history_and_both_filter_policies(self):
+        from render_repair_story import structural_detail
+        h1, h2 = "1" * 64, "2" * 64
+        # Multi-step Step 2 history: Step 1 trim -> Step 2 round-1 refill
+        scene2 = [{
+            "chr": "chr1",
+            "length_bp": 200000,
+            "output_bp": 205000,
+            "input_sha256": h1,
+            "events": [{
+                "id": "ev-refill-final",
+                "before": [50000, 60000],
+                "after": [50000, 65000],
+                "action": "refill",
+                "reason": "accepted_by_global_interval_arbitration",
+                "source": {"dataset": "DS2", "name": "ctg9", "start": 1000, "end": 16000, "strand": "+"},
+                "anchors": [
+                    {"side": "L", "q": [40000, 50000], "source": [0, 1000], "strand": "+", "identity": 0.999},
+                    {"side": "R", "q": [50100, 60100], "source": [16000, 26000], "strand": "+", "identity": 0.998},
+                ],
+                "whole_chr": False,
+                "history": [
+                    {
+                        "kind": "gap",
+                        "action": "replace",
+                        "reason": "corrected_then_refilled_by:ev-refill-final",
+                        "before": [50000, 60000],
+                        "bp": 100,
+                        "guide": {"dataset": "DS3", "name": "guide1"},
+                        "anchors": [{"side": "single", "q": [50000, 60000], "source": [5000, 15000], "strand": "+", "identity": 0.96}],
+                        "error_type": "type1",
+                        "error_subtype": "crossing_alignment",
+                    },
+                    {
+                        "kind": "refill",
+                        "action": "refill",
+                        "reason": "accepted_by_global_interval_arbitration",
+                        "before": [50000, 60000],
+                        "local_before": [50000, 50100],
+                        "edit_before": [50000, 50100],
+                        "round": 1,
+                        "source": {"dataset": "DS2", "name": "ctg9", "start": 1000, "end": 16000, "strand": "+"},
+                        "anchors": [
+                            {"side": "L", "q": [40000, 50000], "source": [0, 1000], "strand": "+", "identity": 0.999},
+                            {"side": "R", "q": [50100, 60100], "source": [16000, 26000], "strand": "+", "identity": 0.998},
+                        ],
+                    },
+                ],
+            }],
+            "inspections": [],
+        }]
+        html2 = repair_card({"inputs": {"assemblies": []}, "step2_scene": scene2}, structural=True)
+        self.assertIn("执行链：", html2)
+        self.assertIn("步骤 1：边界裁剪留 100 N", html2)
+        self.assertIn("步骤 2：第 1 轮供体回填", html2)
+        self.assertIn("回填 15,000 bp 供体序列", html2)
+
+        # Both filter policies + withheld
+        short_f = structural_detail({
+            "kind": "filter", "action": "filter_component", "reason": "removed_2_isolated_components_lt_100000",
+            "before": [0, 1000000], "kept": [[0, 900000]], "removed": [[910000, 940000], [950000, 980000]],
+            "protected": [], "applied": True, "filter_policy": "short_component", "filter_threshold_bp": 100000,
+        })
+        self.assertIn("2 个短片段低于 100.0 kb", short_f)
+
+        micro_f = structural_detail({
+            "kind": "filter", "action": "filter_component", "reason": "micro_fragment_removed",
+            "before": [0, 1000000], "kept": [[0, 500000], [501000, 1000000]], "removed": [[500100, 500600]],
+            "protected": [], "applied": True, "filter_policy": "micro_fragment", "filter_threshold_bp": 1000, "filter_connector_bp": 100,
+        })
+        self.assertIn("两个缺口之间有 1 个未受保护的短微片段", micro_f)
+        self.assertIn("合并为 100 bp N", micro_f)
+
+        withheld_f = structural_detail({
+            "kind": "filter", "action": "filter_component", "reason": "filter_would_remove_entire_chromosome",
+            "before": [0, 80000], "kept": [[0, 80000]], "removed": [[0, 80000]],
+            "protected": [], "applied": False,
+        })
+        self.assertIn("移除将清空整条染色体", withheld_f)
+        self.assertIn("未采用移除", withheld_f)
+
+    def test_optional_backend_fields_old_snapshot_fallback_and_06_top_verdict(self):
+        from render_repair_story import structural_detail
+        h0, h1 = "a" * 64, "b" * 64
+        # 1. Consumes optional target_gap / trim_left_bp / trim_right_bp / guide_self_context_only even without in_parts
+        scene_opt = [{
+            "chr": "C08",
+            "length_bp": 2000000,
+            "output_bp": 1975297,
+            "input_sha256": h0,
+            "events": [{
+                "id": "ev-opt-fields",
+                "before": [1161890, 1186693],
+                "after": [1161890, 1161990],
+                "action": "replace",
+                "reason": "crossing_alignment_error_region",
+                "source": None,
+                "guide": {"dataset": "DS1", "name": "ptgX"},
+                "anchors": [{"side": "single", "q": [1161890, 1186693], "source": [1000, 27211], "strand": "+", "identity": 0.951}],
+                "detail": {
+                    "replacement_kind": "gap",
+                    "replacement_length": 100,
+                    "error_type": "type1",
+                    "error_subtype": "crossing_alignment",
+                    "target_gap": [1165218, 1165318],
+                    "trim_left_bp": 3328,
+                    "trim_right_bp": 21375,
+                    "guide_self_context_only": True,
+                },
+            }],
+        }]
+        html_opt = repair_card({"inputs": {"assemblies": []}, "step1_scene": scene_opt})
+        self.assertIn("左 3,328 bp / 右 21,375 bp", html_opt)
+        self.assertIn("引导与原路径局部来源上下文一致", html_opt)
+
+        # 2. Old-snapshot fallback (no optional fields AND no in_parts) still renders cleanly without guessing L/R split
+        scene_old = [{
+            "chr": "C08",
+            "length_bp": 2000000,
+            "output_bp": 1975297,
+            "input_sha256": h0,
+            "events": [{
+                "id": "ev-old-snap",
+                "before": [1161890, 1186693],
+                "after": [1161890, 1161990],
+                "action": "replace",
+                "reason": "crossing_alignment_error_region",
+                "source": None,
+                "guide": {"dataset": "DS1", "name": "ptgX"},
+                "anchors": [{"side": "single", "q": [1161890, 1186693], "source": [1000, 27211], "strand": "+", "identity": 0.951}],
+                "detail": {"replacement_kind": "gap", "replacement_length": 100, "error_type": "type1", "error_subtype": "crossing_alignment"},
+            }],
+        }]
+        html_old = repair_card({"inputs": {"assemblies": []}, "step1_scene": scene_old})
+        self.assertIn("净减少 24,703 bp", html_old)
+        self.assertIn("95.10% 为整条比对相似率", html_old)
+
+        # 3. Direct source overlap & donor patch (with and without anchors) & dominated terminal component
+        dom_html = structural_detail({
+            "kind": "remove", "action": "delete", "reason": "reference_dominated_terminal_component",
+            "before": [0, 12000], "side": "left", "anchors": [],
+        })
+        self.assertIn("左端短片段另有其他命中", dom_html)
+        self.assertIn("已移除片段", dom_html)
+
+        patch_scene = [{
+            "chr": "chr1", "length_bp": 50000, "output_bp": 54900, "input_sha256": h0,
+            "events": [{
+                "id": "ev-patch-1", "before": [20000, 20100], "after": [20000, 25000],
+                "action": "patch", "reason": "selected",
+                "source": {"dataset": "DS2", "name": "ctg8", "start": 5000, "end": 10000, "strand": "+"},
+                "anchors": [
+                    {"side": "L", "q": [15000, 20000], "source": [0, 5000], "strand": "+", "identity": 0.999},
+                    {"side": "R", "q": [20100, 25100], "source": [10000, 15000], "strand": "+", "identity": 0.998},
+                ],
+            }],
+        }]
+        patch_html = repair_card({"inputs": {"assemblies": []}, "step1_scene": patch_scene})
+        self.assertIn("缺口两侧都能定位到同一供体；本步写入其 5,000 bp 片段（DS2/ctg8）", patch_html)
+        self.assertIn("已写入供体", patch_html)
+
+        # 4. 06 terminal story rejected candidate surfaces rejection reason at TOP before SVG & folds KV in <details>
+        rej_end = {
+            "state": "unresolved",
+            "reason": "no_high_stringency_terminal_overlap",
+            "q2_length": 100000,
+            "window": [0, 2000],
+            "selected": None,
+            "count": 1,
+            "candidates": [{
+                "id": "c1", "name": "ctg_x", "dataset": "DS1", "strand": "+", "source": [0, 5000],
+                "signals": [], "status": "rejected", "reason": "no_high_stringency_terminal_overlap",
+                "event": None, "alignment": None,
+            }],
+            "matched_motifs": [],
+            "q2_signals": [],
+            "q3_signals": [],
+        }
+        rej_html = _inspection(rej_end, "5prime", 100000)
+        self.assertLess(rej_html.index("tel-verdict"), rej_html.index("<svg"))
+        verdict_slice = rej_html.split("<svg", 1)[0]
+        self.assertIn("候选均未通过末端重叠质控门槛", verdict_slice)
+        self.assertIn('<details class="story-more">', rej_html)
 
 
 if __name__ == "__main__":

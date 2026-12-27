@@ -1092,6 +1092,12 @@ function inspector(panel,ci,gi,initial,ctx=info){
     if(manual){
       const r=manual.attempts[i],p=r.patch,w=manual.selected,admitted=w===r.tool;
       const delivered=manual.after?{before:[a,b],after:manual.after,anchors:[]}:null;
+      const msg=node('div','story-verdict'+(admitted?' is-ok':''));
+      if(admitted)msg.append(p.length?bi('完整闭合，已写入本批 FASTA。','Complete closure, included in this batch FASTA.'):bi('直接接合，无补入片段。','Direct join; no sequence was inserted.'));
+      else if(p)msg.append(bi('此工具也闭合了 gap，但本批未选择这个结果。','This tool also closed the gap, but its result was not selected.'));
+      else if(r.message)msg.append(bi(...r.message));
+      else msg.append(bi('没有可核对的闭合候选。','No verifiable closed candidate recorded.'),document.createTextNode(' · '+r.status));
+      body.append(msg);
       const plotWrap=node('div','story-plot-frame');
       const drawing=graph(window,[a,b],delivered,null,delivered?'closed':'retained',isZh()?'导出时':'Exported',tools[i][0],isZh()?'本批结果':'Batch FASTA',flanks);
       if(p){const pd=Math.max(1,Math.ceil(Math.max(p.length,b-a)/3));shape(drawing,[0,p.length],scale(-pd,p.length+pd),79,admitted?'var(--gen-closed)':'var(--text-muted)',14,`Candidate · ${fmt(p.length)} bp`)}
@@ -1101,12 +1107,7 @@ function inspector(panel,ci,gi,initial,ctx=info){
       if(p){const s2=node('span');s2.append(bi('中轨：闭合候选','Middle: closed candidate'),document.createTextNode(` · ${fmt(p.length)} bp · ${p.sha256.slice(0,12)}`));strip.append(s2)}
       const s3=node('span');s3.append(w?bi('下轨：本批采用','Bottom: admitted'):bi('下轨：保持原样','Bottom: retained'));
       if(w)s3.append(document.createTextNode(' '+manual.winnerName+' '+pos(manual.after)));strip.append(s3);body.append(strip);
-      const msg=node('div','story-verdict'+(admitted?' is-ok':''));
-      if(admitted)msg.append(p.length?bi('完整闭合，已写入本批 FASTA。','Complete closure, included in this batch FASTA.'):bi('直接接合，无补入片段。','Direct join; no sequence was inserted.'));
-      else if(p)msg.append(bi('此工具也闭合了 gap，但本批未选择这个结果。','This tool also closed the gap, but its result was not selected.'));
-      else if(r.message)msg.append(bi(...r.message));
-      else msg.append(bi('没有可核对的闭合候选。','No verifiable closed candidate recorded.'),document.createTextNode(' · '+r.status));
-      body.append(msg);return;
+      return;
     }
     if(!manual&&tools.length>1){
       const mtWrap=node('div','gap-mt-wrap'), mtHead=node('div','gap-mt-head'), mtTitle=node('strong');
@@ -1117,15 +1118,16 @@ function inspector(panel,ci,gi,initial,ctx=info){
       body.append(mtWrap);
     }
     if(s==='unknown'){
-      const kv=node('div','gap-kv-grid');
-      if(flanks&&(flanks.lName||flanks.rName))addKv(kv,'两侧邻接组装片段','Flanking LGZ contigs',`${flanks.lName||'—'}  ↔  ${flanks.rName||'—'}`);
-      if(tools.length>1)addKv(kv,'跨工具横向对比','Cross-tool status',peerSummaryNode());
-      if(kv.childElementCount)body.append(kv);
       const box=node('div','story-verdict is-warn');
       const why={failed:['工具执行失败。','Tool failed in this batch.'],pending:['工具尚未执行。','Tool has not run.'],staged:['结果已暂存，尚未发布。','Result staged, not published.'],invalidated:['发布已失效。','Publication invalidated.'],publication_unverified:['无法核对交付回执。','Publication receipt unverified.']}[tools[i][1]];
       if(why)box.append(bi(...why),document.createTextNode(' '));
       box.append(bi('无本批已验证交付结果，不计入未闭合。','No verified delivery for this tool; not counted as unclosed.'));
-      body.append(box);return;
+      body.append(box);
+      const kv=node('div','gap-kv-grid');
+      if(flanks&&(flanks.lName||flanks.rName))addKv(kv,'两侧邻接组装片段','Flanking LGZ contigs',`${flanks.lName||'—'}  ↔  ${flanks.rName||'—'}`);
+      if(tools.length>1)addKv(kv,'跨工具横向对比','Cross-tool status',peerSummaryNode());
+      if(kv.childElementCount)body.append(kv);
+      return;
     }
     const dsName=d=>d.startsWith('cgat_refinement_')?tools[i][0]:d;
     function qcScorecard(e,c){
@@ -1264,7 +1266,6 @@ function inspector(panel,ci,gi,initial,ctx=info){
       }
       body.append(group);
     }
-    if(edits.length)edits.forEach(e=>add(e,null));else if(cands.length)cands.forEach(c=>add(null,c));else add(null,null);
     const makeTip=(zhT,enT)=>{
       const t=node('span','story-tip');t.tabIndex=0;t.setAttribute('role','button');t.setAttribute('aria-label','Details');
       t.append(document.createTextNode('?'));
@@ -1272,30 +1273,35 @@ function inspector(panel,ci,gi,initial,ctx=info){
     };
     const msg=node('div','story-verdict'+(s==='closed'?' is-ok':(cands.length||inc?' is-warn':'')));
     if(inc){
-      msg.append(bi('未完整闭合，保留原 Gap','Incomplete closure; original gap retained'));
-      if(n!=null)msg.append(bi(`（残余 ${fmt(n)} bp N）`,` (${fmt(n)} bp N left)`));
-      msg.append(makeTip('候选仍含未知碱基 N，按严格准入规则不予采纳。','Candidate still contains residual Ns and was withheld by admission rules.'));
+      if(n!=null){
+        msg.append(bi(`候选残余 ${fmt(n)} bp N（未采纳，原 Gap 整段保留）。`,`Candidate still has ${fmt(n)} bp N (withheld; original gap retained).`));
+      }else{
+        msg.append(bi('候选未完整闭合（未采纳，原 Gap 整段保留）。','Incomplete closure candidate (withheld; original gap retained).'));
+      }
+      msg.append(makeTip('准入规则：候选残余 N 属于未采纳提案中的未知碱基，并非交付序列残余；交付结果完整保留原 Gap。','Admission rule: candidate residual N is in the withheld proposal, not in the delivered sequence; the original gap is kept intact.'));
     }else if(s==='closed'){
       if(edits.length){
-        msg.append(bi('已完整闭合并写入交付结果','Closed and admitted into delivery'),
-          makeTip('双侧侧翼锚点与原路径吻合且桥接区间不含残余 N。','Both flank anchors match the LGZ baseline with zero residual Ns.'));
+        msg.append(bi('已完整闭合（双侧锚点核验通过且无残余 N），已写入交付结果。','Closed via verified flank anchors with zero residual Ns; admitted into delivery.'),
+          makeTip('说明：核验确认侧翼锚定与无残余 N，不单独等同于内部逐碱基零误差证明。','Note: verification checks flank anchoring and zero residual Ns; it does not independently prove base-level perfection.'));
       }else{
-        msg.append(bi('已闭合（旧快照无逐笔坐标）','Closed (per-edit coords unavailable)'));
+        msg.append(bi('已闭合（旧快照无逐笔坐标）。','Closed (legacy snapshot without per-edit coords).'));
       }
     }else if(cands.length){
       const firstWhy=cands.find(c=>c.reason&&reasons[c.reason]);
       const isCollapse=cands.some(c=>c.reason==='suspect_tandem_repeat_collapse'||c.collapse);
       if(isCollapse){
-        msg.append(bi('拦截：疑似串联重复滑移坍塌，保留原 Gap','Blocked: suspect tandem repeat collapse; gap retained'),
-          makeTip('未获可靠唯一锚定或跨接支持，拦截以防串联重复假阳性坍塌。','Flagged as unverified tandem/satellite repeat slippage collapse (false-positive risk).'));
+        msg.append(bi('拦截：疑似串联重复滑移坍塌，未采纳候选，原 Gap 整段保留。','Blocked: suspect tandem repeat collapse; candidate withheld and original gap retained.'),
+          makeTip('说明：缺乏唯一锚定或跨接支持时拦截，以防串联重复假阳性坍塌。','Note: blocked when unique anchoring or spanning support is absent to prevent tandem-repeat false-positive collapses.'));
+      }else if(firstWhy){
+        msg.append(bi('未采纳，原 Gap 整段保留：','Withheld; original gap retained: '),bi(...reasons[firstWhy.reason]));
       }else{
-        msg.append(bi('未通过侧翼/接缝校验，保留原 Gap','Failed flank/junction checks; gap retained'));
-        if(firstWhy)msg.append(makeTip(...reasons[firstWhy.reason]));
+        msg.append(bi('未通过侧翼/接缝校验，未采纳候选，原 Gap 整段保留。','Failed flank/junction checks; candidate withheld and original gap retained.'));
       }
     }else{
-      msg.append(bi('未检出可靠跨洞序列，保留原 Gap','No verified bridging sequence; gap retained'));
+      msg.append(bi('未检出可靠跨洞序列，原 Gap 整段保留。','No verified bridging sequence; original gap retained.'));
     }
     body.append(msg);
+    if(edits.length)edits.forEach(e=>add(e,null));else if(cands.length)cands.forEach(c=>add(null,c));else add(null,null);
   }
 
   for(const i of order){
