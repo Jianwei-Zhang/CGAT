@@ -289,7 +289,7 @@ class ReportFrontendUITests(unittest.TestCase):
         self.assertIn("Before and after local repair context", fixer_page)
         self.assertIn("Δ -13,830 bp", fixer_page)
         self.assertIn("hifiasm/ptg1 裁剪 6,840 bp", fixer_page)
-        self.assertIn("两侧锚点无可靠跨洞桥接支持", fixer_page)
+        self.assertIn("两侧命中在原路径上隔开", fixer_page)
         self.assertIn("重叠去重", fixer_page)
         self.assertIn("5,415 bp", fixer_page)
 
@@ -301,7 +301,7 @@ class ReportFrontendUITests(unittest.TestCase):
                         "left_source":{"contig":"a"},"right_source":{"contig":"b"}}},{})
         gap = _detail({**base,"edit":{"replacement_kind":"gap","replacement_length":100},
                             "source":{"dataset":"guide","contig":"not-an-insert"}},{})
-        self.assertNotIn("source",gap);self.assertIn("100 N",structural_detail(gap))
+        self.assertNotIn("source",gap);self.assertIn("100 bp N",structural_detail(gap))
         self.assertIn("19,542 bp",structural_detail(overlap)); self.assertNotIn("source",overlap)
         protected = _detail({**base,"action":"filter_component","status":"rejected","edit":{"operation":"retain_components",
             "kept_intervals":[[1,600]],"removed_intervals":[[1,50]],"q0_protection":{"retained_components":[[300,400]]}}},{})
@@ -325,15 +325,15 @@ class ReportFrontendUITests(unittest.TestCase):
         )
         self.assertIn("局部聚焦", mb_guide)
         self.assertIn("full 2,440,414", mb_guide)
-        m_patch = re.search(r'<rect x="[0-9.]+" y="26" width="([0-9.]+)" height="16" rx="3" fill="var\(--gen-patch\)"', mb_guide)
+        m_patch = re.search(r'<rect x="[0-9.]+" y="28" width="([0-9.]+)" height="18" rx="3" fill="var\(--gen-patch\)" fill-opacity="\.13"', mb_guide)
         self.assertIsNotNone(m_patch)
         self.assertGreater(float(m_patch.group(1)), 80.0)
 
         # Superseded reason prefix + anchorless Step 2 refill schematic
         superseded_gap = {**gap, "reason": "corrected_then_refilled_by:event-04df4942c0d22da538c5e799"}
         sup_html = structural_detail(superseded_gap, 1, 2)
-        self.assertIn("先裁剪冲突边界保留临时占位 Gap", sup_html)
-        self.assertNotIn("event-04df4942c0d22da538c5e799", sup_html)
+        self.assertIn("步骤 1：边界裁剪留 100 N", sup_html)
+        self.assertNotIn("event-04df4942c0d22da538c5e799", sup_html.split('<details class="story-more', 1)[0])
         refill_no_anchors = _detail(
             {
                 **base,
@@ -350,10 +350,10 @@ class ReportFrontendUITests(unittest.TestCase):
             {},
         )
         refill_html = structural_detail(refill_no_anchors, 2, 2)
-        self.assertIn("Admitted donor bridge", refill_html)
-        self.assertIn("hifiasm / ptg000017l (+)", refill_html)
-        self.assertIn("verkko/utig1  ↔  verkko/utig2", refill_html)
-        self.assertNotIn("侧翼锚点", refill_html)
+        self.assertIn("结构示意（快照未附逐条比对）", refill_html)
+        self.assertIn("hifiasm/ptg000017l (+)", refill_html)
+        self.assertIn("utig1 ↔ utig2", refill_html)
+        self.assertNotIn("<polygon", refill_html)
 
     def test_terminal_view_does_not_conflate_failed_hits_missing_or_empty_paf(self):
         import hashlib, json

@@ -565,7 +565,102 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
         '</div>'
     ]
 
-    # Build structured key-value summary of terminal contig, chromosome delta, rule, and candidate evaluation
+    end_mark = "5′" if side == "5prime" else "3′"
+    prof = t.get("motif_profile") if isinstance(t.get("motif_profile"), dict) else None
+    scatter_hits = (sum(prof.get("forward") or []) + sum(prof.get("reverse") or [])) if prof else 0
+    cs = t["candidates"] or []
+
+    def _term_tip(zh_t, en_t):
+        return f'<span class="story-tip" tabindex="0" role="button" aria-label="Details">?<span class="story-tip-pop">{bi(zh_t, en_t)}</span></span>'
+
+    # Layer 1: Always-visible plain-language verdict banner at the TOP (right after status header)
+    if state == "already_present":
+        verdict_html = (
+            '<div class="tel-verdict story-verdict is-ok">'
+            + bi(
+                f"{end_mark} 原末端已具备达标串联端粒阵列，无需外部供体延伸，原样保留至 q3。",
+                f"The {end_mark} end already carries a qualifying tandem telomere array; retained unchanged in q3.",
+            )
+            + _term_tip(
+                "判定口径：在末端 2,000 bp 检测区内存在连续串联达标的端粒重复阵列。",
+                "Definition: a qualifying tandem telomere repeat array within the 2,000 bp terminal scan zone.",
+            )
+            + "</div>"
+        )
+    elif state == "recovered" and sel:
+        ext_bp_top = (sel["span"][1] - sel["span"][0]) - (sel["cut"] if side == "5prime" else (q2_len - sel["cut"]))
+        sel_lbl = f'{esc(sel["dataset"])}/{esc(sel["name"])}'
+        verdict_html = (
+            '<div class="tel-verdict story-verdict is-ok">'
+            + bi(
+                f"{end_mark} 原末端缺少端粒；已采纳供体 {sel_lbl} 补齐外端串联端粒并写入 q3（净延伸 {ext_bp_top:+,} bp）。",
+                f"The {end_mark} end lacked telomere repeats; donor {sel_lbl} restored an outer tandem telomere array in q3 (net {ext_bp_top:+,} bp).",
+            )
+            + _term_tip(
+                "准入口径：供体与 q2 末端形成高置信度同向重叠且外端携带达标串联端粒阵列。",
+                "Admission: high-stringency collinear terminal overlap plus a qualifying outer tandem telomere array.",
+            )
+            + "</div>"
+        )
+    elif state == "recovered":
+        verdict_html = (
+            '<div class="tel-verdict story-verdict is-ok">'
+            + bi(f"{end_mark} 供体延伸达标，已补齐端粒并写入 q3。", f"{end_mark} donor extension verified and admitted into q3.")
+            + "</div>"
+        )
+    else:
+        if scatter_hits > 0 and not cs:
+            verdict_html = (
+                '<div class="tel-verdict story-verdict is-warn">'
+                + bi(
+                    f"{end_mark} 原末端未检出达标串联端粒（5 kb 窗内仅见 {scatter_hits:,} 次零散基序匹配），且无可用供体，保留 q2 原末端。",
+                    f"No qualifying tandem telomere at the {end_mark} end ({scatter_hits:,} scattered motif hits in 5 kb) and no candidate donor; q2 end retained.",
+                )
+                + _term_tip(
+                    "零散基序匹配指 5,000 bp 统计窗内的孤立命中，不等同于 2,000 bp 判定区内的连续串联端粒阵列。",
+                    "Scattered hits in the 5,000 bp profile window are distinct from a qualifying tandem array in the 2,000 bp scan zone.",
+                )
+                + "</div>"
+            )
+        elif not cs:
+            verdict_html = (
+                '<div class="tel-verdict story-verdict">'
+                + (
+                    bi(
+                        f"{end_mark} 原末端未检出端粒且无候选供体，原样保留 q2 末端。",
+                        f"No telomere motif or candidate donor at the {end_mark} end; q2 end retained.",
+                    )
+                    if count == 0
+                    else bi(
+                        f"{end_mark} 原末端未检出端粒（{count} 条候选缺少明细），原样保留 q2 末端。",
+                        f"No telomere at the {end_mark} end ({count} candidate(s) without details); q2 end retained.",
+                    )
+                )
+                + "</div>"
+            )
+        else:
+            rej_map = {
+                "no_high_stringency_terminal_overlap": ("候选均未通过末端重叠质控门槛", "all candidates failed terminal overlap QC gates"),
+                "validated_overlap_does_not_extend_terminal": ("候选重叠通过但切点后无净延伸", "overlap passed but yielded no net extension"),
+                "telomere_repeat_not_at_external_end": ("候选外端未检出达标端粒重复", "no qualifying telomere repeat at candidate outer end"),
+            }
+            first_rej = next((c.get("reason") for c in cs if c.get("status") != "accepted" and c.get("reason")), None)
+            why_zh, why_en = rej_map.get(first_rej, ("候选供体均未通过质控门槛", "all candidate donors failed QC gates"))
+            verdict_html = (
+                '<div class="tel-verdict story-verdict is-warn">'
+                + bi(
+                    f"{end_mark} 原末端未检出达标端粒，且{why_zh}（共评估 {count} 条候选），原样保留 q2 末端。",
+                    f"No qualifying telomere at the {end_mark} end and {why_en} ({count} evaluated); q2 end retained.",
+                )
+                + _term_tip(
+                    "质控门槛涵盖末端重叠长度、比对一致率、MAPQ、定向链方向及外端串联重复检查。",
+                    "QC gates cover terminal overlap length, identity, MAPQ, strand orientation, and outer tandem repeat checks.",
+                )
+                + "</div>"
+            )
+    msg.append(verdict_html)
+
+    # Build secondary key-value metadata (folded into audit drawer below primary plots)
     tip_part = None
     if parts:
         tip_part = parts[0] if side == "5prime" else parts[-1]
@@ -591,14 +686,13 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
     else:
         cand_summary = bi(f"评估 {count} 条候选（均未通过质控门槛）", f"{count} candidate(s) evaluated (all failed QC)")
     kvs.append((bi("候选供体评估", "Donor evaluation"), cand_summary))
-    msg.append('<div class="tel-kv-grid">' + "".join(
+    kv_grid_html = '<div class="tel-kv-grid" style="margin:0 0 .45rem">' + "".join(
         f'<div class="tel-kv-item"><small>{k}</small><span>{v}</span></div>' for k, v in kvs
-    ) + '</div>')
+    ) + '</div>'
 
-    cs = t["candidates"] or []
     hist_html = _motif_histogram(t, side)
 
-    def _accepted_qc_card(c):
+    def _accepted_qc_card(c, *, include_kv=False):
         if not sel or not c or c["status"] != "accepted" or c["event"] != sel["event"]:
             return ""
         hit = _find_verified_selected_hit(t, c, side)
@@ -655,11 +749,13 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
         )
         ov_bp_txt = f'{ov_bp:,} bp' if isinstance(ov_bp, int) else "—"
         id_txt = f'{hit["identity"]:.2%}' if isinstance(hit.get("identity"), (int, float)) else "—"
+        kv_inner = kv_grid_html if include_kv else ""
         return (
             '<details class="story-more tel-qc-details">'
             f'<summary><span>{bi("采纳命中质控过门证据", "Accepted hit QC gate verification")}</span>'
             f'<span class="story-more-sum">{ov_bp_txt} · {id_txt} · +{net_ext:,} bp</span></summary>'
             '<div class="story-more-body">'
+            f'{kv_inner}'
             '<div class="tel-qc-card" style="margin:0;padding:0;border:0;background:transparent">'
             f'<div class="tel-qc-head"><span>q2 <code>{_coord(hit["q2"])}</code> · {bi("切点后", "cut after")} <code>{sel["cut"]:,}</code></span></div>'
             '<div class="tel-qc-table-wrap"><table class="tel-qc-table"><thead><tr>'
@@ -667,7 +763,10 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
             f'</tr></thead><tbody>{tr_html}</tbody></table></div></div></div></details>'
         )
 
+    kv_folded_in_qc = False
+
     def one(c, is_primary=False):
+        nonlocal kv_folded_in_qc
         is_winner = bool(sel and (c is None or (c["status"] == "accepted" and c["event"] == sel["event"])))
         if c or sel:
             rows = [_zoom(t, c, side, size, show_selected_outcome=is_winner)]
@@ -689,8 +788,10 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
         if meta_bits:
             rows.append('<div class="tel-dlg-meta">' + "".join(meta_bits) + '</div>')
         if is_winner and c:
-            qc_html = _accepted_qc_card(c)
+            qc_html = _accepted_qc_card(c, include_kv=is_primary)
             if qc_html:
+                if is_primary and 'tel-qc-details' in qc_html:
+                    kv_folded_in_qc = True
                 rows.append(qc_html)
         if c and c["status"] != "accepted":
             reasons = {
@@ -732,67 +833,20 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
     if motif_bar:
         msg.append(motif_bar)
 
-    prof = t.get("motif_profile") if isinstance(t.get("motif_profile"), dict) else None
-    scatter_hits = (sum(prof.get("forward") or []) + sum(prof.get("reverse") or [])) if prof else 0
-    def _tip(zh_t, en_t):
-        return f'<span class="story-tip" tabindex="0" role="button" aria-label="Details">?<span class="story-tip-pop">{bi(zh_t, en_t)}</span></span>'
-
-    if state == "already_present":
-        msg.append(
-            '<div class="tel-verdict is-ok">'
-            + bi("原有端粒达标，原样保留至 q3", "Existing telomere array verified; retained in q3")
-            + _tip(
-                "q2 末端 2,000 bp 检测区内已存在连续串联达标的端粒重复阵列，无需外部供体替换。",
-                "q2 already carries a qualifying tandem telomere repeat array inside the 2,000 bp terminal scan zone.",
-            )
-            + "</div>"
-        )
-    elif state == "recovered":
-        msg.append(
-            '<div class="tel-verdict is-ok">'
-            + bi("供体延伸达标，已写入 q3", "Donor extension verified and admitted into q3")
-            + _tip(
-                "候选供体与 q2 末端形成高置信度同向重叠，且外端携带达标串联端粒阵列。",
-                "Candidate donor forms a high-stringency overlap with q2 and carries a terminal telomere repeat array.",
-            )
-            + "</div>"
-        )
-    elif state == "unresolved":
-        if scatter_hits > 0 and not cs:
-            msg.append(
-                '<div class="tel-verdict is-warn">'
-                + bi(f"未检出连续端粒（5 kb 窗内 {scatter_hits:,} 次零散基序匹配），保留原末端", f"No tandem telomere ({scatter_hits:,} scattered hits in 5 kb); q2 end retained")
-                + _tip(
-                    "末端 5,000 bp 窗内虽有零散基序匹配，但在 2,000 bp 判定区内未形成连续串联阵列且无可用供体。",
-                    "Scattered motif hits in 5,000 bp do not form a qualifying tandem array in the 2,000 bp scan zone and no donor is available.",
-                )
-                + "</div>"
-            )
-        elif not cs:
-            msg.append(
-                '<div class="tel-verdict">'
-                + (
-                    bi("未检出端粒且无候选供体，保留原末端", "No telomere motif or candidate donor; q2 end retained")
-                    if count == 0
-                    else bi(f"{count} 条候选缺少明细，保留原末端", f"{count} candidate(s) without details; q2 end retained")
-                )
-                + "</div>"
-            )
-        else:
-            msg.append(
-                '<div class="tel-verdict is-warn">'
-                + bi("候选未通过质控门槛，保留原末端", "Candidates failed QC gates; q2 end retained")
-                + _tip(
-                    "q2 原末端未检出达标串联端粒，且候选延伸供体均未通过末端重叠/外端重复质控门槛。",
-                    "Native q2 end lacks a qualifying telomere array and all candidate donors failed overlap/outer-repeat QC gates.",
-                )
-                + "</div>"
-            )
-
     if t["q2_signals"] or t["q3_signals"] or (primary and primary["signals"]):
         msg.append('<p class="tel-dlg-note"><i class="swatch" style="background:var(--gen-tel);margin-right:.35rem"></i>' + bi("绿色区间：窗口内检出的端粒串联重复分布（悬停查看坐标与重复数）", "Green: detected tandem telomere repeat distribution (hover for coordinates)") + "</p>")
     elif state != "unresolved" and not hist_html:
         msg.append('<p class="tel-dlg-note">' + bi("本历史快照仅保存了规则命中结果，未记录逐段基序坐标；新版本运行将直接绘制末端基序分布图。", "This earlier snapshot recorded rule hits only; new runs plot per-hit motif positions here.") + '</p>')
+
+    # Fold secondary KV metadata cleanly into collapsed audit drawer when not already inside QC drawer
+    if not kv_folded_in_qc:
+        msg.append(
+            '<details class="story-more">'
+            f'<summary><span>{bi("技术审计：末端参数与规则明细", "Technical audit: terminal metadata & rules")}</span></summary>'
+            f'<div class="story-more-body">{kv_grid_html}</div>'
+            '</details>'
+        )
+
     for c in cs:
         if c is not primary:
             msg.append('<details class="tel-cand-fold"><summary>' + bi("其他候选", "Other candidate") + " · " + esc(c["name"]) + "</summary>" + one(c) + "</details>")

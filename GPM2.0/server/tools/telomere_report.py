@@ -167,6 +167,9 @@ button.tel-ov-pill:focus-visible{outline:2px solid var(--focus-ring);outline-off
 .tel-peer-tag.is-retained{border-color:var(--tone-info-line);background:var(--tone-info-bg);color:var(--tone-info-ink)}
 .tel-peer-tag.is-rejected{border-color:var(--tone-err-line);background:var(--tone-err-bg);color:var(--tone-err-ink)}
 .tel-ov-verdict-err{border-left-color:var(--gen-rejected);background:var(--tone-err-bg)}
+.tel-ov-verdict-body{flex:1 1 300px;min-width:0;display:flex;flex-direction:column;gap:.2rem}
+.tel-ov-verdict-main{font-size:.85rem;font-weight:600;color:var(--text-primary);line-height:1.45}
+.tel-ov-verdict-sub{font-size:.77rem;color:var(--text-secondary);line-height:1.45}
 </style>"""
 
 OVERVIEW_TELOMERE_SCRIPT = r"""<script data-cgat-ui="1" data-tel-story-ui="1">(()=>{
@@ -426,17 +429,22 @@ function buildTelSvg(endObj,rec,toolInfo){
     svg.append(svgEl('text',{x:stubX+(isLeft?0:stubW),y:18,'text-anchor':isLeft?'start':'end','font-size':'10',fill:'var(--text-muted)'},isLeft?"5' Left end (L)":"3' Right end (R)"));
   }
 
-  // Subtelomeric anchor band connecting Track 1 -> Track 2 -> Track 3
+  // Subtelomeric anchor band ONLY when per-hit alignment coordinates are actually recorded!
+  // Otherwise render an honest structural schematic (never claim "certified anchor" from delta bp alone).
   const bkt=rec.bucket||'unresolved';
   const propBp=typeof rec.native_delta_bp==='number'?rec.native_delta_bp:0;
   const accBp=typeof rec.accepted_delta_bp==='number'?rec.accepted_delta_bp:0;
-  if(propBp>0||accBp>0){
+  const hasAnchorCoords=Boolean(rec.anchor_coords&&Array.isArray(rec.anchor_coords)&&rec.anchor_coords.length);
+  if(hasAnchorCoords&&(propBp>0||accBp>0)){
     const band1=svgEl('polygon',{points:`${anchX},44 ${anchX+anchW},44 ${anchX+anchW},84 ${anchX},84`,fill:'var(--brand)',opacity:'.18',stroke:'var(--brand)','stroke-opacity':'.38','stroke-width':'.7'});
-    band1.append(svgEl('title',{},zh?'父本末端非重复侧翼锚点核验区':'Certified subtelomeric flank anchor zone'));
+    band1.append(svgEl('title',{},zh?'记录的末端侧翼比对坐标区':'Recorded subtelomeric alignment anchor coordinates'));
     svg.append(band1);
     const band2=svgEl('polygon',{points:`${anchX},100 ${anchX+anchW},100 ${anchX+anchW},140 ${anchX},140`,fill:'var(--brand)',opacity:'.15',stroke:'var(--brand)','stroke-opacity':'.32','stroke-width':'.7'});
     band2.append(svgEl('title',{},zh?'核验锚点 → 交付端连续衔接':'Verified anchor → Delivered chromosome end'));
     svg.append(band2);
+  }else if(propBp>0||accBp>0){
+    svg.append(svgEl('line',{x1:tipX,y1:48,x2:tipX,y2:82,stroke:'var(--border-strong)','stroke-width':'1.2','stroke-dasharray':'3 3'}));
+    svg.append(svgEl('line',{x1:tipX,y1:102,x2:tipX,y2:136,stroke:'var(--border-strong)','stroke-width':'1.2','stroke-dasharray':'3 3'}));
   }
 
   // Helper to draw chromosome stub
@@ -470,8 +478,10 @@ function buildTelSvg(endObj,rec,toolInfo){
   // Track 2: Native tool evidence
   const showBp=propBp!==0?propBp:accBp;
   if(showBp>0){
-    drawStub(84,'.24',`${toolInfo?toolInfo.name:'Tool'} · ${zh?'侧翼对齐锚定区':'Flank anchor region'}`);
-    svg.append(svgEl('rect',{x:anchX,y:84,width:anchW,height:16,rx:2,fill:'var(--brand)',opacity:'.55'}));
+    drawStub(84,'.24',`${toolInfo?toolInfo.name:'Tool'} · ${hasAnchorCoords?(zh?'侧翼对齐锚定区':'Flank anchor region'):(zh?'结构示意（无逐条比对坐标）':'Structural schematic (no per-hit coords)')}`);
+    if(hasAnchorCoords){
+      svg.append(svgEl('rect',{x:anchX,y:84,width:anchW,height:16,rx:2,fill:'var(--brand)',opacity:'.55'}));
+    }
     const extW=Math.max(48,Math.min(extSlot-18,Math.round(Math.log10(showBp+10)*44)));
     const ex=isLeft?(stubX-extW-2):(stubX+stubW+2);
     const admitted=bkt==='admitted';
@@ -541,7 +551,7 @@ function buildTelSvg(endObj,rec,toolInfo){
   return svg;
 }
 
-function telPlotLegend(bkt,hasExt){
+function telPlotLegend(bkt,hasExt,hasAnchorCoords){
   const bar=node('div','story-plot-key'),items=node('div','story-plot-key-items');
   const addK=(st,zh,en)=>{
     const sp=node('span','legend-item'),sw=node('i','swatch');
@@ -552,7 +562,11 @@ function telPlotLegend(bkt,hasExt){
   if(hasExt||bkt==='admitted')addK('background:var(--gen-closed)','已采纳延伸段','Admitted extension');
   if(bkt==='rejected'||bkt==='unresolved')addK('background:var(--tone-warn-bg);border:1px dashed var(--gen-patch)','未采纳/缺失端','Withheld / missing');
   const note=node('span');
-  note.append(bi('三轨对照：上轨输入基线端 · 中轨工具原生证据 · 下轨交付端','3-track view: Input end → Native evidence → Delivered end'));
+  if(hasAnchorCoords){
+    note.append(bi('三轨对照：基线端 → 工具提议 → 实际交付','3-track view: Baseline → Tool proposal → Delivered'));
+  }else{
+    note.append(bi('结构示意（无逐条比对坐标）：基线端 → 工具提议 → 实际交付','Structural schematic (per-hit coords unavailable): Baseline → Tool proposal → Delivered'));
+  }
   bar.append(items,note);
   return bar;
 }
@@ -629,28 +643,64 @@ function openTelInspector(panel,chrName,side,preferredTool){
     }
 
     const bkt=rec.bucket||'unresolved', meta=bucketMeta[bkt]||bucketMeta.unresolved;
+    const hasAnchorCoords=Boolean(rec.anchor_coords&&Array.isArray(rec.anchor_coords)&&rec.anchor_coords.length);
+    const nTxt=fmtSigned(rec.native_delta_bp), aTxt=fmtSigned(rec.accepted_delta_bp);
+    const rCode=rec.reason||'';
+    const rPair=reasonMap[rCode]||['按记录规则判定。','Evaluated under recorded admission rules.'];
+
+    // Layer 1: Always-visible plain-language top verdict banner (native proposal vs admitted result; NO raw snake_case!)
+    const vCls=bkt==='admitted'?' is-ok':(bkt==='rejected'?' is-warn tel-ov-verdict-err':(bkt==='unresolved'?' is-warn':''));
+    const verdict=node('div','story-verdict'+vCls);
+    const vBody=node('div','tel-ov-verdict-body');
+    const vMain=node('div','tel-ov-verdict-main');
+    const vSub=node('div','tel-ov-verdict-sub');
+    const molNoteZh=rec.distinct_molecules!=null?`（${fmt(rec.distinct_molecules)} 个独立分子支持）`:'';
+    const molNoteEn=rec.distinct_molecules!=null?` (${fmt(rec.distinct_molecules)} distinct molecules)`:'';
+    if(bkt==='admitted'){
+      vMain.append(bi(
+        `${tInfo.name} 原生提议 ${nTxt}，已采纳 ${aTxt} 写入交付序列${molNoteZh}。`,
+        `${tInfo.name} proposed ${nTxt} and ${aTxt} was admitted into the delivered end${molNoteEn}.`
+      ));
+    }else if(bkt==='retained'){
+      vMain.append(bi(
+        '精修前该端已检出达标端粒，未作为延伸目标，原样保留。',
+        'A qualifying telomere was already present before refinement; not targeted and retained unchanged.'
+      ));
+    }else if(bkt==='rejected'){
+      const propPartZh=(typeof rec.native_delta_bp==='number'&&rec.native_delta_bp!==0)?`原生提议 ${nTxt}，但未通过准入校验（实际采纳 ${aTxt}，原末端保留）。`:`候选未通过准入校验（实际采纳 ${aTxt}，原末端保留）。`;
+      const propPartEn=(typeof rec.native_delta_bp==='number'&&rec.native_delta_bp!==0)?`proposed ${nTxt}, but failed admission checks (admitted ${aTxt}; original end retained).`:`candidate failed admission checks (admitted ${aTxt}; original end retained).`;
+      vMain.append(bi(`${tInfo.name} ${propPartZh}`,`${tInfo.name} ${propPartEn}`));
+    }else{
+      const propPartZh=(typeof rec.native_delta_bp==='number'&&rec.native_delta_bp>0)?`原生提议 ${nTxt} 未采纳（实际采纳 ${aTxt}），原末端保留。`:'未产出可采纳的延伸候选，原末端保留。';
+      const propPartEn=(typeof rec.native_delta_bp==='number'&&rec.native_delta_bp>0)?`proposed ${nTxt} was withheld (admitted ${aTxt}); original end retained.`:'no admissible extension candidate was produced; original end retained.';
+      vMain.append(bi(`${tInfo.name} ${propPartZh}`,`${tInfo.name} ${propPartEn}`));
+    }
+    vSub.append(bi(rPair[0],rPair[1]));
+    vBody.append(vMain,vSub);
+    const pill=node('span','tel-ov-qc-chip '+meta[2]);
+    pill.append(bi(meta[0],meta[1]));
+    verdict.append(vBody,pill);
+    body.append(verdict);
+
+    // Layer 2: Primary 3-track schematic SVG
     const plotWrap=node('div','story-plot-frame');
-    plotWrap.append(buildTelSvg(endObj,rec,tInfo),telPlotLegend(bkt,typeof rec.accepted_delta_bp==='number'&&rec.accepted_delta_bp>0));
+    plotWrap.append(buildTelSvg(endObj,rec,tInfo),telPlotLegend(bkt,typeof rec.accepted_delta_bp==='number'&&rec.accepted_delta_bp>0,hasAnchorCoords));
     body.append(plotWrap);
 
-    // Compact Admission QC Gate Scorecard
+    // Layer 3: Consolidated Technical Audit Drawer (QC chips + KV grid + raw rule codes, closed by default)
     const qc=node('div','tel-ov-qc-card'),qHead=node('div','tel-ov-qc-head'),qChips=node('div','tel-ov-qc-chips');
+    qc.style.margin='0 0 .45rem';
     const qStrong=node('strong');qStrong.append(bi('准入质控过门摘要','Admission QC Gate Scorecard'));
     qHead.append(qStrong);
     if(rec.evidence_id)qHead.append(node('span',null,rec.evidence_id));
     qc.append(qHead);
     const addChip=(cls,zh,en)=>{const ch=node('span','tel-ov-qc-chip'+(cls?' '+cls:''));ch.append(bi(zh,en));qChips.append(ch);};
-    // 1. Decision
     addChip(meta[2],`判定：${meta[0]}`,`Decision: ${meta[1]}`);
-    // 2. Telomere State (q3_status -> final_present)
     const q3Code=rec.q3_status||'—', q3Pair=q3Map[q3Code]||[q3Code,q3Code];
     const finZh=rec.final_present===true?'最终阳性 (+)':(rec.final_present===false?'最终阴性 (−)':'未知');
     const finEn=rec.final_present===true?'Final +':(rec.final_present===false?'Final −':'N/A');
     addChip(rec.final_present===true?'is-ok':'',`端粒状态：${q3Pair[0]} → ${finZh}`,`State: ${q3Pair[1]} → ${finEn}`);
-    // 3. Native -> Admitted Δbp
-    const nTxt=fmtSigned(rec.native_delta_bp), aTxt=fmtSigned(rec.accepted_delta_bp);
     addChip((typeof rec.accepted_delta_bp==='number'&&rec.accepted_delta_bp>0)?'is-ok':'',`变化：原生 ${nTxt} → 采纳 ${aTxt}`,`Delta: Native ${nTxt} → Admitted ${aTxt}`);
-    // 4. Molecule Support
     const tierPair=rec.support_tier&&tierMap[rec.support_tier]?tierMap[rec.support_tier]:null;
     if(rec.distinct_molecules!=null||rec.support_tier){
       const mZh=(rec.distinct_molecules!=null?`${fmt(rec.distinct_molecules)} 独立分子`:'')+(rec.support_tier?((rec.distinct_molecules!=null?' · ':'')+(tierPair?tierPair[0]:rec.support_tier)):'');
@@ -659,39 +709,37 @@ function openTelInspector(panel,chrName,side,preferredTool){
     }else{
       addChip('','分子支持：未记录','Support: —');
     }
-    // 5. Rule IDs
     const ruleTxt=`${rec.before_rule_ids||'∅'} → ${rec.after_rule_ids||'∅'}`;
     addChip('',`检测规则：${ruleTxt}`,`Rules: ${ruleTxt}`);
-    // 6. Cross-tool
     if(toolEntries.length>1){
       addChip(admittedCnt>0?'is-ok':'',`跨工具：${admittedCnt}/${toolEntries.length} 采纳`,`Cross-tool: ${admittedCnt}/${toolEntries.length} admitted`);
     }
     qc.append(qChips);
-    body.append(qc);
 
-    // Structured KV grid
     const kv=node('div','tel-ov-kv-grid');
-    addKv(kv,'判定结论 (decision)','Admission decision',`${rec.decision||'—'} · ${rec.native_status||'—'}`);
+    kv.style.margin='0';
     const finMark=rec.final_present===true?'+':(rec.final_present===false?'−':'—');
     addKv(kv,'端粒状态 (精修前 → 精修后)','Telomere state (Pre-Refine → Final)',bi(`${q3Pair[0]} → ${finMark}`,`${q3Pair[1]} → ${finMark}`));
     addKv(kv,'原生 / 采纳变化','Native / Admitted Δbp',`${nTxt}  /  ${aTxt}`);
-    const supVal=rec.distinct_molecules!=null?`${fmt(rec.distinct_molecules)} (${rec.support_tier||'—'})`:(rec.support_tier||'—');
-    addKv(kv,'分子支持 / 分级','Molecule support / Tier',supVal);
-    addKv(kv,'检测规则 (before → after)','Rule IDs (before → after)',ruleTxt);
-    if(toolEntries.length>1)addKv(kv,'跨工具横向对比','Cross-tool status',peerSummary());
-    body.append(kv);
-
-    // Bilingual human-readable verdict box
-    const vCls=bkt==='admitted'?' is-ok':(bkt==='rejected'?' is-warn tel-ov-verdict-err':(bkt==='unresolved'?' is-warn':''));
-    const verdict=node('div','story-verdict'+vCls);
-    const rCode=rec.reason||'';
-    const rPair=reasonMap[rCode]||[`记录状态：${rCode||'—'}`,`Recorded status: ${rCode||'—'}`];
-    verdict.append(bi('判定说明：','Decision: '),bi(rPair[0],rPair[1]));
-    if(rCode){
-      verdict.append(document.createTextNode(' '));
-      verdict.append(node('code',null,`(${rCode})`));
+    if(rec.distinct_molecules!=null||rec.support_tier){
+      const supVal=rec.distinct_molecules!=null?`${fmt(rec.distinct_molecules)} (${rec.support_tier||'—'})`:(rec.support_tier||'—');
+      addKv(kv,'分子支持 / 分级','Molecule support / Tier',supVal);
     }
-    body.append(verdict);
+    addKv(kv,'检测规则 (before → after)','Rule IDs (before → after)',ruleTxt);
+    const codeSpan=node('span');
+    codeSpan.append(document.createTextNode(`${rec.decision||'—'} · ${rec.native_status||'—'}`),rCode?document.createTextNode(` (${rCode})`):document.createTextNode(''));
+    addKv(kv,'内部规则码','Rule codes',codeSpan);
+    if(toolEntries.length>1)addKv(kv,'跨工具横向对比','Cross-tool status',peerSummary());
+
+    const det=node('details','story-more'), sum=node('summary'), sumL=node('span'), sumR=node('span','story-more-sum'), sumBody=node('div','story-more-body');
+    sumL.append(bi('技术审计：质控明细与规则码','Technical audit: QC details & rule codes'));
+    const sumBits=[`Native ${nTxt}`,`Admitted ${aTxt}`];
+    if(rec.distinct_molecules!=null)sumBits.push(`${fmt(rec.distinct_molecules)} mol`);
+    sumR.textContent=sumBits.join(' · ');
+    sum.append(sumL,sumR);
+    sumBody.append(qc,kv);
+    det.append(sum,sumBody);
+    body.append(det);
   }
 
   toolEntries.forEach(t=>{

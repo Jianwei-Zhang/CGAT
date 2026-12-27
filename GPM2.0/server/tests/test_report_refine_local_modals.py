@@ -723,6 +723,16 @@ tgsBtn.click();
 if (gInsp.querySelectorAll('a').length !== 0) throw new Error('07a TGS-GapCloser must have ZERO external links');
 if (!gInsp.textContent.includes('Withheld ✗')) throw new Error('07a TGS-GapCloser missing Withheld chip');
 if (!gInsp.textContent.includes('Residual N 42 bp ✗')) throw new Error('07a TGS-GapCloser missing Residual N 42 bp chip');
+if (!gInsp.textContent.includes('Candidate still has 42 bp N (withheld; original gap retained)')) {
+  throw new Error('07a TGS-GapCloser missing clear candidate residual N top verdict');
+}
+// Verify 07a verdict sits BEFORE the 3-track evidence frame inside body
+const gBody = gInsp.children[2];
+const gVerdictIdx = gBody.children.findIndex(c => (c.className || '').includes('story-verdict'));
+const gEvidenceIdx = gBody.children.findIndex(c => (c.className || '').includes('gap-evidence'));
+if (gVerdictIdx < 0 || gEvidenceIdx < 0 || gVerdictIdx >= gEvidenceIdx) {
+  throw new Error(`07a verdict must precede evidence SVG (verdict=${gVerdictIdx}, evidence=${gEvidenceIdx})`);
+}
 
 // --- 2. Test 07b auto-tel-story (tracks + matrix switch) + auto-tel-inspector ---
 const telStory = makeEl('div'); telStory.id = 'auto-tel-story';
@@ -778,21 +788,30 @@ triggerTelL.dataset.telTool = 'degap';
 if (!tTitle.textContent.includes("Chr01 · 5' (L)")) throw new Error('07b title mismatch: ' + tTitle.textContent);
 if (!tInsp.textContent.includes('Admission QC Gate Scorecard')) throw new Error('07b missing QC scorecard');
 if (!tInsp.textContent.includes('4 distinct molecules')) throw new Error('07b missing molecule support');
-if (!tInsp.textContent.includes('(accepted)')) throw new Error('07b missing accepted reason code');
+if (!tInsp.textContent.includes('(accepted)')) throw new Error('07b missing accepted reason code in audit drawer');
+// Verify 07b top verdict banner sits BEFORE plot, has NO raw snake_case code, and schematic has NO fake certified anchor polygons
+const tBody = tInsp.children[2];
+if (!(tBody.children[0].className || '').includes('story-verdict')) throw new Error('07b verdict must be first child of tool body');
+if (tBody.children[0].textContent.includes('(accepted)')) throw new Error('07b primary verdict must not leak raw code (accepted)');
+if (!tInsp.textContent.includes('Structural schematic (per-hit coords unavailable)')) throw new Error('07b missing honest schematic label');
+if (tInsp.querySelectorAll('polygon').length !== 0) throw new Error('07b must NOT draw certified anchor polygons without per-hit coords');
+if (tInsp.querySelectorAll('details').length !== 1) throw new Error('07b expected 1 collapsed audit details drawer');
 const telDegapLinks = tInsp.querySelectorAll('a');
 if (telDegapLinks.length !== 1 || !telDegapLinks[0].href.endsWith('/degap/report.html#end-Chr01.L')) {
   throw new Error('07b DEGAP modal link mismatch: ' + JSON.stringify(telDegapLinks.map(a => a.href)));
 }
 if (tInsp.querySelectorAll('svg').length !== 1) throw new Error('07b expected 1 SVG');
 
-// Switch inside modal to Teloclip -> ZERO external links, rejected anchor_mismatch shown
+// Switch inside modal to Teloclip -> ZERO external links, rejected anchor_mismatch shown in audit drawer only
 const telModalBtns = tInsp.querySelectorAll('.tel-modal-tools')[0].querySelectorAll('button');
 const tcBtn = telModalBtns.find(b => b.textContent.includes('Teloclip'));
 if (!tcBtn) throw new Error('07b missing Teloclip modal tab');
 tcBtn.click();
 if (tInsp.querySelectorAll('a').length !== 0) throw new Error('07b Teloclip modal must have ZERO external links');
 if (!tInsp.textContent.includes('Decision: Rejected')) throw new Error('07b Teloclip missing Rejected chip');
-if (!tInsp.textContent.includes('(anchor_mismatch)')) throw new Error('07b Teloclip missing anchor_mismatch reason');
+if (!tInsp.textContent.includes('(anchor_mismatch)')) throw new Error('07b Teloclip missing anchor_mismatch reason in audit drawer');
+if (tBody.children[0].textContent.includes('anchor_mismatch')) throw new Error('07b primary verdict must not leak raw anchor_mismatch code');
+if (tInsp.querySelectorAll('polygon').length !== 0) throw new Error('07b rejected end must NOT draw certified anchor polygons');
 
 // Open Chr01.R (3' R retained end)
 const triggerTelR = makeEl('button');
