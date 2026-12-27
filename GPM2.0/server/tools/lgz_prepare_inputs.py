@@ -1231,6 +1231,10 @@ def _prepare(args: argparse.Namespace, workers) -> None:
     assay_reads_present = False
     if cert_path is not None:
         certificate = json.loads(cert_path.read_text())
+        assay_reads_present = bool(
+            isinstance(certificate, dict)
+            and any((j.get("assay") or {}).get("libraries") for j in (certificate.get("junctions") or ()))
+        )
     elif not no_auto_breakpoints and not published:
         hifi_reads: list[Path] = []
         try:
