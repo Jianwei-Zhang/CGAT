@@ -18,7 +18,7 @@ impl Source {
         (self.dataset.clone(), self.contig.clone())
     }
 }
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Span {
     start: usize,
     end: usize,
@@ -30,6 +30,16 @@ impl Span {
         }
         Ok(self)
     }
+    fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
+    // Only whole arms between consecutive certified fences are parent domains.
+    // With no fences this reduces to the entire uncut source.
+    fn is_arm(self, length: usize, edges: &[[usize; 2]]) -> bool {
+        let i = edges.partition_point(|edge| edge[1] <= self.start);
+        self.start == if i == 0 { 0 } else { edges[i - 1][1] }
+            && self.end == edges.get(i).map_or(length, |edge| edge[0])
+    }
 }
 #[derive(Deserialize)]
 struct FrozenSource {
@@ -39,6 +49,8 @@ struct FrozenSource {
     available: Vec<Span>,
     informative_intervals: Vec<Span>,
     forbidden_edges: Option<Vec<[usize; 2]>>,
+    #[serde(default)]
+    donor_exclusions: Option<Vec<Span>>,
 }
 #[derive(Deserialize)]
 struct FrozenMember {
@@ -106,6 +118,24 @@ struct Occupancy {
     source: Source,
     intervals: Vec<Span>,
 }
+// Optional fields with a required type when present must not accept explicit null.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+#[derive(Deserialize)]
+struct PlacementTrim {
+    chromosome: String,
+    #[serde(flatten)]
+    source: Source,
+    strand: String,
+    parent_domain: Span,
+    trimmed_domain: Span,
+    reason: String,
+    #[serde(default)]
+    seam_proof_sha256: Option<String>,
+}
 #[derive(Deserialize)]
 struct Construction {
     schema: String,
@@ -113,6 +143,8 @@ struct Construction {
     occupied_intervals: Option<Vec<Occupancy>>,
     #[serde(default)]
     breakpoint_reviews: Vec<breakpoints::Review>,
+    #[serde(default)]
+    placement_trims: Vec<PlacementTrim>,
     primary_fallback: Option<PrimaryFallback>,
     selector_identity: String,
     searches: BTreeMap<String, Search>,
@@ -127,6 +159,9 @@ struct Selection {
 
 fn invalid<T>(message: impl std::fmt::Display) -> Result<T> {
     grt_err("INVALID_Q0_SELECTION", message)
+}
+fn lowercase_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 fn decode<T: serde::de::DeserializeOwned>(root: &Path, relative: &str) -> Result<T> {
     serde_json::from_value(read_json(root, relative)?)
@@ -250,6 +285,56 @@ pub(super) fn card_key(
 }
 
 type RootKey = (String, String, String, String);
+type TrimIndex<'a> = HashSet<(&'a str, &'a Source, Span, &'a str)>;
+
+fn index_trims<'a>(
+    construction: &'a Construction,
+    sources: &HashMap<(String, String), String>,
+    cuts: &breakpoints::Fences,
+    initial_datasets: &HashSet<String>,
+) -> Result<TrimIndex<'a>> {
+    let mut trims = TrimIndex::new();
+    for trim in &construction.placement_trims {
+        let key = trim.source.key();
+        let length = sources.get(&key).ok_or_else(|| grt_anyhow("INVALID_Q0_SELECTION", "unknown trim source"))?.len();
+        let edges = cuts.get(&key).map_or(&[][..], Vec::as_slice);
+        let parent = trim.parent_domain.check(length)?;
+        let domain = trim.trimmed_domain.check(length)?;
+        if !initial_datasets.contains(&trim.source.dataset)
+            || !construction.searches.contains_key(&trim.chromosome)
+            || !matches!(trim.strand.as_str(), "+" | "-")
+            || !parent.is_arm(length, edges)
+            || !parent.contains(domain) || domain == parent
+            || trim.reason.trim().is_empty()
+            || trim.seam_proof_sha256.as_deref().is_some_and(|s| !lowercase_sha256(s))
+            || !trims.insert((&trim.chromosome, &trim.source, domain, &trim.strand))
+        {
+            return invalid("invalid or duplicate placement trim");
+        }
+    }
+    Ok(trims)
+}
+
+fn validate_placement(
+    chromosome: &str,
+    slice: &Slice,
+    length: usize,
+    edges: &[[usize; 2]],
+    trims: &TrimIndex<'_>,
+) -> Result<()> {
+    let (chr, ds, q, start, end, strand): (&str, &str, &str, usize, usize, &str) =
+        Deserialize::deserialize(&slice.placement_id)
+            .map_err(|e| grt_anyhow("INVALID_Q0_SELECTION", format!("invalid placement identity: {e}")))?;
+    let domain = Span { start, end }.check(length)?;
+    if chr != chromosome || ds != slice.source.dataset || q != slice.source.contig
+        || strand != slice.orientation || !domain.contains(slice.interval)
+        || !(domain.is_arm(length, edges) || trims.contains(&(chr, &slice.source, domain, strand)))
+    {
+        return invalid("slice outside placement or unattested placement domain");
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Q0Proof {
     roots: HashMap<RootKey, Vec<(Span, HashSet<String>)>>,
@@ -264,18 +349,17 @@ pub(super) fn validate_q0(
 ) -> Result<Q0Proof> {
     let freeze: Freeze = decode(root, FREEZE)?;
     let selection: Selection = decode(root, SELECTION)?;
-    let new = freeze.schema == "lgz_q0_donor_freeze_v3";
-    let backbone = match selection.construction.schema.as_str() {
-        "lgz_q0_dataset_backbone_v2"
-            if new && selection.construction.selector_identity == "cgat-coverage-backbone-v3" =>
-        {
-            true
-        }
-        "lgz_q0_dataset_backbone_v1" if !new => true,
-        "lgz_q0_construction_v1" if !new => false,
+    let construction = &selection.construction;
+    let (backbone, fenced, supports_trims) = match (
+        freeze.schema.as_str(), construction.schema.as_str(), construction.selector_identity.as_str(),
+    ) {
+        ("lgz_q0_donor_freeze_v4", "lgz_q0_dataset_backbone_v3", "cgat-coverage-backbone-v4") => (true, true, true),
+        ("lgz_q0_donor_freeze_v3", "lgz_q0_dataset_backbone_v2", "cgat-coverage-backbone-v3") => (true, true, false),
+        ("lgz_q0_donor_freeze_v2", "lgz_q0_dataset_backbone_v1", _) => (true, false, false),
+        ("lgz_q0_donor_freeze_v2", "lgz_q0_construction_v1", _) => (false, false, false),
         _ => return invalid("unknown or mismatched q0 construction"),
     };
-    if (!new && freeze.schema != "lgz_q0_donor_freeze_v2")
+    if (!supports_trims && !construction.placement_trims.is_empty())
         || freeze.package_schema_version
             != field(one_row(tables, "metadata/package.tsv")?, "schema_version")?
         || selection.schema != "lgz_q0_selection_artifact_v1"
@@ -361,6 +445,8 @@ pub(super) fn validate_q0(
     {
         return invalid("q0 source FASTA inventory differs from locked recipe datasets");
     }
+    let cuts = breakpoints::bound_fences(fenced, root, tables, sources, &freeze, &selection)?;
+    let trims = index_trims(construction, sources, &cuts, &initial_datasets)?;
 
     let q_rows = &table(tables, "metadata/grt_q_segments.tsv")?.rows;
     let actual_q0 = q_rows
@@ -398,12 +484,15 @@ pub(super) fn validate_q0(
                 .ok_or_else(|| grt_anyhow("INVALID_Q0_SELECTION", "unknown selected q0 source"))?;
             let span = slice.interval.check(sequence.len())?;
             orientation(&slice.orientation, "q0 selected orientation")?;
-            occupied.entry(slice.source.key()).or_default().push(span);
-            if (backbone && !slice.placement_id.is_array())
+            if fenced {
+                let edges = cuts.get(&slice.source.key()).map_or(&[][..], Vec::as_slice);
+                validate_placement(chr, slice, sequence.len(), edges, &trims)?;
+            } else if (backbone && !slice.placement_id.is_array())
                 || (!backbone && !slice.placement_id.is_string())
             {
                 return invalid("invalid versioned q0 placement identity");
             }
+            occupied.entry(slice.source.key()).or_default().push(span);
             let segment_id = stable_id(
                 "q0-source",
                 &json!([
@@ -574,9 +663,8 @@ pub(super) fn validate_q0(
     for spans in occupied.values_mut() {
         unique_spans(spans)?;
     }
-    let cuts = breakpoints::bound_fences(new, root, tables, sources, &freeze, &selection)?;
     let mut declared = HashMap::new();
-    if new {
+    if fenced {
         let rows = selection
             .construction
             .occupied_intervals
@@ -606,7 +694,7 @@ pub(super) fn validate_q0(
         let domain = informative(sequence);
         let atomic = occupied.remove(&key).unwrap_or_default();
         let edges = cuts.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-        if frozen.forbidden_edges.as_deref() != new.then_some(edges)
+        if frozen.forbidden_edges.as_deref() != fenced.then_some(edges)
             || edges.windows(2).any(|x| x[0][1] >= x[1][0])
             || edges.iter().any(|&[a, b]| {
                 a == 0
@@ -618,11 +706,20 @@ pub(super) fn validate_q0(
             return invalid("invalid frozen forbidden junction");
         }
         let used = merge(atomic);
-        if new && declared.remove(&key).unwrap_or_default() != used {
+        if fenced && declared.remove(&key).unwrap_or_default() != used {
             return invalid("selection occupancy differs from selected slices");
         }
 
         let mut available = subtract(&domain, &used);
+        if let Some(exclusions) = &frozen.donor_exclusions {
+            if !supports_trims || exclusions.windows(2).any(|w| w[0].end > w[1].start) {
+                return invalid("unsupported, unsorted or overlapping donor exclusions");
+            }
+            for span in exclusions {
+                span.check(sequence.len())?;
+            }
+            available = subtract(&available, exclusions);
+        }
         for &[a, b] in edges {
             available = available
                 .into_iter()
@@ -1154,5 +1251,825 @@ mod tests {
         );
         assert!(unique_spans(&mut [Span { start: 0, end: 5 }, Span { start: 4, end: 8 }]).is_err());
         assert!(unique_spans(&mut [Span { start: 0, end: 5 }, Span { start: 5, end: 8 }]).is_ok());
+    }
+
+    struct V4Fixture {
+        dir: tempfile::TempDir,
+        tables: HashMap<&'static str, TsvTable>,
+        sources: HashMap<(String, String), String>,
+        assignments: HashMap<(String, String), HashSet<String>>,
+    }
+
+    fn tsv_row(pairs: &[(&str, &str)]) -> TsvRow {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    fn build_v4_fixture(
+        freeze_schema: &str,
+        construction_schema: &str,
+        selector_identity: &str,
+        placement_id: Value,
+        slice_span: Span,
+        placement_trims: Value,
+        donor_exclusions: Option<Value>,
+        available: Value,
+        certificate: Value,
+        breakpoint_reviews: Value,
+        forbidden_edges: Value,
+    ) -> V4Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ref_fa = ">chr1\nACGT\n>chr2\nACGT\n";
+        let ds1_seq = "A".repeat(100_000);
+        let ds2_seq = "C".repeat(10_000);
+        let ds3_seq = "G".repeat(10_000);
+        let ds1_fa = format!(">ptg12\n{ds1_seq}\n");
+        let ds2_fa = format!(">vk_l\n{ds2_seq}\n>vk_r\n{ds2_seq}\n");
+        let ds3_fa = format!(">fl_l\n{ds3_seq}\n>fl_r\n{ds3_seq}\n");
+        let paf_bytes = b"ptg12\t100000\t0\t100000\t+\tchr1\t100000\t0\t100000\t100000\t100000\t60\n";
+        let paf_sha = sha256_bytes(paf_bytes);
+
+        let files: Vec<(&str, Vec<u8>)> = vec![
+            ("data/reference/ref.fa", ref_fa.as_bytes().to_vec()),
+            ("data/datasets/DS1.fa", ds1_fa.into_bytes()),
+            ("data/datasets/DS2.fa", ds2_fa.into_bytes()),
+            ("data/datasets/DS3.fa", ds3_fa.into_bytes()),
+            ("runs/ds1.paf", paf_bytes.to_vec()),
+            ("grt/q/q0.fa", b">chr1\nACGT\n".to_vec()),
+            ("grt/donors/d0.fa", b">m1\nACGT\n".to_vec()),
+            ("grt/donors/d0.manifest.tsv", b"hdr\n".to_vec()),
+            ("metadata/grt_recipe.tsv", b"hdr\n".to_vec()),
+            ("metadata/grt_contig_roles.tsv", b"hdr\n".to_vec()),
+            ("metadata/grt_donor_sets.tsv", b"hdr\n".to_vec()),
+            ("metadata/grt_donor_members.tsv", b"hdr\n".to_vec()),
+            ("metadata/grt_donor_fragments.tsv", b"hdr\n".to_vec()),
+            ("metadata/grt_contig_quality.tsv", b"hdr\n".to_vec()),
+            ("metadata/grt_telomere_rules.tsv", b"hdr\n".to_vec()),
+        ];
+        for (rel, bytes) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        let seg_id = stable_id(
+            "q0-source",
+            &json!(["chr1", 0, placement_id, slice_span.start, slice_span.end, "+"]),
+        )
+        .unwrap();
+        let ev_id = stable_id("ev-q0-selection", &json!([seg_id, selector_identity])).unwrap();
+        let ev_json = canonical(&vec![ev_id.clone()]).unwrap();
+
+        let selection = json!({
+            "schema": "lgz_q0_selection_artifact_v1",
+            "artifact_hashes": { "runs/ds1.paf": paf_sha },
+            "construction": {
+                "schema": construction_schema,
+                "selector_identity": selector_identity,
+                "certificate": certificate,
+                "breakpoint_reviews": breakpoint_reviews,
+                "placement_trims": placement_trims,
+                "occupied_intervals": [
+                    {
+                        "source": {"dataset": "DS1", "contig": "ptg12"},
+                        "intervals": [{"start": slice_span.start, "end": slice_span.end}]
+                    }
+                ],
+                "searches": {
+                    "chr1": {
+                        "path": {
+                            "slices": [
+                                {
+                                    "source": {"dataset": "DS1", "contig": "ptg12"},
+                                    "interval": {"start": slice_span.start, "end": slice_span.end},
+                                    "orientation": "+",
+                                    "placement_id": placement_id
+                                }
+                            ],
+                            "joins": []
+                        }
+                    },
+                    "chr2": {"path": null}
+                },
+                "evidence": {
+                    "DS1": {"artifact": "runs/ds1.paf"}
+                }
+            }
+        });
+        std::fs::write(
+            root.join(SELECTION),
+            serde_json::to_vec_pretty(&selection).unwrap(),
+        )
+        .unwrap();
+
+        let mut ds1_frozen = json!({
+            "source": {"dataset": "DS1", "contig": "ptg12"},
+            "length": 100_000,
+            "occupied": [{"start": slice_span.start, "end": slice_span.end}],
+            "available": available,
+            "informative_intervals": [{"start": 0, "end": 100_000}],
+            "forbidden_edges": forbidden_edges
+        });
+        if let Some(exclusions) = donor_exclusions {
+            ds1_frozen["donor_exclusions"] = exclusions;
+        }
+        let empty_avail = json!([{"start": 0, "end": 10_000}]);
+        let freeze = json!({
+            "schema": freeze_schema,
+            "package_schema_version": "4",
+            "selection": SELECTION,
+            "artifacts": {
+                SELECTION: "0".repeat(64),
+                "grt/q/q0.fa": "0".repeat(64),
+                "metadata/grt_recipe.tsv": "0".repeat(64),
+                "metadata/grt_contig_roles.tsv": "0".repeat(64),
+                "metadata/grt_donor_sets.tsv": "0".repeat(64),
+                "metadata/grt_donor_members.tsv": "0".repeat(64),
+                "metadata/grt_donor_fragments.tsv": "0".repeat(64),
+                "metadata/grt_contig_quality.tsv": "0".repeat(64),
+                "metadata/grt_telomere_rules.tsv": "0".repeat(64),
+                "grt/donors/d0.fa": "0".repeat(64),
+                "grt/donors/d0.manifest.tsv": "0".repeat(64)
+            },
+            "primary_fallback_dataset": null,
+            "source_fastas": {
+                "DS1": "data/datasets/DS1.fa",
+                "DS2": "data/datasets/DS2.fa",
+                "DS3": "data/datasets/DS3.fa"
+            },
+            "sources": [
+                ds1_frozen,
+                {
+                    "source": {"dataset": "DS2", "contig": "vk_l"},
+                    "length": 10_000,
+                    "occupied": [],
+                    "available": empty_avail,
+                    "informative_intervals": [{"start": 0, "end": 10_000}],
+                    "forbidden_edges": []
+                },
+                {
+                    "source": {"dataset": "DS2", "contig": "vk_r"},
+                    "length": 10_000,
+                    "occupied": [],
+                    "available": empty_avail,
+                    "informative_intervals": [{"start": 0, "end": 10_000}],
+                    "forbidden_edges": []
+                },
+                {
+                    "source": {"dataset": "DS3", "contig": "fl_l"},
+                    "length": 10_000,
+                    "occupied": [],
+                    "available": empty_avail,
+                    "informative_intervals": [{"start": 0, "end": 10_000}],
+                    "forbidden_edges": []
+                },
+                {
+                    "source": {"dataset": "DS3", "contig": "fl_r"},
+                    "length": 10_000,
+                    "occupied": [],
+                    "available": empty_avail,
+                    "informative_intervals": [{"start": 0, "end": 10_000}],
+                    "forbidden_edges": []
+                }
+            ],
+            "members": [
+                {
+                    "donor_set_id": "d0",
+                    "member_id": "m1",
+                    "source": {"dataset": "DS1", "contig": "ptg12"},
+                    "available_member_intervals": available
+                }
+            ]
+        });
+        std::fs::write(
+            root.join(FREEZE),
+            serde_json::to_vec_pretty(&freeze).unwrap(),
+        )
+        .unwrap();
+
+        let mut tables: HashMap<&'static str, TsvTable> = HashMap::new();
+        tables.insert(
+            "metadata/package.tsv",
+            TsvTable {
+                rows: vec![tsv_row(&[("schema_version", "4")])],
+            },
+        );
+        tables.insert(
+            "metadata/reference.tsv",
+            TsvTable {
+                rows: vec![tsv_row(&[("fasta_relpath", "data/reference/ref.fa")])],
+            },
+        );
+        tables.insert(
+            "metadata/grt_recipe.tsv",
+            TsvTable {
+                rows: vec![tsv_row(&[
+                    ("primary_dataset", "DS1"),
+                    ("support_datasets_json", r#"["DS2","DS3"]"#),
+                ])],
+            },
+        );
+        tables.insert(
+            "metadata/datasets.tsv",
+            TsvTable {
+                rows: vec![
+                    tsv_row(&[
+                        ("dataset_name", "DS1"),
+                        ("fasta_relpath", "data/datasets/DS1.fa"),
+                    ]),
+                    tsv_row(&[
+                        ("dataset_name", "DS2"),
+                        ("fasta_relpath", "data/datasets/DS2.fa"),
+                    ]),
+                    tsv_row(&[
+                        ("dataset_name", "DS3"),
+                        ("fasta_relpath", "data/datasets/DS3.fa"),
+                    ]),
+                ],
+            },
+        );
+        tables.insert(
+            "metadata/grt_donor_sets.tsv",
+            TsvTable {
+                rows: vec![tsv_row(&[
+                    ("fasta_relpath", "grt/donors/d0.fa"),
+                    ("manifest_relpath", "grt/donors/d0.manifest.tsv"),
+                ])],
+            },
+        );
+        tables.insert(
+            "metadata/grt_donor_members.tsv",
+            TsvTable {
+                rows: vec![tsv_row(&[
+                    ("donor_set_id", "d0"),
+                    ("member_id", "m1"),
+                    ("dataset_name", "DS1"),
+                    ("contig_name", "ptg12"),
+                    ("source_start", "1"),
+                    ("source_end", "100000"),
+                    ("orientation", "+"),
+                ])],
+            },
+        );
+        let q_len = (slice_span.end - slice_span.start).to_string();
+        let src_start = (slice_span.start + 1).to_string();
+        let src_end = slice_span.end.to_string();
+        tables.insert(
+            "metadata/grt_q_segments.tsv",
+            TsvTable {
+                rows: vec![tsv_row(&[
+                    ("q_version", "q0"),
+                    ("chr", "chr1"),
+                    ("segment_id", &seg_id),
+                    ("segment_kind", "source"),
+                    ("q_start", "1"),
+                    ("q_end", &q_len),
+                    ("dataset_name", "DS1"),
+                    ("contig_name", "ptg12"),
+                    ("source_start", &src_start),
+                    ("source_end", &src_end),
+                    ("orientation", "+"),
+                    ("source_card_key", "DS1:ptg12:chr1:normal"),
+                    ("evidence_ids_json", &ev_json),
+                ])],
+            },
+        );
+        tables.insert(
+            "metadata/grt_evidence_registry.tsv",
+            TsvTable {
+                rows: vec![tsv_row(&[
+                    ("evidence_id", &ev_id),
+                    ("stage", "q0_construction"),
+                    ("evidence_type", "q0_path_selection"),
+                    ("status", "accepted"),
+                    ("coordinate_system", "source_0_based_half_open"),
+                    ("projection_status", "projected"),
+                    ("q_version", "q0"),
+                    ("query_artifact_relpath", "data/datasets/DS1.fa"),
+                    ("raw_artifact_relpath", SELECTION),
+                    ("source_dataset", "DS1"),
+                    ("source_contig", "ptg12"),
+                    ("target_chr", "chr1"),
+                    ("orientation", "+"),
+                    ("source_start", &src_start),
+                    ("source_end", &src_end),
+                ])],
+            },
+        );
+
+        let mut sources = HashMap::new();
+        sources.insert(("DS1".into(), "ptg12".into()), ds1_seq);
+        sources.insert(("DS2".into(), "vk_l".into()), ds2_seq.clone());
+        sources.insert(("DS2".into(), "vk_r".into()), ds2_seq);
+        sources.insert(("DS3".into(), "fl_l".into()), ds3_seq.clone());
+        sources.insert(("DS3".into(), "fl_r".into()), ds3_seq);
+
+        let mut assignments = HashMap::new();
+        assignments.insert(
+            ("DS1".into(), "ptg12".into()),
+            HashSet::from(["chr1".to_string()]),
+        );
+
+        V4Fixture {
+            dir,
+            tables,
+            sources,
+            assignments,
+        }
+    }
+
+    #[test]
+    fn v3_v4_schema_accepts_attested_placement_trims_and_donor_exclusions() {
+        // Uncut source 0..100_000 trimmed to 0..40_000 (occupied), plus donor_exclusions [40_000..60_000, 80_000..90_000]
+        // leaves available [60_000..80_000, 90_000..100_000].
+        let fx = build_v4_fixture(
+            "lgz_q0_donor_freeze_v4",
+            "lgz_q0_dataset_backbone_v3",
+            "cgat-coverage-backbone-v4",
+            json!(["chr1", "DS1", "ptg12", 0, 40_000, "+"]),
+            Span {
+                start: 0,
+                end: 40_000,
+            },
+            json!([
+                {
+                    "chromosome": "chr1",
+                    "dataset": "DS1",
+                    "contig": "ptg12",
+                    "strand": "+",
+                    "parent_domain": {"start": 0, "end": 100_000},
+                    "trimmed_domain": {"start": 0, "end": 40_000},
+                    "reason": "hybrid_span_replacement_prefix",
+                    "seam_proof_sha256": "a".repeat(64)
+                }
+            ]),
+            Some(json!([
+                {"start": 40_000, "end": 60_000},
+                {"start": 80_000, "end": 90_000}
+            ])),
+            json!([
+                {"start": 60_000, "end": 80_000},
+                {"start": 90_000, "end": 100_000}
+            ]),
+            Value::Null,
+            json!([]),
+            json!([]),
+        );
+        validate_q0(
+            fx.dir.path(),
+            &fx.tables,
+            &fx.sources,
+            &fx.assignments,
+            &["q0"],
+        )
+        .unwrap();
+
+        // Optional seam_proof_sha256 may also be omitted or explicit null.
+        for seam in [None, Some(Value::Null)] {
+            let mut trim = json!({
+                "chromosome": "chr1",
+                "dataset": "DS1",
+                "contig": "ptg12",
+                "strand": "+",
+                "parent_domain": {"start": 0, "end": 100_000},
+                "trimmed_domain": {"start": 0, "end": 40_000},
+                "reason": "hybrid_span_replacement_prefix"
+            });
+            if let Some(val) = seam {
+                trim["seam_proof_sha256"] = val;
+            }
+            let fx2 = build_v4_fixture(
+                "lgz_q0_donor_freeze_v4",
+                "lgz_q0_dataset_backbone_v3",
+                "cgat-coverage-backbone-v4",
+                json!(["chr1", "DS1", "ptg12", 0, 40_000, "+"]),
+                Span {
+                    start: 0,
+                    end: 40_000,
+                },
+                json!([trim]),
+                Some(json!([{"start": 50_000, "end": 70_000}])),
+                json!([
+                    {"start": 40_000, "end": 50_000},
+                    {"start": 70_000, "end": 100_000}
+                ]),
+                Value::Null,
+                json!([]),
+                json!([]),
+            );
+            validate_q0(
+                fx2.dir.path(),
+                &fx2.tables,
+                &fx2.sources,
+                &fx2.assignments,
+                &["q0"],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn v3_v4_schema_rejects_unattested_domains_bad_trims_and_tampered_exclusions() {
+        // 1. Unattested partial placement domain (placement_trims empty) -> rejected!
+        let unattested = build_v4_fixture(
+            "lgz_q0_donor_freeze_v4",
+            "lgz_q0_dataset_backbone_v3",
+            "cgat-coverage-backbone-v4",
+            json!(["chr1", "DS1", "ptg12", 0, 40_000, "+"]),
+            Span {
+                start: 0,
+                end: 40_000,
+            },
+            json!([]),
+            None,
+            json!([{"start": 40_000, "end": 100_000}]),
+            Value::Null,
+            json!([]),
+            json!([]),
+        );
+        let err = validate_q0(
+            unattested.dir.path(),
+            &unattested.tables,
+            &unattested.sources,
+            &unattested.assignments,
+            &["q0"],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("unattested placement domain"), "{err}");
+
+        // 2. Out-of-bounds / non-strict / bad-seam / empty-reason / wrong-parent PlacementTrim -> rejected!
+        let bad_trims = [
+            // trimmed_domain == parent_domain (not strictly contained)
+            json!({
+                "chromosome": "chr1", "dataset": "DS1", "contig": "ptg12", "strand": "+",
+                "parent_domain": {"start": 0, "end": 100_000},
+                "trimmed_domain": {"start": 0, "end": 100_000},
+                "reason": "equal"
+            }),
+            // trimmed_domain exceeds length
+            json!({
+                "chromosome": "chr1", "dataset": "DS1", "contig": "ptg12", "strand": "+",
+                "parent_domain": {"start": 0, "end": 100_000},
+                "trimmed_domain": {"start": 0, "end": 120_000},
+                "reason": "oob"
+            }),
+            // parent_domain is not an uncut/certified arm
+            json!({
+                "chromosome": "chr1", "dataset": "DS1", "contig": "ptg12", "strand": "+",
+                "parent_domain": {"start": 0, "end": 80_000},
+                "trimmed_domain": {"start": 0, "end": 40_000},
+                "reason": "partial_parent"
+            }),
+            // uppercase hex in seam_proof_sha256
+            json!({
+                "chromosome": "chr1", "dataset": "DS1", "contig": "ptg12", "strand": "+",
+                "parent_domain": {"start": 0, "end": 100_000},
+                "trimmed_domain": {"start": 0, "end": 40_000},
+                "reason": "bad_hex",
+                "seam_proof_sha256": "A".repeat(64)
+            }),
+            // blank reason
+            json!({
+                "chromosome": "chr1", "dataset": "DS1", "contig": "ptg12", "strand": "+",
+                "parent_domain": {"start": 0, "end": 100_000},
+                "trimmed_domain": {"start": 0, "end": 40_000},
+                "reason": "   "
+            }),
+            // invalid strand
+            json!({
+                "chromosome": "chr1", "dataset": "DS1", "contig": "ptg12", "strand": "?",
+                "parent_domain": {"start": 0, "end": 100_000},
+                "trimmed_domain": {"start": 0, "end": 40_000},
+                "reason": "bad_strand"
+            }),
+            // trim attested on "-" strand while slice uses "+" strand
+            json!({
+                "chromosome": "chr1", "dataset": "DS1", "contig": "ptg12", "strand": "-",
+                "parent_domain": {"start": 0, "end": 100_000},
+                "trimmed_domain": {"start": 0, "end": 40_000},
+                "reason": "wrong_strand"
+            }),
+        ];
+        for bad in bad_trims {
+            let fx = build_v4_fixture(
+                "lgz_q0_donor_freeze_v4",
+                "lgz_q0_dataset_backbone_v3",
+                "cgat-coverage-backbone-v4",
+                json!(["chr1", "DS1", "ptg12", 0, 40_000, "+"]),
+                Span {
+                    start: 0,
+                    end: 40_000,
+                },
+                json!([bad]),
+                None,
+                json!([{"start": 40_000, "end": 100_000}]),
+                Value::Null,
+                json!([]),
+                json!([]),
+            );
+            assert!(
+                validate_q0(
+                    fx.dir.path(),
+                    &fx.tables,
+                    &fx.sources,
+                    &fx.assignments,
+                    &["q0"],
+                )
+                .is_err()
+            );
+        }
+
+        // 3. Tampered available intervals ignoring donor_exclusions -> rejected!
+        let tampered_avail = build_v4_fixture(
+            "lgz_q0_donor_freeze_v4",
+            "lgz_q0_dataset_backbone_v3",
+            "cgat-coverage-backbone-v4",
+            json!(["chr1", "DS1", "ptg12", 0, 40_000, "+"]),
+            Span {
+                start: 0,
+                end: 40_000,
+            },
+            json!([{
+                "chromosome": "chr1", "dataset": "DS1", "contig": "ptg12", "strand": "+",
+                "parent_domain": {"start": 0, "end": 100_000},
+                "trimmed_domain": {"start": 0, "end": 40_000},
+                "reason": "hybrid_span_replacement_prefix"
+            }]),
+            Some(json!([{"start": 50_000, "end": 70_000}])),
+            json!([{"start": 40_000, "end": 100_000}]), // forgot to subtract 50k..70k
+            Value::Null,
+            json!([]),
+            json!([]),
+        );
+        let err = validate_q0(
+            tampered_avail.dir.path(),
+            &tampered_avail.tables,
+            &tampered_avail.sources,
+            &tampered_avail.assignments,
+            &["q0"],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("availability"), "{err}");
+
+        // 4. Unsorted, overlapping, and out-of-bounds donor_exclusions -> rejected!
+        for bad_exclusions in [
+            json!([{"start": 60_000, "end": 70_000}, {"start": 40_000, "end": 50_000}]),
+            json!([{"start": 45_000, "end": 60_000}, {"start": 55_000, "end": 70_000}]),
+            json!([{"start": 90_000, "end": 100_001}]),
+            json!([{"start": 50_000, "end": 50_000}]),
+        ] {
+            let fx = build_v4_fixture(
+                "lgz_q0_donor_freeze_v4",
+                "lgz_q0_dataset_backbone_v3",
+                "cgat-coverage-backbone-v4",
+                json!(["chr1", "DS1", "ptg12", 0, 100_000, "+"]),
+                Span {
+                    start: 0,
+                    end: 40_000,
+                },
+                json!([]),
+                Some(bad_exclusions),
+                json!([{"start": 40_000, "end": 100_000}]),
+                Value::Null,
+                json!([]),
+                json!([]),
+            );
+            assert!(
+                validate_q0(
+                    fx.dir.path(),
+                    &fx.tables,
+                    &fx.sources,
+                    &fx.assignments,
+                    &["q0"],
+                )
+                .is_err()
+            );
+        }
+
+        // 5. Legacy v3 freeze/v2 backbone rejects placement_trims and donor_exclusions, and rejects mismatched schema pair!
+        let legacy_with_trim = build_v4_fixture(
+            "lgz_q0_donor_freeze_v3",
+            "lgz_q0_dataset_backbone_v2",
+            "cgat-coverage-backbone-v3",
+            json!(["chr1", "DS1", "ptg12", 0, 40_000, "+"]),
+            Span {
+                start: 0,
+                end: 40_000,
+            },
+            json!([{
+                "chromosome": "chr1", "dataset": "DS1", "contig": "ptg12", "strand": "+",
+                "parent_domain": {"start": 0, "end": 100_000},
+                "trimmed_domain": {"start": 0, "end": 40_000},
+                "reason": "not_allowed_in_v3"
+            }]),
+            None,
+            json!([{"start": 40_000, "end": 100_000}]),
+            Value::Null,
+            json!([]),
+            json!([]),
+        );
+        assert!(
+            validate_q0(
+                legacy_with_trim.dir.path(),
+                &legacy_with_trim.tables,
+                &legacy_with_trim.sources,
+                &legacy_with_trim.assignments,
+                &["q0"],
+            )
+            .is_err()
+        );
+
+        let legacy_with_excl = build_v4_fixture(
+            "lgz_q0_donor_freeze_v3",
+            "lgz_q0_dataset_backbone_v2",
+            "cgat-coverage-backbone-v3",
+            json!(["chr1", "DS1", "ptg12", 0, 100_000, "+"]),
+            Span {
+                start: 0,
+                end: 40_000,
+            },
+            json!([]),
+            Some(json!([{"start": 50_000, "end": 60_000}])),
+            json!([
+                {"start": 40_000, "end": 50_000},
+                {"start": 60_000, "end": 100_000}
+            ]),
+            Value::Null,
+            json!([]),
+            json!([]),
+        );
+        assert!(
+            validate_q0(
+                legacy_with_excl.dir.path(),
+                &legacy_with_excl.tables,
+                &legacy_with_excl.sources,
+                &legacy_with_excl.assignments,
+                &["q0"],
+            )
+            .is_err()
+        );
+
+        let mismatched_schema = build_v4_fixture(
+            "lgz_q0_donor_freeze_v4",
+            "lgz_q0_dataset_backbone_v2",
+            "cgat-coverage-backbone-v3",
+            json!(["chr1", "DS1", "ptg12", 0, 100_000, "+"]),
+            Span {
+                start: 0,
+                end: 100_000,
+            },
+            json!([]),
+            None,
+            json!([]),
+            Value::Null,
+            json!([]),
+            json!([]),
+        );
+        assert!(
+            validate_q0(
+                mismatched_schema.dir.path(),
+                &mismatched_schema.tables,
+                &mismatched_schema.sources,
+                &mismatched_schema.assignments,
+                &["q0"],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn v4_combines_certified_fences_arm_trim_and_donor_exclusions() {
+        // Certify a raw_read_first_evidence_v1 fence [50_000, 52_000] on ptg12 (len 100_000).
+        // Certified arms are [0, 50_000] and [52_000, 100_000].
+        // Trim left arm [0, 50_000] -> [0, 30_000] (occupied), exclude [35_000, 45_000] and [70_000, 80_000].
+        // Expected available = [30_000..35_000, 45_000..50_000, 52_000..70_000, 80_000..100_000].
+        let ref_fa = ">chr1\nACGT\n>chr2\nACGT\n";
+        let ds1_fa = format!(">ptg12\n{}\n", "A".repeat(100_000));
+        let paf_bytes = b"ptg12\t100000\t0\t100000\t+\tchr1\t100000\t0\t100000\t100000\t100000\t60\n";
+        let cut_j = json!({
+            "dataset": "DS1",
+            "contig": "ptg12",
+            "source_fasta_sha256": sha256_bytes(ds1_fa.as_bytes()),
+            "paf_sha256": sha256_bytes(paf_bytes),
+            "admission": "raw_read_first_evidence_v1",
+            "left": {"target": "chr1", "strand": "+", "edge": 50_000},
+            "right": {"target": "chr2", "strand": "+", "edge": 52_000},
+            "shared_junction": true,
+            "opposing_assemblies": [],
+            "assay": {
+                "libraries": ["a".repeat(64)],
+                "evidence_sha256": "c".repeat(64),
+                "powered": true,
+                "credible_spans": 0,
+                "left_controls": 6,
+                "right_controls": 7,
+                "left_alternative": 4,
+                "right_alternative": 3
+            }
+        });
+        let cert = json!({
+            "schema": "lgz_q0_reviewed_breakpoints_v1",
+            "reference_sha256": sha256_bytes(ref_fa.as_bytes()),
+            "junctions": [cut_j]
+        });
+        let reviews = json!([
+            {
+                "dataset": "DS1",
+                "contig": "ptg12",
+                "status": "certified_misjoin",
+                "junctions": [cut_j]
+            }
+        ]);
+        let fx = build_v4_fixture(
+            "lgz_q0_donor_freeze_v4",
+            "lgz_q0_dataset_backbone_v3",
+            "cgat-coverage-backbone-v4",
+            json!(["chr1", "DS1", "ptg12", 0, 30_000, "+"]),
+            Span {
+                start: 0,
+                end: 30_000,
+            },
+            json!([
+                {
+                    "chromosome": "chr1",
+                    "dataset": "DS1",
+                    "contig": "ptg12",
+                    "strand": "+",
+                    "parent_domain": {"start": 0, "end": 50_000},
+                    "trimmed_domain": {"start": 0, "end": 30_000},
+                    "reason": "certified_arm_prefix_trim",
+                    "seam_proof_sha256": "b".repeat(64)
+                }
+            ]),
+            Some(json!([
+                {"start": 35_000, "end": 45_000},
+                {"start": 70_000, "end": 80_000}
+            ])),
+            json!([
+                {"start": 30_000, "end": 35_000},
+                {"start": 45_000, "end": 50_000},
+                {"start": 52_000, "end": 70_000},
+                {"start": 80_000, "end": 100_000}
+            ]),
+            cert.clone(),
+            reviews.clone(),
+            json!([[50_000, 52_000]]),
+        );
+        validate_q0(
+            fx.dir.path(),
+            &fx.tables,
+            &fx.sources,
+            &fx.assignments,
+            &["q0"],
+        )
+        .unwrap();
+
+        // Using the uncut [0, 100_000] as parent_domain on a fenced contig must be rejected!
+        let bad_parent = build_v4_fixture(
+            "lgz_q0_donor_freeze_v4",
+            "lgz_q0_dataset_backbone_v3",
+            "cgat-coverage-backbone-v4",
+            json!(["chr1", "DS1", "ptg12", 0, 30_000, "+"]),
+            Span {
+                start: 0,
+                end: 30_000,
+            },
+            json!([
+                {
+                    "chromosome": "chr1",
+                    "dataset": "DS1",
+                    "contig": "ptg12",
+                    "strand": "+",
+                    "parent_domain": {"start": 0, "end": 100_000},
+                    "trimmed_domain": {"start": 0, "end": 30_000},
+                    "reason": "fenced_contig_cannot_claim_uncut_parent"
+                }
+            ]),
+            None,
+            json!([
+                {"start": 30_000, "end": 50_000},
+                {"start": 52_000, "end": 100_000}
+            ]),
+            cert,
+            reviews,
+            json!([[50_000, 52_000]]),
+        );
+        assert!(
+            validate_q0(
+                bad_parent.dir.path(),
+                &bad_parent.tables,
+                &bad_parent.sources,
+                &bad_parent.assignments,
+                &["q0"],
+            )
+            .is_err()
+        );
     }
 }
