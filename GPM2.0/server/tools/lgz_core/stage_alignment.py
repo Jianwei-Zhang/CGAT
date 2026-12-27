@@ -150,7 +150,7 @@ def _overlap_rival(ql, qr, donor, start, stop, left, right):
         if n != k:
             witnesses.append((seq[-n:], k-n) if hit is left else (seq[:n], 0))
     spaces = [(ql, len(ql)-k), (qr, 0)]
-    if k >= 5000 and min(left['mapq'], right['mapq']) == 0:
+    if min(left['mapq'], right['mapq']) == 0:
         # MQ0 hits can be wholly inside the shared unit. Also require both
         # retained outer arms to discriminate copies on Q and the donor.
         arms = [(ql[-k-2000:-k], -2000), (qr[k:k+2000], k)]
@@ -164,6 +164,12 @@ def _overlap_rival(ql, qr, donor, start, stop, left, right):
         if left['strand'] == '-':
             cut = len(window)-(stop-lo)
             window = reverse_complement(window)
+        # A lone shared unit is not evidence for either junction. Verify
+        # both 2 kb arms outward from the oriented donor boundaries.
+        if (cut < 2000 or len(window)-cut-k < 2000 or
+                not homologous(arms[0][0][::-1], window[max(0,cut-2200):cut][::-1]) or
+                not homologous(arms[1][0], window[cut+k:cut+k+2200])):
+            return True
         spaces.append((window, cut))
     return any(extra_copy(word, seq, (origin+offset,)) for word, offset in witnesses for seq, origin in spaces)
 

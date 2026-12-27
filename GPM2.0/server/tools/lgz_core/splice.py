@@ -71,7 +71,7 @@ def anchor_stats(h, query, target, at_end, *, exact=1):
     return paired, m, clean
 
 
-def homologous(tip, donor, *, strict=False):
+def homologous(tip, donor, *, strict=False, rival=False):
     """Anchored global edit distance to a bounded donor prefix (Myers bit vectors).
 
     Charge every missing base, extra base and substitution. Limiting total
@@ -89,7 +89,7 @@ def homologous(tip, donor, *, strict=False):
         budget = min(2, n * 15 // 100)
     donor = donor[:n+budget].upper()
     tip = tip.upper()
-    if len(donor) < n-budget or set(tip+donor[:n]) - set('ACGT'):
+    if len(donor) < n-budget or set(tip)-set('ACGT') or (not rival and set(donor[:n])-set('ACGT')):
         return False
     if len(donor) >= n and sum(x != y for x, y in zip(tip, donor)) <= budget:
         return True
@@ -98,9 +98,9 @@ def homologous(tip, donor, *, strict=False):
         masks[x] |= 1 << i
     positive, negative, distance, top = -1, 0, n, 1 << (n-1)
     for j, x in enumerate(donor, 1):
-        if x not in masks:
+        if x not in masks and not rival:
             return False
-        eq = masks[x]
+        eq = masks.get(x, 0)  # masked rival positions cost an edit, never a match
         vertical = eq | negative
         horizontal = (((eq & positive) + positive) ^ positive) | eq
         plus, minus = negative | ~(horizontal | positive), positive & horizontal
@@ -204,7 +204,7 @@ def extra_copy(anchor, sequence, expected=()):
             # A deletion before the first seed can place the extrapolated
             # start just inside a gap. Start from the first available base.
             start = max(0, offset)
-            region = sequence[start:start+n+n//10].lstrip('N').split('N', 1)[0]
-            if homologous(word, region):
+            region = sequence[start:start+n+n//10].lstrip('N')
+            if homologous(word, region, rival=True):
                 return True
     return False

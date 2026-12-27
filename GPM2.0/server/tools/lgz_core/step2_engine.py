@@ -2700,7 +2700,7 @@ def _compact_round(spool, gaps, guard, table, directory, name, run_id, donor_rec
                 row = _refill_evidence(candidate, gap, *context)
                 if candidate['candidate_id'] == representative['candidate_id']:
                     if candidate['outcome'] == 'accepted':
-                        if candidate['trim_left'] or candidate['trim_right']:
+                        if candidate['overlap_bp']:
                             target = candidate['input_start']-1, candidate['input_end']
                             context = candidate['source_interval_authorization'].get('retained_context')
                             if context != [list(pair) for pair in retained_context(target)]:

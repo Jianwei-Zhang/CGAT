@@ -85,6 +85,25 @@ def _unique(sequences, word):
     return found
 
 
+def _probe_slots(zone):
+    """Try the old extreme-inclusive positions first for stable replay.
+
+    Partition at their midpoints. An ineligible center can fall back within
+    its own stratum, never borrowing a second global scan from a neighbor.
+    """
+    if len(zone) <= 8:
+        yield from enumerate(zone)
+        return
+    centers = [i*(len(zone)-1)//7 for i in range(8)]
+    for center in centers:
+        yield center, zone[center]
+    bounds = [0, *((a+b)//2+1 for a,b in zip(centers, centers[1:])), len(zone)]
+    for center, start, end in zip(centers, bounds, bounds[1:]):
+        for j in range(start, end):
+            if j != center:
+                yield center, zone[j]
+
+
 def _words(locus, chrom, placements, seqs, ops):
     # Scan only concordant, reference-projected words. Cache full-reference
     # counts across arbitration and replay of the same locus.
@@ -102,10 +121,10 @@ def _words(locus, chrom, placements, seqs, ops):
     seeds = []
     for last in (False, True):
         zone = [item for item in offsets if (item[0] >= 2000) == last]
-        # One deterministic probe per stratum, including both extremes.
-        if len(zone) > 8:
-            zone = [zone[i*(len(zone)-1)//7] for i in range(8)]
-        for pos, x, y in zone:
+        chosen = set()
+        for center, (_, x, y) in _probe_slots(zone):
+            if center in chosen:
+                continue
             word = seqs[0][x:x+31]
             if word != seqs[1][y:y+31]:
                 continue
@@ -118,6 +137,7 @@ def _words(locus, chrom, placements, seqs, ops):
                 points.append(min(ends))
             if len(points) != 2 or points[0] != points[1] or locus.reference[chrom][points[0]:points[0]+31] != word:
                 continue
+            chosen.add(center)
             if any(not _unique([locus.sources[p['segment']['dataset_name'], p['segment']['contig_name']]], word)
                    for p, _ in placements):
                 continue
@@ -219,8 +239,9 @@ def insert_screen(locus, candidate, flanks):
 
     lo, hi = candidate['source_start']-1, candidate['source_end']
     chrom = candidate['chr']
-    lower = flanks[0]['placements'][0]['projected'][1]+1
-    upper = flanks[1]['placements'][0]['projected'][0]
+    left, right = (f['placements'][0] if isinstance(f, dict) else f[0]['placement'] for f in flanks)
+    lower = left['projected'][1]+1
+    upper = right['projected'][0]
     rows = [r for r in locus.alignments(candidate['source_dataset'], candidate['source_contig'])
             if r['a'] < hi and lo < r['b'] and not r['window']]
     foreign, target = [], []

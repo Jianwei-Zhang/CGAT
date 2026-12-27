@@ -377,10 +377,7 @@ def apply_round(
                 "source": source,
                 "source_card_key": source_card_key,
                 "final_path_segment_id": final_path_segment_id,
-                "replaced_source_segments": [
-                    segment for segment in slice_path(path, before_end, after_start)
-                    if segment["segment_kind"] == "source"
-                ],
+                "replaced_source_segments": removed_sources(path, before_end, after_start),
                 "candidate": candidate,
             }
             event_prototypes.append(prototype)

@@ -296,9 +296,9 @@ class EditFrame:
                     return reject('donor_interval_still_present_in_live_path')
             if any(span and source == span.source for span in sides):
                 return reject('donor_interval_still_present_in_live_path')
-            if k or target != (a, b):
+            if k:
                 reads = retained_context(target)
-            if reads and (not all(sides) or (k and self.additions[source]) or
+            if reads and (not all(sides) or self.additions[source] or
                           reads[0][0] < sides[0].query.start or reads[1][1] > sides[1].query.end):
                 return reject('refill_overlap_insufficient_retained_context')
         if context_conflict(target, reads, self.targets[chromosome], self.contexts[chromosome]):

@@ -15,6 +15,15 @@ def _require(ok, message):
 
 def current_decision_policy(stage, payload):
     """Pin executable decisions independently of the numerical alignment recipe."""
+    return _matches_decision_policy(stage, payload, REPAIR_POLICY)
+
+
+def previous_decision_policy(stage, payload):
+    """v18 used the same splice recipes but screened only gapped proofs."""
+    return _matches_decision_policy(stage, payload, dict(REPAIR_POLICY, decision_policy='repair_decisions_v18'))
+
+
+def _matches_decision_policy(stage, payload, policy):
     from ..repair_common import PATCH_CUT_POLICY, STEP1_CONTROLLER
     if not isinstance(payload, dict) or stage not in ("step1", "step2"):
         return False
@@ -32,7 +41,7 @@ def current_decision_policy(stage, payload):
                 or refill.get('ranking') != REFILL_RANKING):
             return False
         options = payload.get("correction_parameters", {})
-    return isinstance(options, dict) and options.get("source_structural_support") == REPAIR_POLICY
+    return isinstance(options, dict) and options.get("source_structural_support") == policy
 
 
 def historical_splice_policy(stage, checkpoint):
@@ -40,6 +49,8 @@ def historical_splice_policy(stage, checkpoint):
     from ..repair_common import LEGACY_PATCH_CUT_POLICY
     from ..stage_alignment import LEGACY_REFILL_ADMISSION
     payload = checkpoint.get('fingerprint_payload', {})
+    if previous_decision_policy(stage, payload):
+        return True
     if stage == 'step1':
         return payload.get('validation_parameters', {}).get('cut_policy') == LEGACY_PATCH_CUT_POLICY
     params = payload.get('refill_parameters', {})

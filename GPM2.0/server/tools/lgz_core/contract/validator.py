@@ -14,7 +14,8 @@ from .final_path import *
 from .schema import *
 from .tables import *
 from .validation_pass import ValidationPass, signature
-from .step1_ledger import checked_candidates, historical_splice_policy, validate_step1_ledger, validate_step2_receipt
+from .step1_ledger import (checked_candidates, current_decision_policy, historical_splice_policy,
+                           previous_decision_policy, validate_step1_ledger, validate_step2_receipt)
 
 
 def validate_mummer_projection(bundle_root, row, evidence_parameters, mummer_maps, cached_validate_artifact):
@@ -1569,7 +1570,7 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
         return
     require(policy['admission'] == REFILL_ADMISSION and policy['ranking'] == REFILL_RANKING,
             'invalid paired CIGAR v3 recipe')
-    from .fast import emitting_refills
+    from .fast import emitting_refills, refill_projection_path, check_refill_removal
     from ..source_intervals import retained_context, context_conflict, overlaps
     groups = defaultdict(list)
     writes, contexts = defaultdict(list), defaultdict(list)
@@ -1591,21 +1592,10 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
         require('/refill/'+name+'/' in raw and projection.parent == artifact('step2', raw).parent
                 and sha256_file(projection) == recipe['flank_projection_sha256'], 'relocated refill projection')
         doc = json.loads(projection.read_bytes())
-        path = []
-        cursor = 0
-        for seg in doc['working_q_rows']:
-            n = int(seg['q_end'])-cursor
-            require(seg['chr'] == chrom and seg['q_version'] == version and n > 0 and
-                    int(seg['q_start']) == cursor+1, 'invalid refill working path')
-            path.append(dict(segment_kind=seg['segment_kind'], length=n, dataset_name=seg['dataset_name'],
-                             contig_name=seg['contig_name'], orientation=seg['orientation'],
-                             source_start=int(seg['source_start']) if seg['source_start'] else None,
-                             source_end=int(seg['source_end']) if seg['source_end'] else None,
-                             source_card_key=seg['source_card_key'],
-                             evidence_ids=json.loads(seg['evidence_ids_json'])))
-            cursor += n
+        path = refill_projection_path(doc, chrom, version, require)
+        cursor = doc['q_length']
         work = {chrom: path_sequence(path, sources)}
-        require(doc['chr'] == chrom and cursor == len(work[chrom]) == doc['q_length'] and
+        require(cursor == len(work[chrom]) and
                 sha256_ascii(work[chrom]) == doc['q_chromosome_sha256'], 'changed refill working sequence')
         flanks, gaps, mapping = build_flanks('q1_corrected_'+name, [chrom], work)
         queries = dict(flanks)
@@ -1656,10 +1646,9 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
                 seq = reverse_complement(seq)
             require((edit['input_start'],edit['input_end'],edit['trim_left'],edit['trim_right']) == (a+1,b,l,r)
                     and sha256_ascii(seq) == edit['replacement_sequence_sha256'], 'refill edit differs from proof')
-            removed = [part for part in slice_path(path,a,b) if part['segment_kind']=='source']
-            require(removed == edit['replaced_source_segments'], 'refill removal lineage differs from working path')
+            check_refill_removal(edit, path, require)
             key = chrom, version
-            reads = retained_context((a,b)) if l or r else ()
+            reads = retained_context((a,b)) if k else ()
             require(not any(overlaps((a,b), old) for old in writes[key]) and
                     not context_conflict((a,b), reads, writes[key], contexts[key]),
                     'refill retained context consumed by another edit')
@@ -1798,6 +1787,27 @@ def _validate_v4_terminals(payload, events, evidence, members, donors, records, 
                 out[len(out)-len(suffix):] == suffix and all(
                     seq[a+i:a+min(i+1048576,b-a)] == out[len(prefix)+i:len(prefix)+min(i+1048576,b-a)]
                     for i in range(0, b-a, 1048576)), 'terminal edits do not reconstruct Q3')
+        for end in ('5prime', '3prime'):
+            before = tel.terminal_signal(seq, end, rules)['present']
+            after = tel.terminal_signal(out, end, rules)['present']
+            require((not before and after) if (chrom, end) in extensions else before == after,
+                    'terminal signal preflight failed')
+
+
+def _replay_anchor_proof(locus, candidate, role, working, bound, require, *, historical=False):
+    """Only a pinned, read-only legacy receipt may omit the v1 insert screen."""
+    chrom = candidate['chr']
+    legacy = historical and bound['schema'] == 'two_discriminating_target_flanks_v1'
+    if role == 'addition' and not legacy:
+        screen = bound.get('insert_screen') or {}
+        require(screen.get('interval') == [candidate['source_start']-1, candidate['source_end']] and
+                screen.get('target') == chrom, 'missing or relocated insert screen')
+    # Recompute the entire record, including exclusive support and the digest
+    # over all intersecting native rows, not just the locality classifier input.
+    prove = locus._prove_v1 if legacy else locus.prove
+    proof = prove(candidate, role, {chrom: working})
+    require(proof and candidate['assignment_anchor_proof'] == bound, 'invalid or relocated donor anchor proof')
+    return proof
 
 
 def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, evidence, q_records, *, publication=False, donors=None):
@@ -1901,8 +1911,9 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
         return frozen_gap_loci[chrom].get(object_id)
 
     bound_ids = set()
-    legacy_patch = historical_splice_policy('step1', cps['step1'])
-    for candidate in checked_candidates(root, cps['step1'], events.values(), require_current=publication or not legacy_patch):
+    historical_patch = historical_splice_policy('step1', cps['step1'])
+    legacy_patch = historical_patch and not previous_decision_policy('step1', cps['step1']['fingerprint_payload'])
+    for candidate in checked_candidates(root, cps['step1'], events.values(), require_current=publication or not historical_patch):
         chrom = candidate['chr']
         locus_q0 = tuple(cuts.frozen(chrom, int(candidate[k])) for k in ('target_start', 'target_end'))
         require(gap_locus(chrom, candidate['object_id']) == locus_q0,
@@ -1966,6 +1977,7 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
             require(replayed[chrom] == q1_records[chrom], 'Step1 events do not replay from frozen Q0 to Q1')
             check_step1_lineage(chrom, frozen_paths[chrom], q1_paths[chrom], edits)
     for stage in ("step1", "step2", "step3"):
+        historical = not publication and historical_splice_policy(stage, cps[stage])
         require(
             cps[stage]["fingerprint_payload"].get("assignment_policy") == policy.binding
             and cps[stage]["fingerprint_payload"].get("assignment_proof_inputs")
@@ -2075,8 +2087,9 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                     )
                     candidate["terminal_alignment"] = raw
                 if kind.endswith('_v2') and stage in ('step1', 'step2'):
-                    from .step1_ledger import current_decision_policy
-                    require(current_decision_policy(stage, cps[stage]['fingerprint_payload']),
+                    payload = cps[stage]['fingerprint_payload']
+                    require(current_decision_policy(stage, payload) or
+                            (historical and previous_decision_policy(stage, payload)),
                             'gapped proof requires matching splice decision policy')
                     refill = stage == 'step2'
                     record = next(e for e in erows if refill or e['evidence_type'] == 'patch_flank_revalidation')
@@ -2092,17 +2105,7 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                     if refill:
                         require(numbers == params['paf_lines'], 'relocated splice proof')
                     candidate['anchor_lines'] = raw
-                if kind == 'two_discriminating_target_flanks_v2':
-                    screen = bound.get('insert_screen') or {}
-                    require(screen.get('interval') == [row['source_start']-1, row['source_end']] and
-                            screen.get('target') == chrom, 'missing or relocated insert screen')
-                # Recompute the entire proof, including the native row digest
-                # and exclusive support, from the sealed full-reference PAF.
-                proof = locus.prove(candidate, role, {chrom: working})
-                require(
-                    proof and candidate["assignment_anchor_proof"] == bound,
-                    "invalid or relocated donor anchor proof",
-                )
+                proof = _replay_anchor_proof(locus, candidate, role, working, bound, require, historical=historical)
             decision = (assess_donor_v2(profile, local, target_chr=chrom, role=role, anchor_proof=proof)
                         if local is not None else assess_donor(profile, target_chr=chrom, role=role, anchor_proof=proof))
             require(
@@ -2151,14 +2154,15 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                 "accepted repair event lacks a policy decision: " + e["event_id"],
             )
             if src:
+                prefix = 'used_' if role == 'terminal_addition' else ''
                 require(
                     any(
-                        (
+                        r['assignment_decision']['role'] == role and (
                             r["chr"],
                             r["source_dataset"],
                             r["source_contig"],
-                            r.get("used_source_start", r.get("source_start")),
-                            r.get("used_source_end", r.get("source_end")),
+                            r.get(prefix+'source_start', r.get('source_start')),
+                            r.get(prefix+'source_end', r.get('source_end')),
                             r.get("orientation", src["orientation"]),
                         )
                         == (e["chr"], src["dataset"], src["contig"], src["start"], src["end"], src["orientation"])

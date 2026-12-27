@@ -698,28 +698,32 @@ class LocusEvidence:
         return results
 
     def prove(self, c, role, paths):
+        from .splice_proof import witnesses, insert_screen
         proof = self._prove_v1(c, role, paths)
         terminal = role == 'terminal_addition'
         retry = {'proof_low_identity', 'proof_nonunique_kmer', 'proof_projection'}
         if terminal:
             retry.add('proof_incomplete_flank')
-        if proof or role == 'guide' or c.get('proof_failure') not in retry:
-            return proof
-        from .splice_proof import witnesses, insert_screen
-        flanks = witnesses(self, c, paths[c['chr']], terminal)
-        if not flanks:
-            return None
-        if not terminal:
-            screen = insert_screen(self, c, flanks)
+        if not proof:
+            if role == 'guide' or c.get('proof_failure') not in retry:
+                return None
+            flanks = witnesses(self, c, paths[c['chr']], terminal)
+            if not flanks:
+                return None
+            kind = 'terminal_unique_anchor_v2' if terminal else 'two_discriminating_target_flanks_v2'
+            c.pop('proof_failure', None)
+            c['assignment_anchor_proof'] = dict(schema=kind, flanks=flanks,
+                alignment=c['terminal_alignment'] if terminal else c['anchor_lines'])
+            proof = AnchorProof(c['chr'], kind, tuple(sha256(snapshot_bytes(f)).hexdigest() for f in flanks))
+        # Both routes prove the flanks, not the intervening physical insert.
+        if role == 'addition':
+            bound = c['assignment_anchor_proof']
+            screen = insert_screen(self, c, bound['flanks'])
             if screen is None:
-                return _proof_failure(c, 'proof_v2_foreign_insert')
-        kind = 'terminal_unique_anchor_v2' if terminal else 'two_discriminating_target_flanks_v2'
-        c.pop('proof_failure', None)
-        c['assignment_anchor_proof'] = dict(schema=kind, flanks=flanks,
-            alignment=c['terminal_alignment'] if terminal else c['anchor_lines'])
-        if not terminal:
-            c['assignment_anchor_proof']['insert_screen'] = screen
-        return AnchorProof(c['chr'], kind, tuple(sha256(snapshot_bytes(f)).hexdigest() for f in flanks))
+                del c['assignment_anchor_proof']
+                return _proof_failure(c, 'proof_' + proof.kind[-2:] + '_foreign_insert')
+            bound['insert_screen'] = screen
+        return proof
 
     def _prove_v1(self, c, role, paths):
         c.pop("proof_failure", None)

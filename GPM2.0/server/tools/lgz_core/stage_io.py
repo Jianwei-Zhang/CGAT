@@ -565,6 +565,14 @@ def slice_path(path: list[dict[str, object]], start: int, end: int) -> list[dict
         fail("q path slice exceeds chromosome")
     return result
 
+def removed_sources(path, start, end):
+    """Include source-backed Ns; gap origin tags belong only to the working path."""
+    parts = [s for s in slice_path(path, start, end) if s['segment_kind'] == 'source']
+    for part in parts:
+        part.pop('origin_object_ids', None)
+    return parts
+
+
 def path_sequence(path: list[dict[str, object]], sources: dict[tuple[str, str], str]) -> str:
     return "".join(sequence_from_segment(segment, sources) for segment in path)
 
