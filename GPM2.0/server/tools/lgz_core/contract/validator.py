@@ -1620,12 +1620,13 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
             target = left['target']
             donor = donors[ds][target]
             gap = mapping[left['query']][0]
+            dataset_by_target = {t: m["dataset_name"] for (d, t), m in members.items() if d == ds}
             for hit, side in zip((left,right),'LR'):
                 require(hit['target'] == target and hit['strand'] == left['strand'] and hit['side'] == side
                         and hit['object_id'] == event['corrected_object_id'] and
                         not refill_flank_rejection(hit, queries[hit['query']], donor, strict=params['flush_required']),
                         'invalid refill cut transcript')
-                _competition([hit], observations[hit['query']])
+                _competition([hit], observations[hit['query']], dataset_by_target)
             lower, upper = (left,right) if left['strand'] == '+' else (right,left)
             span = upper['tstart'] - lower['tend']
             start, stop = sorted([lower['tend'], upper['tstart']])

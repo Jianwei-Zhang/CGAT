@@ -99,10 +99,13 @@ def _offset(row):
     return row['target'], row['strand'], edge
 
 
-def _competition(rows, observations):
+def _competition(rows, observations, dataset_by_target=None):
     groups = defaultdict(list)
+    by_dataset = defaultdict(list)
     for hit in observations:
         groups[hit['target']].append(hit)
+        ds = dataset_by_target.get(hit['target'], '') if dataset_by_target else ''
+        by_dataset[ds].append(hit)
 
     def competitive(hits):
         best = max(hits, key=lambda r: (r['block_length'], r['identity']))
@@ -110,10 +113,11 @@ def _competition(rows, observations):
                 and r['identity'] >= best['identity'] - .02}
 
     local = {target: competitive(hits) for target, hits in groups.items()}
-    global_offsets = competitive(observations)
+    dataset_offsets = {ds: competitive(hits) for ds, hits in by_dataset.items()}
     for row in rows:
+        ds = dataset_by_target.get(row['target'], '') if dataset_by_target else ''
         row['rival'] = local[row['target']] != {_offset(row)}
-        row['global_rival'] = global_offsets != {_offset(row)}
+        row['global_rival'] = dataset_offsets[ds] != {_offset(row)}
 
 
 def _reused_working_anchor(hit, gap, query, working):
@@ -412,8 +416,9 @@ def build_candidates(
                 continue
             rescue = refill_queries is not None and object_id not in blocked
             if refill_queries is not None:
+                dataset_by_target = {t: m["dataset_name"] for t, m in members_by_record.items()}
                 for side, hits in [('L', lefts), ('R', rights)]:
-                    _competition(hits, groups.get((object_id, side+'_all'), []))
+                    _competition(hits, groups.get((object_id, side+'_all'), []), dataset_by_target)
             by_target = defaultdict(list)
             prefix = table.prefix(stage, gap["chr"], object_id)
             if table.compact:

@@ -1423,8 +1423,8 @@ def _terminal_splice(candidate, row, chromosome_length, target, rules):
         return "validated_overlap_does_not_extend_terminal"
     if not _discriminating_anchor(h, query, target, left):
         return "terminal_anchor_not_discriminating"
-    if displaced and not homologous(target[:displaced][::-1] if left else target[-displaced:],
-                                    used[-2*displaced:][::-1] if left else used[:2*displaced]):
+    if displaced > 100 and not homologous(target[:displaced][::-1] if left else target[-displaced:],
+                                          used[-2*displaced:][::-1] if left else used[:2*displaced]):
         return 'terminal_displaced_tip_not_conserved'
     tip = candidate_terminal_signal(used, candidate["terminal"], rules)
     if not tip["present"]:

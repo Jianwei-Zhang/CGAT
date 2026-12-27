@@ -1088,3 +1088,46 @@ class TinyGrant(unittest.TestCase):
         self.assertEqual(errors.getvalue().count('WARNING'),1)
         for limit in [None,2<<30]:
             self.assertIsNone(mm.native_cap_error(sample._replace(limit=limit,bound=0,own=0),512<<20))
+
+    def test_extra_copy_ignores_single_ssr_seed_but_catches_tandem_copy(self):
+        from server.tools.lgz_core import splice
+        # A unique 10 kb flank carrying a 40 bp poly-A microsatellite repeated 80x
+        # across the 110 kb window must not falsely trigger extra_copy().
+        anchor = dna(4980, 311) + 'A' * 40 + dna(4980, 312)
+        flanks_l = ''.join(dna(600, 400 + i) + 'A' * 40 for i in range(40))
+        flanks_r = ''.join(dna(600, 500 + i) + 'A' * 40 for i in range(40))
+        window = flanks_l + anchor + flanks_r
+        self.assertFalse(splice.extra_copy(anchor, window, (len(flanks_l),)))
+        # Real tandem duplicate with a single masked base is still caught.
+        rival = anchor[:4600] + 'N' + anchor[4601:]
+        window_dup = flanks_l + anchor + dna(1000, 313) + rival + flanks_r
+        self.assertTrue(splice.extra_copy(anchor, window_dup, (len(flanks_l),)))
+
+    def test_overlap_global_rival_scoped_to_same_dataset(self):
+        from server.tools.lgz_core import stage_alignment as sa
+        # Independent donor assemblies carrying the exact same single-copy locus
+        # must not set global_rival=True against each other; a second locus inside
+        # the same dataset still sets global_rival=True.
+        obs = [
+            dict(side='L_all', target='ds1_c1', strand='+', qlen=10000, qstart=0, qend=10000, tstart=1000, tend=11000, block_length=10000, identity=0.999),
+            dict(side='L_all', target='ds2_c1', strand='+', qlen=10000, qstart=0, qend=10000, tstart=5000, tend=15000, block_length=10000, identity=0.999),
+        ]
+        rows = [dict(obs[0], side='L'), dict(obs[1], side='L')]
+        sa._competition(rows, obs, {'ds1_c1': 'DS1', 'ds2_c1': 'DS2'})
+        self.assertFalse(rows[0]['global_rival'])
+        self.assertFalse(rows[1]['global_rival'])
+        obs_dup = obs + [dict(side='L_all', target='ds1_c2', strand='+', qlen=10000, qstart=0, qend=10000, tstart=9000, tend=19000, block_length=10000, identity=0.999)]
+        rows_dup = [dict(obs[0], side='L'), dict(obs[1], side='L')]
+        sa._competition(rows_dup, obs_dup, {'ds1_c1': 'DS1', 'ds1_c2': 'DS1', 'ds2_c1': 'DS2'})
+        self.assertTrue(rows_dup[0]['global_rival'])
+        self.assertFalse(rows_dup[1]['global_rival'])
+
+    def test_step3_allows_short_raw_tip_under_100bp_while_rejecting_400bp(self):
+        fixture = policy_fixture.TerminalTests()
+        for side in ('5prime', '3prime'):
+            # 28 bp unpolished/poly-A contig-end artifact on a clean 15 kb anchor passes
+            c_short = fixture.validate(fixture.fixture(side, dna(15000, 93), fixture.tip + 'C' * 600 if side == '5prime' else 'C' * 600 + fixture.tip, tail=28))
+            self.assertEqual(c_short['outcome'], 'candidate')
+            # 400 bp non-homologous displaced sequence still fails conservation
+            c_long = fixture.validate(fixture.fixture(side, dna(15000, 93), fixture.tip + 'C' * 600 if side == '5prime' else 'C' * 600 + fixture.tip, tail=400))
+            self.assertEqual(c_long['reason'], 'terminal_displaced_tip_not_conserved')

@@ -19,8 +19,8 @@ def current_decision_policy(stage, payload):
 
 
 def previous_decision_policy(stage, payload, *, require_exact_screen=False):
-    """Read-only recipes: v18 screened gapped proofs, v19 also screened exact proofs."""
-    versions = (19,) if require_exact_screen else (18, 19)
+    """Read-only recipes: v18 screened gapped proofs, v19+ also screened exact proofs."""
+    versions = (19, 20) if require_exact_screen else (18, 19, 20)
     return any(_matches_decision_policy(stage, payload, dict(REPAIR_POLICY, decision_policy=f'repair_decisions_v{v}'))
                for v in versions)
 

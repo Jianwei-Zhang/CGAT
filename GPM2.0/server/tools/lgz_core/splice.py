@@ -177,34 +177,50 @@ def continuous_overlap(left, right, replacement):
 def extra_copy(anchor, sequence, expected=()):
     """Seed both strands, then verify candidate diagonals with anchored edits.
 
-    Expected starts are local to sequence on the forward strand. Bound work
-    on saturated seeds by abstaining, not by declaring uniqueness.
+    Expected starts are local to sequence on the forward strand. Skip
+    individually saturated seeds (e.g. a lone SSR/TE motif inside an otherwise
+    unique 10 kb flank) and abstain only when at least half the sampled seeds
+    are saturated.
     """
     n = len(anchor)
     if n < 31 or len(sequence) < n * .9:
         return False
+    k = 19 if n >= 200 else 13
+    step = max(k, n // 128)
     for reverse, word in ((False, anchor), (True, reverse_complement(anchor))):
         votes = Counter()
-        for i in range(0, n-12, max(13, n//128)):
-            seed = word[i:i+13]
+        total_seeds = saturated_seeds = 0
+        for i in range(0, n - k + 1, step):
+            total_seeds += 1
+            seed = word[i:i + k]
+            if 'N' in seed:
+                continue
+            hits = []
             p = sequence.find(seed)
             while p >= 0:
-                offset = p-i
-                if (-n//10 <= offset <= len(sequence)-n+n//10 and
-                        (reverse or all(abs(offset-x) > n//10 for x in expected))):
-                    votes[offset] += 1
-                    if len(votes) > 64:
-                        return True
-                p = sequence.find(seed, p+1)
-        for offset, count in votes.most_common():
+                offset = p - i
+                if (-n // 10 <= offset <= len(sequence) - n + n // 10 and
+                        (reverse or all(abs(offset - x) > n // 10 for x in expected))):
+                    hits.append(offset)
+                    if len(hits) > 16:
+                        break
+                p = sequence.find(seed, p + 1)
+            if len(hits) > 16:
+                saturated_seeds += 1
+                continue
+            for offset in hits:
+                votes[offset] += 1
+        if total_seeds and saturated_seeds * 2 >= total_seeds:
+            return True
+        for offset, count in votes.most_common(16):
             # A single chance seed in a large window is not evidence of a
             # copy. Neighboring diagonals can differ across an indel.
-            if count < 2 and n >= 500 and not any(0 < abs(offset-x) <= n//10 for x in votes):
+            if count < 2 and n >= 500 and not any(0 < abs(offset - x) <= n // 10 for x in votes):
                 continue
             # A deletion before the first seed can place the extrapolated
             # start just inside a gap. Start from the first available base.
             start = max(0, offset)
-            region = sequence[start:start+n+n//10].lstrip('N')
+            region = sequence[start:start + n + n // 10].lstrip('N')
             if homologous(word, region, rival=True):
                 return True
     return False
