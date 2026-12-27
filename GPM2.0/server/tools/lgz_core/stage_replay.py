@@ -216,6 +216,14 @@ class Step1StructuralPlan:
         return end, junction - 1
 
 
+def _definitive_evidence_id(candidate):
+    ids = candidate.get("evidence_ids")
+    scalar = candidate.get("evidence_id")
+    if ids and scalar not in ids:
+        return ids[-1]  # Step1 emits screen first, definitive validation last.
+    return scalar or stable_id("ev-step1", candidate["candidate_id"], 22)
+
+
 def apply_round(
     run_id: str,
     stage: str,
@@ -315,7 +323,7 @@ def apply_round(
             result_path.extend(slice_path(path, cursor, before_end))
             output_cursor += before_end - cursor
             original_assignment, _placement_mode, source_card_key = source_assignment(assignments, candidate)
-            evidence_id = candidate.get("evidence_id") or stable_id("ev-step1", candidate["candidate_id"], 22)
+            evidence_id = _definitive_evidence_id(candidate)
             event_id = stable_id("event", [run_id, stage, object_id], 24)
             final_path_segment_id = stable_id("grt-segment", [event_id, candidate["candidate_id"]], 24)
             candidate["event_id"] = event_id
@@ -778,7 +786,7 @@ def stage_evidence_rows(
     }
     for candidate in candidates:
         artifacts = artifact_identity_by_chr[str(candidate["chr"])]
-        evidence_id = stable_id("ev-step1", candidate["candidate_id"], 22)
+        evidence_id = _definitive_evidence_id(candidate)
         candidate["evidence_id"] = evidence_id
         rows.append(
             {

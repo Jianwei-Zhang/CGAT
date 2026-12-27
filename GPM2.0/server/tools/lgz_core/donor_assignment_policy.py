@@ -226,6 +226,7 @@ class AssignmentPolicy:
         profile = self.profiles.get((candidate["source_dataset"], candidate["source_contig"]))
         decision = assess_donor(profile, target_chr=target, role=role, anchor_proof=proof)
         candidate.pop("assignment_anchor_proof", None)
+        candidate.pop("proof_failure", None)
         if (
             not preliminary
             and self.locus
@@ -357,6 +358,7 @@ class LocusAssignmentPolicy(AssignmentPolicy):
             raise Q0EvidenceError("missing donor profile or invalid role")
         local, interval, deferred = self.locality_decision(candidate, role, target)
         candidate.pop("assignment_anchor_proof", None)
+        candidate.pop("proof_failure", None)
         if deferred and preliminary:
             # Mixed/split-arm contig: a contig-level cache neither allows nor
             # rejects; the final interval-level authorization decides.
@@ -423,6 +425,7 @@ def audit_rows(candidates):
                 "assignment_decision",
                 "evidence_ids",
                 "assignment_anchor_proof",
+                "proof_failure",
                 "report_outer_intervals",
                 "terminal",
                 "q2_cut_after",
@@ -434,6 +437,13 @@ def audit_rows(candidates):
         for c in candidates
         if "assignment_decision" in c
     ]
+
+
+def _proof_failure(candidate, code):
+    # Diagnostic only: never change Decision.reason or the proof payload.
+    if candidate is not None:
+        candidate["proof_failure"] = code
+    return None
 
 
 class LocusEvidence:
@@ -610,23 +620,23 @@ class LocusEvidence:
             self.competition[ds] = limit
         return self.competition[ds]
 
-    def compare_anchor(self, chrom, donor, retained):
+    def compare_anchor(self, chrom, donor, retained, *, audit=None):
         from .structural_support import unique_projection, source_bases, project_edge, flank_columns
         from .stage_io import read_fasta, sha256_file
 
         n = donor["length"]
         seq, refseq = [source_bases(seg, self.sources, 0, n) for seg in (donor, retained)]
-        if (
-            set(seq + refseq) - set("ACGT")
-            or 100 * sum(a == b for a, b in zip(seq, refseq)) < 99 * n
-            or len({seq[i : i + 31] for i in range(n - 30)}) != n - 30
-        ):
-            return None
+        if set(seq + refseq) - set("ACGT"):
+            return _proof_failure(audit, "proof_ambiguous_bases")
+        if 100 * sum(a == b for a, b in zip(seq, refseq)) < 99 * n:
+            return _proof_failure(audit, "proof_low_identity")
+        if len({seq[i : i + 31] for i in range(n - 30)}) != n - 30:
+            return _proof_failure(audit, "proof_nonunique_kmer")
         results = []
         for seg in (donor, retained):
             rows = self.alignments(seg["dataset_name"], seg["contig_name"])
             if not rows:
-                return None
+                return _proof_failure(audit, "proof_no_reference_hit")
             if self.reference is None:
                 try:
                     from runtime_verification import verify_sealed_file
@@ -644,20 +654,24 @@ class LocusEvidence:
                 self.reference = _open_reference_fasta(self.refpath, fai_path=getattr(self, "reffaipath", None))
             limit = self.secondary_limit(seg["dataset_name"])
             if not limit:
-                return None
+                return _proof_failure(audit, "proof_secondary_unknown")
             proof = unique_projection(rows, seg, chrom, (0, n), (0, n - 1), self.sources, self.reference, limit)
-            if not proof:
-                return None
-            # A truncated secondary search cannot authorize promotion. Rows from
-            # synthetic query windows have no chromosome-wide mapping quality.
-            row = rows[proof["row"]]
+            # Saturation is an unconditional veto, even when unique_projection
+            # could otherwise find independent words. Diagnose it first.
             lo, hi = seg["source_start"] - 1, seg["source_end"]
-            if row.get("window") or sum(h["secondary"] for h in rows if h["a"] < hi and lo < h["b"]) >= limit:
-                return None
+            if sum(h["secondary"] for h in rows if h["a"] < hi and lo < h["b"]) >= limit:
+                return _proof_failure(audit, "proof_secondary_saturated")
+            if not proof:
+                return _proof_failure(audit, "proof_projection")
+            row = rows[proof["row"]]
+            if row.get("window"):
+                return _proof_failure(audit, "proof_synthetic_window")
             original = self.sources[seg["dataset_name"], seg["contig_name"]]
             paired, m, cols = flank_columns(row, original, self.reference, lo, hi)
-            if paired < n or 100 * m < 99 * cols:
-                return None
+            if paired < n:
+                return _proof_failure(audit, "proof_incomplete_flank")
+            if 100 * m < 99 * cols:
+                return _proof_failure(audit, "proof_low_identity")
             for h in rows:
                 if 10 * (min(hi, h["b"]) - max(lo, h["a"])) < 9 * n:
                     continue
@@ -666,10 +680,10 @@ class LocusEvidence:
                 ):
                     continue
                 if not h["ops"]:
-                    return None
+                    return _proof_failure(audit, "proof_unresolved_rival")
                 paired, m, cols = flank_columns(h, original, self.reference, lo, hi)
                 if 10 * paired >= 9 * n and (100 * m >= 99 * cols or 100 * h["m"] >= 99 * h["k"]):
-                    return None
+                    return _proof_failure(audit, "proof_rival")
             results.append(dict(segment=seg, placement=proof))
         if (
             max(
@@ -678,10 +692,12 @@ class LocusEvidence:
             )
             > 1000
         ):
-            return None
+            return _proof_failure(audit, "proof_ref_disagreement")
         return results
 
     def prove(self, c, role, paths):
+        c.pop("proof_failure", None)
+        c.pop("assignment_anchor_proof", None)
         from .stage_io import slice_path, slice_segment
         from .structural_support import paf_fields
 
@@ -694,7 +710,7 @@ class LocusEvidence:
             or not c.get("orientation")
             or c["chr"] not in paths
         ):
-            return None
+            return _proof_failure(c, "proof_missing_context")
         path = paths[c["chr"]]
         n = 3000
         ds, q = c["source_dataset"], c["source_contig"]
@@ -712,19 +728,19 @@ class LocusEvidence:
         )
         if role == "terminal_addition":
             if not c.get("terminal_alignment"):
-                return None
+                return _proof_failure(c, "proof_missing_alignment")
             h = paf_fields(c["terminal_alignment"])
             left = c.get("terminal") == "5prime" and "q2_cut_after" in c
             ops = h["ops"] if left else reversed(h["ops"])
-            if (
-                sum(size for size, op in takewhile(lambda o: o[1] in "M=X", ops)) < n
-                or 100 * h["m"] < 99 * h["k"]
-                or h["strand"] != "+"
-            ):
-                return None
+            if sum(size for size, op in takewhile(lambda o: o[1] in "M=X", ops)) < n:
+                return _proof_failure(c, "proof_incomplete_flank")
+            if 100 * h["m"] < 99 * h["k"]:
+                return _proof_failure(c, "proof_low_identity")
+            if h["strand"] != "+":
+                return _proof_failure(c, "proof_orientation")
             start = h["a"] if left else h["b"] - n
             if any(a < start + n and start < b for a, b in c.get("report_outer_intervals", ())):
-                return None
+                return _proof_failure(c, "proof_outer_repeat")
             offset = c["extract_source_start"] - 1 if ori == "+" else length - c["extract_source_end"]
             pairs = [(offset + start, c["target_start"] - 1 if left else c["target_end"] - n)]
         else:
@@ -739,11 +755,11 @@ class LocusEvidence:
         total = sum(s["length"] for s in path)
         for d, t in pairs:
             if d < 0 or d + n > length or t < 0 or t + n > total:
-                return None
+                return _proof_failure(c, "proof_short_flank")
             pieces = slice_path(path, t, t + n)
             if len(pieces) != 1 or pieces[0]["segment_kind"] != "source":
-                return None
-            witness = self.compare_anchor(c["chr"], slice_segment(donor, d, d + n), pieces[0])
+                return _proof_failure(c, "proof_source_seam")
+            witness = self.compare_anchor(c["chr"], slice_segment(donor, d, d + n), pieces[0], audit=c)
             if not witness:
                 return None
             flanks.append(witness)

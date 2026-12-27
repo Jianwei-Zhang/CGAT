@@ -42,11 +42,40 @@ from .repair_structural import (
 )
 
 
-def patch_sequence(candidate: dict[str, object], donor_records: dict[str, str]) -> str:
-    sequence = donor_records[str(candidate["ref_record"])][
-        int(candidate["patch_start"]) - 1 : int(candidate["patch_end"])
-    ]
-    return sequence if candidate["patch_orientation"] == "+" else reverse_complement(sequence)
+def _patch_slice(candidate, record, start, end):
+    """Read only the requested half-open span on the oriented patch axis."""
+    if candidate["patch_orientation"] == "+":
+        offset = int(candidate["patch_start"]) - 1
+        return record[offset + start:offset + end]
+    stop = int(candidate["patch_end"])
+    return reverse_complement(record[stop - end:stop - start])
+
+
+def _validation_flank(length):
+    flank = PATCH_FLANK if length <= 1_000_000 else min(length // 20, 200_000)
+    flank = max(flank, 5_000)
+    return length // 4 if length <= 2 * flank else flank
+
+
+def _donor_cuts(candidate):
+    la, ra = candidate["left_alignment"], candidate["right_alignment"]
+    if candidate["patch_orientation"] == "+":
+        start = int(candidate["patch_start"])
+        return int(la["ref_max"]) - start + 1, int(ra["ref_min"]) - start
+    end = int(candidate["patch_end"])
+    return end - int(la["ref_min"]) + 1, end - int(ra["ref_max"])
+
+
+def _impossible_insert(candidate, length, flank):
+    # The two queries cannot consume more than their actual lengths. The
+    # nominated donor cuts can further tighten, but never widen, that bound.
+    latest_left, earliest_right = flank, length - flank
+    if candidate.get("left_alignment") and candidate.get("right_alignment"):
+        left, right = _donor_cuts(candidate)
+        delta = PATCH_CUT_POLICY["max_anchor_displacement_bp"]
+        latest_left = min(latest_left, left + delta)
+        earliest_right = max(earliest_right, right - delta)
+    return earliest_right - latest_left > REFILL_MAX_LENGTH
 
 
 def build_validation_queries(
@@ -58,20 +87,20 @@ def build_validation_queries(
     for candidate in candidates:
         if candidate["reason"]:
             continue
-        sequence = patch_sequence(candidate, donor_records)
-        flank_length = PATCH_FLANK
-        if len(sequence) > 1_000_000:
-            flank_length = min(int(len(sequence) * 0.05), 200_000)
-        flank_length = max(flank_length, 5_000)
-        if len(sequence) <= 2 * flank_length:
-            flank_length = len(sequence) // 4
-        if flank_length < 100:
+        length = int(candidate["patch_end"]) - int(candidate["patch_start"]) + 1
+        flank_length = _validation_flank(length)
+        if _impossible_insert(candidate, length, flank_length):
+            candidate.update(outcome="rejected", reason="candidate_validation_invalid_insert_interval")
+            continue
+        if flank_length < PATCH_MIN_MATCH:
             candidate["outcome"] = "rejected"
             candidate["reason"] = "patch_too_short_for_validation"
             continue
-        candidate["patch_sequence"] = sequence
+        record = donor_records[str(candidate["ref_record"])]
+        candidate["_patch_record"] = record
         candidate["validation_flank_length"] = flank_length
-        for side, flank in (("L", sequence[:flank_length]), ("R", sequence[-flank_length:])):
+        for side, start in (("L", 0), ("R", length - flank_length)):
+            flank = _patch_slice(candidate, record, start, start + flank_length)
             name = f"validate__{candidate['candidate_id']}__{side}"
             records.append((name, flank))
             query_map[name] = (candidate, side)
@@ -110,6 +139,8 @@ def parse_validation_paf(
             ):
                 fail(f"candidate-validation PAF has invalid coordinates at {path}:{line_number}")
             candidate, side = query_map[query]
+            if qlen != candidate["validation_flank_length"]:
+                fail(f"candidate-validation PAF query length mismatch at {path}:{line_number}")
             rows.append(
                 {
                     "line_number": line_number,
@@ -300,29 +331,99 @@ def _validation_alignment(server_dir, chromosome, q_source_sha256, q_sequence, q
         raise
 
 
-def best_validation_alignment(
-    rows: Iterable[dict[str, object]],
-    candidate: dict[str, object],
-) -> dict[str, object] | None:
-    """Choose within one (candidate ID, flank) bucket, retaining original tie order."""
-    gap_start0 = int(candidate["target_start"]) - 1
-    eligible = (
-        row
-        for row in rows
-        if int(row["mapq"]) >= PATCH_MIN_MAPQ
-        and float(row["identity"]) >= PATCH_MIN_SCORE
-        and int(row["qend"]) - int(row["qstart"]) >= PATCH_MIN_MATCH
-        and abs(int(row["tstart"]) - gap_start0) <= PATCH_SEARCH_RANGE
-    )
-    return min(
-        eligible, default=None,
-        key=lambda row: (
-            -float(row["identity"]),
-            -(int(row["qend"]) - int(row["qstart"])),
-            -int(row["mapq"]),
-            int(row["line_number"]),
-        ),
-    )
+def _validation_hits(rows, side, edge):
+    """Report the furthest gate reached by any hit, independently per side."""
+    eligible = []
+    reached = 0
+    for row in rows:
+        span = int(row["qend"]) - int(row["qstart"])
+        cut = int(row["tend" if side == "L" else "tstart"])
+        if span < PATCH_MIN_MATCH:
+            reached = max(reached, 1)
+        elif float(row["identity"]) < PATCH_MIN_SCORE:
+            reached = max(reached, 2)
+        elif int(row["mapq"]) < PATCH_MIN_MAPQ:
+            reached = max(reached, 3)
+        elif abs(cut - edge) > PATCH_SEARCH_RANGE:
+            reached = 4
+        else:
+            eligible.append(row)
+    if not eligible:
+        code = ("no_hit", "short", "low_identity", "low_mapq", "distance")[reached]
+        return [], "missing_flank_" + code
+    eligible.sort(key=lambda r: (-float(r["identity"]), int(r["qstart"]) - int(r["qend"]),
+                                 -int(r["mapq"]), int(r["line_number"])))
+    return eligible, ""
+
+
+def _validate_pair(candidate, left, right, members_by_record, input_records):
+    # Queries are already oriented into increasing Q, including reverse donors.
+    if left["strand"] != "+" or right["strand"] != "+":
+        return "candidate_validation_orientation_conflict", None
+    left_cut, right_cut = int(left["tend"]), int(right["tstart"])
+    s, e = int(candidate["target_start"]) - 1, int(candidate["target_end"])
+    if left_cut > right_cut:
+        return "candidate_validation_crossed_cut_points", None
+    if left_cut > s:
+        return "candidate_validation_left_cut_does_not_cover_gap", None
+    if right_cut < e:
+        return "candidate_validation_right_cut_does_not_cover_gap", None
+    la, ra = candidate.get("left_alignment"), candidate.get("right_alignment")
+    delta = PATCH_CUT_POLICY["max_anchor_displacement_bp"]
+    if (not la or not ra or la["orientation"] != ra["orientation"]
+            or la["orientation"] != candidate["patch_orientation"]
+            or max(abs(left_cut - int(la["query_max"])), abs(right_cut - (int(ra["query_min"]) - 1))) > delta):
+        return "candidate_validation_cut_outside_nominated_anchor", None
+    if max(s - left_cut, right_cut - e) > PATCH_CUT_POLICY["max_trim_per_flank_bp"]:
+        return "candidate_validation_excessive_flank_trim", None
+    length = int(candidate["patch_end"]) - int(candidate["patch_start"]) + 1
+    insert_start0 = int(left["qend"])
+    insert_end0 = length - int(candidate["validation_flank_length"]) + int(right["qstart"])
+    expected_left, expected_right = _donor_cuts(candidate)
+    if max(abs(insert_start0 - expected_left), abs(insert_end0 - expected_right)) > delta:
+        return "candidate_validation_donor_cut_outside_nominated_anchor", None
+    if not 0 < insert_end0 - insert_start0 <= REFILL_MAX_LENGTH:
+        return "candidate_validation_invalid_insert_interval", None
+    if candidate["patch_orientation"] == "+":
+        local_start = int(candidate["patch_start"]) + insert_start0
+        local_end = int(candidate["patch_start"]) + insert_end0 - 1
+    else:
+        local_start = int(candidate["patch_end"]) - insert_end0 + 1
+        local_end = int(candidate["patch_end"]) - insert_start0
+    member = members_by_record[str(candidate["ref_record"])]
+    source_start, source_end = member_source_interval(member, local_start, local_end)
+    if "_patch_record" in candidate:
+        fill_sequence = _patch_slice(candidate, candidate["_patch_record"], insert_start0, insert_end0)
+    else:
+        fill_sequence = candidate["patch_sequence"][insert_start0:insert_end0]
+    if re.search(r"N{100,}", fill_sequence):
+        return "validated_patch_crosses_unresolved_gap", None
+    if left_cut != s or right_cut != e:
+        record = (input_records or {}).get(candidate["chr"])
+        if (record is None or len(fill_sequence) <= s - left_cut + right_cut - e
+                or not fill_sequence.startswith(record[left_cut:s])
+                or not fill_sequence.endswith(record[e:right_cut])):
+            return "candidate_validation_unverified_flank_loss", None
+    return "", {
+        "validated_context": (int(left["tstart"]) + 1, int(right["tend"])),
+        "source_start": source_start,
+        "source_end": source_end,
+        "trim_left": int(candidate["target_start"]) - 1 - left_cut,
+        "trim_right": right_cut - int(candidate["target_end"]),
+        "input_start": left_cut + 1,
+        "input_end": right_cut,
+        "fill_length": len(fill_sequence),
+        "fill_sequence": fill_sequence,
+        "identity": (float(candidate["identity"]) + float(left["identity"]) + float(right["identity"])) / 3,
+        "aligned_length": (int(candidate["aligned_length"]) + int(left["block_length"])
+                           + int(right["block_length"])),
+        "mapq": min(int(left["mapq"]), int(right["mapq"])),
+        "validation_left_line": left["line_number"],
+        "validation_right_line": right["line_number"],
+        "validation_passed": True,
+        "outcome": "candidate",
+        "reason": "",
+    }
 
 
 def validate_step1_candidates(
@@ -338,117 +439,39 @@ def validate_step1_candidates(
     for candidate in candidates:
         if candidate["reason"]:
             continue
-        left = best_validation_alignment(by_flank.get((candidate["candidate_id"], "L"), ()), candidate)
-        right = best_validation_alignment(by_flank.get((candidate["candidate_id"], "R"), ()), candidate)
+        cid = candidate["candidate_id"]
+        ls, lcode = _validation_hits(by_flank[cid, "L"], "L", int(candidate["target_start"]) - 1)
+        rs, rcode = _validation_hits(by_flank[cid, "R"], "R", int(candidate["target_end"]))
         reason = ""
-        if left is None or right is None:
+        winner = rank = geometry = None
+        ambiguous = False
+        if lcode or rcode:
             reason = "candidate_validation_missing_flank"
-        elif left["strand"] != "+" or right["strand"] != "+":
-            reason = "candidate_validation_orientation_conflict"
-        elif int(left["tend"]) > int(right["tstart"]):
-            reason = "candidate_validation_crossed_cut_points"
-        elif int(left["tend"]) > int(candidate["target_start"]) - 1:
-            reason = "candidate_validation_left_cut_does_not_cover_gap"
-        elif int(right["tstart"]) < int(candidate["target_end"]):
-            reason = "candidate_validation_right_cut_does_not_cover_gap"
-        else:
-            # Donor ends are already oriented into increasing Q. Compare the
-            # INNER cuts, not the PAF starts, to their nominated Q anchors.
-            la, ra = candidate.get("left_alignment"), candidate.get("right_alignment")
-            lc, rc = int(left["tend"]), int(right["tstart"])
-            s, e = int(candidate["target_start"]) - 1, int(candidate["target_end"])
-            if (not la or not ra or la["orientation"] != ra["orientation"]
-                    or la["orientation"] != candidate["patch_orientation"]
-                    or max(abs(lc - int(la["query_max"])), abs(rc - (int(ra["query_min"]) - 1)))
-                    > PATCH_CUT_POLICY["max_anchor_displacement_bp"]):
-                reason = "candidate_validation_cut_outside_nominated_anchor"
-            elif max(s - lc, rc - e) > PATCH_CUT_POLICY["max_trim_per_flank_bp"]:
-                reason = "candidate_validation_excessive_flank_trim"
-        if reason:
-            candidate["outcome"] = "rejected"
-            candidate["reason"] = reason
-            rejections.append(
-                {
-                    "stage": "step1",
-                    "chr": candidate["chr"],
-                    "object_id": candidate["object_id"],
-                    "candidate_id": candidate["candidate_id"],
-                    "left_line": "" if left is None else left["line_number"],
-                    "right_line": "" if right is None else right["line_number"],
-                    "reason": reason,
-                }
-            )
+            candidate["missing_flanks"] = {k: v for k, v in (("L", lcode), ("R", rcode)) if v}
+        for left in ls:
+            for right in rs:
+                failure, result = _validate_pair(candidate, left, right, members_by_record, input_records)
+                if failure:
+                    reason = reason or failure
+                    continue
+                # Use the same displacement preference as patch arbitration.
+                score = (result["trim_left"] + result["trim_right"], -result["identity"],
+                         -result["aligned_length"], -result["mapq"])
+                cuts = tuple(result[k] for k in ("input_start", "input_end", "source_start", "source_end"))
+                if rank is None or score < rank:
+                    winner, rank, geometry, ambiguous = result, score, cuts, False
+                elif score == rank and cuts != geometry:
+                    ambiguous = True
+        candidate.pop("_patch_record", None)
+        if winner and not ambiguous:
+            candidate.update(winner)
             continue
-        sequence = str(candidate["patch_sequence"])
-        flank_length = int(candidate["validation_flank_length"])
-        insert_start0 = int(left["qend"])
-        insert_end0 = len(sequence) - flank_length + int(right["qstart"])
-        # The validation queries are oriented into Q. Bind both their cuts
-        # and the corresponding donor endpoints to the original pair.
-        if candidate["patch_orientation"] == "+":
-            expected_left = int(la["ref_max"]) - int(candidate["patch_start"]) + 1
-            expected_right = int(ra["ref_min"]) - int(candidate["patch_start"])
-        else:
-            expected_left = int(candidate["patch_end"]) - int(la["ref_min"]) + 1
-            expected_right = int(candidate["patch_end"]) - int(ra["ref_max"])
-        displacement = max(abs(insert_start0 - expected_left), abs(insert_end0 - expected_right))
-        if displacement > PATCH_CUT_POLICY["max_anchor_displacement_bp"]:
-            candidate.update(outcome="rejected", reason="candidate_validation_donor_cut_outside_nominated_anchor")
-            continue
-        if insert_start0 >= insert_end0 or insert_end0 - insert_start0 > REFILL_MAX_LENGTH:
-            candidate["outcome"] = "rejected"
-            candidate["reason"] = "candidate_validation_invalid_insert_interval"
-            continue
-        if candidate["patch_orientation"] == "+":
-            local_start = int(candidate["patch_start"]) + insert_start0
-            local_end = int(candidate["patch_start"]) + insert_end0 - 1
-        else:
-            local_start = int(candidate["patch_end"]) - insert_end0 + 1
-            local_end = int(candidate["patch_end"]) - insert_start0
-        member = members_by_record[str(candidate["ref_record"])]
-        source_start, source_end = member_source_interval(member, local_start, local_end)
-        fill_sequence = sequence[insert_start0:insert_end0]
-        if re.search(r"N{100,}", fill_sequence):
-            candidate["outcome"] = "rejected"
-            candidate["reason"] = "validated_patch_crosses_unresolved_gap"
-            continue
-        left_cut = int(left["tend"])
-        right_cut = int(right["tstart"])
-        if left_cut != s or right_cut != e:
-            record = (input_records or {}).get(candidate["chr"])
-            if (record is None or len(fill_sequence) <= s - left_cut + right_cut - e
-                    or not fill_sequence.startswith(record[left_cut:s])
-                    or not fill_sequence.endswith(record[e:right_cut])):
-                candidate.update(outcome="rejected", reason="candidate_validation_unverified_flank_loss")
-                continue
-        candidate.update(
-            {
-                "validated_context": (int(left["tstart"]) + 1, int(right["tend"])),
-                "source_start": source_start,
-                "source_end": source_end,
-                "trim_left": int(candidate["target_start"]) - 1 - left_cut,
-                "trim_right": right_cut - int(candidate["target_end"]),
-                "input_start": left_cut + 1,
-                "input_end": right_cut,
-                "fill_length": len(fill_sequence),
-                "fill_sequence": fill_sequence,
-                "identity": (
-                    float(candidate["identity"])
-                    + float(left["identity"])
-                    + float(right["identity"])
-                )
-                / 3,
-                "aligned_length": int(candidate["aligned_length"])
-                + int(left["block_length"])
-                + int(right["block_length"]),
-                "mapq": min(int(left["mapq"]), int(right["mapq"])),
-                "validation_left_line": left["line_number"],
-                "validation_right_line": right["line_number"],
-                "validation_passed": True,
-                "outcome": "candidate",
-                "reason": "",
-            }
-        )
+        if ambiguous:
+            reason = "candidate_validation_ambiguous_pair"
+        candidate.update(outcome="rejected", reason=reason)
+        rejections.append(dict(stage="step1", chr=candidate["chr"], object_id=candidate["object_id"],
+                               candidate_id=cid, left_line=ls[0]["line_number"] if ls else "",
+                               right_line=rs[0]["line_number"] if rs else "", reason=reason))
 
 
 def arbitrate_structural_candidates(
@@ -582,6 +605,121 @@ def arbitrate_structural_candidates(
 
 
 
+def _screen_pair(gap, ref_record, member, record_length, left, right, *, expanded):
+    base = {
+        "stage": "step1",
+        "chr": gap["chr"],
+        "object_id": gap["object_id"],
+        "left_line": left["line_number"],
+        "right_line": right["line_number"],
+    }
+    reason = ""
+    if left["orientation"] != right["orientation"]:
+        reason = "mummer_anchor_orientation_conflict"
+    elif int(right["query_min"]) - int(left["query_max"]) > PATCH_MAX_ANCHOR_DISTANCE:
+        reason = "mummer_anchor_distance_gt_1000000"
+    orientation = str(left["orientation"])
+    if orientation == "+":
+        donor_left = int(left["ref_max"])
+        donor_right = int(right["ref_min"])
+    else:
+        donor_left = int(right["ref_max"])
+        donor_right = int(left["ref_min"])
+    if not reason and donor_left >= donor_right:
+        reason = "mummer_anchor_order_or_overlap_invalid"
+    if expanded and reason:
+        # Preserve the top two rejection ledger, but do not materialize an
+        # expanded Cartesian product of orientation/order failures.
+        return None
+    patch_start = max(1, donor_left - PATCH_FLANK + 1)
+    patch_end = min(record_length, donor_right + PATCH_FLANK - 1)
+    if patch_start >= patch_end:
+        if not reason:
+            reason = "empty_patch_interval"
+        # Rejected pairs remain in the evidence registry. Give
+        # them the increasing donor-local span covered by both
+        # raw anchors instead of serializing the non-executable
+        # reversed patch interval into the public contract.
+        patch_start = min(int(left["ref_min"]), int(right["ref_min"]))
+        patch_end = max(int(left["ref_max"]), int(right["ref_max"]))
+    source_start, source_end = member_source_interval(member, patch_start, patch_end)
+    payload = {
+        "stage": "step1",
+        "object_id": gap["object_id"],
+        "member_id": member["member_id"],
+        "patch_start": patch_start,
+        "patch_end": patch_end,
+        "orientation": orientation,
+        "left_line": left["line_number"],
+        "right_line": right["line_number"],
+    }
+    candidate_id = stable_id("step1-candidate", payload, 24)
+    candidate = {
+        "candidate_id": candidate_id,
+        **base,
+        "action": "patch",
+        "member_id": member["member_id"],
+        "ref_record": ref_record,
+        "source_dataset": member["dataset_name"],
+        "source_contig": member["contig_name"],
+        "source_start": source_start,
+        "source_end": source_end,
+        "orientation": orientation,
+        "target_start": int(gap["start0"]) + 1,
+        "target_end": int(gap["end0"]),
+        "input_start": int(gap["start0"]) + 1,
+        "input_end": int(gap["end0"]),
+        "trim_left": 0,
+        "trim_right": 0,
+        "fill_length": patch_end - patch_start + 1,
+        "identity": (float(left["identity"]) + float(right["identity"])) / 2,
+        "aligned_length": int(left["query_aligned"]) + int(right["query_aligned"]),
+        "mapq": 0,
+        "patch_start": patch_start,
+        "patch_end": patch_end,
+        "patch_orientation": orientation,
+        "direct_patch_anchor_pair": True,
+        "anchor_source_interval": member_source_interval(member,
+            min(int(left['ref_min']),int(right['ref_min'])),
+            max(int(left['ref_max']),int(right['ref_max']))),
+        "left_alignment": left,
+        "right_alignment": right,
+        "validation_passed": False,
+        "outcome": "rejected" if reason else "candidate",
+        "reason": reason,
+        "event_id": "",
+        "final_path_segment_id": "",
+    }
+    length = patch_end - patch_start + 1
+    flank = _validation_flank(length)
+    if not reason and _impossible_insert(candidate, length, flank):
+        reason = "candidate_validation_invalid_insert_interval"
+        candidate.update(outcome="rejected", reason=reason)
+    if expanded and (reason or flank < PATCH_MIN_MATCH):
+        return None
+    return candidate
+
+
+def _local_screen(gap, ref_record, member, record_length, left_rows, right_rows):
+    """Expand the nearest two only if that square has no legal nomination."""
+    previous, limit = 0, 2
+    while True:
+        found = False
+        for li, left in enumerate(left_rows[:limit]):
+            # Each shell visits each new pair exactly once.
+            for right in right_rows[previous if li < previous else 0:limit]:
+                candidate = _screen_pair(gap, ref_record, member, record_length, left, right,
+                                         expanded=previous > 0)
+                if candidate is None:
+                    continue
+                yield candidate
+                if not candidate["reason"] and _validation_flank(candidate["fill_length"]) >= PATCH_MIN_MATCH:
+                    found = True
+        if found or limit >= max(len(left_rows), len(right_rows)):
+            return
+        previous, limit = limit, 2 * limit
+
+
 def build_step1_candidates(
     gaps: list[dict[str, object]],
     alignments: list[dict[str, object]],
@@ -592,116 +730,27 @@ def build_step1_candidates(
     grouped: dict[tuple[str, str], list[dict[str, object]]] = defaultdict(list)
     for alignment in alignments:
         grouped[(str(alignment["chr"]), str(alignment["ref_record"]))].append(alignment)
-    member_indexes = {key: Step1MemberIndex(rows) for key, rows in grouped.items()} if use_index else {}
     grouped_by_chr = defaultdict(list)
-    if use_index:
-        for key, rows in sorted(grouped.items()):
-            grouped_by_chr[key[0]].append((key, rows))
+    for (chrom, record), rows in sorted(grouped.items()):
+        grouped_by_chr[chrom].append((record, Step1MemberIndex(rows)))
     candidates: list[dict[str, object]] = []
     rejections: list[dict[str, object]] = []
+    # A legal cut can be at most one trim plus one displacement from its
+    # nominated gap edge. Both execution profiles use the same local index.
+    reach = PATCH_CUT_POLICY["max_trim_per_flank_bp"] + PATCH_CUT_POLICY["max_anchor_displacement_bp"]
     for gap in gaps:
         chromosome = str(gap["chr"])
-        gap_position = int(gap["start0"]) + 1
-        for (candidate_chr, ref_record), member_alignments in (grouped_by_chr[chromosome] if use_index else sorted(grouped.items())):
-            if candidate_chr != chromosome:
+        start, end = int(gap["start0"]), int(gap["end0"])
+        for ref_record, index in grouped_by_chr[chromosome]:
+            left_rows, right_rows = index.gap_anchors(
+                start, end, reach, PATCH_CUT_POLICY["max_anchor_displacement_bp"])
+            if not left_rows or not right_rows:
                 continue
-            if use_index:
-                left_rows, right_rows = member_indexes[(candidate_chr, ref_record)].anchors(gap_position)
-            else:
-                left_rows = sorted(
-                    (row for row in member_alignments if int(row["query_max"]) <= gap_position + 10),
-                    key=lambda row: (-int(row["query_max"]), -float(row["identity"])),
-                )[:2]
-                right_rows = sorted(
-                    (row for row in member_alignments if int(row["query_min"]) >= gap_position - 10),
-                    key=lambda row: (int(row["query_min"]), -float(row["identity"])),
-                )[:2]
-            for left in left_rows:
-                for right in right_rows:
-                    base = {
-                        "stage": "step1",
-                        "chr": chromosome,
-                        "object_id": gap["object_id"],
-                        "left_line": left["line_number"],
-                        "right_line": right["line_number"],
-                    }
-                    reason = ""
-                    if left["orientation"] != right["orientation"]:
-                        reason = "mummer_anchor_orientation_conflict"
-                    elif int(right["query_min"]) - int(left["query_max"]) > PATCH_MAX_ANCHOR_DISTANCE:
-                        reason = "mummer_anchor_distance_gt_1000000"
-                    orientation = str(left["orientation"])
-                    if orientation == "+":
-                        donor_left = int(left["ref_max"])
-                        donor_right = int(right["ref_min"])
-                    else:
-                        donor_left = int(right["ref_max"])
-                        donor_right = int(left["ref_min"])
-                    if not reason and donor_left >= donor_right:
-                        reason = "mummer_anchor_order_or_overlap_invalid"
-                    patch_start = max(1, donor_left - PATCH_FLANK + 1)
-                    patch_end = min(len(donor_records[ref_record]), donor_right + PATCH_FLANK - 1)
-                    if patch_start >= patch_end:
-                        if not reason:
-                            reason = "empty_patch_interval"
-                        # Rejected pairs remain in the evidence registry. Give
-                        # them the increasing donor-local span covered by both
-                        # raw anchors instead of serializing the non-executable
-                        # reversed patch interval into the public contract.
-                        patch_start = min(int(left["ref_min"]), int(right["ref_min"]))
-                        patch_end = max(int(left["ref_max"]), int(right["ref_max"]))
-                    member = members_by_record[ref_record]
-                    source_start, source_end = member_source_interval(member, patch_start, patch_end)
-                    payload = {
-                        "stage": "step1",
-                        "object_id": gap["object_id"],
-                        "member_id": member["member_id"],
-                        "patch_start": patch_start,
-                        "patch_end": patch_end,
-                        "orientation": orientation,
-                        "left_line": left["line_number"],
-                        "right_line": right["line_number"],
-                    }
-                    candidate_id = stable_id("step1-candidate", payload, 24)
-                    candidate = {
-                        "candidate_id": candidate_id,
-                        **base,
-                        "action": "patch",
-                        "member_id": member["member_id"],
-                        "ref_record": ref_record,
-                        "source_dataset": member["dataset_name"],
-                        "source_contig": member["contig_name"],
-                        "source_start": source_start,
-                        "source_end": source_end,
-                        "orientation": orientation,
-                        "target_start": int(gap["start0"]) + 1,
-                        "target_end": int(gap["end0"]),
-                        "input_start": int(gap["start0"]) + 1,
-                        "input_end": int(gap["end0"]),
-                        "trim_left": 0,
-                        "trim_right": 0,
-                        "fill_length": patch_end - patch_start + 1,
-                        "identity": (float(left["identity"]) + float(right["identity"])) / 2,
-                        "aligned_length": int(left["query_aligned"]) + int(right["query_aligned"]),
-                        "mapq": 0,
-                        "patch_start": patch_start,
-                        "patch_end": patch_end,
-                        "patch_orientation": orientation,
-                        "direct_patch_anchor_pair": True,
-                        "anchor_source_interval": member_source_interval(member,
-                            min(int(left['ref_min']),int(right['ref_min'])),
-                            max(int(left['ref_max']),int(right['ref_max']))),
-                        "left_alignment": left,
-                        "right_alignment": right,
-                        "validation_passed": False,
-                        "outcome": "rejected" if reason else "candidate",
-                        "reason": reason,
-                        "event_id": "",
-                        "final_path_segment_id": "",
-                    }
-                    candidates.append(candidate)
-                    if reason:
-                        rejections.append({**base, "candidate_id": candidate_id, "reason": reason})
+            for candidate in _local_screen(gap, ref_record, members_by_record[ref_record],
+                                           len(donor_records[ref_record]), left_rows, right_rows):
+                candidates.append(candidate)
+                if candidate["reason"]:
+                    rejections.append({key: candidate[key] for key in REJECTION_FIELDS})
     return candidates, rejections
 
 
@@ -1138,7 +1187,9 @@ def run_step1(
                         tool="minimap2",
                         tool_version=minimap["version"],
                         preset=MINIMAP_PRESET,
-                        parameters=fingerprint_payload["validation_parameters"],
+                        parameters={**fingerprint_payload["validation_parameters"],
+                                    **({"missing_flanks": candidate["missing_flanks"]}
+                                       if "missing_flanks" in candidate else {})},
                         raw_relpath=validation_identity["raw_relpath"],
                         raw_sha256=validation_identity["raw_sha256"],
                         coordinate_system="paf_0_based_half_open",
@@ -1239,6 +1290,7 @@ def run_step1(
             "stage": stage,
             "input_fingerprint": fingerprint,
             "decision_policy": SOURCE_SUPPORT_POLICY["decision_policy"],
+            "patch_cut_policy": PATCH_CUT_POLICY,
             "q_input_version": "q0",
             "q_input_sha256": q_input_sha256,
             "q_output_version": "q1",

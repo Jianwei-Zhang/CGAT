@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -33,7 +34,8 @@ def completed_stage_result(server_dir, stage, *, consumed_outputs=None, source_a
     from .stage_cache import completed_stage_result as load_result
     from .structural_support import POLICY
     result = load_result(server_dir, stage, consumed_outputs=consumed_outputs, source_authorization=source_authorization)
-    if stage == "step1" and result.get("decision_policy") != POLICY["decision_policy"]:
+    if stage == "step1" and (result.get("decision_policy") != POLICY["decision_policy"]
+                             or result.get("patch_cut_policy") != PATCH_CUT_POLICY):
         fail("obsolete Step1 decision policy; rerun Step1 first")
     return result
 
@@ -60,8 +62,11 @@ PATCH_SEARCH_RANGE = 500_000
 PATCH_MIN_SCORE = 0.70
 PATCH_MIN_MATCH = 100
 PATCH_MIN_MAPQ = 20
+REFILL_MAX_LENGTH = 1_000_000
 PATCH_CUT_POLICY = {
     "version": "oriented_anchor_and_retained_flanks_v1",
+    "pairing": "local_joint_gap_edges_v2",
+    "max_insert_length": REFILL_MAX_LENGTH,
     "max_anchor_displacement_bp": 100,
     "max_trim_per_flank_bp": 100,
     "displaced_bases": "exact_insert_ends",
@@ -69,7 +74,6 @@ PATCH_CUT_POLICY = {
 STEP1_CONTROLLER = "per_gap_patch_then_fixer_v1"
 REFILL_MIN_ALIGNMENT = 1_000
 REFILL_MIN_IDENTITY = 0.40
-REFILL_MAX_LENGTH = 1_000_000
 CORRECTION_SEARCH_RANGE = 500_000
 CORRECTION_MARGIN = 100
 CORRECTION_LARGE_EDIT_BP = 100_000
@@ -210,23 +214,27 @@ def reject_candidates_spanning_other_gaps(
     gaps_by_chr: dict[str, list[dict[str, object]]] = defaultdict(list)
     for gap in gaps:
         gaps_by_chr[str(gap["chr"])].append(gap)
+    # A sorted, disjoint inventory admits a lower bound without changing
+    # first-conflict precedence. Retain input order for irregular inventories.
+    ends = {chrom: [int(g["end0"]) for g in rows]
+            for chrom, rows in gaps_by_chr.items()
+            if all(int(a["end0"]) <= int(b["start0"]) for a, b in zip(rows, rows[1:]))}
     for candidate in candidates:
         if candidate.get("outcome") != "candidate":
             continue
-        other_gap = next(
-            (
-                gap
-                for gap in gaps_by_chr[str(candidate["chr"])]
-                if str(gap["object_id"]) != str(candidate["object_id"])
-                and intervals_overlap(
-                    int(candidate["input_start"]),
-                    int(candidate["input_end"]),
-                    int(gap["start0"]) + 1,
-                    int(gap["end0"]),
-                )
-            ),
-            None,
-        )
+        chrom = str(candidate["chr"])
+        lo, hi = int(candidate["input_start"]), int(candidate["input_end"])
+        rows = gaps_by_chr[chrom]
+        start = bisect_left(ends[chrom], lo) if chrom in ends else 0
+        other_gap = None
+        for i in range(start, len(rows)):
+            gap = rows[i]
+            if chrom in ends and int(gap["start0"]) >= hi:
+                break
+            if (str(gap["object_id"]) != str(candidate["object_id"])
+                    and intervals_overlap(lo, hi, int(gap["start0"]) + 1, int(gap["end0"]))):
+                other_gap = gap
+                break
         if other_gap is None:
             continue
         candidate["outcome"] = "rejected"
@@ -497,25 +505,30 @@ def annotate_candidate_fragments(
     fragment_rows: list[dict[str, str]],
 ) -> None:
     members_by_id = {row["member_id"]: row for row in donor_members}
-    fragments_by_member: dict[str, list[dict[str, str]]] = defaultdict(list)
+    fragments_by_member = defaultdict(list)
     for row in fragment_rows:
-        fragments_by_member[row["member_id"]].append(row)
+        member = members_by_id.get(row["member_id"])
+        if member is not None:
+            bounds = member_source_interval(member, int(row["fragment_start"]), int(row["fragment_end"]))
+            fragments_by_member[row["member_id"]].append((*bounds, row))
+    indexes = {}
+    for mid, rows in fragments_by_member.items():
+        ordered = sorted(rows, key=lambda item: item[0])
+        if all(a[1] < b[0] for a, b in zip(ordered, ordered[1:])):
+            indexes[mid] = ([a for a, _, _ in ordered], ordered)
     for candidate in candidates:
         member = members_by_id.get(str(candidate.get("member_id", "")))
         if member is None:
             continue
         source_start = int(candidate["source_start"])
         source_end = int(candidate["source_end"])
-        fragment = None
-        for row in fragments_by_member.get(member["member_id"], []):
-            fragment_start, fragment_end = member_source_interval(
-                member,
-                int(row["fragment_start"]),
-                int(row["fragment_end"]),
-            )
-            if fragment_start <= source_start and source_end <= fragment_end:
-                fragment = row
-                break
+        mid = member["member_id"]
+        rows = fragments_by_member.get(mid, ())
+        if mid in indexes and source_start <= source_end:
+            starts, ordered = indexes[mid]
+            stop = bisect_right(starts, source_start)
+            rows = ordered[max(0, stop - 1):stop]
+        fragment = next((r for a, b, r in rows if a <= source_start and source_end <= b), None)
         if fragment is None:
             if candidate.get("outcome") == "candidate":
                 candidate["outcome"] = "rejected"

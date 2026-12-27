@@ -1021,6 +1021,8 @@ class DovetailFastTests(unittest.TestCase):
                 root, t4, "r", ws["q0_paths"], ws["gaps"], ws["sources"], ws["minimap"], ws["make_authorization"](), threads=4
             )
             self.assertEqual(len(ev1), 3)  # a1<->a2 vetoed by cross-matrix rival; other 3 accepted!
+            for out in (t1, t4):
+                self.assertEqual(json.loads((out / "dovetail_diagnostics.json").read_bytes())["rival"], 1)
             self.assertEqual(ev1, ev4)
 
         # 2. Inject a competing vs_ref placement from ds_b spanning chr1[7000:15000] -> vetoes a1<->a2!
@@ -1052,6 +1054,8 @@ class DovetailFastTests(unittest.TestCase):
                 root, t4, "r", ws["q0_paths"], ws["gaps"], ws["sources"], ws["minimap"], auth4, threads=4
             )
             self.assertEqual(len(ev1), 3)  # a1<->a2 vetoed by vs_ref rival; other 3 accepted!
+            for out in (t1, t4):
+                self.assertEqual(json.loads((out / "dovetail_diagnostics.json").read_bytes())["rival"], 1)
             self.assertEqual(ev1, ev4)
 
 
