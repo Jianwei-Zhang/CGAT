@@ -313,6 +313,11 @@ def apply_round(
                 continue
             before_end = int(gap["start0"]) - int(candidate["trim_left"])
             after_start = int(gap["end0"]) + int(candidate["trim_right"])
+            if 'overlap_bp' in candidate and (
+                (candidate['input_start'], candidate['input_end']) != (before_end+1, after_start)
+                or not candidate['validation_passed'] or not candidate['fill_length']
+            ):
+                fail(f"Step2 refill differs from its reservation: {object_id}")
             if structural_plan is not None and (
                 (candidate["input_start"], candidate["input_end"]) != (before_end + 1, after_start)
                 or object_id in structural_plan.winners or not candidate["validation_passed"]

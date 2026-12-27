@@ -173,12 +173,12 @@ class PairIndex:
         for group in self.index.values():
             group.sort()
 
-    def possible(self, left):
+    def possible(self, left, *, overlap=0):
         _, target, strand, edge = _axis(left, True)
         group = self.index.get((target, strand), ())
-        a = bisect_left(group, (edge + 1,))
+        a = bisect_left(group, (edge-overlap if overlap else edge+1,))
         b = bisect_left(group, (edge + self.limit + 1,))
-        for i in sorted(i for _, i in group[a:b]):
+        for i in sorted(i for p, i in group[a:b] if p != edge):
             yield i, self.rights[i]
 
     def start(self, out, prefix, lefts, binding):
@@ -191,7 +191,13 @@ class PairIndex:
         # In range, omission means candidate. No stored Cartesian complement.
         exceptions = {i: reason for i, reason in overrides if reason}
         count = len(self.axes) - len(overrides) + len(exceptions)
-        data = [_axis(left, True), exceptions, count]
+        axis = _axis(left, True)
+        # Explicit null = accepted negative-span slot. Positive slots retain
+        # the v1 omission convention and historical tables need no migration.
+        for i, reason in overrides:
+            if reason is None and self.axes[i][3] < axis[3]:
+                exceptions[i] = None
+        data = [axis, exceptions, count]
         _write_record(out, 'left', data)
         return count
 
@@ -220,12 +226,16 @@ def iter_legacy_rejections(stream, *, verify_binding=None):
                     cross -= 1
                 elif strand != rstrand:
                     reason = 'anchor_strands_disagree'
+                elif str(i) in exceptions:
+                    reason = exceptions[str(i)]
+                    if reason is None:
+                        if not 0 < edge-redge <= 50000:
+                            raise ValueError('invalid overlap exception')
+                        continue
                 elif edge >= redge:
                     reason = 'empty_or_overlapping_donor_interval'
                 elif redge - edge > limit:
                     reason = f'fill_length_gt_{limit}'
-                elif str(i) in exceptions:
-                    reason = exceptions[str(i)]
                 else:
                     continue
                 yield f'{prefix}{ln}\t{rn}\t{reason}\n'.encode()

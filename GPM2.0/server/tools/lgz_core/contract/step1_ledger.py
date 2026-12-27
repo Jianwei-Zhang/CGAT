@@ -26,8 +26,25 @@ def current_decision_policy(stage, payload):
                 or payload.get("validation_parameters", {}).get("cut_policy") != PATCH_CUT_POLICY):
             return False
     else:
+        from ..stage_alignment import REFILL_ADMISSION, REFILL_RANKING
+        refill = payload.get('refill_parameters', {})
+        if (not isinstance(refill, dict) or refill.get('admission') != REFILL_ADMISSION
+                or refill.get('ranking') != REFILL_RANKING):
+            return False
         options = payload.get("correction_parameters", {})
     return isinstance(options, dict) and options.get("source_structural_support") == REPAIR_POLICY
+
+
+def historical_splice_policy(stage, checkpoint):
+    """Recognize the exact preceding recipes for read-only validation, not execution."""
+    from ..repair_common import LEGACY_PATCH_CUT_POLICY
+    from ..stage_alignment import LEGACY_REFILL_ADMISSION
+    payload = checkpoint.get('fingerprint_payload', {})
+    if stage == 'step1':
+        return payload.get('validation_parameters', {}).get('cut_policy') == LEGACY_PATCH_CUT_POLICY
+    params = payload.get('refill_parameters', {})
+    return (stage == 'step2' and params.get('admission') == LEGACY_REFILL_ADMISSION and
+            params.get('ranking') == 'tier_identity_per_mille_displacement_unique_live_locus_v2')
 
 
 def _require_current(checkpoint):
@@ -129,6 +146,22 @@ def checked_candidates(root, checkpoint, published=None, *, require_current=True
                 _require((row["outcome"] == "accepted") == winner, "candidate outcome differs from emitting Step1 event")
                 if winner:
                     event_id = event["event_id"]
+                    _require(row["event_id"] == event_id and event_id not in matched and
+                             emitters[event_id] == (row["chr"], row["object_id"]),
+                             "accepted candidate differs from emitting Step1 event; rerun Step1")
+                    if row.get('action') == 'patch' and event['source']:
+                        from ..repair_common import PATCH_CUT_POLICY
+                        policy = checkpoint.get('fingerprint_payload', {}).get('validation_parameters', {})
+                        if policy.get('cut_policy') == PATCH_CUT_POLICY:
+                            l, r = int(row['trim_left']), int(row['trim_right'])
+                            _require(0 <= min(l,r) and max(l,r) <= PATCH_CUT_POLICY['max_trim_per_flank_bp']
+                                     and (l, r) == (event['edit']['trim_left'], event['edit']['trim_right'])
+                                     and int(row['fill_length']) == event['source']['end']-event['source']['start']+1
+                                     and int(row['fill_length']) >= l+r,
+                                     'invalid Step1 patch trim or collapsing edit')
+                            _require(int(row['target_start'])-l == int(row['input_start'])
+                                     and int(row['target_end'])+r == int(row['input_end']),
+                                     'Step1 patch cuts do not identify the frozen gap object')
                     if not event["source"] and "source_authorization" in checkpoint.get("fingerprint_payload", {}):
                         edit = event["edit"]
                         _require(row.get("left_line") and row.get("right_line") and row["left_line"] != row["right_line"]
@@ -136,9 +169,6 @@ def checked_candidates(root, checkpoint, published=None, *, require_current=True
                                  and int(row["trim_right"]) == event.get("junction", {}).get("direct_overlap_bp", 0) > 0
                                  and edit.get("replacement_kind") == "none" and edit.get("replacement_length") == 0,
                                  "unproven structural Step1 winner")
-                    _require(row["event_id"] == event_id and event_id not in matched and
-                             emitters[event_id] == (row["chr"], row["object_id"]),
-                             "accepted candidate differs from emitting Step1 event; rerun Step1")
                     matched.add(event_id)
                 yield row
         _require(matched == emitters.keys(), "emitting Step1 event has no accepted candidate")

@@ -63,7 +63,7 @@ PATCH_MIN_SCORE = 0.70
 PATCH_MIN_MATCH = 100
 PATCH_MIN_MAPQ = 20
 REFILL_MAX_LENGTH = 1_000_000
-PATCH_CUT_POLICY = {
+LEGACY_PATCH_CUT_POLICY = {
     "version": "oriented_anchor_and_retained_flanks_v1",
     "pairing": "local_joint_gap_edges_v2",
     "max_insert_length": REFILL_MAX_LENGTH,
@@ -71,6 +71,10 @@ PATCH_CUT_POLICY = {
     "max_trim_per_flank_bp": 100,
     "displaced_bases": "exact_insert_ends",
 }
+PATCH_CUT_POLICY = dict(LEGACY_PATCH_CUT_POLICY,
+    version="oriented_anchor_and_retained_flanks_v2", max_trim_per_flank_bp=20000,
+    displaced_bases="anchored_edit_distance_v1", tiers_bp=[500, 5000, 20000],
+    proof="two_discriminating_target_flanks_v2")
 STEP1_CONTROLLER = "per_gap_patch_then_fixer_v1"
 REFILL_MIN_ALIGNMENT = 1_000
 REFILL_MIN_IDENTITY = 0.40

@@ -215,6 +215,14 @@ class SourceAuthorization:
         return {chromosome: [(i.start, i.end) for i in merged_intervals(protected[chromosome])]
                 for chromosome in lengths}
 
+    def terminal_fences(self, dataset, contig):
+        """Physical-source barriers for planning a bounded terminal remap."""
+        yield from self.fences.get(SourceKey(dataset, contig), ())
+        policy = self.assignment_policy
+        if policy and policy.locality_active:
+            profile = policy.locality().profiles.get((dataset, contig), {})
+            yield from profile.get('junctions', ())
+
     def frame(self, paths, donor_set_id, working_version):
         if self.assignment_policy:
             self.assignment_policy.paths = paths
@@ -260,6 +268,25 @@ class EditFrame:
         if any(overlaps(target, other) for other in self.targets[chromosome]):
             return reject("source_guard_target_overlap")
         source = SourceKey(str(candidate["source_dataset"]), str(candidate["source_contig"]))
+        if candidate.get('action') == 'refill' and 'overlap_bp' in candidate:
+            # A donor interval shifted away from its live coordinates is
+            # still incident if it belongs to either flanking component.
+            k = candidate['overlap_bp']
+            a, b = int(candidate['target_start'])-1, int(candidate['target_end'])
+            sides = [None, None]
+            for span in self.spans:
+                if span.chromosome == chromosome:
+                    if span.query.start < a <= span.query.end:
+                        sides[0] = span
+                    if span.query.start <= b < span.query.end:
+                        sides[1] = span
+                if k and source == span.source:
+                    return reject('donor_interval_still_present_in_live_path')
+            if any(span and source == span.source for span in sides):
+                return reject('donor_interval_still_present_in_live_path')
+            if k and (not all(sides) or self.additions[source] or
+                      target[0] - sides[0].query.start < 2000 or sides[1].query.end - target[1] < 2000):
+                return reject('refill_overlap_insufficient_retained_context')
         removing_only = candidate.get("interval_edit_kind") == "remove"
         if candidate.get("source_consumable") is False and not removing_only:
             raise Q0EvidenceError("source-free edit must declare its actual removal semantics")

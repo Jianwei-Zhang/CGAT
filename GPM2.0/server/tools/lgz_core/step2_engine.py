@@ -473,15 +473,16 @@ def run_refill_alignment(
     )
     if resolve_origins:
         resolve_origins(gaps)
-    # Step 1 crossing hints are not a stable Q1 identifier. Fail closed on
-    # ALL intact or coalesced origins, including after renumbering in round 2.
+    # Crossings and coalesced origins retain the flush-only guard in both rounds.
     corrected_gap_ids = set()
+    flush_only = set()
     for gap in gaps:
         gap["refill_admission"] = True
         origin = gap.get("origin", {})
-        if (origin.get("object_id") in corrected_origins and not origin.get("coalesced_object_ids")
-                and not origin.get("crossing_alignment") and not gap.get("crossing_alignment")):
-            corrected_gap_ids.add(gap["object_id"])
+        if flush_only_gap(gap):
+            flush_only.add(gap['object_id'])
+        elif origin.get('object_id') in corrected_origins:
+            corrected_gap_ids.add(gap['object_id'])
     round_dir = temporary / "refill" / round_name
     round_dir.mkdir(parents=True, exist_ok=True)
     if not flank_records or not donor_members:
@@ -598,21 +599,21 @@ def run_refill_alignment(
     write_fasta(round_dir / "flanks.fa", flank_records)
     paf_rows = chain.from_iterable(iter_paf(path, subset, target_lengths) for path, subset in paf_inputs)
     if candidate_sink is not None:
-        candidate_sink.prepare(gaps, corrected_gap_ids, round_name, assignment_policy, rejection_table)
+        candidate_sink.prepare(gaps, flush_only, round_name, assignment_policy, rejection_table)
     candidates, rejections = build_candidates(
         "step2", paf_rows, gaps, members_by_record, donor_records,
         max_fill_length=max_fill_length, rejection_table=rejection_table, defer_fills=True,
         refill_queries=dict(flank_records), corrected_gap_ids=frozenset(corrected_gap_ids),
-        candidate_sink=candidate_sink, paf_bindings=artifact_identities,
+        candidate_sink=candidate_sink, paf_bindings=artifact_identities, working_records=records,
     )
     for candidate in candidates:
-        _initialize_refill(candidate, round_name, corrected_gap_ids)
+        _initialize_refill(candidate, round_name, flush_only)
     if assignment_policy:
         assignment_policy.annotate(candidates,"addition",preliminary=True)
     return gaps, candidates, artifact_identities, rejections
 
 
-def _initialize_refill(candidate, round_name, corrected_gap_ids):
+def _initialize_refill(candidate, round_name, flush_only):
     candidate.update(
         {
             "action": "refill",
@@ -623,7 +624,7 @@ def _initialize_refill(candidate, round_name, corrected_gap_ids):
             "right_line": candidate["right_paf_line"],
             # Pair evidence alone does not resolve competition or occupancy.
             "validation_passed": False,
-            "flush_required": candidate["object_id"] not in corrected_gap_ids,
+            "flush_required": candidate["object_id"] in flush_only,
             "outcome": "candidate",
             "reason": "",
             "event_id": "",
@@ -633,14 +634,13 @@ def _initialize_refill(candidate, round_name, corrected_gap_ids):
 
 
 def refill_rank_key(row):
-    # Keep assignment authority first. Within one per mille of perfect (or
-    # the same lower identity band), losing real flank DNA is not a bonus.
+    # All positive proposals precede overlaps. Within tier prefer flush cuts.
     identity = float(row["identity"])
     mapq = int(row["mapq"])
     return (
+        bool(row.get("overlap_bp")),
         row.get("assignment_decision", {}).get("tier", 0),
-        -min(999, int(identity * 1000)),
-        int(row["trim_left"]) + int(row["trim_right"]),
+        bool(row["trim_left"] or row["trim_right"]),
         -identity, -int(row["aligned_length"]), -(mapq if mapq < 255 else 0),
     )
 
@@ -660,9 +660,8 @@ def arbitrate_refills(candidates, source_guard, rejection_table):
         item = next(queue, None)
         if item:
             score, rivals = item
-            # Tiers and displacement are local to a gap, not a priority
-            # boost over a better-supported edit elsewhere.
-            heappush(heads, (score[3:], key, list(rivals), queue))
+            # Assignment tier is local; overlaps and clips wait globally.
+            heappush(heads, ((score[0], score[2], *score[3:]), key, list(rivals), queue))
 
     for key, rows in groups.items():
         rows.sort(key=lambda r: (refill_rank_key(r), r["candidate_id"]))
@@ -1315,7 +1314,7 @@ def run_step2(
             "min_alignment": REFILL_MIN_ALIGNMENT,
             "min_identity": REFILL_MIN_IDENTITY,
             "admission": REFILL_ADMISSION,
-            "ranking": "tier_identity_per_mille_displacement_unique_live_locus_v2",
+            "ranking": REFILL_RANKING,
             "locality": "anchor_hull_and_abstention_proof_v2",
             "max_fill_length": refill_max_length,
             "rounds": 2,
@@ -2537,9 +2536,9 @@ class RefillSpool:
             PRAGMA synchronous=OFF;
             CREATE TABLE hits(obj,side,data);
             CREATE INDEX hits_by_gap ON hits(obj,side);
-            CREATE TABLE pairs(obj, cid, eligible, tier, band, trim, identity_score, span, mq, data);
+            CREATE TABLE pairs(obj, cid, eligible, overlap, tier, clipped, identity_score, span, mq, data);
             CREATE UNIQUE INDEX encounter ON pairs(obj,cid);
-            CREATE INDEX ranked ON pairs(obj,eligible,tier,band,trim,identity_score,span,mq,cid);
+            CREATE INDEX ranked ON pairs(obj,eligible,overlap,tier,clipped,identity_score,span,mq,cid);
             CREATE TABLE decisions(cid PRIMARY KEY,data);
         ''')
         self.members = {m['member_id']: m for m in members}
@@ -2553,8 +2552,8 @@ class RefillSpool:
         self.counts = defaultdict(int)
         self.ambiguous = set()
 
-    def prepare(self, gaps, corrected, name, policy, table):
-        self.corrected, self.name, self.policy, self.table = corrected, name, policy, table
+    def prepare(self, gaps, flush_only, name, policy, table):
+        self.flush_only, self.name, self.policy, self.table = flush_only, name, policy, table
         self.neighbors = {}
         for i, gap in enumerate(gaps):
             self.neighbors[gap['object_id']] = [gaps[j] for j in (i-1, i+1)
@@ -2568,7 +2567,7 @@ class RefillSpool:
 
     def add(self, row):
         from bisect import bisect_left
-        _initialize_refill(row, self.name, self.corrected)
+        _initialize_refill(row, self.name, self.flush_only)
         if self.policy:
             self.policy.annotate([row], 'addition', preliminary=True)
         obj = row['object_id']
@@ -2581,13 +2580,15 @@ class RefillSpool:
             row.update(outcome='rejected', reason='donor_interval_not_within_fragment')
         if self.policy:
             self.policy.annotate([row], 'addition')
+        if not row.get('assignment_anchor_proof'):
+            row.pop('anchor_lines', None)
         self.counts[obj] += 1
         self.db.execute('INSERT INTO pairs VALUES(?,?,?,?,?,?,?,?,?,?)',
                         (obj, row['candidate_id'], row['outcome'] == 'candidate', *refill_rank_key(row), canonical_json(row)))
 
     def _ranked(self, obj):
         for data, in self.db.execute('''SELECT data FROM pairs WHERE obj=? AND eligible=1
-                ORDER BY tier,band,trim,identity_score,span,mq,cid''', (obj,)):
+                ORDER BY overlap,tier,clipped,identity_score,span,mq,cid''', (obj,)):
             yield json.loads(data)
 
     def _decide(self, row):
@@ -2609,7 +2610,7 @@ class RefillSpool:
             item = next(queue, None)
             if item:
                 rank, rivals = item
-                heappush(heads, (rank[3:], obj, rivals, queue))
+                heappush(heads, ((rank[0], rank[2], *rank[3:]), obj, rivals, queue))
 
         with table.append_late() as emit:
             for data, in self.db.execute('SELECT data FROM pairs WHERE NOT eligible ORDER BY rowid'):
@@ -2637,7 +2638,7 @@ class RefillSpool:
                     # Legacy late rejects followed score/candidate order, not PAF order.
                     for data, in self.db.execute('''SELECT p.data FROM pairs p
                             LEFT JOIN decisions d ON d.cid=p.cid WHERE p.obj=? AND p.eligible=1 AND d.cid IS NULL
-                            ORDER BY tier,band,trim,identity_score,span,mq,p.cid''', (obj,)):
+                            ORDER BY overlap,tier,clipped,identity_score,span,mq,p.cid''', (obj,)):
                         emit(dict(json.loads(data), reason='refill_ambiguous_rival_locus'))
                     continue
                 if legal:
@@ -2672,7 +2673,8 @@ def _refill_evidence(candidate, gap, artifacts, parameters, donor, minimap, q_sh
                target_start=gap['origin']['q1_start'], target_end=gap['origin']['q1_end'],
                parameters_json=canonical_json({
                    **parameters, 'anchor_source_interval': candidate['anchor_source_interval'],
-                   'flush_required': candidate['flush_required'], 'paf_lines': [candidate['left_line'], candidate['right_line']],
+                   'overlap_bp': candidate.get('overlap_bp', 0), 'flush_required': candidate['flush_required'],
+                   'paf_lines': [candidate['left_line'], candidate['right_line']],
                    'working_query_space': 'q1_after_correction_round1_filter' if second else 'q1_after_mummer_corrections',
                    'target_projection': 'origin_q1_gap', 'flank_projection_relpath': artifact['flank_projection_relpath'],
                    'flank_projection_sha256': artifact['flank_projection_sha256'],

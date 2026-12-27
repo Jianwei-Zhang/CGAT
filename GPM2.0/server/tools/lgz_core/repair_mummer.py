@@ -395,6 +395,22 @@ class MummerExecution:
         mm2_screen = screen and aligner == "minimap2"
         admit_size = min(size, mummer_controller.GIANT - 1) if mm2_screen else size
         admit_base = mm2_screen_base(size, query_bp) if mm2_screen else None
+        sample = _verified_sample(self.gate)
+        # Both controllers normally price the callable before it probes cache.
+        # On a permanent no-fit only, run its cache path synchronously instead;
+        # the two miss branches below are fenced before scratch/native work.
+        if sample and (cap := _total_cap(sample)):
+            charge = admit_base or MemoryGate.base(size, query_bp)
+            if charge + _job_reserve(cap) > cap:
+                result = Future()
+                token = _cache_only.set((sample, charge))
+                try:
+                    result.set_result(fn(*args))
+                except Exception as exc:
+                    result.set_exception(exc)
+                finally:
+                    _cache_only.reset(token)
+                return result
         if isinstance(self.gate, mummer_controller.Controller):
             if mm2_screen:
                 recipe = {"tools": {"minimap2": command_identity(minimap_tool)},
@@ -745,7 +761,14 @@ def step1_screen_partition_relevant(
 
 
 def mummer_memory_sample():
-    return job_headroom.sample(*cgroup_envelopes())
+    envelopes, reason = cgroup_envelopes()
+    sample = job_headroom.sample(envelopes, reason)
+    # A finite cgroup maximum is a hard ceiling. Its available bytes are NOT.
+    for row in envelopes:
+        cap = row.get('limit_bytes')
+        if cap and (not sample.cgroup_limit or cap < sample.cgroup_limit):
+            sample = sample._replace(cgroup_limit=cap, grant_detail=f"{row['source']} {sample.grant_detail}")
+    return sample
 
 
 def mummer_available_memory() -> tuple[int | None, str]:
@@ -759,6 +782,31 @@ def _gib(value):
 
 def _job_reserve(room):
     return min(32 << 30, room * 30 // 100, max(8 << 30, room * 15 // 100))
+
+
+_cache_only = ContextVar('mummer_cache_only', default=None)
+_cap_warning_lock = Lock()
+_warned_caps = set()
+
+
+def _total_cap(sample):
+    return min((cap for cap in (sample.limit, sample.cgroup_limit) if cap), default=None)
+
+
+def native_cap_error(sample, charge):
+    """Only a verified total can prove permanent no-fit, never live free RAM."""
+    cap = _total_cap(sample)
+    if cap is None or cap <= 0 or charge + _job_reserve(cap) <= cap:
+        return None
+    detail = (f"effective cap={cap / 2**20:g} MiB ({sample.own_source}) "
+              f"{sample.grant_detail}; native minimum + reserve="
+              f"{(charge + _job_reserve(cap)) / 2**20:.1f} MiB; resubmit with explicit mem=")
+    if cap < 256 << 20:
+        with _cap_warning_lock:
+            if cap not in _warned_caps:
+                _warned_caps.add(cap)
+                print(f"WARNING LGZ MUMmer: {detail}", file=sys.stderr, flush=True)
+    return RuntimeError(f"LGZ MUMmer cannot fit uncached work: {detail}")
 
 
 _legacy_worker = ContextVar("legacy_mummer_worker", default=None)
@@ -1070,6 +1118,17 @@ class MemoryGate:
             self._set_sample(mummer_memory_sample())
             self.live_checked_at = now
             self.retry_at = now + job_headroom.RETRY_SECONDS
+        if (self.pending and not self.running and (self.job_limit or self.sample.cgroup_limit)
+                and all(c.work_class != 'resolver' for c, *_ in self.pending)):
+            sample = self.sample._replace(limit=self.job_limit)
+            error = native_cap_error(sample, min(c.base for c, *_ in self.pending))
+            if error:
+                self.failure = error
+                for _, future, *_ in self.pending:
+                    if not future.done():
+                        future.set_exception(error)
+                self.pending.clear()
+                return
         width = self._wave_width(now)
         reserved = sum(self._estimate(c) for c in self.running.values())
         residual = sum(max(0, self._estimate(c) - c.rss) for c in self.running.values())
@@ -1210,6 +1269,8 @@ def configured_gate(pool, capacity, sizes, sample, cancel, stack):
         time.sleep(1)
         grant = job_headroom.scheduler_headroom(include_limit=True)
         fast = mummer_controller.bounded_read(lambda: job_headroom.fast_job_sample(grant))
+    if grant[2] and (not gate.job_limit or grant[2] < gate.job_limit):
+        gate.job_limit = grant[2]
     if mode == "adaptive" and (not fast or not mummer_attempt.capable()):
         print("LGZ MUMmer adaptive unavailable: no verified job cgroup/lease; using legacy", flush=True)
         return gate
@@ -1493,6 +1554,28 @@ def _attempt_key(execution, cache_dir):
             raise
 
 
+def _verified_sample(controller):
+    gate = getattr(controller, 'legacy', controller)
+    if not isinstance(gate, MemoryGate):
+        return None
+    sample = gate.sample._replace(limit=gate.job_limit)
+    if isinstance(controller, mummer_controller.Controller) and controller.policy:
+        cap = controller.policy.sample.limit
+        if cap and (not sample.limit or cap < sample.limit):
+            return sample._replace(limit=cap, grant_detail='adaptive meter '+sample.grant_detail)
+    return sample
+
+
+def _require_native_capacity(execution, size, query, *, mm2=False):
+    if _cache_only.get() is not None:
+        sample, charge = _cache_only.get()
+    else:
+        sample = _verified_sample(getattr(execution, 'gate', None)) if execution else mummer_memory_sample()
+        charge = (mm2_screen_base if mm2 else MemoryGate.base)(size, query)
+    if sample and (error := native_cap_error(sample, charge)):
+        raise error
+
+
 def cached_mummer_partition(
     server_dir: Path, temporary: Path, stage: str, chromosome: str,
     index: int, total: int, partition: list[tuple[str, str]],
@@ -1522,6 +1605,7 @@ def cached_mummer_partition(
             elapsed = time.monotonic() - started
             print(f"LGZ {stage} MUMmer {chromosome} {index}/{total}: CACHE_HIT ({elapsed:.2f}s)", flush=True)
             return hit, True, elapsed
+        _require_native_capacity(execution, sum(len(seq) for _, seq in partition), query_length)
         work = mummer_attempt.scratch(temporary, label)
         target_path = prepared_input.path if prepared_input is not None else work / "target.fa"
         if prepared_input is None:
@@ -1637,6 +1721,8 @@ def cached_mummer_screen_partition(
                 flush=True,
             )
             return hit, True, elapsed, rows, False
+        _require_native_capacity(execution, partition_bp, sum(w['end']-w['start']+1 for w in windows.values()),
+                                 mm2=aligner == 'minimap2')
         work = mummer_attempt.scratch(temporary, label)
         target_path = prepared_input.path if prepared_input is not None else work / "target.fa"
         if prepared_input is None:

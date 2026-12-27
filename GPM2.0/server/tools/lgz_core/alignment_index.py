@@ -66,6 +66,12 @@ class Step1MemberIndex:
         start = bisect_left(self.right_values, max(start0 + 1 - 10, end0 + 1 - displacement))
         lo = max(0, min(stop - 2, bisect_left(self.left_values, start0 - reach)))
         hi = max(start + 2, bisect_right(self.right_values, end0 + 1 + reach))
+        # Retain all legacy nominations within 100 bp + displacement. Bound
+        # only the extra shell, so dense repeats cannot square the 20 kb reach.
+        inner_lo = bisect_left(self.left_values, start0 - 100 - displacement)
+        inner_hi = bisect_right(self.right_values, end0 + 101 + displacement)
+        lo = max(lo, inner_lo - 32)
+        hi = min(hi, inner_hi + 32)
         left = [row for _, row in reversed(self.left[lo:stop])]
         right = [row for _, row in self.right[start:hi]]
         left.sort(key=lambda r: (abs(start0 - int(r["query_max"])), -float(r["identity"])))

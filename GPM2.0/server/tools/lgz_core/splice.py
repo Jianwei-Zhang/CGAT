@@ -1,0 +1,144 @@
+"""Bounded, sequence-based checks shared by patch, refill and terminal cuts."""
+from collections import Counter
+from .common import reverse_complement
+
+
+def inward_ops(ops, paired, *, reverse=False, swap=False):
+    """Stop on the last requested pair. Neither trailing gaps nor clips count."""
+    result = []
+    for size, op in reversed(ops) if reverse else ops:
+        if op in 'M=X':
+            size = min(size, paired)
+            paired -= size
+        elif swap:
+            op = 'D' if op == 'I' else 'I'
+        result.append((size, op))
+        if not paired:
+            return result
+    return []
+
+
+def consumed(ops):
+    return tuple(sum(n for n, op in ops if op != skip) for skip in 'DI')
+
+
+def matches(q, t, ops):
+    """Count canonical pairs, refusing inconsistent explicit =/X transcripts."""
+    a = b = count = 0
+    for n, op in ops:
+        if op in 'M=X':
+            equal = sum(x == y and x in 'ACGT' for x, y in zip(q[a:a+n], t[b:b+n]))
+            if (op == '=' and equal != n) or (op == 'X' and equal):
+                return -1
+            count += equal
+        if op != 'D':
+            a += n
+        if op != 'I':
+            b += n
+    return count if (a, b) == (len(q), len(t)) else -1
+
+
+def clean_window(q, t, ops, *, percent=99, contiguous=1, exact=1):
+    """Both strings and operations run from the cut into the anchor."""
+    paired = gaps = 0
+    for n, op in ops:
+        if op in 'ID':
+            if paired < contiguous or n > 10:
+                return False
+            gaps += n
+        else:
+            paired += n
+    return (paired >= contiguous and gaps <= 30 and not set(q+t) - set('ACGT')
+            and q[:exact] == t[:exact] and 100 * matches(q, t, ops) >= percent * (paired + gaps))
+
+
+def anchor_stats(h, query, target, at_end, *, exact=1):
+    """True full-hit quality plus a 100-pair cut window on the PAF target axis."""
+    from .structural_support import project_edge
+    q = query[h['a']:h['b']].upper()
+    t = target[h['c']:h['d']].upper()
+    if h['strand'] == '-':
+        q = reverse_complement(q)
+    paired = sum(n for n, op in h['ops'] if op in 'M=X')
+    m = matches(q, t, h['ops'])
+    base = h['b']-1 if at_end == (h['strand'] == '+') else h['a']
+    ops = inward_ops(h['ops'], 100, reverse=at_end)
+    a, b = consumed(ops)
+    if at_end:
+        q, t = q[::-1], t[::-1]
+    clean = (project_edge(h, base) == (h['d']-1 if at_end else h['c']) and
+             clean_window(q[:a], t[:b], ops, percent=95, contiguous=10, exact=exact))
+    return paired, m, clean
+
+
+def homologous(tip, donor, *, strict=False):
+    """Anchored global edit distance to a bounded donor prefix (Myers bit vectors).
+
+    Charge every missing base, extra base and substitution. Limiting total
+    errors to 10% (7% for long tips) lower-bounds identity even with indels.
+    For long tips also require >=95% query coverage via a bounded deletion
+    count: deletions <= (distance + query_length - target_length) / 2.
+    """
+    n = len(tip)
+    if not n:
+        return True
+    budget = n * (7 if strict else 10) // 100
+    donor = donor[:n+budget].upper()
+    tip = tip.upper()
+    if len(donor) < n-budget or set(tip+donor[:n]) - set('ACGT'):
+        return False
+    if len(donor) >= n and sum(x != y for x, y in zip(tip, donor)) <= budget:
+        return True
+    masks = dict.fromkeys('ACGT', 0)
+    for i, x in enumerate(tip):
+        masks[x] |= 1 << i
+    positive, negative, distance, top = -1, 0, n, 1 << (n-1)
+    for j, x in enumerate(donor, 1):
+        if x not in masks:
+            return False
+        eq = masks[x]
+        vertical = eq | negative
+        horizontal = (((eq & positive) + positive) ^ positive) | eq
+        plus, minus = negative | ~(horizontal | positive), positive & horizontal
+        distance += bool(plus & top) - bool(minus & top)
+        plus = (plus << 1) | 1
+        positive = (minus << 1) | ~(vertical | plus)
+        negative = plus & vertical
+        if distance <= budget and (not strict or 10 * (distance+n-j) <= n):
+            return True
+    return False
+
+
+def conserved_ends(left, right, fill):
+    if len(fill) < len(left) + len(right):
+        return False
+    # The windows cannot borrow sequence reserved for the opposite tip.
+    if len(left) > 500:
+        stop = min(len(fill)-len(right), len(left)*11//10)
+        if not homologous(left, fill[:stop], strict=len(left) > 5000):
+            return False
+    if len(right) > 500:
+        start = max(len(left), len(fill)-len(right)*11//10)
+        if not homologous(right[::-1], fill[start:][::-1], strict=len(right) > 5000):
+            return False
+    return True
+
+
+def repetitive(seq):
+    """Detect low complexity and shifted copies, including long tandem units."""
+    n = len(seq)
+    if not seq or set(seq) - set('ACGT') or max(Counter(seq).values()) > .75*n:
+        return True
+    last, shifts = {}, Counter()
+    for i in range(n-10):
+        word = seq[i:i+11]
+        if word in last:
+            shifts[i-last[word]] += 1
+        last[word] = i
+    if len(last) < .55 * (n-10):
+        return True
+    for shift, hits in shifts.most_common(8):
+        if (shift <= .8*n or n-shift >= 1000) and hits >= .03*(n-shift):
+            if sum(a == b for a, b in zip(seq, seq[shift:])) >= .85*(n-shift):
+                return True
+    return False

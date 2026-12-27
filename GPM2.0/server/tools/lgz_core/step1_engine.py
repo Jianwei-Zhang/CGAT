@@ -19,6 +19,8 @@ except ModuleNotFoundError:
     from ..project_minimap import mapping_flags
 
 from .repair_common import *
+from .splice import anchor_stats, conserved_ends
+from .stage_alignment import paired_cigar
 from .source_store import IndexedSourceCatalog, LazyDonorRecords
 from .source_intervals import SourceAuthorization, attach_authorizations
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
@@ -398,13 +400,38 @@ def _validate_pair(candidate, left, right, members_by_record, input_records):
         fill_sequence = candidate["patch_sequence"][insert_start0:insert_end0]
     if re.search(r"N{100,}", fill_sequence):
         return "validated_patch_crosses_unresolved_gap", None
-    if left_cut != s or right_cut != e:
-        record = (input_records or {}).get(candidate["chr"])
-        if (record is None or len(fill_sequence) <= s - left_cut + right_cut - e
-                or not fill_sequence.startswith(record[left_cut:s])
-                or not fill_sequence.endswith(record[e:right_cut])):
-            return "candidate_validation_unverified_flank_loss", None
+    trim = max(s-left_cut, right_cut-e)
+    if trim:
+        record = (input_records or {}).get(candidate['chr'])
+        if (record is None or not conserved_ends(record[left_cut:s], record[e:right_cut], fill_sequence)):
+            return 'candidate_validation_unverified_flank_loss', None
+        flank = int(candidate['validation_flank_length'])
+        for hit, start, at_end in ((left, 0, True), (right, length-flank, False)):
+            try:
+                h = paired_cigar(hit.get('raw', ''))
+            except ValueError:
+                return 'candidate_validation_unverified_flank_loss', None
+            query = (_patch_slice(candidate, candidate['_patch_record'], start, start+flank)
+                     if '_patch_record' in candidate else candidate['patch_sequence'][start:start+flank])
+            if (h['strand'] != '+' or h['qn'] != flank or h['tn'] != len(record) or
+                    (h['a'], h['b'], h['c'], h['d']) != tuple(hit[k] for k in ('qstart','qend','tstart','tend'))):
+                return 'candidate_validation_invalid_anchor', None
+            paired, m, clean = anchor_stats(h, query, record, at_end)
+            minimum = (5000 if trim > 5000 else min(3000, max(1000, flank//2)) if trim > 500
+                       else PATCH_MIN_MATCH)
+            if (not clean or m != h['m'] or paired < minimum or
+                    not (30 if trim > 5000 else 20) <= h['mq'] <= 254 or
+                    100*m < (95 if trim > 500 else 70)*h['k']):
+                return 'candidate_validation_weak_retained_anchor', None
+    # Include both revalidated donor anchors in the relied-on hull. The
+    # discovery MUMmer hit can end inside a 3 kb proof window.
+    a, b = candidate.get('anchor_source_interval', (source_start, source_end))
+    outer_left = insert_start0-int(left['qstart'])
+    outer_right = int(right['qend'])-int(right['qstart'])
+    if candidate.get('orientation') == '-':
+        outer_left, outer_right = outer_right, outer_left
     return "", {
+        "anchor_source_interval": (min(a,source_start-outer_left), max(b,source_end+outer_right)),
         "validated_context": (int(left["tstart"]) + 1, int(right["tend"])),
         "source_start": source_start,
         "source_end": source_end,
@@ -418,6 +445,7 @@ def _validate_pair(candidate, left, right, members_by_record, input_records):
         "aligned_length": (int(candidate["aligned_length"]) + int(left["block_length"])
                            + int(right["block_length"])),
         "mapq": min(int(left["mapq"]), int(right["mapq"])),
+        "anchor_lines": [left.get("raw"), right.get("raw")],
         "validation_left_line": left["line_number"],
         "validation_right_line": right["line_number"],
         "validation_passed": True,
@@ -453,6 +481,13 @@ def validate_step1_candidates(
                 failure, result = _validate_pair(candidate, left, right, members_by_record, input_records)
                 if failure:
                     reason = reason or failure
+                    continue
+                if (result['trim_left'] or result['trim_right']) and any(
+                    other['block_length'] >= .85*hit['block_length'] and other['identity'] >= hit['identity']-.02
+                    and (other['strand'], other['tstart']-other['qstart']) != ('+', hit['tstart']-hit['qstart'])
+                    for hit, side in ((left, 'L'), (right, 'R')) for other in by_flank[cid, side]
+                ):
+                    reason = reason or 'candidate_validation_ambiguous_pair'
                     continue
                 # Use the same displacement preference as patch arbitration.
                 score = (result["trim_left"] + result["trim_right"], -result["identity"],

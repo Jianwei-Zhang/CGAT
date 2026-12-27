@@ -2,7 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
-from .step1_ledger import validate_step1_ledger, validate_step2_receipt
+from .step1_ledger import historical_splice_policy, validate_step1_ledger, validate_step2_receipt
 from .schema import DEFAULT_SCHEMA_PATH, SHA256_RE
 from .tables import bundle_path, fail, read_json_file, read_jsonl, read_tsv
 
@@ -131,10 +131,11 @@ def validate_contract_fast(root, schema_path=DEFAULT_SCHEMA_PATH, *, publication
         if version == "4" and row["stage"] == "donor_freeze":
             repair_ledger_required = "assignment_policy" in cp.get("fingerprint_payload", {})
         if (version == "4" or mode_b) and row["stage"] == "step2":
-            validate_step2_receipt(root, cp, events)
+            validate_step2_receipt(root, cp, events, require_current=publication or not historical_splice_policy('step2', cp))
             validate_refill_storage(root, cp, events)
         if (version == "4" or mode_b) and row["stage"] == "step1":
-            validate_step1_ledger(root, cp, events, required=repair_ledger_required)
+            validate_step1_ledger(root, cp, events, required=repair_ledger_required,
+                                  require_current=publication or not historical_splice_policy('step1', cp))
     if version == "4" or mode_b:
         _validate_locality_fast(root, stage_cps)
     for rel in ext.get("required_files", []):
