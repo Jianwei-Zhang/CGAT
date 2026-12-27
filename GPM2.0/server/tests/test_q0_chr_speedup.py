@@ -189,6 +189,18 @@ class PrepareDefaultPresetTests(unittest.TestCase):
             )
             self.assertIn("GPM_FAST_MINIMAP_PRESET=asm5", assign_asm5)
 
+            # Verify plan order: assign -> lgz_prepare -> q0_chr:* -> grt_step1.
+            with workspace_join(out_default, ".run_all/plan.tsv").open(newline="", encoding="utf-8") as fh:
+                plan_units = [row["unit_id"] for row in csv.DictReader(fh, delimiter="\t")]
+            self.assertLess(plan_units.index("assign"), plan_units.index("lgz_prepare"))
+            self.assertLess(plan_units.index("lgz_prepare"), plan_units.index("q0_chr:chr1"))
+            self.assertLess(plan_units.index("q0_chr:chr1"), plan_units.index("grt_step1"))
+            # Printed command indices match TOTAL_COMMANDS (1 ds + 9 + 2*1 chr = 12).
+            self.assertIn("[1/12] ds1_vs_ref", res_default.stdout)
+            self.assertIn("[3/12] prepare_lgz_inputs", res_default.stdout)
+            self.assertIn("[4/12] q0_alignments_chr1", res_default.stdout)
+            self.assertIn("[12/12] package_light_zip", res_default.stdout)
+
 
 class SelfAlignmentBatchesSpeedupTests(unittest.TestCase):
     def test_validate_and_restore_matches_restore_script_byte_for_byte(self):

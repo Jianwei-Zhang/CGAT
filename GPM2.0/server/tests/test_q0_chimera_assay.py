@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from server.tests.test_q0_admission import EvidenceFixture
 from server.tests.test_q0_publication import TOOL, complete_workspace
@@ -23,6 +24,7 @@ from server.tools.lgz_core.q0_chimera_assay import (
     ReadAlignment,
     TargetSpec,
     _project_ref_to_query,
+    analyze_workspace_pafs,
     assess_flank_uniqueness,
     assess_opposing_assemblies,
     choose_minimap2_batch_size,
@@ -35,6 +37,7 @@ from server.tools.lgz_core.q0_chimera_assay import (
     parse_dataset_paf,
     plan_decompressor_and_threads,
     resolve_minimap2,
+    run_local_read_assay,
     score_junction_alignments,
     stream_hash_and_align_library,
 )
@@ -1669,6 +1672,65 @@ class EndToEndMinimap2AndCLITests(unittest.TestCase):
             self.assertFalse(cert_u["junctions"][0]["assay"]["powered"])
             self.assertEqual(rep_u["admitted_contigs"], {})
             self.assertEqual(rep_u["review_diagnostics"][0]["status"], "protected")
+
+
+class Stage12ReuseTests(unittest.TestCase):
+    def test_generate_q0_breakpoints_certificate_reuses_precomputed_stage12(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "server"
+            ref_fa = root / "data" / "reference" / "ref.fa"
+            ds_fa = root / "data" / "datasets" / "DS1_hifiasm.fa"
+            write_fasta(ref_fa, [("chr1", "ACGT" * 250)])
+            write_fasta(ds_fa, [("ctg1", "ACGT" * 250)])
+            _write_fai(ref_fa)
+            _write_fai(ds_fa)
+            paf_path = root / "runs" / "DS1_hifiasm_vs_ref" / "result.paf"
+            paf_path.parent.mkdir(parents=True, exist_ok=True)
+            paf_path.write_text("", encoding="utf-8")
+            meta = root / "metadata"
+            meta.mkdir(parents=True, exist_ok=True)
+            (meta / "reference.tsv").write_text(
+                "fasta_relpath\tfai_relpath\n"
+                "data/reference/ref.fa\tdata/reference/ref.fa.fai\n",
+                encoding="utf-8",
+            )
+            (meta / "datasets.tsv").write_text(
+                "dataset_name\tfasta_relpath\tfai_relpath\tassembler\n"
+                "DS1_hifiasm\tdata/datasets/DS1_hifiasm.fa\tdata/datasets/DS1_hifiasm.fa.fai\thifiasm\n",
+                encoding="utf-8",
+            )
+
+            precomputed = analyze_workspace_pafs(
+                root,
+                flank_cap=AssayConfig().flank_bp,
+                keep_cigar=True,
+            )
+
+            with mock.patch(
+                "server.tools.lgz_core.q0_chimera_assay.analyze_workspace_pafs",
+                wraps=analyze_workspace_pafs,
+            ) as spy:
+                cert, report = generate_q0_breakpoints_certificate(
+                    root,
+                    [],
+                    short_circuit_no_opposing=True,
+                    precomputed_stage12=precomputed,
+                )
+                self.assertIsNone(cert)
+                self.assertTrue(report["short_circuited"])
+                self.assertEqual(report["dataset_methods"], precomputed["dataset_methods"])
+                spy.assert_not_called()
+
+                # Clean fallback when precomputed_stage12 is None
+                cert2, report2 = generate_q0_breakpoints_certificate(
+                    root,
+                    [],
+                    short_circuit_no_opposing=True,
+                    precomputed_stage12=None,
+                )
+                self.assertIsNone(cert2)
+                self.assertTrue(report2["short_circuited"])
+                spy.assert_called_once()
 
 
 if __name__ == "__main__":

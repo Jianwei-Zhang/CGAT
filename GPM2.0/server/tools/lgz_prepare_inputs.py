@@ -46,6 +46,7 @@ try:
     from lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from lgz_core.q0_backbone_prepare import build_backbone, secondary_refs
     from lgz_core.q0_chimera_assay import (
+        AssayConfig,
         analyze_workspace_pafs,
         discover_hifi_reads,
         discover_ont_reads,
@@ -60,6 +61,7 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
     from .lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from .lgz_core.q0_backbone_prepare import build_backbone, secondary_refs
     from .lgz_core.q0_chimera_assay import (
+        AssayConfig,
         analyze_workspace_pafs,
         discover_hifi_reads,
         discover_ont_reads,
@@ -1239,6 +1241,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         if hifi_reads or ont_reads:
             assay_reads_present = True
             planned_seams: dict[str, tuple[str, ...]] = {}
+            stage12_plan: dict[str, object] | None = None
             try:
                 ds_lens = defaultdict(dict)
                 for (ds_k, ctg_k), seq_k in sequences.items():
@@ -1250,6 +1253,8 @@ def _prepare(args: argparse.Namespace, workers) -> None:
                     paf_paths=paf_paths,
                     dataset_lengths=ds_lens,
                     fasta_hashes=dataset_fasta_hashes,
+                    flank_cap=AssayConfig().flank_bp,
+                    keep_cigar=True,
                 )
                 plan_reviews = [
                     {
@@ -1282,6 +1287,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
             except (Q0EvidenceError, OSError, ValueError) as exc:
                 print(f"LGZ prepare phase: hybrid seam pre-enumeration skipped: {exc}", flush=True)
                 planned_seams.clear()
+                stage12_plan = None
             auto_work_dir = Path(tempfile.mkdtemp(prefix=".lgz_chimera_assay.", dir=server_dir.parent))
             try:
                 generated_cert, assay_report = generate_q0_breakpoints_certificate(
@@ -1313,6 +1319,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
                     minimap2_bin=explicit_minimap2,
                     ont_reads=ont_reads,
                     seam_panel=planned_seams if planned_seams else None,
+                    precomputed_stage12=stage12_plan,
                 )
             except (Q0EvidenceError, OSError, ValueError) as exc:
                 print(f"LGZ prepare phase: auto HiFi chimera assay skipped: {exc}", flush=True)

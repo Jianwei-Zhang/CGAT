@@ -196,6 +196,37 @@ class SelfAlignmentBatchTests(unittest.TestCase):
             )
             self.assertIn("SELF_BATCH_CACHE_HIT", cached.stdout)
 
+    def test_self_batch_record_cap_splits_many_small_contigs(self):
+        import json
+        namespace = load_generator()
+        namespace["SELF_BATCH_BASES"] = 20_000_000
+        self.assertEqual(namespace["SELF_BATCH_MAX_RECORDS"], 64)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = root / "operation"
+            run_dir.mkdir()
+            binary = root / "minimap2"
+            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            binary.chmod(0o755)
+            target = run_dir / "self_target.fa"
+            query = run_dir / "self_query.fa"
+            name_map = run_dir / "self_name_map.tsv"
+            restore = run_dir / "restore_self_paf.py"
+            records = [f">gpm_pair_{i:09d}a\nACGTACGTAC\n" for i in range(1, 131)]
+            target.write_text("".join(records), encoding="utf-8")
+            query.write_text("".join(r.replace("a\n", "b\n") for r in records), encoding="utf-8")
+            name_map.write_text("gpm_pair_000000001a\tc1\n", encoding="utf-8")
+            restore.write_text("# stub\n", encoding="utf-8")
+            with patch.dict(os.environ, {"PATH": str(root) + os.pathsep + os.environ.get("PATH", "")}):
+                _master, tasks = namespace["write_self_batch_scripts"](
+                    run_dir, target, query, name_map, restore, TOOLS / "self_alignment_batches.py",
+                    threads="8", minimap_preset="asm10", self_min_chain_score=200, self_minimizers=100,
+                )
+            manifest = json.loads((run_dir / "self_batch_manifest.json").read_text(encoding="utf-8"))
+            counts = [len(batch["entries"]) for batch in manifest["batches"]]
+            self.assertEqual(counts, [64, 64, 2])
+            self.assertEqual(len(tasks), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

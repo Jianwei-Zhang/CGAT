@@ -5363,6 +5363,7 @@ def generate_q0_breakpoints_certificate(
     samtools_bin: str = "samtools",
     ont_reads: Sequence[Path] = (),
     seam_panel: Mapping[str, Sequence[str]] | None = None,
+    precomputed_stage12: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object] | None, dict[str, object]]:
     """Run Stages 1-3 end-to-end and return ``(certificate_doc_or_None, report_dict)``.
 
@@ -5394,17 +5395,20 @@ def generate_q0_breakpoints_certificate(
             ds_lens = {ds: read_fasta_lengths(fa_paths[ds], fai_map.get(ds)) for ds in fa_paths}
 
     acfg = assay_config or AssayConfig()
-    stage12 = analyze_workspace_pafs(
-        server_dir,
-        datasets=ds_rows,
-        reference_lengths=ref_lens,
-        paf_paths=pafs,
-        dataset_lengths=ds_lens,
-        fasta_hashes=fasta_hashes,
-        config=chimera_config,
-        flank_cap=acfg.flank_bp,
-        keep_cigar=True,
-    )
+    if precomputed_stage12 is not None:
+        stage12 = precomputed_stage12
+    else:
+        stage12 = analyze_workspace_pafs(
+            server_dir,
+            datasets=ds_rows,
+            reference_lengths=ref_lens,
+            paf_paths=pafs,
+            dataset_lengths=ds_lens,
+            fasta_hashes=fasta_hashes,
+            config=chimera_config,
+            flank_cap=acfg.flank_bp,
+            keep_cigar=True,
+        )
     has_reads = bool(read_libraries or ont_reads)
     all_assessments: list[OpposingAssessment] = stage12["assessments"]
     selected = (

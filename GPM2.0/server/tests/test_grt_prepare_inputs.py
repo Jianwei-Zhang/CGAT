@@ -828,6 +828,85 @@ printf 'craq-end:%s\\n' "$dataset" >> "$FAKE_QC_LOG"
             self.assertNotEqual(completed.returncode, 0)
             self.assertIn("unsupported package workflow/schema", completed.stderr)
 
+    def test_lgz_prepare_deduplicates_analyze_workspace_pafs_and_falls_back_on_error(self):
+        import argparse
+        from server.tools import lgz_prepare_inputs as producer
+        from server.tools.lgz_core import q0_chimera_assay as assay_mod
+
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            server = self.make_server(root)
+            hifi = root / "reads.hifi.fq"
+            hifi.write_text("@r1\nACGTACGT\n+\nIIIIIIII\n", encoding="utf-8")
+            args = argparse.Namespace(
+                server_dir=server,
+                threads=2,
+                memory_gb=4,
+                kmer_size=21,
+                reads=[],
+                hifi=[hifi],
+                reads_qc="off",
+                meryl="meryl",
+                merqury="merqury.sh",
+                craq="craq",
+            )
+
+            real_analyze = assay_mod.analyze_workspace_pafs
+            real_gen = assay_mod.generate_q0_breakpoints_certificate
+            seen_precomputed = []
+
+            def spy_gen(*a, **kw):
+                seen_precomputed.append(kw.get("precomputed_stage12"))
+                return real_gen(*a, **kw)
+
+            with (
+                mock.patch.object(producer, "analyze_workspace_pafs", wraps=real_analyze) as spy_prod_analyze,
+                mock.patch.object(assay_mod, "analyze_workspace_pafs", wraps=real_analyze) as spy_mod_analyze,
+                mock.patch.object(producer, "generate_q0_breakpoints_certificate", side_effect=spy_gen),
+            ):
+                producer.prepare(args)
+
+            self.assertEqual(spy_prod_analyze.call_count, 1)
+            self.assertEqual(spy_mod_analyze.call_count, 0)
+            self.assertEqual(
+                spy_prod_analyze.call_args.kwargs.get("flank_cap"),
+                assay_mod.AssayConfig().flank_bp,
+            )
+            self.assertTrue(spy_prod_analyze.call_args.kwargs.get("keep_cigar"))
+            self.assertEqual(len(seen_precomputed), 1)
+            self.assertIsNotNone(seen_precomputed[0])
+
+            # If stage12_plan raises, generate_q0_breakpoints_certificate receives precomputed_stage12=None
+            # and falls back cleanly to calling analyze_workspace_pafs internally.
+            server2 = self.make_server(root / "fallback")
+            args2 = argparse.Namespace(
+                server_dir=server2,
+                threads=2,
+                memory_gb=4,
+                kmer_size=21,
+                reads=[],
+                hifi=[hifi],
+                reads_qc="off",
+                meryl="meryl",
+                merqury="merqury.sh",
+                craq="craq",
+            )
+            seen_fallback = []
+
+            def spy_gen_fallback(*a, **kw):
+                seen_fallback.append(kw.get("precomputed_stage12"))
+                return real_gen(*a, **kw)
+
+            with (
+                mock.patch.object(producer, "analyze_workspace_pafs", side_effect=ValueError("boom")),
+                mock.patch.object(assay_mod, "analyze_workspace_pafs", wraps=real_analyze) as spy_mod_analyze2,
+                mock.patch.object(producer, "generate_q0_breakpoints_certificate", side_effect=spy_gen_fallback),
+            ):
+                producer.prepare(args2)
+
+            self.assertEqual(seen_fallback, [None])
+            self.assertEqual(spy_mod_analyze2.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

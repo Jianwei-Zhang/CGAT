@@ -1272,17 +1272,6 @@ printf 'cd %s\n' "$WORK_ROOT"
 printf 'bash %s\n\n' "$(cgat_workspace_path "${WORK_ROOT}" "assign_chr_groups.sh")"
 COMMAND_INDEX=$((COMMAND_INDEX + 1))
 
-for chr_name in "${REFERENCE_CHR_NAMES[@]}"; do
-  run_chr_dir="$(cgat_workspace_path "${WORK_ROOT}" "runs/chr_${chr_name}")"
-  mkdir -p "$run_chr_dir"
-  write_chr_placeholder_script "$run_chr_dir" "$chr_name"
-  append_run_all_unit "q0_chr:${chr_name}" "runs/chr_${chr_name}/q0_command.sh" "logs/run_all.log"
-  printf '[%s/%s] %s\n' "$COMMAND_INDEX" "$TOTAL_COMMANDS" "q0_alignments_${chr_name}"
-  printf 'cd %s\n' "$run_chr_dir"
-  printf 'bash %s\n\n' "${run_chr_dir}/q0_command.sh"
-  COMMAND_INDEX=$((COMMAND_INDEX + 1))
-done
-
 append_backbone_unit() {
   local unit="$1" operation="$2" script
   script="${WORK_ROOT}/.runtime/commands/${unit}.sh"
@@ -1303,6 +1292,17 @@ printf 'bash %s\n\n' "$(cgat_workspace_path "${WORK_ROOT}" "prepare_lgz_inputs.s
 COMMAND_INDEX=$((COMMAND_INDEX + 1))
 
 fi
+
+for chr_name in "${REFERENCE_CHR_NAMES[@]}"; do
+  run_chr_dir="$(cgat_workspace_path "${WORK_ROOT}" "runs/chr_${chr_name}")"
+  mkdir -p "$run_chr_dir"
+  write_chr_placeholder_script "$run_chr_dir" "$chr_name"
+  append_run_all_unit "q0_chr:${chr_name}" "runs/chr_${chr_name}/q0_command.sh" "logs/run_all.log"
+  printf '[%s/%s] %s\n' "$COMMAND_INDEX" "$TOTAL_COMMANDS" "q0_alignments_${chr_name}"
+  printf 'cd %s\n' "$run_chr_dir"
+  printf 'bash %s\n\n' "${run_chr_dir}/q0_command.sh"
+  COMMAND_INDEX=$((COMMAND_INDEX + 1))
+done
 
 if [[ -z "$BACKBONE" || ${#DATASET_NAMES[@]} -gt 1 ]]; then
 write_lgz_step1_script "$(cgat_workspace_path "${WORK_ROOT}" "run_lgz_step1.sh")" "$WORK_ROOT"

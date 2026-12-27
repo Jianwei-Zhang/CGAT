@@ -38,6 +38,7 @@ except ModuleNotFoundError:
 
 THREAD_ARGUMENT = object()
 SELF_BATCH_BASES = 20_000_000
+SELF_BATCH_MAX_RECORDS = 64
 _FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 threads = "1"
 
@@ -480,7 +481,7 @@ def write_self_batch_scripts(
             bases = 0
         current.append((name, sequence))
         bases += len(sequence)
-        if bases >= SELF_BATCH_BASES:
+        if bases >= SELF_BATCH_BASES or len(current) >= SELF_BATCH_MAX_RECORDS:
             groups.append(current)
             current = []
             bases = 0
