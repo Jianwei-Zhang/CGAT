@@ -248,36 +248,33 @@ class OuterCheckpointManager:
         return False, "not_applicable"
 
     def record_lgz_outputs(self, unit_id, command_relpath=None):
-        paths, decision = [], {}
+        paths, decision, payloads = [], {}, {}
         if command_relpath is not None:
             decision["command_stamp"] = self._lgz_command_stamp(command_relpath)
         for stage in LGZ_STAGE_MAP[unit_id]:
             path = workspace_join(self.server_dir, f"grt/checkpoints/{stage}.json")
             paths.append(path)
             cp = json.loads(path.read_bytes())
+            payload = cp.get("fingerprint_payload", {})
+            payloads[stage] = payload
             if stage == "step1":
-                payload = cp.get("fingerprint_payload", {})
                 decision["applied_candidate_backlink_version"] = payload.get("applied_candidate_backlink_version")
                 decision["stage0_dovetail"] = (payload.get("stage0_dovetail", "legacy")
                                                if payload.get("assignment_policy") else "not_applicable")
             if stage in ('step1', 'step2'):
-                payload = cp.get("fingerprint_payload", {})
-                decision[stage + '_decision_policy'] = (REPAIR_POLICY['decision_policy']
-                                                        if current_decision_policy(stage, payload) else None)
                 decision[stage + '_competition'] = (payload.get('dovetail_competition') if payload.get("assignment_policy") else "not_applicable")
             if stage in ("step1", "step2", "step3"):
-                rl_info = cp.get("fingerprint_payload", {}).get("reference_locality")
+                rl_info = payload.get("reference_locality")
                 decision[stage + "_donor_scope"] = rl_info.get("donor_scope") if isinstance(rl_info, dict) else "not_applicable"
             paths.extend(self._server_artifact(rel) for rel in cp["output_hashes"])
-        # Downstream-only units inherit the actual producer policy, not the
-        # currently installed code's identity. Never upgrade an old receipt.
-        for prior in self._repair_dependencies(unit_id):
-            if prior in LGZ_STAGE_MAP[unit_id]:
-                continue
-            path = workspace_join(self.server_dir, f"grt/checkpoints/{prior}.json")
-            payload = json.loads(path.read_bytes()).get("fingerprint_payload", {}) if path.is_file() else {}
-            decision[prior + '_decision_policy'] = (REPAIR_POLICY['decision_policy']
-                                                     if current_decision_policy(prior, payload) else None)
+        # Record actual producer policy for this unit and any upstream repair dependency.
+        for dep in self._repair_dependencies(unit_id):
+            payload = payloads.get(dep)
+            if payload is None:
+                path = workspace_join(self.server_dir, f"grt/checkpoints/{dep}.json")
+                payload = json.loads(path.read_bytes()).get("fingerprint_payload", {}) if path.is_file() else {}
+            decision[dep + '_decision_policy'] = (REPAIR_POLICY['decision_policy']
+                                                  if current_decision_policy(dep, payload) else None)
         atomic_write_json(self.checkpoint_path(unit_id), dict(workflow=WORKFLOW, kind="lgz", status="success",
                           unit_id=unit_id, outputs=self._identities(paths), **decision))
 
@@ -543,9 +540,9 @@ class OuterCheckpointManager:
                 if repair_receipt and not current_decision_policy(stage, checkpoint.get("fingerprint_payload", {})):
                     return False, f"{stage} repair decision policy differs or is not recorded"
                 if stage == "step1":
-                    validate_step1_ledger(self.server_dir, checkpoint)
+                    validate_step1_ledger(self.server_dir, checkpoint, require_current=False)
                 if stage == "step2":
-                    validate_step2_receipt(self.server_dir, checkpoint)
+                    validate_step2_receipt(self.server_dir, checkpoint, require_current=False)
                 if stage in ("step1", "step2", "step3"):
                     locality_active, expected_scope = self._expected_donor_scope()
                     rl_info = checkpoint.get("fingerprint_payload", {}).get("reference_locality")

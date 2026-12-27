@@ -2846,6 +2846,14 @@ def score_junction_alignments(
 ) -> AssayMetrics:
     """Deterministically score read alignments for one candidate junction."""
     cfg = assay_config or AssayConfig()
+    platform = (
+        "ont"
+        if library_presets and all(p == "map-ont" for p in library_presets)
+        else ("hybrid" if len(set(library_presets)) > 1 else (library_presets[0] if library_presets else "unknown"))
+    )
+
+    def _alt_locus(source, mode: str) -> dict[str, object]:
+        return dict(dataset=source[0], contig=source[1], pos=source[2], mode=mode) if source else dict(mode=mode)
 
     if spec.pre_breaker_reason is not None:
         evidence_payload = {
@@ -2881,25 +2889,13 @@ def score_junction_alignments(
             diagnostics=dict(
                 libraries=list(library_hashes),
                 presets=list(library_presets),
-                platform=(
-                    "ont"
-                    if library_presets and all(p == "map-ont" for p in library_presets)
-                    else ("hybrid" if len(set(library_presets)) > 1 else (library_presets[0] if library_presets else "unknown"))
-                ),
+                platform=platform,
                 inactive=True,
                 breaker=spec.pre_breaker_reason,
                 breaker_precedence=["pre_breaker", "max_candidate_hits", "excessive_control_depth"],
                 alt_loci={
-                    "left": (
-                        dict(dataset=spec.alt_left_source[0], contig=spec.alt_left_source[1], pos=spec.alt_left_source[2], mode="inactive")
-                        if spec.alt_left_source
-                        else dict(mode="inactive")
-                    ),
-                    "right": (
-                        dict(dataset=spec.alt_right_source[0], contig=spec.alt_right_source[1], pos=spec.alt_right_source[2], mode="inactive")
-                        if spec.alt_right_source
-                        else dict(mode="inactive")
-                    ),
+                    "left": _alt_locus(spec.alt_left_source, "inactive"),
+                    "right": _alt_locus(spec.alt_right_source, "inactive"),
                 },
             ),
         )
@@ -3231,23 +3227,11 @@ def score_junction_alignments(
         diagnostics=dict(
             libraries=list(library_hashes),
             presets=list(library_presets),
-            platform=(
-                "ont"
-                if library_presets and all(p == "map-ont" for p in library_presets)
-                else ("hybrid" if len(set(library_presets)) > 1 else (library_presets[0] if library_presets else "unknown"))
-            ),
+            platform=platform,
             alternatives=alt_counts,
             alt_loci={
-                "left": (
-                    dict(dataset=spec.alt_left_source[0], contig=spec.alt_left_source[1], pos=spec.alt_left_source[2], mode="span" if altL_spans else "clip")
-                    if spec.alt_left_source
-                    else dict(mode="clip")
-                ),
-                "right": (
-                    dict(dataset=spec.alt_right_source[0], contig=spec.alt_right_source[1], pos=spec.alt_right_source[2], mode="span" if altR_spans else "clip")
-                    if spec.alt_right_source
-                    else dict(mode="clip")
-                ),
+                "left": _alt_locus(spec.alt_left_source, "span" if altL_spans else "clip"),
+                "right": _alt_locus(spec.alt_right_source, "span" if altR_spans else "clip"),
             },
             hit_cap=cfg.max_candidate_hits,
             depth_cap=cfg.max_control_depth,
@@ -3806,6 +3790,31 @@ def stream_hash_and_align_library(
         mm2_proc: subprocess.Popen[bytes] | None = None
         seam_proc: subprocess.Popen[bytes] | None = None
         stage_rc = filter_rc = mm2_rc = seam_rc = 0
+
+        def _drain_to_tee(src_pipe, use_flt: bool) -> None:
+            flt = _FastxLengthFilter(min_len) if use_flt else None
+            try:
+                while not abort_event.is_set():
+                    buf = src_pipe.read(chunk_bytes)
+                    if not buf:
+                        break
+                    out_bytes = flt.feed(buf) if flt is not None else buf
+                    if out_bytes:
+                        tee_sink.write(out_bytes)
+                if flt is not None and not abort_event.is_set():
+                    tail = flt.flush()
+                    if tail:
+                        tee_sink.write(tail)
+            except BaseException as exc:
+                tee_errors.append(exc)
+                abort_event.set()
+            finally:
+                try:
+                    src_pipe.close()
+                except OSError:
+                    pass
+                tee_sink.close()
+
         with (
             out_paf.open("wb") as paf_out,
             mm2_err_path.open("wb") as mm2_err,
@@ -3815,303 +3824,147 @@ def stream_hash_and_align_library(
             filter_err_path.open("wb") as filter_err,
         ):
             try:
-                mm2_proc, seam_proc, tee_sink, tee_threads = _spawn_tee_consumers(
-                    mm2_cmd,
-                    paf_out,
-                    mm2_err,
-                    seam_mm2_cmd,
-                    seam_paf_out,
-                    seam_err,
-                    q_depth,
-                    abort_event,
-                    tee_errors,
+                mm2_proc, seam_proc, tee_sink, _ = _spawn_tee_consumers(
+                    mm2_cmd, paf_out, mm2_err, seam_mm2_cmd, seam_paf_out, seam_err, q_depth, abort_event, tee_errors
                 )
                 if uses_file_path:
                     assert stage_cmd is not None
 
-                    def _tee_file_hash_worker() -> None:
+                    def _tee_file_hash() -> None:
                         h = hashlib.sha256()
                         try:
                             with read_path.open("rb") as hsrc:
-                                while True:
-                                    block = hsrc.read(chunk_bytes)
-                                    if not block:
-                                        break
+                                while (block := hsrc.read(chunk_bytes)):
                                     h.update(block)
                             hash_result.append(h.hexdigest())
                         except BaseException as exc:
                             hash_errors.append(exc)
                             abort_event.set()
 
-                    hash_thread = threading.Thread(target=_tee_file_hash_worker, name="chimera-sha256", daemon=True)
-                    hash_thread.start()
+                    ht = threading.Thread(target=_tee_file_hash, name="chimera-sha256", daemon=True)
+                    ht.start()
                     stage_proc = subprocess.Popen(stage_cmd, stdout=subprocess.PIPE, stderr=stage_err)
                     assert stage_proc.stdout is not None
-                    src_pipe = stage_proc.stdout
+                    out_pipe = stage_proc.stdout
                     if filter_cmd is not None:
                         filter_proc = subprocess.Popen(
                             filter_cmd, stdin=stage_proc.stdout, stdout=subprocess.PIPE, stderr=filter_err
                         )
                         stage_proc.stdout.close()
                         assert filter_proc.stdout is not None
-                        src_pipe = filter_proc.stdout
-                    flt = _FastxLengthFilter(min_len) if use_python_filter else None
-                    try:
-                        while not abort_event.is_set():
-                            buf = src_pipe.read(chunk_bytes)
-                            if not buf:
-                                break
-                            out_bytes = flt.feed(buf) if flt is not None else buf
-                            if out_bytes:
-                                tee_sink.write(out_bytes)
-                        if flt is not None and not abort_event.is_set():
-                            tail = flt.flush()
-                            if tail:
-                                tee_sink.write(tail)
-                    finally:
-                        try:
-                            src_pipe.close()
-                        except OSError:
-                            pass
-                        tee_sink.close()
-                    hash_thread.join()
-                    mm2_rc = mm2_proc.wait()
-                    seam_rc = seam_proc.wait()
-                    filter_rc = filter_proc.wait() if filter_proc is not None else 0
-                    stage_rc = stage_proc.wait()
+                        out_pipe = filter_proc.stdout
+                    _drain_to_tee(out_pipe, use_python_filter)
+                    ht.join()
                 else:
                     hash_q: queue.Queue[bytes | None] = queue.Queue(maxsize=q_depth)
                     pipe_q: queue.Queue[bytes | None] = queue.Queue(maxsize=q_depth)
 
-                    def _tee_hash_worker() -> None:
+                    def _tee_hash() -> None:
                         h = hashlib.sha256()
                         try:
-                            while True:
-                                item = hash_q.get()
-                                if item is None:
-                                    break
+                            while (item := hash_q.get()) is not None:
                                 h.update(item)
                             hash_result.append(h.hexdigest())
                         except BaseException as exc:
                             hash_errors.append(exc)
                             abort_event.set()
 
+                    feed_sink = None
+                    out_pipe = None
                     if stage_cmd is not None:
                         stage_proc = subprocess.Popen(
                             stage_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stage_err
                         )
                         assert stage_proc.stdin is not None and stage_proc.stdout is not None
-                        stage_sink = stage_proc.stdin
-                        out_pipe = stage_proc.stdout
-                        if filter_cmd is not None:
-                            filter_proc = subprocess.Popen(
-                                filter_cmd, stdin=stage_proc.stdout, stdout=subprocess.PIPE, stderr=filter_err
-                            )
-                            stage_proc.stdout.close()
-                            assert filter_proc.stdout is not None
-                            out_pipe = filter_proc.stdout
+                        feed_sink, out_pipe = stage_proc.stdin, stage_proc.stdout
+                    if filter_cmd is not None:
+                        filter_proc = subprocess.Popen(
+                            filter_cmd,
+                            stdin=(out_pipe if out_pipe is not None else subprocess.PIPE),
+                            stdout=subprocess.PIPE,
+                            stderr=filter_err,
+                        )
+                        if out_pipe is not None:
+                            out_pipe.close()
+                        else:
+                            assert filter_proc.stdin is not None
+                            feed_sink = filter_proc.stdin
+                        assert filter_proc.stdout is not None
+                        out_pipe = filter_proc.stdout
 
-                        def _stage_feed() -> None:
-                            broken = False
-                            try:
-                                while True:
-                                    item = pipe_q.get()
-                                    if item is None:
-                                        break
-                                    if broken:
-                                        continue
+                    has_upstream = feed_sink is not None
+                    decomp_py = use_python_zlib and stage_cmd is None
+                    flt_on_feed = use_python_filter and not has_upstream
+
+                    def _feed_worker() -> None:
+                        broken = False
+                        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if decomp_py else None
+                        flt = _FastxLengthFilter(min_len) if flt_on_feed else None
+                        dst = feed_sink if has_upstream else tee_sink
+                        assert dst is not None
+                        try:
+                            while (item := pipe_q.get()) is not None:
+                                if broken:
+                                    continue
+                                out_bytes = decomp.decompress(item) if decomp is not None else item
+                                if flt is not None and out_bytes:
+                                    out_bytes = flt.feed(out_bytes)
+                                if out_bytes:
                                     try:
-                                        stage_sink.write(item)
+                                        dst.write(out_bytes)
                                     except BrokenPipeError:
                                         broken = True
-                            except BaseException as exc:
-                                tee_errors.append(exc)
-                                abort_event.set()
-                            finally:
-                                try:
-                                    stage_sink.close()
-                                except OSError:
-                                    pass
-
-                        def _stage_drain() -> None:
-                            flt = _FastxLengthFilter(min_len) if use_python_filter else None
-                            try:
-                                while not abort_event.is_set():
-                                    buf = out_pipe.read(chunk_bytes)
-                                    if not buf:
-                                        break
-                                    out_bytes = flt.feed(buf) if flt is not None else buf
-                                    if out_bytes:
-                                        tee_sink.write(out_bytes)
-                                if flt is not None and not abort_event.is_set():
-                                    tail = flt.flush()
-                                    if tail:
-                                        tee_sink.write(tail)
-                            except BaseException as exc:
-                                tee_errors.append(exc)
-                                abort_event.set()
-                            finally:
-                                try:
-                                    out_pipe.close()
-                                except OSError:
-                                    pass
-                                tee_sink.close()
-
-                        ht = threading.Thread(target=_tee_hash_worker, name="chimera-sha256", daemon=True)
-                        ft = threading.Thread(target=_stage_feed, name="chimera-stage-feed", daemon=True)
-                        dt = threading.Thread(target=_stage_drain, name="chimera-stage-drain", daemon=True)
-                        ht.start()
-                        ft.start()
-                        dt.start()
-                        try:
-                            with read_path.open("rb") as src:
-                                while not abort_event.is_set():
-                                    chunk = src.read(chunk_bytes)
-                                    if not chunk:
-                                        break
-                                    if not _put_with_abort(hash_q, chunk, abort_event):
-                                        break
-                                    if not _put_with_abort(pipe_q, chunk, abort_event):
-                                        break
+                            if not broken and not abort_event.is_set():
+                                tail = decomp.flush() if decomp is not None else b""
+                                if flt is not None:
+                                    tail = (flt.feed(tail) if tail else b"") + flt.flush()
+                                if tail:
+                                    try:
+                                        dst.write(tail)
+                                    except BrokenPipeError:
+                                        pass
+                        except BaseException as exc:
+                            tee_errors.append(exc)
+                            abort_event.set()
                         finally:
-                            _send_sentinel(hash_q, abort_event)
-                            _send_sentinel(pipe_q, abort_event)
-                            ht.join()
-                            ft.join()
-                            dt.join()
-                        mm2_rc = mm2_proc.wait()
-                        seam_rc = seam_proc.wait()
-                        filter_rc = filter_proc.wait() if filter_proc is not None else 0
-                        stage_rc = stage_proc.wait()
-                    else:
-                        if filter_cmd is not None:
-                            filter_proc = subprocess.Popen(
-                                filter_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=filter_err
+                            try:
+                                dst.close()
+                            except OSError:
+                                pass
+
+                    threads_to_join = [
+                        threading.Thread(target=_tee_hash, name="chimera-sha256", daemon=True),
+                        threading.Thread(target=_feed_worker, name="chimera-tee-feed", daemon=True),
+                    ]
+                    if out_pipe is not None:
+                        threads_to_join.append(
+                            threading.Thread(
+                                target=_drain_to_tee,
+                                args=(out_pipe, use_python_filter),
+                                name="chimera-tee-drain",
+                                daemon=True,
                             )
-                            assert filter_proc.stdin is not None and filter_proc.stdout is not None
-                            f_in, f_out = filter_proc.stdin, filter_proc.stdout
+                        )
+                    for t in threads_to_join:
+                        t.start()
+                    try:
+                        with read_path.open("rb") as src:
+                            while not abort_event.is_set():
+                                chunk = src.read(chunk_bytes)
+                                if not chunk:
+                                    break
+                                if not _put_with_abort(hash_q, chunk, abort_event) or not _put_with_abort(pipe_q, chunk, abort_event):
+                                    break
+                    finally:
+                        _send_sentinel(hash_q, abort_event)
+                        _send_sentinel(pipe_q, abort_event)
+                        for t in threads_to_join:
+                            t.join()
 
-                            def _f_drain() -> None:
-                                try:
-                                    while not abort_event.is_set():
-                                        buf = f_out.read(chunk_bytes)
-                                        if not buf:
-                                            break
-                                        tee_sink.write(buf)
-                                except BaseException as exc:
-                                    tee_errors.append(exc)
-                                    abort_event.set()
-                                finally:
-                                    try:
-                                        f_out.close()
-                                    except OSError:
-                                        pass
-                                    tee_sink.close()
-
-                            def _pipe_to_filter() -> None:
-                                broken = False
-                                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if use_python_zlib else None
-                                try:
-                                    while True:
-                                        item = pipe_q.get()
-                                        if item is None:
-                                            break
-                                        if broken:
-                                            continue
-                                        out_bytes = decomp.decompress(item) if decomp is not None else item
-                                        if out_bytes:
-                                            try:
-                                                f_in.write(out_bytes)
-                                            except BrokenPipeError:
-                                                broken = True
-                                    if not broken and decomp is not None:
-                                        tail = decomp.flush()
-                                        if tail:
-                                            try:
-                                                f_in.write(tail)
-                                            except BrokenPipeError:
-                                                pass
-                                except BaseException as exc:
-                                    tee_errors.append(exc)
-                                    abort_event.set()
-                                finally:
-                                    try:
-                                        f_in.close()
-                                    except OSError:
-                                        pass
-
-                            ht = threading.Thread(target=_tee_hash_worker, name="chimera-sha256", daemon=True)
-                            pt = threading.Thread(target=_pipe_to_filter, name="chimera-pipe", daemon=True)
-                            dt = threading.Thread(target=_f_drain, name="chimera-filter-drain", daemon=True)
-                            ht.start()
-                            pt.start()
-                            dt.start()
-                            try:
-                                with read_path.open("rb") as src:
-                                    while not abort_event.is_set():
-                                        chunk = src.read(chunk_bytes)
-                                        if not chunk:
-                                            break
-                                        if not _put_with_abort(hash_q, chunk, abort_event):
-                                            break
-                                        if not _put_with_abort(pipe_q, chunk, abort_event):
-                                            break
-                            finally:
-                                _send_sentinel(hash_q, abort_event)
-                                _send_sentinel(pipe_q, abort_event)
-                                ht.join()
-                                pt.join()
-                                dt.join()
-                            mm2_rc = mm2_proc.wait()
-                            seam_rc = seam_proc.wait()
-                            filter_rc = filter_proc.wait()
-                        else:
-                            def _pipe_to_tee() -> None:
-                                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if use_python_zlib else None
-                                flt = _FastxLengthFilter(min_len) if use_python_filter else None
-                                try:
-                                    while True:
-                                        item = pipe_q.get()
-                                        if item is None:
-                                            break
-                                        out_bytes = decomp.decompress(item) if decomp is not None else item
-                                        if flt is not None and out_bytes:
-                                            out_bytes = flt.feed(out_bytes)
-                                        if out_bytes:
-                                            tee_sink.write(out_bytes)
-                                    if not abort_event.is_set():
-                                        tail = decomp.flush() if decomp is not None else b""
-                                        if flt is not None:
-                                            tail = (flt.feed(tail) if tail else b"") + flt.flush()
-                                        if tail:
-                                            tee_sink.write(tail)
-                                except BaseException as exc:
-                                    tee_errors.append(exc)
-                                    abort_event.set()
-                                finally:
-                                    tee_sink.close()
-
-                            ht = threading.Thread(target=_tee_hash_worker, name="chimera-sha256", daemon=True)
-                            pt = threading.Thread(target=_pipe_to_tee, name="chimera-pipe-tee", daemon=True)
-                            ht.start()
-                            pt.start()
-                            try:
-                                with read_path.open("rb") as src:
-                                    while not abort_event.is_set():
-                                        chunk = src.read(chunk_bytes)
-                                        if not chunk:
-                                            break
-                                        if not _put_with_abort(hash_q, chunk, abort_event):
-                                            break
-                                        if not _put_with_abort(pipe_q, chunk, abort_event):
-                                            break
-                            finally:
-                                _send_sentinel(hash_q, abort_event)
-                                _send_sentinel(pipe_q, abort_event)
-                                ht.join()
-                                pt.join()
-                            mm2_rc = mm2_proc.wait()
-                            seam_rc = seam_proc.wait()
+                mm2_rc = mm2_proc.wait()
+                seam_rc = seam_proc.wait()
+                filter_rc = filter_proc.wait() if filter_proc is not None else 0
+                stage_rc = stage_proc.wait() if stage_proc is not None else 0
             except BaseException:
                 abort_event.set()
                 for proc in (stage_proc, filter_proc, mm2_proc, seam_proc):
@@ -4123,22 +3976,14 @@ def stream_hash_and_align_library(
             raise hash_errors[0]
         if tee_errors:
             raise tee_errors[0]
-        if stage_rc != 0:
-            raise Q0EvidenceError(
-                f"read streaming stage ({mode_name}) failed ({stage_rc}) for {read_path.name}: {_tail_text(stage_err_path)}"
-            )
-        if filter_rc != 0:
-            raise Q0EvidenceError(
-                f"read length filter failed ({filter_rc}) for {read_path.name}: {_tail_text(filter_err_path)}"
-            )
-        if mm2_rc != 0:
-            raise Q0EvidenceError(
-                f"minimap2 assay failed ({mm2_rc}) for {read_path.name}: {_tail_text(mm2_err_path)}"
-            )
-        if seam_rc != 0:
-            raise Q0EvidenceError(
-                f"minimap2 seam assay failed ({seam_rc}) for {read_path.name}: {_tail_text(seam_err_path)}"
-            )
+        for label, rc, err_p in (
+            (f"read streaming stage ({mode_name})", stage_rc, stage_err_path),
+            ("read length filter", filter_rc, filter_err_path),
+            ("minimap2 assay", mm2_rc, mm2_err_path),
+            ("minimap2 seam assay", seam_rc, seam_err_path),
+        ):
+            if rc != 0:
+                raise Q0EvidenceError(f"{label} failed ({rc}) for {read_path.name}: {_tail_text(err_p)}")
         if not hash_result:
             raise Q0EvidenceError(f"failed to compute SHA-256 for {read_path}")
         return hash_result[0]
@@ -4856,52 +4701,36 @@ def seam_support(
     targets: Sequence[str],
     evidence: Mapping[str, object] | None,
 ) -> int:
-    """Validate bound seam proof and return spanning molecule support (0 to abstain).
-
-    Missing optional evidence returns 0 cleanly. Malformed or altered bound evidence
-    raises ``Q0EvidenceError`` (fail-closed integrity error).
-    """
+    """Validate bound seam proof and return spanning molecule support (0 to abstain)."""
     if evidence is None:
         return 0
-    if not isinstance(evidence, Mapping):
-        raise Q0EvidenceError("seam proof must be a mapping")
-    if evidence.get("schema") != SEAM_SCHEMA or evidence.get("seam_id") != seam_id:
-        raise Q0EvidenceError("seam proof schema or identity mismatch")
-    if not targets:
-        raise Q0EvidenceError("seam targets cannot be empty")
-    dna = str(targets[0]).upper()
-    rivals = [str(r).upper() for r in targets[1:]]
+    if not isinstance(evidence, Mapping) or evidence.get("schema") != SEAM_SCHEMA or evidence.get("seam_id") != seam_id or not targets:
+        raise Q0EvidenceError("invalid seam proof schema or identity")
+    dna, rivals = str(targets[0]).upper(), [str(r).upper() for r in targets[1:]]
+    expected_digest = evidence.get("evidence_sha256")
+    body = {k: v for k, v in evidence.items() if k != "evidence_sha256"}
     if (
         evidence.get("target_sha256") != sha256_bytes(dna.encode("ascii"))
         or evidence.get("rival_sha256s") != [sha256_bytes(r.encode("ascii")) for r in rivals]
         or evidence.get("target_bp") != len(dna)
+        or not isinstance(expected_digest, str)
+        or sha256_bytes(canonical_json(body).encode("utf-8")) != expected_digest
     ):
-        raise Q0EvidenceError("seam proof target binding mismatch")
-    expected_digest = evidence.get("evidence_sha256")
-    if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
-        raise Q0EvidenceError("invalid seam proof evidence_sha256")
-    body = {k: v for k, v in evidence.items() if k != "evidence_sha256"}
-    if sha256_bytes(canonical_json(body).encode("utf-8")) != expected_digest:
-        raise Q0EvidenceError("seam proof digest mismatch (tampered evidence)")
-    libs = evidence.get("libraries")
-    presets = evidence.get("presets")
+        raise Q0EvidenceError("seam proof binding or digest mismatch")
+    libs, presets = evidence.get("libraries"), evidence.get("presets")
+    thresholds, counts = evidence.get("thresholds"), evidence.get("counts")
     if (
-        not isinstance(libs, list)
-        or not libs
+        not isinstance(libs, list) or not libs
         or not all(isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x) for x in libs)
-        or not isinstance(presets, list)
-        or len(presets) != len(libs)
+        or not isinstance(presets, list) or len(presets) != len(libs)
         or not all(p in {"map-hifi", "map-ont"} for p in presets)
+        or not isinstance(thresholds, Mapping) or not isinstance(counts, Mapping)
     ):
-        raise Q0EvidenceError("invalid seam proof library bindings")
-    thresholds = evidence.get("thresholds")
-    counts = evidence.get("counts")
-    if not isinstance(thresholds, Mapping) or not isinstance(counts, Mapping):
-        raise Q0EvidenceError("invalid seam proof thresholds or counts")
-    for key in ("left_controls", "right_controls", "spanning_molecules", "same_library_spans", "conflicting_spans", "ambiguous_spans", "total_hits"):
-        val = counts.get(key)
-        if type(val) is not int or val < 0:
-            raise Q0EvidenceError(f"invalid seam proof count: {key}")
+        raise Q0EvidenceError("invalid seam proof bindings")
+    count_keys = ("left_controls", "right_controls", "spanning_molecules", "same_library_spans",
+                  "conflicting_spans", "ambiguous_spans", "total_hits")
+    if any(type(counts.get(k)) is not int or counts[k] < 0 for k in count_keys):
+        raise Q0EvidenceError("invalid seam proof counts")
     if (
         thresholds.get("min_controls_each", 0) < SEAM_MIN_CONTROLS_EACH
         or thresholds.get("min_span_molecules", 0) < SEAM_MIN_SPAN_MOLECULES
@@ -4910,25 +4739,24 @@ def seam_support(
         or thresholds.get("max_candidate_hits", SEAM_MAX_CANDIDATE_HITS + 1) > SEAM_MAX_CANDIDATE_HITS
     ):
         raise Q0EvidenceError("weakened seam proof thresholds")
-    lc = counts["left_controls"]
-    rc = counts["right_controls"]
-    total_hits = counts["total_hits"]
-    same_lib = counts["same_library_spans"]
-    conflicts = counts["conflicting_spans"]
+    lc, rc = counts["left_controls"], counts["right_controls"]
     expected_breaker = (
-        "max_candidate_hits"
-        if total_hits > thresholds["max_candidate_hits"]
+        "max_candidate_hits" if counts["total_hits"] > thresholds["max_candidate_hits"]
         else ("excessive_control_depth" if max(lc, rc) > thresholds["max_control_depth"] else None)
     )
     expected_powered = expected_breaker is None and min(lc, rc) >= thresholds["min_controls_each"]
-    expected_passed = expected_powered and same_lib >= thresholds["min_span_molecules"] and conflicts == 0
+    expected_passed = (
+        expected_powered
+        and counts["same_library_spans"] >= thresholds["min_span_molecules"]
+        and counts["conflicting_spans"] == 0
+    )
     if (
         evidence.get("breaker") != expected_breaker
         or evidence.get("powered") is not expected_powered
         or evidence.get("passed") is not expected_passed
     ):
         raise Q0EvidenceError("inconsistent seam proof verdict")
-    return same_lib if expected_passed else 0
+    return counts["same_library_spans"] if expected_passed else 0
 
 
 def compact_assay_diagnostics(report: Mapping[str, object], *, max_items: int = 256) -> dict[str, object]:
@@ -5099,65 +4927,39 @@ def run_local_read_assay(
                     min_dp = max(40, min(600, int(0.6 * min_span_len)))
                     k_opt, w_opt, max_sec = None, None, 5
                     seam_chain, seam_dp = 400, 600
-                if active_specs and valid_seam_targets:
-                    streamed_digest = stream_hash_and_align_library(
-                        lib_path,
-                        target_fasta,
-                        out_paf,
-                        preset=lib_preset,
-                        threads=lib_threads,
-                        memory_gb=per_worker_mem_gb,
-                        minimap2_bin=minimap2_bin,
-                        samtools_bin=samtools_bin,
-                        chunk_bytes=cfg.stream_chunk_bytes,
-                        queue_chunks=cfg.stream_queue_chunks,
-                        min_chain_score=min_chain,
-                        min_dp_score=min_dp,
-                        min_read_len=min_read_len,
-                        kmer_size=k_opt,
-                        window_size=w_opt,
-                        max_secondary=max_sec,
-                        secondary_target_fasta=seam_fasta,
-                        secondary_out_paf=seam_paf,
-                        secondary_min_chain_score=seam_chain,
-                        secondary_min_dp_score=seam_dp,
-                        secondary_max_secondary=5,
+                stream_common = dict(
+                    preset=lib_preset,
+                    threads=lib_threads,
+                    memory_gb=per_worker_mem_gb,
+                    minimap2_bin=minimap2_bin,
+                    samtools_bin=samtools_bin,
+                    chunk_bytes=cfg.stream_chunk_bytes,
+                    queue_chunks=cfg.stream_queue_chunks,
+                    min_read_len=min_read_len,
+                )
+                if active_specs:
+                    tee_kwargs = (
+                        dict(
+                            secondary_target_fasta=seam_fasta,
+                            secondary_out_paf=seam_paf,
+                            secondary_min_chain_score=seam_chain,
+                            secondary_min_dp_score=seam_dp,
+                            secondary_max_secondary=5,
+                        )
+                        if valid_seam_targets
+                        else {}
                     )
-                elif active_specs:
                     streamed_digest = stream_hash_and_align_library(
-                        lib_path,
-                        target_fasta,
-                        out_paf,
-                        preset=lib_preset,
-                        threads=lib_threads,
-                        memory_gb=per_worker_mem_gb,
-                        minimap2_bin=minimap2_bin,
-                        samtools_bin=samtools_bin,
-                        chunk_bytes=cfg.stream_chunk_bytes,
-                        queue_chunks=cfg.stream_queue_chunks,
-                        min_chain_score=min_chain,
-                        min_dp_score=min_dp,
-                        min_read_len=min_read_len,
-                        kmer_size=k_opt,
-                        window_size=w_opt,
-                        max_secondary=max_sec,
+                        lib_path, target_fasta, out_paf,
+                        min_chain_score=min_chain, min_dp_score=min_dp,
+                        kmer_size=k_opt, window_size=w_opt, max_secondary=max_sec,
+                        **stream_common, **tee_kwargs,
                     )
                 else:
                     streamed_digest = stream_hash_and_align_library(
-                        lib_path,
-                        seam_fasta,
-                        seam_paf,
-                        preset=lib_preset,
-                        threads=lib_threads,
-                        memory_gb=per_worker_mem_gb,
-                        minimap2_bin=minimap2_bin,
-                        samtools_bin=samtools_bin,
-                        chunk_bytes=cfg.stream_chunk_bytes,
-                        queue_chunks=cfg.stream_queue_chunks,
-                        min_chain_score=seam_chain,
-                        min_dp_score=seam_dp,
-                        min_read_len=min_read_len,
-                        max_secondary=5,
+                        lib_path, seam_fasta, seam_paf,
+                        min_chain_score=seam_chain, min_dp_score=seam_dp, max_secondary=5,
+                        **stream_common,
                     )
                 expected = library_hashes.get(lib_path) if library_hashes else None
                 if expected is not None and expected != streamed_digest:
@@ -5611,23 +5413,25 @@ def generate_q0_breakpoints_certificate(
         else all_assessments
     )
 
-    has_seams = bool(seam_panel)
-    if short_circuit_no_opposing and not selected and not has_seams:
-        report = {
+    def _empty_report(*, short_circuited: bool, seams: dict[str, dict[str, object]]) -> dict[str, object]:
+        return {
             "schema": "cgat.q0_chimera_assay_report.v1",
             "server_dir": str(server_dir),
             "dataset_methods": stage12["dataset_methods"],
             "candidate_count": len(all_assessments),
             "proposed_count": 0,
-            "short_circuited": True,
+            "short_circuited": short_circuited,
             "skipped_count": len(stage12["skipped"]),
             "admitted_contigs": {},
             "skipped": [asdict(s) for s in stage12["skipped"]],
             "assessments": [],
             "review_diagnostics": [],
-            "seam_assays": {},
+            "seam_assays": seams,
         }
-        return None, report
+
+    has_seams = bool(seam_panel)
+    if short_circuit_no_opposing and not selected and not has_seams:
+        return None, _empty_report(short_circuited=True, seams={})
 
     ref_hash = reference_sha256 or sha256_file(ref_fa)
     fa_hashes = (
@@ -5796,20 +5600,7 @@ def generate_q0_breakpoints_certificate(
                 elif ont_metrics.powered:
                     assays_opt[orig_idx] = ont_metrics
     if not selected:
-        report = {
-            "schema": "cgat.q0_chimera_assay_report.v1",
-            "server_dir": str(server_dir),
-            "dataset_methods": stage12["dataset_methods"],
-            "candidate_count": len(all_assessments),
-            "proposed_count": 0,
-            "short_circuited": False,
-            "skipped_count": len(stage12["skipped"]),
-            "admitted_contigs": {},
-            "skipped": [asdict(s) for s in stage12["skipped"]],
-            "assessments": [],
-            "review_diagnostics": [],
-            "seam_assays": seam_assays,
-        }
+        report = _empty_report(short_circuited=False, seams=seam_assays)
         report["assay_diagnostics"] = compact_assay_diagnostics(report)
         return None, report
 

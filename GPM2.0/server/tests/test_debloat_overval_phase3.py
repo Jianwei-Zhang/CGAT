@@ -133,7 +133,7 @@ class Q0AndDownstreamStageFastTrustTests(unittest.TestCase):
             ):
                 frozen = q0_pub.validate_prepared_q0(root)
             self.assertEqual(hashed_large, [])
-            self.assertEqual(frozen["schema"], q0_pub.FREEZE_SCHEMA)
+            self.assertEqual(frozen["schema"], q0_pub.HYBRID_FREEZE)
 
             # 2. Legacy 180 workspace compat (donor_freeze.json without input_stamps): still hits fast path!
             cp_path = root / "grt/checkpoints/donor_freeze.json"
@@ -207,7 +207,7 @@ class Q0AndDownstreamStageFastTrustTests(unittest.TestCase):
                 _ds, _members, stage_row = stage_metadata.verify_donor_freeze(root, recipe, verify_fragments=True)
                 frozen = stage_metadata.published_repair_freeze(root, stage_row, recipe, q_rows, sources, threads=1)
             self.assertEqual(hashed_large, [])
-            self.assertEqual(frozen["schema"], q0_pub.FREEZE_SCHEMA)
+            self.assertEqual(frozen["schema"], q0_pub.HYBRID_FREEZE)
 
             # load_q_paths skips 14.5 GB sequence_from_segment comparison on >=1 MiB Q FASTA by default...
             with mock.patch.object(stage_io, "sequence_from_segment", side_effect=AssertionError("base compare")):

@@ -45,7 +45,6 @@ try:
     from lgz_core.q0_freeze_workers import scheduling
     from lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from lgz_core.q0_backbone_prepare import build_backbone, secondary_refs
-    from lgz_core.q0_breakpoints import HYBRID_CONSTRUCTION
     from lgz_core.q0_chimera_assay import (
         analyze_workspace_pafs,
         discover_hifi_reads,
@@ -53,14 +52,13 @@ try:
         generate_q0_breakpoints_certificate,
     )
     from lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
-        HYBRID_FREEZE, LEGACY_FREEZE, donor_exclusions, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
+        LEGACY_FREEZE, donor_exclusions, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
     from .lgz_core.donor_assignment_policy import AssignmentPolicy, snapshot, locality_pins, prepare_binding
     from .lgz_core.common import *
     from .lgz_core.q0_freeze_workers import scheduling
     from .lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from .lgz_core.q0_backbone_prepare import build_backbone, secondary_refs
-    from .lgz_core.q0_breakpoints import HYBRID_CONSTRUCTION
     from .lgz_core.q0_chimera_assay import (
         analyze_workspace_pafs,
         discover_hifi_reads,
@@ -68,7 +66,7 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
         generate_q0_breakpoints_certificate,
     )
     from .lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
-        HYBRID_FREEZE, LEGACY_FREEZE, donor_exclusions, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
+        LEGACY_FREEZE, donor_exclusions, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 
 
 # Q0 evidence and this producer consume some of the same files. Share a digest
@@ -997,7 +995,11 @@ def _prepare(args: argparse.Namespace, workers) -> None:
                 fail("changing a frozen Q0 certificate requires a new workspace")
         checkpoint = bound_donor_checkpoint(layout, stage_rows, stamp)
         previous = checkpoint["fingerprint_payload"]
-        locked = stamp["schema"] in {LEGACY_FREEZE, HYBRID_FREEZE} or existing is not None
+        locked = (
+            stamp["schema"] == LEGACY_FREEZE
+            or existing is not None
+            or bool((selection.get("hybrid_policy") or {}).get("seams"))
+        )
         allow_qc_repair = (not locked and previous["reads_qc_enabled"] is True
                            and stamp["publication_identity"] == previous["q0_publication_identity"] == publication_identity())
         legacy_delivery = stamp["schema"] == LEGACY_FREEZE and any(
@@ -1221,9 +1223,6 @@ def _prepare(args: argparse.Namespace, workers) -> None:
     }
     dataset_hashes = dict(dataset_fasta_hashes)
     dataset_paf_hashes = {ds: input_sha256[p.resolve()] for ds, p in paf_paths.items()}
-    hybrid_enabled = bool(getattr(args, "hybrid_span_replacement", False)) or (
-        options.get("q0_hybrid_span_replacement", "").strip().lower() == "true"
-    )
     certificate = None
     assay_diagnostics = None
     seam_assays: dict[str, dict[str, object]] = {}
@@ -1237,53 +1236,52 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         except Q0EvidenceError as exc:
             print(f"LGZ prepare phase: auto HiFi chimera assay skipped: {exc}", flush=True)
         ont_reads = discover_ont_reads(server_dir)
-        if hifi_reads or (hybrid_enabled and ont_reads):
+        if hifi_reads or ont_reads:
             assay_reads_present = True
             planned_seams: dict[str, tuple[str, ...]] = {}
-            if hybrid_enabled:
-                try:
-                    ds_lens = defaultdict(dict)
-                    for (ds_k, ctg_k), seq_k in sequences.items():
-                        ds_lens[ds_k][ctg_k] = len(seq_k)
-                    stage12_plan = analyze_workspace_pafs(
-                        server_dir,
-                        datasets=datasets,
-                        reference_lengths=reference_lengths,
-                        paf_paths=paf_paths,
-                        dataset_lengths=ds_lens,
-                        fasta_hashes=dataset_fasta_hashes,
-                    )
-                    plan_reviews = [
-                        {
-                            "dataset": a.candidate.dataset,
-                            "contig": a.candidate.contig,
-                            "status": "protected",
-                            "junctions": [
-                                {
-                                    "kind": a.candidate.kind,
-                                    "left": {"edge": int(a.candidate.left_edge)},
-                                    "right": {"edge": int(a.candidate.right_edge)},
-                                }
-                            ],
-                        }
-                        for a in stage12_plan["assessments"]
-                        if a.candidate.is_internal_collapse
-                    ]
-                    valid_plan = {k for k, v in sequences.items() if v and v.strip("N")}
-                    build_backbone(
-                        server_dir,
-                        reference_lengths,
-                        paf_paths,
-                        sequences,
-                        valid_plan,
-                        cuts={},
-                        reviews=plan_reviews,
-                        hybrid=dict(reads_present=True, fasta_hashes=dataset_fasta_hashes, seams={}),
-                        seam_panel=planned_seams,
-                    )
-                except (Q0EvidenceError, OSError, ValueError) as exc:
-                    print(f"LGZ prepare phase: hybrid seam pre-enumeration skipped: {exc}", flush=True)
-                    planned_seams.clear()
+            try:
+                ds_lens = defaultdict(dict)
+                for (ds_k, ctg_k), seq_k in sequences.items():
+                    ds_lens[ds_k][ctg_k] = len(seq_k)
+                stage12_plan = analyze_workspace_pafs(
+                    server_dir,
+                    datasets=datasets,
+                    reference_lengths=reference_lengths,
+                    paf_paths=paf_paths,
+                    dataset_lengths=ds_lens,
+                    fasta_hashes=dataset_fasta_hashes,
+                )
+                plan_reviews = [
+                    {
+                        "dataset": a.candidate.dataset,
+                        "contig": a.candidate.contig,
+                        "status": "protected",
+                        "junctions": [
+                            {
+                                "kind": a.candidate.kind,
+                                "left": {"edge": int(a.candidate.left_edge)},
+                                "right": {"edge": int(a.candidate.right_edge)},
+                            }
+                        ],
+                    }
+                    for a in stage12_plan["assessments"]
+                    if a.candidate.is_internal_collapse
+                ]
+                valid_plan = {k for k, v in sequences.items() if v and v.strip("N")}
+                build_backbone(
+                    server_dir,
+                    reference_lengths,
+                    paf_paths,
+                    sequences,
+                    valid_plan,
+                    cuts={},
+                    reviews=plan_reviews,
+                    hybrid=dict(reads_present=True, fasta_hashes=dataset_fasta_hashes, seams={}),
+                    seam_panel=planned_seams,
+                )
+            except (Q0EvidenceError, OSError, ValueError) as exc:
+                print(f"LGZ prepare phase: hybrid seam pre-enumeration skipped: {exc}", flush=True)
+                planned_seams.clear()
             auto_work_dir = Path(tempfile.mkdtemp(prefix=".lgz_chimera_assay.", dir=server_dir.parent))
             try:
                 generated_cert, assay_report = generate_q0_breakpoints_certificate(
@@ -1427,16 +1425,12 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         try:
             progress('selecting chromosome backbones from existing reference PAFs')
             eligible = {key for key in sequences if valid_sequence[key] and qc_pass[key]}
-            hybrid_policy = (
-                {
-                    "version": "hybrid_span_replacement_v1",
-                    "reads_present": bool(assay_reads_present),
-                    "fasta_hashes": dict(dataset_fasta_hashes),
-                    "seams": dict(seam_assays),
-                }
-                if hybrid_enabled
-                else None
-            )
+            hybrid_policy = {
+                "version": "hybrid_span_replacement_v1",
+                "reads_present": bool(assay_reads_present),
+                "fasta_hashes": dict(dataset_fasta_hashes),
+                "seams": dict(seam_assays),
+            }
             construction = build_backbone(
                 server_dir,
                 reference_lengths,
@@ -1449,13 +1443,8 @@ def _prepare(args: argparse.Namespace, workers) -> None:
                 certificate=certificate,
                 hybrid=hybrid_policy,
             )
-            if hybrid_enabled and assay_diagnostics is not None:
+            if assay_diagnostics is not None:
                 construction.decisions["assay_diagnostics"] = assay_diagnostics
-            if construction.decisions.get("schema") == HYBRID_CONSTRUCTION:
-                fingerprint_payload["hybrid_decision_sha256"] = sha256_bytes(
-                    canonical_json(construction.decisions).encode("utf-8")
-                )
-                fingerprint = sha256_bytes(canonical_json(fingerprint_payload).encode("utf-8"))
         except Q0EvidenceError as exc:
             fail(f"q0 selection failed: {exc}")
         progress("writing Q0 and freezing ordinary and telomere donors")
@@ -1869,11 +1858,6 @@ def main() -> None:
         "--minimap2",
         default=None,
         help="Optional minimap2 executable path for automatic Q0 chimera assay",
-    )
-    parser.add_argument(
-        "--hybrid-span-replacement",
-        action="store_true",
-        help="Enable bounded, evidence-gated Q0 hybrid span replacement and placement trims (schema v3/v4)",
     )
     parser.add_argument("--reads", action="append", default=[], type=Path)
     parser.add_argument(

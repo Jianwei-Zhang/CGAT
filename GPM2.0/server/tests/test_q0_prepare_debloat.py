@@ -373,7 +373,7 @@ class TestQ0PrepareDebloat(unittest.TestCase):
                     expected=expected_backbone,
                     source_lengths={("a", "ctg1"): chr_len},
                 )
-            self.assertEqual(frozen["schema"], pub_mod.FREEZE_SCHEMA)
+            self.assertEqual(frozen["schema"], pub_mod.HYBRID_FREEZE)
 
             # Wrong source_lengths must still fail cleanly
             with (
