@@ -22,12 +22,19 @@ def consumed(ops):
     return tuple(sum(n for n, op in ops if op != skip) for skip in 'DI')
 
 
+_ACGT = frozenset('ACGT')
+
+
 def matches(q, t, ops):
     """Count canonical pairs, refusing inconsistent explicit =/X transcripts."""
     a = b = count = 0
     for n, op in ops:
         if op in 'M=X':
-            equal = sum(x == y and x in 'ACGT' for x, y in zip(q[a:a+n], t[b:b+n]))
+            sq, st = q[a:a+n], t[b:b+n]
+            if sq == st and set(sq) <= _ACGT:
+                equal = n
+            else:
+                equal = sum(x == y and x in _ACGT for x, y in zip(sq, st))
             if (op == '=' and equal != n) or (op == 'X' and equal):
                 return -1
             count += equal
@@ -114,15 +121,22 @@ def homologous(tip, donor, *, strict=False, rival=False):
 
 
 def conserved_ends(left, right, fill):
-    if len(fill) < len(left) + len(right):
+    """Require displaced tips > 100 bp to be homologous to their fill end.
+
+    Raw broken-contig tips <= 100 bp are unaligned assembler overhangs and
+    do not need to match the replacement bases.
+    """
+    req_l = len(left) if len(left) > 100 else 0
+    req_r = len(right) if len(right) > 100 else 0
+    if len(fill) < req_l + req_r:
         return False
     # The windows cannot borrow sequence reserved for the opposite tip.
-    if left:
-        stop = min(len(fill)-len(right), len(left)+max(2,len(left)//10))
+    if req_l:
+        stop = min(len(fill)-req_r, len(left)+max(2,len(left)//10))
         if not homologous(left, fill[:stop], strict=len(left) > 5000):
             return False
-    if right:
-        start = max(len(left), len(fill)-len(right)-max(2,len(right)//10))
+    if req_r:
+        start = max(req_l, len(fill)-len(right)-max(2,len(right)//10))
         if not homologous(right[::-1], fill[start:][::-1], strict=len(right) > 5000):
             return False
     return True

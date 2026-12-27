@@ -230,7 +230,7 @@ class Splices(unittest.TestCase):
         a,b = dna(6000,111),dna(6000,112)
         for k in (0,2200):
             t = dna(k,554)
-            for n in (1,100,500,501):
+            for n in (1,100,101,500,501):
                 for l,r in ((n,n),(n,0),(0,n),(n,501)):
                     x,y = b[:l],a[len(a)-r:]
                     fill = t or x+'AG'+y
@@ -245,7 +245,7 @@ class Splices(unittest.TestCase):
                         left,right = a+t+tip(x,'L',5),tip(y,'R',6)+t+b
                         with self.subTest(k=k,l=l,r=r,bad=bad):
                             rows,reasons,_ = self.pairs(left,right,a+fill+b,hits,compact=True)
-                            self.assertEqual(bool(rows), not (('L' in bad and l) or ('R' in bad and r)),reasons)
+                            self.assertEqual(bool(rows), not (('L' in bad and l > 100) or ('R' in bad and r > 100)),reasons)
 
     def test_masked_tandem_and_mq0_without_donor_arms(self):
         from server.tools.lgz_core.splice import extra_copy
@@ -638,7 +638,10 @@ class PatchCuts(unittest.TestCase):
         self.assertEqual(s1.PATCH_CUT_POLICY['max_anchor_displacement_bp'],100)
 
     def test_no_short_patch_tip_bypass(self):
-        for n in (1,100,500,501):
+        for n in (1,100):
+            self.assertTrue(self.patch(n)['validation_passed'])
+            self.assertTrue(self.patch(n,unrelated=True)['validation_passed'])
+        for n in (101,500,501):
             self.assertTrue(self.patch(n)['validation_passed'])
             self.assertFalse(self.patch(n,unrelated=True)['validation_passed'])
 

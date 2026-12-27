@@ -193,7 +193,7 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
             return 'refill_ambiguous_rival_locus'
         if not (l or r):
             return ''
-        if stop-start < l+r:
+        if stop-start < (l if l > 100 else 0)+(r if r > 100 else 0):
             return 'refill_unverified_flank_loss'
         fill = donor[start:stop]
         if left['strand'] == '-':
@@ -207,16 +207,16 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
                                  (hit['side']=='L') == (hit['strand']=='+'), exact=10)[2]):
             return 'refill_overlap_weak_anchor'
     k = stop-start
-    if k < l+r:
+    if k < (l if l > 100 else 0)+(r if r > 100 else 0):
         return 'refill_unverified_flank_loss'
-    # For an overlap the clipped tips correspond to the opposite retained
-    # side, not to the shared tract itself. Check both independent witnesses.
-    if l or r:
+    # For an overlap, displaced tips > 100 bp correspond to the opposite
+    # retained side; raw broken-contig overhangs <= 100 bp are exempt.
+    if l > 100 or r > 100:
         before, after = donor[max(0,start-1100):start], donor[stop:stop+1100]
         if left['strand'] == '-':
             before, after = reverse_complement(after), reverse_complement(before)
-        if ((l and not homologous(ql[-l:], after)) or
-                (r and not homologous(qr[:r][::-1], before[::-1]))):
+        if ((l > 100 and not homologous(ql[-l:], after)) or
+                (r > 100 and not homologous(qr[:r][::-1], before[::-1]))):
             return 'refill_unverified_flank_loss'
     # The mapping queries are capped at 10 kb. Read larger witnesses from
     # the SAME working chromosome; the frame checks actual component bounds.
@@ -229,8 +229,8 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
         ql, qr = ql[:len(ql)-l], qr[r:]
     if min(len(ql), len(qr)) < k+2000:
         return 'refill_overlap_insufficient_retained_context'
-    if ((l and not homologous(queries[left['query']][-l:], qr[k:])) or
-            (r and not homologous(queries[right['query']][:r][::-1], ql[:-k][::-1]))):
+    if ((l > 100 and not homologous(queries[left['query']][-l:], qr[k:])) or
+            (r > 100 and not homologous(queries[right['query']][:r][::-1], ql[:-k][::-1]))):
         return 'refill_unverified_flank_loss'
     x, y, z = ql[-k:], qr[:k], donor[start:stop]
     if left['strand'] == '-':
