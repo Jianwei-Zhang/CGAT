@@ -16,6 +16,8 @@ from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+from server.tools.lgz_core.repair_common import PATCH_CUT_POLICY, STEP1_CONTROLLER
+from server.tools.lgz_core.structural_support import POLICY as REPAIR_POLICY
 from server.tools.lgz_core.stage_io import STEP1_BACKLINK_VERSION
 from server.tools.run_outer_checkpoints import OuterCheckpointManager
 from server.tools.run_orchestration import OrchestrationContractError, validate_paf
@@ -45,13 +47,29 @@ class OuterCheckpointTests(unittest.TestCase):
             write(root / "cen/reference.tsv", "chr_name\n*\n")
             self.assertCountEqual(manager._chromosome_output_paths("X"), outputs + [run / "cen_scan/reference.coords.tsv"])
 
+    @staticmethod
+    def _current_repair_payload(stage: str, *, include_backlink: bool = True) -> dict[str, object]:
+        if stage == "step1":
+            payload: dict[str, object] = {
+                "fallback_parameters": {
+                    "controller": STEP1_CONTROLLER,
+                    "composer": "single_working_axis_v1",
+                    "source_structural_support": REPAIR_POLICY,
+                },
+                "validation_parameters": {"cut_policy": PATCH_CUT_POLICY},
+            }
+            if include_backlink:
+                payload["applied_candidate_backlink_version"] = STEP1_BACKLINK_VERSION
+            return payload
+        return {"correction_parameters": {"source_structural_support": REPAIR_POLICY}}
+
     def test_step1_mode_change_invalidates_fast_resume_without_invalidating_prepare(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             manager = OuterCheckpointManager(root)
-            for stage, unit, payload in [('step1', 'grt_step1', {'assignment_policy': {'policy': 'test'},
-                                                                   'stage0_dovetail': 'disabled',
-                                                                   'applied_candidate_backlink_version': STEP1_BACKLINK_VERSION}),
+            for stage, unit, payload in [('step1', 'grt_step1', {**self._current_repair_payload('step1'),
+                                                                   'assignment_policy': {'policy': 'test'},
+                                                                   'stage0_dovetail': 'disabled'}),
                                          ('donor_freeze', 'lgz_prepare', {})]:
                 write(root / f'grt/checkpoints/{stage}.json', json.dumps(dict(fingerprint_payload=payload, output_hashes={})))
                 manager.record_lgz_outputs(unit)
@@ -66,7 +84,7 @@ class OuterCheckpointTests(unittest.TestCase):
             root = Path(tmp)
             manager = OuterCheckpointManager(root)
             for stage in ('step1', 'step2'):
-                payload = {'applied_candidate_backlink_version': STEP1_BACKLINK_VERSION} if stage == 'step1' else {}
+                payload = self._current_repair_payload(stage)
                 write(root / f'grt/checkpoints/{stage}.json', json.dumps(dict(fingerprint_payload=payload, output_hashes={})))
             manager.record_lgz_outputs('grt_step12')
             self.assertTrue(manager.fast_validate('grt_step12')[0])
@@ -181,6 +199,11 @@ class OuterCheckpointTests(unittest.TestCase):
                     "stage": stage,
                     "status": "success",
                     "input_fingerprint": f"input-{stage}",
+                    "fingerprint_payload": (
+                        self._current_repair_payload(stage, include_backlink=False)
+                        if stage in ("step1", "step2")
+                        else {}
+                    ),
                     "output_hashes": {
                         output_relpath: hashlib.sha256(output.read_bytes()).hexdigest()
                     },
