@@ -1428,7 +1428,7 @@ def hybrid_span_replacement(
         if ds == primary_ds:
             continue
         aux_exempt = exempt_foreign_by_ds.get(ds, {}).get(chrom, set())
-        for _, _, (q, q_lo, q_hi), st, _, c_raw, c_trusted in catalog.get(ds, {}).get(chrom, {}).get('placed', ()):
+        for _, _, (q, q_lo, q_hi), st, c_spans, c_raw, c_trusted in catalog.get(ds, {}).get(chrom, {}).get('placed', ()):
             key = (ds, q)
             if key in blocked or key in trimmed_keys:
                 continue
@@ -1436,7 +1436,7 @@ def hybrid_span_replacement(
             _, unexempt_spill = _component_unexempt_spill(c_trusted, chrom, aux_exempt)
             for row in runways.get(key, ()):
                 if row.clean and (row.chrom, row.strand) == (chrom, st) and q_lo < row.hi and row.lo < q_hi:
-                    candidates.append((key, q_lo, q_hi, st, unexempt_spill, c_raw, row))
+                    candidates.append((key, q_lo, q_hi, st, unexempt_spill, c_spans, c_raw, row))
         if reads:
             for (p_ds, q) in sorted(protected):
                 if p_ds != ds:
@@ -1455,7 +1455,7 @@ def hybrid_span_replacement(
                 for row in on_chr:
                     if (key, 0, qlen, row.strand) in seen_arms:
                         continue
-                    candidates.append((key, 0, qlen, row.strand, foreign_bp, [], row))
+                    candidates.append((key, 0, qlen, row.strand, foreign_bp, [], [], row))
 
     if not candidates:
         return baseline
@@ -1488,7 +1488,8 @@ def hybrid_span_replacement(
         if run_span <= 0:
             continue
         displaced_spans = [sp for k in range(i, j) for sp in base_info[k][2]]
-        displaced_oriented_bp = covered_bp(displaced_spans)
+        displaced_merged = _merge_half_open(displaced_spans)
+        displaced_oriented_bp = sum(e - s for s, e in displaced_merged)
         if displaced_oriented_bp <= 0:
             continue
         displaced_internal_gaps = sum(
@@ -1511,7 +1512,20 @@ def hybrid_span_replacement(
                     return False
             return True
 
-        for key, q_lo, q_hi, st, unexempt_spill, c_raw, row in candidates:
+        def _retained_and_run_cov(inc_spans):
+            merged_inc = _merge_half_open(inc_spans)
+            retained = sum(
+                max(0, min(e, me) - max(s, ms))
+                for s, e in merged_inc
+                for ms, me in displaced_merged
+            )
+            in_run = sum(
+                max(0, min(e, run_end) - max(s, run_start))
+                for s, e in merged_inc
+            )
+            return retained, in_run
+
+        for key, q_lo, q_hi, st, unexempt_spill, c_spans, c_raw, row in candidates:
             if not (row.start <= run_start + edge_slack and row.end >= run_end - edge_slack):
                 continue
             if diagnostics['examined'] >= MAX_PLANS:
@@ -1527,6 +1541,9 @@ def hybrid_span_replacement(
             domain = None
             trimmed = False
             clipped_ref_start = clipped_ref_end = 0
+            inc_oriented_spans = None
+            retained_bp = 0
+            incoming_ref_cov_in_run = 0
             cigar = None
 
             # Case A: Untrimmed whole arm (non-protected, within neighbor bounds)
@@ -1557,11 +1574,15 @@ def hybrid_span_replacement(
                             hit_q_bp = 0
                             r_s, r_e = 0, 0
                     if hit_q_bp * 100 >= 95 * arm_dom.length and neighbor_ok(r_s, r_e):
-                        ov = max(0, min(r_e, run_end) - max(r_s, run_start))
-                        if ov * 100 >= 98 * displaced_oriented_bp:
+                        cand_spans = list(c_spans) if c_spans else [(r_s, r_e)]
+                        ret_bp, run_cov_bp = _retained_and_run_cov(cand_spans)
+                        if ret_bp * 100 >= 98 * displaced_oriented_bp:
                             domain = arm_dom
                             trimmed = False
                             clipped_ref_start, clipped_ref_end = r_s, r_e
+                            inc_oriented_spans = cand_spans
+                            retained_bp = ret_bp
+                            incoming_ref_cov_in_run = run_cov_bp
 
             # Case B: Clean prefix or suffix trim on terminal run (uncut parent contig only)
             if domain is None:
@@ -1646,13 +1667,16 @@ def hybrid_span_replacement(
                 if not neighbor_ok(r_s, r_e):
                     reject('neighbor_encroachment')
                     continue
-                ov = max(0, min(r_e, run_end) - max(r_s, run_start))
-                if ov * 100 < 98 * displaced_oriented_bp:
+                ret_bp, run_cov_bp = _retained_and_run_cov([(r_s, r_e)])
+                if ret_bp * 100 < 98 * displaced_oriented_bp:
                     reject('insufficient_coverage')
                     continue
                 domain = cand_dom
                 trimmed = True
                 clipped_ref_start, clipped_ref_end = r_s, r_e
+                inc_oriented_spans = [(r_s, r_e)]
+                retained_bp = ret_bp
+                incoming_ref_cov_in_run = run_cov_bp
 
             spans = [v for original in informative[key] if (v := original.intersection(domain)) is not None]
             if not spans:
@@ -1663,7 +1687,6 @@ def hybrid_span_replacement(
             if removed_gaps <= 0:
                 reject('no_gap_reduction')
                 continue
-            incoming_ref_cov_in_run = max(0, min(clipped_ref_end, run_end) - max(clipped_ref_start, run_start))
             component = (ds, (q, domain.start, domain.end), st)
             rank = (
                 -removed_gaps,
@@ -1678,7 +1701,8 @@ def hybrid_span_replacement(
             proposals.append(
                 (
                     rank, i, j, component, row, trimmed, incoming_ref_cov_in_run,
-                    displaced_oriented_bp, clipped_ref_start, clipped_ref_end, c_raw,
+                    retained_bp, displaced_oriented_bp, clipped_ref_start, clipped_ref_end,
+                    inc_oriented_spans, c_raw,
                 )
             )
 
@@ -1687,12 +1711,13 @@ def hybrid_span_replacement(
 
     (
         _, i, j, component, row, trimmed, incoming_ref_cov_in_run,
-        displaced_oriented_bp, clipped_ref_start, clipped_ref_end, c_raw,
+        retained_bp, displaced_oriented_bp, clipped_ref_start, clipped_ref_end,
+        inc_oriented_spans, c_raw,
     ) = min(proposals, key=lambda p: p[0])
     ds, (q, lo, hi), st = component
     occupancy[ds, q].append(Interval(lo, hi))
-    paired_gain_bp = incoming_ref_cov_in_run - displaced_oriented_bp
-    paired_loss_bp = max(0, displaced_oriented_bp - incoming_ref_cov_in_run)
+    paired_gain_bp = incoming_ref_cov_in_run - retained_bp
+    paired_loss_bp = displaced_oriented_bp - retained_bp
     search['hybrid_span_replacement'] = dict(
         baseline=ids,
         replaced=ids[i:j],
@@ -1705,7 +1730,7 @@ def hybrid_span_replacement(
     )
     new_oriented_spans = [
         sp for k in range(len(baseline)) if not (i <= k < j) and base_info[k] is not None for sp in base_info[k][2]
-    ] + [(clipped_ref_start, clipped_ref_end)]
+    ] + list(inc_oriented_spans)
     search['oriented_ref_bp'] = covered_bp(new_oriented_spans)
     new_raw_spans = [
         sp for k in range(len(baseline)) if not (i <= k < j) for sp in base_raw[k]

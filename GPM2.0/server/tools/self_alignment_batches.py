@@ -472,8 +472,18 @@ def run_batch(manifest_path: Path, batch_index: int) -> None:
         with exclusive_lock(output.parent / ".self_batch_merge.lock"):
             (output.parent / "self_batch_result.json").unlink(missing_ok=True)
         attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=directory))
-        tier = batch.get("tier", "standard")
-        if tier == "fast_shard":
+        tier = batch.get("tier")
+        if tier is None and "max_secondary" not in manifest:
+            # Legacy v1 manifest created under unbounded -X: preserve exact legacy flags
+            # on a cache miss instead of writing capped output under the old cache key.
+            command = [
+                str(tool), "-c", "-x", manifest["preset"], *mapping_flags(manifest),
+                "-X", "--no-hash-name",
+                "-m", str(manifest["min_chain_score"]),
+                "-n", str(manifest["minimizers"]),
+                "-t", str(min(threads, len(query_lengths))), str(index), str(query),
+            ]
+        elif tier == "fast_shard":
             command = [
                 str(tool), "-c", "-x", FAST_SHARD_PRESET, *mapping_flags(manifest),
                 "--dual=no", "--secondary=no", "--no-hash-name",
@@ -481,7 +491,7 @@ def run_batch(manifest_path: Path, batch_index: int) -> None:
                 "-n", str(manifest["minimizers"]),
                 "-t", str(min(threads, len(query_lengths))), str(index), str(query),
             ]
-        elif tier == "standard":
+        elif tier in (None, "standard"):
             max_secondary = int(manifest.get("max_secondary", SELF_STANDARD_MAX_SECONDARY))
             command = [
                 str(tool), "-c", "-x", manifest["preset"], *mapping_flags(manifest),

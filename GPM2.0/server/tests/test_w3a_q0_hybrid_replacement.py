@@ -1718,5 +1718,163 @@ class SinglePassSeamTeeTests(unittest.TestCase):
             self.assertEqual(seam_support(seam_id, (seam_dna,), rep_ont["seam_assays"][seam_id]), 4)
 
 
+class CodexWave4RegressionTests(unittest.TestCase):
+    def test_p1_3_gap_fill_cannot_mask_displaced_coverage_loss(self) -> None:
+        import random
+        # Codex P1-3 reproduction: primary covers [0,12000), [24000,36000), [36000,48000);
+        # complementary covers [0,32500) -> drops 3,500/24,000 (14.6%) of displaced support
+        # even though filling the [12000,24000) hole yields net positive coverage.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            chr1 = "".join(random.Random(9101).choices("ACGT", k=48_000))
+            ref_lens, pafs, sequences, fasta_hashes, _paf_hashes = _build_three_dataset_workspace(
+                root,
+                chr1_seq=chr1,
+                ds_seqs={
+                    "DS3_verkko": [
+                        ("v0", chr1[0:12_000]),
+                        ("v1", chr1[24_000:36_000]),
+                        ("v2", chr1[36_000:48_000]),
+                    ],
+                    "DS1_hifiasm": [("h0", chr1[0:32_500])],
+                },
+                ds_pafs={
+                    "DS3_verkko": [
+                        ("v0", 12_000, 0, 12_000, "+", "chr1", 48_000, 0, 12_000, 60),
+                        ("v1", 12_000, 0, 12_000, "+", "chr1", 48_000, 24_000, 36_000, 60),
+                        ("v2", 12_000, 0, 12_000, "+", "chr1", 48_000, 36_000, 48_000, 60),
+                    ],
+                    "DS1_hifiasm": [
+                        ("h0", 32_500, 0, 32_500, "+", "chr1", 48_000, 0, 32_500, 60),
+                    ],
+                },
+                assemblers={"DS3_verkko": "verkko", "DS1_hifiasm": "hifiasm"},
+            )
+            bb = build_backbone(
+                root,
+                ref_lens,
+                pafs,
+                sequences,
+                set(sequences),
+                hybrid={"version": "hybrid_span_replacement_v2", "reads_present": False, "fasta_hashes": fasta_hashes, "seams": {}},
+            )
+            self.assertNotIn("hybrid_span_replacement", bb.decisions["searches"]["chr1"])
+
+    def test_p2_1_intact_incoming_arm_preserves_extra_trusted_oriented_rows(self) -> None:
+        import random
+        # Codex P2-1 reproduction: 25 kb intact complementary contig maps [0,24000)->[0,24000)
+        # and [24000,25000)->[30000,31000) (+, MQ 60); oriented_ref_bp must equal raw_ref_bp (41,000).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            chr1 = "".join(random.Random(9102).choices("ACGT", k=48_000))
+            ref_lens, pafs, sequences, fasta_hashes, _paf_hashes = _build_three_dataset_workspace(
+                root,
+                chr1_seq=chr1,
+                ds_seqs={
+                    "DS3_verkko": [
+                        ("v0", chr1[0:12_000]),
+                        ("v1", chr1[12_000:24_000]),
+                        ("v2", chr1[32_000:48_000]),
+                    ],
+                    "DS1_hifiasm": [("h0", chr1[0:24_000] + chr1[30_000:31_000])],
+                },
+                ds_pafs={
+                    "DS3_verkko": [
+                        ("v0", 12_000, 0, 12_000, "+", "chr1", 48_000, 0, 12_000, 60),
+                        ("v1", 12_000, 0, 12_000, "+", "chr1", 48_000, 12_000, 24_000, 60),
+                        ("v2", 16_000, 0, 16_000, "+", "chr1", 48_000, 32_000, 48_000, 60),
+                    ],
+                    "DS1_hifiasm": [
+                        ("h0", 25_000, 0, 24_000, "+", "chr1", 48_000, 0, 24_000, 60),
+                        ("h0", 25_000, 24_000, 25_000, "+", "chr1", 48_000, 30_000, 31_000, 60),
+                    ],
+                },
+                assemblers={"DS3_verkko": "verkko", "DS1_hifiasm": "hifiasm"},
+            )
+            bb = build_backbone(
+                root,
+                ref_lens,
+                pafs,
+                sequences,
+                set(sequences),
+                hybrid={"version": "hybrid_span_replacement_v2", "reads_present": False, "fasta_hashes": fasta_hashes, "seams": {}},
+            )
+            s = bb.decisions["searches"]["chr1"]
+            self.assertIn("hybrid_span_replacement", s)
+            self.assertEqual(s["raw_ref_bp"], 41_000)
+            self.assertEqual(s["oriented_ref_bp"], 41_000)
+
+    def test_p1_2_historical_v1_freeze_passes_strict_validation_while_unknown_version_fails(self) -> None:
+        import random
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            chr1 = "".join(random.Random(9103).choices("ACGT", k=48_000))
+            ref_lens, pafs, sequences, fasta_hashes, _paf_hashes = _build_three_dataset_workspace(
+                root,
+                chr1_seq=chr1,
+                ds_seqs={
+                    "DS3_verkko": [
+                        ("v0", chr1[0:12_000]),
+                        ("v1", chr1[12_000:24_000]),
+                        ("v2", chr1[24_000:48_000]),
+                    ],
+                    "DS1_hifiasm": [("h0", chr1[0:24_000])],
+                    "DS2_flye": [("f0", chr1[24_000:48_000])],
+                },
+                ds_pafs={
+                    "DS3_verkko": [
+                        ("v0", 12_000, 0, 12_000, "+", "chr1", 48_000, 0, 12_000, 60),
+                        ("v1", 12_000, 0, 12_000, "+", "chr1", 48_000, 12_000, 24_000, 60),
+                        ("v2", 24_000, 0, 24_000, "+", "chr1", 48_000, 24_000, 48_000, 60),
+                    ],
+                    "DS1_hifiasm": [
+                        ("h0", 24_000, 0, 24_000, "+", "chr1", 48_000, 0, 24_000, 60),
+                    ],
+                    "DS2_flye": [
+                        ("f0", 24_000, 0, 24_000, "+", "chr1", 48_000, 24_000, 48_000, 60),
+                    ],
+                },
+                assemblers={"DS3_verkko": "verkko", "DS1_hifiasm": "hifiasm", "DS2_flye": "flye"},
+            )
+            # Simulate a historical v1 pilot freeze where hybrid_span_replacement was rejected (uncertain_baseline)
+            bb = build_backbone(
+                root,
+                ref_lens,
+                pafs,
+                sequences,
+                set(sequences),
+                hybrid=None,
+            )
+            bb.decisions.update(
+                schema=HYBRID_CONSTRUCTION,
+                selector_identity=HYBRID_SELECTOR,
+                placement_trims=[],
+                hybrid_policy={
+                    "version": "hybrid_span_replacement_v1",
+                    "reads_present": False,
+                    "fasta_hashes": fasta_hashes,
+                    "seams": {},
+                },
+                dataset_order=["DS3_verkko", "DS1_hifiasm", "DS2_flye"],
+                reference_lengths=[["chr1", 48_000]],
+            )
+            bb.decisions["searches"]["chr1"]["replacement_review"] = {
+                "capped": False, "examined": 0, "rejected": {"uncertain_baseline": 1}
+            }
+            _publish_backbone_workspace(
+                root, bb, sequences, {}, primary_ds="DS3_verkko", support_ds=["DS1_hifiasm", "DS2_flye"]
+            )
+            frozen = validate_prepared_q0(root, verify_mode="strict")
+            self.assertEqual(frozen["schema"], HYBRID_FREEZE)
+
+            # Unknown/tampered hybrid_policy version must fail closed.
+            bb.decisions["hybrid_policy"]["version"] = "hybrid_span_replacement_v999"
+            _publish_backbone_workspace(
+                root, bb, sequences, {}, primary_ds="DS3_verkko", support_ds=["DS1_hifiasm", "DS2_flye"]
+            )
+            with self.assertRaises(Q0EvidenceError):
+                validate_prepared_q0(root, verify_mode="strict")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -525,16 +525,29 @@ class SelfAlignmentBatchesSpeedupTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1) Verify repair_structural._trusted_self_route accepts the manifest + result.paf.
+            # 1) Verify repair_structural._trusted_self_route falls back to bounded search (None)
+            #    for capped (--dual=no -N) display manifests, while legacy unbounded -X manifests
+            #    still yield bound_self.
             matrix = {
                 manifest_path: repair_common.sha256_file(manifest_path),
                 result_paf: repair_common.sha256_file(result_paf),
                 desc: repair_common.sha256_file(desc),
             }
             route = repair_structural._trusted_self_route(root, matrix, desc, result_paf)
-            self.assertIsNotNone(route)
-            self.assertEqual(route["kind"], "bound_self")
-            self.assertEqual(route["paf_sha256"], matrix[result_paf])
+            self.assertIsNone(route)
+            orig_manifest_bytes = manifest_path.read_bytes()
+            legacy_m = json.loads(orig_manifest_bytes)
+            legacy_m.pop("max_secondary", None)
+            legacy_m.pop("fast_shard_max_bp", None)
+            for b in legacy_m.get("batches", []):
+                b.pop("tier", None)
+            manifest_path.write_text(json.dumps(legacy_m), encoding="utf-8")
+            matrix[manifest_path] = repair_common.sha256_file(manifest_path)
+            legacy_route = repair_structural._trusted_self_route(root, matrix, desc, result_paf)
+            self.assertIsNotNone(legacy_route)
+            self.assertEqual(legacy_route["kind"], "bound_self")
+            self.assertEqual(legacy_route["paf_sha256"], matrix[result_paf])
+            manifest_path.write_bytes(orig_manifest_bytes)
 
             # 2) Verify OuterCheckpointManager prepares, commits, and validates q0_chr:Chr1.
             (chr_dir / "q0_command.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
@@ -784,7 +797,9 @@ class Tier50kAlignmentSpeedupTests(unittest.TestCase):
             self.assertTrue(valid, f"OuterCheckpointManager rejected tiered chr_big: {reason}")
 
             # 5) Verify repair_structural._trusted_self_route, _scan_matrix_evidence, and matrix_pairs:
-            #    >=50 kb pairs stay bound_self; pairs involving <50 kb fast_shard fall back to None (bounded).
+            #    capped/tiered display manifests must return None (falling back to targeted bounded search
+            #    so a saturated third-party query cannot hide a rival), while legacy unbounded -X manifests
+            #    keep bound_self trust.
             desc = root / "runs/chr_chr_big/q0_alignment_inputs.json"
             self_manifest = root / "runs/chr_chr_big/ds1_vs_self/self_batch_manifest.json"
             self_paf = root / "runs/chr_chr_big/ds1_vs_self/result.paf"
@@ -797,9 +812,8 @@ class Tier50kAlignmentSpeedupTests(unittest.TestCase):
             mixed_pair = frozenset(("ds1_long_a", "ds1_shard_a"))
             shard_pair = frozenset(("ds1_shard_a", "ds1_shard_b"))
 
-            self.assertEqual(
-                repair_structural._trusted_self_route(root, matrix, desc, self_paf, pair=long_pair)["kind"],
-                "bound_self",
+            self.assertIsNone(
+                repair_structural._trusted_self_route(root, matrix, desc, self_paf, pair=long_pair)
             )
             self.assertIsNone(
                 repair_structural._trusted_self_route(root, matrix, desc, self_paf, pair=mixed_pair)
@@ -814,9 +828,26 @@ class Tier50kAlignmentSpeedupTests(unittest.TestCase):
             )
             _pr2, routes_mp = repair_structural.matrix_pairs(root, matrix, wanted, threads=1)
             self.assertEqual(routes_scan, routes_mp)
-            self.assertEqual(routes_scan["chr_big", "ds1", long_pair]["kind"], "bound_self")
+            self.assertIsNone(routes_scan["chr_big", "ds1", long_pair])
             self.assertIsNone(routes_scan["chr_big", "ds1", mixed_pair])
             self.assertIsNone(routes_scan["chr_big", "ds1", shard_pair])
+
+            # Legacy unbounded -X manifest (no max_secondary, no fast_shard_max_bp, no batch tier)
+            # continues to yield bound_self.
+            legacy_manifest_data = json.loads(self_manifest.read_text(encoding="utf-8"))
+            legacy_manifest_data.pop("max_secondary", None)
+            legacy_manifest_data.pop("fast_shard_max_bp", None)
+            for b in legacy_manifest_data.get("batches", []):
+                b.pop("tier", None)
+            legacy_manifest_data["identities"]["batch_runner"] = (
+                "14dfb9c0f92c2b356946b93ba9ede5d15fff3f8ece3f9afde8a1fd008ba57f55"
+            )
+            self_manifest.write_text(json.dumps(legacy_manifest_data), encoding="utf-8")
+            matrix[self_manifest] = repair_common.sha256_file(self_manifest)
+            self.assertEqual(
+                repair_structural._trusted_self_route(root, matrix, desc, self_paf, pair=long_pair)["kind"],
+                "bound_self",
+            )
 
             # Legacy pre-tiering runner SHA remains in _COMPAT_BATCH_RUNNER_SHAS.
             self.assertIn(

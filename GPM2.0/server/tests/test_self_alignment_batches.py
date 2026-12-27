@@ -339,6 +339,33 @@ class SelfAlignmentBatchTests(unittest.TestCase):
             self.assertIn("tp:A:P", shard_rows[0][12:])
             self.assertTrue(any(tag.startswith("cg:Z:") for tag in shard_rows[0][12:]))
 
+            # P2-2 regression: legacy manifest without tier/max_secondary preserves -X on cache miss.
+            import self_alignment_batches as sab
+            legacy_dir = root / "legacy_op"
+            legacy_dir.mkdir()
+            lt, lq, lnm, lrs = namespace["write_self_pair_inputs"](legacy_dir, source)
+            namespace["write_self_batch_scripts"](
+                legacy_dir, lt, lq, lnm, lrs, TOOLS / "self_alignment_batches.py",
+                threads="2", minimap_preset="asm10", self_min_chain_score=200, self_minimizers=50,
+                fast_shard_max_bp=0,
+            )
+            lmp = legacy_dir / "self_batch_manifest.json"
+            lm = json.loads(lmp.read_text(encoding="utf-8"))
+            lm.pop("max_secondary", None)
+            lm.pop("fast_shard_max_bp", None)
+            for b in lm["batches"]:
+                b.pop("tier", None)
+            lmp.write_text(json.dumps(lm), encoding="utf-8")
+            with patch.dict(os.environ, {"GPM_TASK_THREADS": "2"}):
+                sab.run_batch(lmp, 0)
+            b0_rows = [
+                line.split("\t")
+                for line in (Path(lm["batches"][0]["directory"]) / "result.paf").read_text(encoding="utf-8").splitlines()
+                if line
+            ]
+            b0_long = [f for f in b0_rows if (f[0], f[5]) == ("ctg_long1", "ctg_long2")]
+            self.assertEqual(len(b0_long), len(legacy_long_pair_rows))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1404,7 +1404,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
             progress('selecting chromosome backbones from existing reference PAFs')
             eligible = {key for key in sequences if valid_sequence[key] and qc_pass[key]}
             hybrid_policy = {
-                "version": "hybrid_span_replacement_v1",
+                "version": "hybrid_span_replacement_v2",
                 "reads_present": bool(assay_reads_present),
                 "fasta_hashes": dict(dataset_fasta_hashes),
                 "seams": dict(seam_assays),

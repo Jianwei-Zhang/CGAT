@@ -1831,26 +1831,6 @@ def _scan_one_matrix_paf(path, qds, tds, rival_keys, self_pairs):
     return local_hits, local_pairs
 
 
-def _self_contig_lengths(p, batch, matrix, *, stamps=None, verified=None, sizes=None, cache=None):
-    cache_key = ("lengths", p.parent)
-    if cache is not None and cache_key in cache:
-        return cache[cache_key]
-    target_lengths = batch.get("target_lengths") or {}
-    name_map = p.parent / "self_name_map.tsv"
-    lengths = {}
-    if name_map in matrix and isinstance(target_lengths, dict):
-        for raw in bound_file(name_map, matrix, stamps=stamps, verified=verified, sizes=sizes).read_bytes().splitlines():
-            if not raw or b"\t" not in raw:
-                continue
-            alias_b, orig_b = raw.split(b"\t", 1)
-            alias = alias_b.decode("utf-8")
-            if alias in target_lengths:
-                lengths[orig_b.decode("utf-8")] = int(target_lengths[alias])
-    if cache is not None:
-        cache[cache_key] = lengths
-    return lengths
-
-
 def _trusted_self_route(
     root, matrix, desc, p, *, stamps=None, verified=None, sizes=None,
     allowed_runners_cache=None, pair=None, contig_lengths=None,
@@ -1865,9 +1845,10 @@ def _trusted_self_route(
         batch = json.loads(bound_file(manifest, matrix, stamps=stamps, verified=verified, sizes=sizes).read_bytes())
         if allowed_runners_cache is not None:
             allowed_runners_cache[manifest_key] = batch
-    # Pinned batch runners restore both axes and retain secondary alignments
-    # for standard-tier contigs. Primary-only fast_shard contigs (< fast_shard_max_bp)
-    # and unknown producers fall back to the targeted bounded search.
+    # Only legacy unbounded -X batch manifests guarantee complete incident self
+    # coverage. Capped (--dual=no -N) or fast_shard tiered manifests are display-
+    # oriented and must fall back to Step 1/2's targeted bounded search so a
+    # saturated third-party query can never hide a competing rival.
     if allowed_runners_cache is not None and "runners" in allowed_runners_cache:
         allowed_runners = allowed_runners_cache["runners"]
     else:
@@ -1878,16 +1859,12 @@ def _trusted_self_route(
     if batch.get("version") == 1 and batch.get("identities", {}).get("batch_runner") in allowed_runners:
         if p not in matrix:
             fail(f"missing or changed repair evidence: {p.name}")
-        fast_shard_max_bp = int(batch.get("fast_shard_max_bp") or batch.get("min_contig_bp") or 0)
-        if fast_shard_max_bp > 0 and pair is not None:
-            lengths = contig_lengths
-            if lengths is None:
-                lengths = _self_contig_lengths(
-                    p, batch, matrix, stamps=stamps, verified=verified, sizes=sizes,
-                    cache=allowed_runners_cache,
-                )
-            if any((lengths.get(name) or 0) < fast_shard_max_bp for name in pair):
-                return None
+        if (
+            batch.get("max_secondary") is not None
+            or int(batch.get("fast_shard_max_bp") or batch.get("min_contig_bp") or 0) > 0
+            or any(b.get("tier") is not None for b in batch.get("batches", ()))
+        ):
+            return None
         return dict(
             kind="bound_self",
             manifest_sha256=matrix[manifest],
