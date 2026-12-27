@@ -4910,10 +4910,19 @@ def run_local_read_assay(
                 seam_paf = run_dir / f"seam_assay_lib_{idx}.paf"
                 is_ont = lib_preset == "map-ont"
                 if is_ont:
-                    min_chain = max(40, min(200, int(0.2 * min_span_len)))
-                    min_dp = max(40, min(400, int(0.4 * min_span_len)))
-                    k_opt, w_opt, max_sec = None, None, 5
-                    seam_chain, seam_dp = 200, 400
+                    if min_span_len >= 1_000:
+                        # Wide-bracket / production ONT (>=85% identity, >=1 kb span): -k 19 -w 19
+                        # -m 600 -s 600 -N 2 avoids repetitive seed explosion while keeping exact -c
+                        # alignment and primary + top-2 secondary (junc/altL/altR) competition.
+                        min_chain = 600
+                        min_dp = 600
+                        k_opt, w_opt, max_sec = 19, 19, 2
+                        seam_chain, seam_dp = 600, 600
+                    else:
+                        min_chain = max(40, min(200, int(0.2 * min_span_len)))
+                        min_dp = max(40, min(400, int(0.4 * min_span_len)))
+                        k_opt, w_opt, max_sec = None, None, 5
+                        seam_chain, seam_dp = 200, 400
                 elif min_span_len >= 1_000:
                     # Q30 HiFi reads (>=95% identity, >=1 kb span): -k 25 -w 25 -m 800 -s 800 -N 2
                     # gives ~2.7x faster exact -c alignment on repeat-rich genomes (e.g. maize LTRs)
@@ -5363,6 +5372,7 @@ def generate_q0_breakpoints_certificate(
     samtools_bin: str = "samtools",
     ont_reads: Sequence[Path] = (),
     seam_panel: Mapping[str, Sequence[str]] | None = None,
+    precomputed_stage12: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object] | None, dict[str, object]]:
     """Run Stages 1-3 end-to-end and return ``(certificate_doc_or_None, report_dict)``.
 
@@ -5394,17 +5404,20 @@ def generate_q0_breakpoints_certificate(
             ds_lens = {ds: read_fasta_lengths(fa_paths[ds], fai_map.get(ds)) for ds in fa_paths}
 
     acfg = assay_config or AssayConfig()
-    stage12 = analyze_workspace_pafs(
-        server_dir,
-        datasets=ds_rows,
-        reference_lengths=ref_lens,
-        paf_paths=pafs,
-        dataset_lengths=ds_lens,
-        fasta_hashes=fasta_hashes,
-        config=chimera_config,
-        flank_cap=acfg.flank_bp,
-        keep_cigar=True,
-    )
+    if precomputed_stage12 is not None:
+        stage12 = precomputed_stage12
+    else:
+        stage12 = analyze_workspace_pafs(
+            server_dir,
+            datasets=ds_rows,
+            reference_lengths=ref_lens,
+            paf_paths=pafs,
+            dataset_lengths=ds_lens,
+            fasta_hashes=fasta_hashes,
+            config=chimera_config,
+            flank_cap=acfg.flank_bp,
+            keep_cigar=True,
+        )
     has_reads = bool(read_libraries or ont_reads)
     all_assessments: list[OpposingAssessment] = stage12["assessments"]
     selected = (
