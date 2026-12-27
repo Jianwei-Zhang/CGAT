@@ -14,6 +14,10 @@ from run_orchestration import file_signature, sha256_file
 from workspace_layout import WorkspaceLayout
 
 
+# Coordinates and lengths must survive the report's JSON/JavaScript round trip.
+MAX_SAFE_BP = 2**53 - 1
+
+
 def sealed_rows(layout, logical, seals):
     rel = layout.relative(logical)
     expected = seals.get(rel, seals.get(logical))
@@ -189,6 +193,68 @@ def validate_decision(raw):
     if feats:
         out["error_features"] = feats
     return out or None
+
+
+def guide_context(event, *, include_junction=False):
+    keys = ("source_structural_support", "structural_support")
+    if include_junction:
+        keys += ("junction",)
+    flags = set()
+    for key in keys:
+        support = event.get(key)
+        if isinstance(support, dict) and type(support.get("self_context_only")) is bool:
+            flags.add(support["self_context_only"])
+    return {"guide_self_context_only": flags.pop()} if len(flags) == 1 else {}
+
+
+def verified_geometry(witness, before):
+    """Recheck optional snapshot fields on the public, half-open event axis."""
+    gap = witness.get("target_gap")
+    if not isinstance(gap, list) or len(gap) != 2 or any(type(x) is not int for x in gap):
+        return {}
+    start, end = gap
+    if not 0 <= before[0] <= start < end <= before[1] <= MAX_SAFE_BP:
+        return {}
+    out = {"target_gap": [start, end]}
+    left, right = witness.get("trim_left_bp"), witness.get("trim_right_bp")
+    # A matching total alone would also admit swapped left/right trims.
+    if (
+        type(left) is int and type(right) is int
+        and (left, right) == (start - before[0], before[1] - end)
+    ):
+        out.update(trim_left_bp=left, trim_right_bp=right)
+    return out
+
+
+def candidate_geometry(row, event, cuts=None):
+    """Read only a bound winner's optional TSV coordinates, never a refill's."""
+    def number(key):
+        text = row.get(key)
+        if isinstance(text, str) and len(text) <= 16 and text.isascii() and text.isdecimal():
+            return int(text)
+        return None
+
+    q = event.get("q_before")
+    if not isinstance(q, dict) or any(type(q.get(k)) is not int for k in ("start", "end")):
+        return {}
+    # Step 1 has already bound input_* through the cut map. Step 2 correction
+    # rows, when they carry an edit span, must match the public Q1 interval.
+    if cuts is None and ("input_start" in row or "input_end" in row):
+        if (number("input_start"), number("input_end")) != (q["start"], q["end"]):
+            return {}
+    before = [q["start"] - 1, q["end"]]
+    start, end = number("target_start"), number("target_end")
+    if start is None or end is None or not 1 <= start <= end:
+        return {}
+    if cuts is not None and cuts.by_chr:
+        # Working-axis trims cannot describe bases cut out of frozen Q0.
+        start = cuts.frozen(event["chr"], start)
+        end = cuts.frozen(event["chr"], end)
+        left, right = start - 1 - before[0], before[1] - end
+    else:
+        left, right = number("trim_left"), number("trim_right")
+    geometry = {"target_gap": [start - 1, end], "trim_left_bp": left, "trim_right_bp": right}
+    return verified_geometry(geometry, before)
 
 
 def step1_cut_map(layout, seals, fp):
@@ -521,6 +587,8 @@ def capture_step1_evidence(root, result):
                 "anchors": anchors,
                 "decision": decision,
             }
+        event = struct_by_id[eid] if role == "guide" else patch_by_id[eid]
+        out[eid].update(candidate_geometry(row, event, cuts))
     return out
 
 
@@ -631,6 +699,7 @@ def repair_stage(facts, stage="step1", prior="q0", after="q1"):
         anchors = []
         guide = None
         decision = None
+        geometry = {}
         witness = step1_ev_map.get(eid) if isinstance(step1_ev_map, dict) else None
         if isinstance(witness, dict):
             w_role = witness.get("role")
@@ -638,19 +707,24 @@ def repair_stage(facts, stage="step1", prior="q0", after="q1"):
                 raw_anchors = witness.get("anchors") or []
                 anchors = [validate_anchor(r, lengths[chrom]) for r in raw_anchors]
                 decision = validate_decision(witness.get("decision"))
+                geometry = verified_geometry(witness, q)
             elif w_role == "guide" and donor is None and isinstance(witness.get("guide"), dict):
                 g = witness["guide"]
                 if g.get("dataset") and g.get("name"):
                     guide = {"dataset": label(g["dataset"]), "name": label(g["name"])}
                     anchors = [validate_anchor(r, lengths[chrom]) for r in (witness.get("anchors") or [])]
                     decision = validate_decision(witness.get("decision"))
+                    geometry = verified_geometry(witness, q)
         if not anchors:
             for r in step1_anc_map.get(eid, []):
                 if not donor:
                     raise ValueError("invalid repair evidence span")
                 anchors.append(validate_anchor(r, lengths[chrom]))
         action, reason = label(e["action"]), label(e["reason"])
-        detail = _extract_step_detail(e)
+        detail = _extract_step_detail(e) or {}
+        if stage == "step1":
+            detail.update(guide_context(e, include_junction=True))
+            detail.update(geometry)
         ev_item = {"id": eid, "before": q, "after": out, "action": action, "reason": reason, "source": donor, "anchors": anchors}
         if guide:
             ev_item["guide"] = guide
