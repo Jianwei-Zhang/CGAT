@@ -911,18 +911,34 @@ def _build_verdict_and_facts(
         sub_en = f"Overlap is on the guide while trim is on the input path (not an exact gapless source deduplication); guide locates cuts only and is not inserted. {same_en}".strip()
     elif is_crossing:
         status_zh, status_en, tone = ("仍有缺口", "Gap remains", "is-warn") if after_bp > 0 else ("已移除片段", "Removed", "is-remove")
+        g_tag_zh = f"（{guide['name']}）" if guide and guide.get("name") else ""
+        g_tag_en = f" ({guide['name']})" if guide and guide.get("name") else ""
         if lt is not None and rt is not None and (lt > 0 or rt > 0):
-            main_zh = f"一条比对跨过原缺口中点；程序按命中范围裁去两侧序列（左 {lt:,} bp / 右 {rt:,} bp），仍留 {after_bp:,} bp N。"
-            main_en = f"One alignment spans the gap midpoint; the rule trimmed flanking sequence over the hit span (L {lt:,} bp / R {rt:,} bp), leaving {after_bp:,} bp N."
+            gap_mid_zh = f" + 原 {orig_gap_bp:,} N" if orig_gap_bp else ""
+            gap_mid_en = f" + {orig_gap_bp:,} N gap" if orig_gap_bp else ""
+            main_zh = (
+                f"本步未直接填补该缺口，而是做接缝清理：引导序列{g_tag_zh}一条比对连续跨过原缺口中点，"
+                f"规则将整段跨越区（左 {lt:,} bp{gap_mid_zh} + 右 {rt:,} bp）裁齐回退为 {after_bp:,} bp N，留待后续步骤再闭合。"
+            )
+            main_en = (
+                f"No donor was inserted in this step (junction cleanup): one guide alignment{g_tag_en} spans the gap midpoint, "
+                f"so the rule trimmed the spanned interval (L {lt:,} bp{gap_mid_en} + R {rt:,} bp) back to {after_bp:,} bp N for later closing."
+            )
         else:
-            main_zh = f"一条比对跨过原缺口中点；程序按命中范围将原 {before_bp:,} bp 区间重置为 {after_bp:,} bp N（净减少 {max(0, before_bp - after_bp):,} bp）。"
-            main_en = f"One alignment spans the gap midpoint; the rule reset the {before_bp:,} bp span to {after_bp:,} bp N (net -{max(0, before_bp - after_bp):,} bp)."
+            main_zh = (
+                f"本步未直接填补该缺口，而是做接缝清理：引导序列{g_tag_zh}一条比对连续跨过原缺口中点，"
+                f"规则将原 {before_bp:,} bp 跨越区裁齐回退为 {after_bp:,} bp N（净减少 {max(0, before_bp - after_bp):,} bp），留待后续步骤再闭合。"
+            )
+            main_en = (
+                f"No donor was inserted in this step (junction cleanup): one guide alignment{g_tag_en} spans the gap midpoint, "
+                f"so the rule reset the {before_bp:,} bp span to {after_bp:,} bp N (net -{max(0, before_bp - after_bp):,} bp) for later closing."
+            )
         ident = next((h["identity"] for h in anchors if "identity" in h), None)
         if ident is not None:
-            sub_zh = f"引导序列仅用于定位切点（未写入）；{ident:.2%} 为整条比对相似率，不能据此认定被裁碱基全部有误。{same_zh}".strip()
+            sub_zh = f"引导序列仅用于定位切点（未写入）；{ident:.2%} 为整条比对相似率，仅反映规则触发条件，不能据此认定被裁碱基全部有误。{same_zh}".strip()
             sub_en = f"Guide locates cuts only (not inserted); {ident:.2%} is the whole-hit identity and does not prove that every trimmed base was wrong. {same_en}".strip()
         else:
-            sub_zh = f"引导序列仅用于定位切点（未写入）；按命中范围重置不能据此认定被裁碱基全部有误。{same_zh}".strip()
+            sub_zh = f"引导序列仅用于定位切点（未写入）；按命中范围回退裁齐不能据此认定被裁碱基全部有误。{same_zh}".strip()
             sub_en = f"Guide locates cuts only (not inserted); resetting the hit span does not prove that every trimmed base was wrong. {same_en}".strip()
     elif et == "type2" or reason == "direction_conflict":
         if status == "rejected":
@@ -1652,8 +1668,26 @@ def _draw_result_track(svg, *, y_res, r_x0, rw, after_label, after_span, after_b
         svg.append(f'<line x1="{ba0:.2f}" y1="{y_res-4}" x2="{ba0:.2f}" y2="{y_res+18}" stroke="var(--accent)" stroke-width="2.2"><title>{esc(after_label)} 0 bp join (Δ {delta_bp:+,} bp)</title></line>')
         svg.append(f'<text x="{bmid:.1f}" y="{y_res+31}" text-anchor="middle" font-size="10.2" font-weight="700" fill="var(--tone-info-ink)">已移除 · Δ {delta_bp:+,} bp</text>')
 
-    svg.append(f'<text x="{r_x0:.1f}" y="{y_res+29}" font-size="9.5" fill="var(--text-muted)">{out_w0+1:,}</text>')
-    svg.append(f'<text x="{r_x0 + rw:.1f}" y="{y_res+29}" text-anchor="end" font-size="9.5" fill="var(--text-muted)">{out_w1:,}</text>')
+    if rw >= 115:
+        svg.append(f'<text x="{r_x0:.1f}" y="{y_res-7}" font-size="9.5" fill="var(--text-muted)">{out_w0+1:,}</text>')
+        svg.append(f'<text x="{r_x0 + rw:.1f}" y="{y_res-7}" text-anchor="end" font-size="9.5" fill="var(--text-muted)">{out_w1:,}</text>')
+    else:
+        svg.append(f'<text x="{max(pad_l, r_x0 - 6):.1f}" y="{y_res-7}" text-anchor="end" font-size="9.5" fill="var(--text-muted)">{out_w0+1:,}</text>')
+        svg.append(f'<text x="{min(pad_l + plot_w, r_x0 + rw + 6):.1f}" y="{y_res-7}" text-anchor="start" font-size="9.5" fill="var(--text-muted)">{out_w1:,}</text>')
+    # Label retained flanking contigs on Track 3 when wide enough (so user immediately sees which contigs stayed!)
+    if out_parts:
+        for p in out_parts:
+            if p.get("kind") != "source":
+                continue
+            ps, pe = max(out_w0, p["start"]), min(out_w1, p["end"])
+            if ps >= pe:
+                continue
+            px0, px1 = rx(ps), rx(pe)
+            if (px1 - px0) >= 88 and (pe <= oa + 100 or ps >= oa + after_bp - 100):
+                plbl = p.get("name") if flanks["shared_ds"] else _part_label(p)
+                if len(plbl) > 20:
+                    plbl = plbl[:19] + "…"
+                svg.append(f'<text x="{(px0+px1)/2:.1f}" y="{y_res+10.5}" text-anchor="middle" font-size="8.6" font-weight="600" fill="#fff">{esc(plbl)}</text>')
     return ba0, ba1
 
 
@@ -1806,6 +1840,14 @@ def _unified_repair_svg(
     raw_qmax = max([b] + [h["q"][1] for h in anchors])
     if raw_qmin == raw_qmax:
         raw_qmin, raw_qmax = max(0, a - 50), b + 50
+    # Always guarantee visible retained flanking sequence on BOTH sides of [a, b]
+    # so Track 1 (q0) and Track 3 (q1) never collapse to a floating pin in empty space!
+    min_side_pad = max(3000, min(35000, int(max(before_bp, 2000) * 0.45)))
+    if (a - raw_qmin) < min_side_pad:
+        raw_qmin = max(0, a - min_side_pad)
+    if (raw_qmax - b) < min_side_pad:
+        cap_end = in_len if (in_len and in_len >= b) else (b + min_side_pad)
+        raw_qmax = min(cap_end, b + min_side_pad)
     full_q_span = max(1, raw_qmax - raw_qmin)
     edit_fraction = before_bp / full_q_span
     use_option_b = bool(show_result_track and edit_fraction < (1.0 / 6.0))
@@ -1887,11 +1929,11 @@ def _unified_repair_svg(
 
     dual_sub = bool(is_guide and guide_geom and guide_geom.get("overlap"))
     include_t3_in_main = bool(show_result_track and not use_option_b)
-    y_t1 = 38
-    y_t2_top = 114
-    y_t2_bot = 136 if dual_sub else 114
-    y_t3 = (212 if dual_sub else 196) if include_t3_in_main else 0
-    svg_h = (y_t3 + 44) if include_t3_in_main else (194 if dual_sub else 172)
+    y_t1 = 44
+    y_t2_top = 122
+    y_t2_bot = 144 if dual_sub else 122
+    y_t3 = (224 if dual_sub else 204) if include_t3_in_main else 0
+    svg_h = (y_t3 + 46) if include_t3_in_main else (202 if dual_sub else 180)
 
     svg = [
         f'<svg class="repair-zoom" viewBox="0 0 960 {svg_h}" role="img" aria-label="Unified repair evidence / 原路径—证据—本步结果">'
@@ -1938,15 +1980,28 @@ def _unified_repair_svg(
             fill = colors.get(p.get("dataset"), "var(--ds-0)") if is_src else "url(#cgat-gap-hatch)"
             ptip = f'{prior_label} · {_part_label(p)} · {p["start"]+1:,}–{p["end"]:,} ({p["end"]-p["start"]:,} bp)'
             if is_src:
-                svg.append(f'<rect x="{px0:.2f}" y="{y_t1}" width="{max(1.5, px1-px0):.2f}" height="14" rx="2" fill="{fill}" opacity=".55"><title>{esc(ptip)}</title></rect>')
-                if (px1 - px0) >= 88 and (pe <= a + 100 or ps >= b - 100):
-                    plbl = p.get("name") if flanks["shared_ds"] else _part_label(p)
-                    svg.append(f'<text x="{(px0+px1)/2:.1f}" y="{y_t1-6}" text-anchor="middle" font-size="9.4" font-weight="600" fill="var(--text-secondary)">{esc(plbl)}</text>')
+                svg.append(f'<rect x="{px0:.2f}" y="{y_t1}" width="{max(1.5, px1-px0):.2f}" height="14" rx="2" fill="{fill}" opacity=".84"><title>{esc(ptip)}</title></rect>')
+                # Label the retained portion outside [a, b] so user clearly sees which contigs stay!
+                ret_l0, ret_l1 = ps, min(pe, a)
+                ret_r0, ret_r1 = max(ps, b), pe
+                plbl = p.get("name") if flanks["shared_ds"] else _part_label(p)
+                if len(plbl) > 20:
+                    plbl = plbl[:19] + "…"
+                if ret_l1 > ret_l0 and (qx(ret_l1) - qx(ret_l0)) >= 76:
+                    svg.append(f'<text x="{(qx(ret_l0)+qx(ret_l1))/2:.1f}" y="{y_t1+25}" text-anchor="middle" font-size="9.2" font-weight="600" fill="var(--text-secondary)">{esc(plbl)}</text>')
+                if ret_r1 > ret_r0 and (qx(ret_r1) - qx(ret_r0)) >= 76:
+                    svg.append(f'<text x="{(qx(ret_r0)+qx(ret_r1))/2:.1f}" y="{y_t1+25}" text-anchor="middle" font-size="9.2" font-weight="600" fill="var(--text-secondary)">{esc(plbl)}</text>')
             else:
                 t1_gaps.append((px0, px1, ptip, p["end"] - p["start"]))
-    elif flanks["orig_gap_span"]:
-        gs, ge = flanks["orig_gap_span"]
-        t1_gaps.append((qx(gs), qx(ge), f'Original Gap {ge-gs:,} bp', ge - gs))
+    else:
+        # Clean synthetic retained flanking bars when in_parts snapshot is absent
+        if a > qmin:
+            svg.append(f'<rect x="{qx(qmin):.2f}" y="{y_t1}" width="{max(1.5, qx(a)-qx(qmin)):.2f}" height="14" rx="2" fill="{flanks["l_col"]}" opacity=".82"/>')
+        if qmax > b:
+            svg.append(f'<rect x="{qx(b):.2f}" y="{y_t1}" width="{max(1.5, qx(qmax)-qx(b)):.2f}" height="14" rx="2" fill="{flanks["r_col"]}" opacity=".82"/>')
+        if flanks["orig_gap_span"]:
+            gs, ge = flanks["orig_gap_span"]
+            t1_gaps.append((qx(gs), qx(ge), f'Original Gap {ge-gs:,} bp', ge - gs))
 
     # Track 1 anchor bars (drawn BEFORE original gaps & non-occluding edit outline)
     for h, vqa, vqb, _, _ in vis_anchors:

@@ -763,11 +763,20 @@ class ReportModalEvidenceTests(unittest.TestCase):
         })
         primary, audit = html.split('<details class="story-more repair-ev-details">', 1)
         # Layer 1 visible outside <details> & outside ?
-        self.assertIn("一条比对跨过原缺口中点", primary)
-        self.assertIn("左 3,328 bp / 右 21,375 bp", primary)
-        self.assertIn("94.53% 为整条比对相似率，不能据此认定被裁碱基全部有误", primary)
+        self.assertIn("本步未直接填补该缺口，而是做接缝清理", primary)
+        self.assertIn("连续跨过原缺口中点", primary)
+        self.assertIn("左 3,328 bp + 原 100 N + 右 21,375 bp", primary)
+        self.assertIn("留待后续步骤再闭合", primary)
+        self.assertIn("94.53% 为整条比对相似率", primary)
+        self.assertIn("不能据此认定被裁碱基全部有误", primary)
         self.assertIn("引导序列仅用于定位切点（未写入）", primary)
         self.assertIn("引导与左侧为同一来源记录", primary)
+        # Track 3 (q1) MUST render retained flanking context (never a tiny floating pin)
+        # and place coordinates ABOVE Track 3 (y=197) separated from result label BELOW (y=235)
+        self.assertIn('y="197"', primary)
+        self.assertIn('y="235"', primary)
+        self.assertIn("ptg000028l", primary)
+        self.assertIn("ptg000070l", primary)
         # No raw internal codes or blank classification in primary view
         self.assertNotIn("crossing alignment is an error-region anchor", primary)
         self.assertNotIn("结构分类", primary)
@@ -986,7 +995,7 @@ class ReportModalEvidenceTests(unittest.TestCase):
             }],
         }]
         html_opt = repair_card({"inputs": {"assemblies": []}, "step1_scene": scene_opt})
-        self.assertIn("左 3,328 bp / 右 21,375 bp", html_opt)
+        self.assertIn("左 3,328 bp + 原 100 N + 右 21,375 bp", html_opt)
         self.assertIn("引导与原路径局部来源上下文一致", html_opt)
 
         # 2. Old-snapshot fallback (no optional fields AND no in_parts) still renders cleanly without guessing L/R split
