@@ -939,6 +939,11 @@ class ReportModalEvidenceTests(unittest.TestCase):
         self.assertIn("步骤 1：边界裁剪留 100 N", html2)
         self.assertIn("步骤 2：第 1 轮供体回填", html2)
         self.assertIn("回填 15,000 bp 供体序列", html2)
+        # Final step banner must NOT be duplicated inside 2/2 card when already shown at modal top
+        self.assertEqual(html2.count("回填 15,000 bp 供体序列"), 1)
+        # q1* refill plot MUST use working-axis local_gap (100 N), NEVER q1's pre-trim 10,000 bp span!
+        self.assertIn("原 100 N", html2)
+        self.assertNotIn("原 10,000 N", html2)
 
         # Both filter policies + withheld
         short_f = structural_detail({

@@ -2338,6 +2338,14 @@ def structural_detail(
         eff_after = after_span if (after_span is not None and total_steps == 1) else [local_edit[0], local_edit[0] + slice_bp]
         prior_lbl, after_lbl = "q1*", "q2"
         ev_role = "donor"
+        plot_flanks = {
+            **flanks,
+            "orig_gap_span": list(local_gap),
+            "orig_gap_bp": max(0, local_gap[1] - local_gap[0]),
+            "trim_left_bp": max(0, local_gap[0] - local_edit[0]),
+            "trim_right_bp": max(0, local_edit[1] - local_gap[1]),
+            "trim_verified": (local_edit[0] <= local_gap[0] <= local_gap[1] <= local_edit[1]),
+        }
     elif kind == "gap":
         step_after_bp = d.get("bp", 0)
         eff_before = [a0, b0]
@@ -2345,6 +2353,7 @@ def structural_detail(
         prior_lbl = "q1"
         after_lbl = "q2" if (total_steps == 1 or step_idx == total_steps) else "q1*"
         ev_role = "guide" if (guide and anchors) else "none"
+        plot_flanks = flanks
     elif kind == "overlap":
         step_after_bp = 0
         eff_before = [a0, b0]
@@ -2352,6 +2361,7 @@ def structural_detail(
         prior_lbl = "q1"
         after_lbl = "q2" if (total_steps == 1 or step_idx == total_steps) else "q1*"
         ev_role = "guide" if (guide and anchors) else "none"
+        plot_flanks = flanks
     elif kind == "remove":
         step_after_bp = 0
         eff_before = [a0, b0]
@@ -2359,12 +2369,14 @@ def structural_detail(
         prior_lbl = "q1"
         after_lbl = "q2" if (total_steps == 1 or step_idx == total_steps) else "q1*"
         ev_role = "guide" if (guide and anchors) else "none"
+        plot_flanks = flanks
     else:
         step_after_bp = 0
         eff_before = [a0, b0]
         eff_after = after_span or [a0, a0]
         prior_lbl, after_lbl = "q1", "q2"
         ev_role = "none"
+        plot_flanks = flanks
 
     verdict = _build_verdict_and_facts(
         kind_hint=kind,
@@ -2405,14 +2417,14 @@ def structural_detail(
                 in_len=in_len,
                 out_len=out_len,
                 in_parts=in_parts if prior_lbl == "q1" else (),
-                out_parts=out_parts if after_lbl == "q2" else (),
+                out_parts=out_parts if (after_lbl == "q2" and (kind != "refill" or total_steps == 1)) else (),
                 colors=colors,
                 anchors=anchors,
                 evidence_role=ev_role,
                 source=source,
                 guide=guide,
                 guide_geom=guide_geom,
-                flanks=flanks,
+                flanks=plot_flanks,
                 is_direct_overlap=(kind == "overlap"),
                 same_rel=verdict["same_rel"],
                 show_result_track=(total_steps == 1 or step_idx == total_steps or kind == "refill"),
@@ -2657,7 +2669,7 @@ def _render_step2_modal(e, *, prior, after, in_len, out_len, in_parts, out_parts
             colors=colors,
             show_junction_box=True,
             flanks_shown_above=True,
-            standalone=True,
+            standalone=(idx < len(hist)),
         )
         for idx, d in enumerate(hist, 1)
     ]
