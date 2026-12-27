@@ -173,7 +173,7 @@ class SelfAlignmentBatchTests(unittest.TestCase):
             with baseline_raw.open("wb") as output:
                 subprocess.run(
                     ["minimap2", "-c", "-x", "asm10", "-X", "--no-hash-name",
-                     "-m", "10", "-n", "1", "-t", "2", str(target), str(query)],
+                     "-m", "10", "-n", "1", "-N", "5", "-t", "2", str(target), str(query)],
                     check=True, stdout=output, stderr=subprocess.DEVNULL,
                 )
             baseline = subprocess.run(
@@ -195,6 +195,109 @@ class SelfAlignmentBatchTests(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertIn("SELF_BATCH_CACHE_HIT", cached.stdout)
+
+    def test_max_secondary_manifest_key_invalidation_and_legacy_fallback(self):
+        import json
+        import self_alignment_batches as batches
+        namespace = load_generator()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = root / "operation"
+            run_dir.mkdir()
+            binary = root / "minimap2"
+            paf_row = "gpm_pair_000000001b\t8\t0\t8\t+\tgpm_pair_000000002a\t8\t0\t8\t8\t8\t60\tcg:Z:8M\n"
+            binary.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                f"open({str(root / 'seen_argv.json')!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+                f"sys.stdout.write({paf_row!r})\n",
+                encoding="utf-8",
+            )
+            binary.chmod(0o755)
+            target = run_dir / "self_target.fa"
+            query = run_dir / "self_query.fa"
+            name_map = run_dir / "self_name_map.tsv"
+            restore = run_dir / "restore_self_paf.py"
+            target.write_text(">gpm_pair_000000001a\nACGTACGT\n>gpm_pair_000000002a\nTGCATGCA\n", encoding="utf-8")
+            query.write_text(">gpm_pair_000000001b\nACGTACGT\n", encoding="utf-8")
+            name_map.write_text(
+                "gpm_pair_000000001a\tc1\ngpm_pair_000000001b\tc1\n"
+                "gpm_pair_000000002a\tc2\ngpm_pair_000000002b\tc2\n",
+                encoding="utf-8",
+            )
+            restore.write_text("# stub\n", encoding="utf-8")
+            with patch.dict(os.environ, {"PATH": str(root) + os.pathsep + os.environ.get("PATH", ""), "GPM_TASK_THREADS": "1"}):
+                namespace["write_self_batch_scripts"](
+                    run_dir, target, query, name_map, restore, TOOLS / "self_alignment_batches.py",
+                    threads="1", minimap_preset="asm10", self_min_chain_score=200, self_minimizers=100,
+                )
+                manifest_path = run_dir / "self_batch_manifest.json"
+                manifest_n5 = json.loads(manifest_path.read_text(encoding="utf-8"))
+                self.assertEqual(manifest_n5["max_secondary"], 5)
+                key_n5 = manifest_n5["batches"][0]["key"]
+
+                with patch.object(batches, "ensure_index", return_value=root / "unused.mmi"):
+                    batches.run_batch(manifest_path, 0)
+                argv = json.loads((root / "seen_argv.json").read_text(encoding="utf-8"))
+                self.assertIn("-N", argv)
+                self.assertEqual(argv[argv.index("-N") + 1], "5")
+
+                # Changing max_secondary invalidates the batch cache key.
+                namespace["write_self_batch_scripts"](
+                    run_dir, target, query, name_map, restore, TOOLS / "self_alignment_batches.py",
+                    threads="1", minimap_preset="asm10", self_min_chain_score=200, self_minimizers=100,
+                    self_max_secondary=10,
+                )
+                manifest_n10 = json.loads(manifest_path.read_text(encoding="utf-8"))
+                self.assertEqual(manifest_n10["max_secondary"], 10)
+                self.assertNotEqual(manifest_n10["batches"][0]["key"], key_n5)
+
+                # Legacy manifest without max_secondary falls back cleanly without KeyError.
+                legacy_manifest = dict(manifest_n5)
+                legacy_manifest.pop("max_secondary")
+                manifest_path.write_text(json.dumps(legacy_manifest), encoding="utf-8")
+                (root / "seen_argv.json").unlink()
+                with patch.object(batches, "ensure_index", return_value=root / "unused.mmi"):
+                    # Cache hit from earlier n5 run still succeeds cleanly.
+                    batches.run_batch(manifest_path, 0)
+                self.assertFalse((root / "seen_argv.json").exists())
+                # Fresh run with legacy manifest omits KeyError and defaults to -N 5.
+                (Path(legacy_manifest["batches"][0]["directory"]) / "complete.json").unlink()
+                with patch.object(batches, "ensure_index", return_value=root / "unused.mmi"):
+                    batches.run_batch(manifest_path, 0)
+                legacy_argv = json.loads((root / "seen_argv.json").read_text(encoding="utf-8"))
+                self.assertEqual(legacy_argv[legacy_argv.index("-N") + 1], "5")
+
+    def test_self_batch_record_cap_splits_many_small_contigs(self):
+        import json
+        namespace = load_generator()
+        namespace["SELF_BATCH_BASES"] = 20_000_000
+        self.assertEqual(namespace["SELF_BATCH_MAX_RECORDS"], 64)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = root / "operation"
+            run_dir.mkdir()
+            binary = root / "minimap2"
+            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            binary.chmod(0o755)
+            target = run_dir / "self_target.fa"
+            query = run_dir / "self_query.fa"
+            name_map = run_dir / "self_name_map.tsv"
+            restore = run_dir / "restore_self_paf.py"
+            records = [f">gpm_pair_{i:09d}a\nACGTACGTAC\n" for i in range(1, 131)]
+            target.write_text("".join(records), encoding="utf-8")
+            query.write_text("".join(r.replace("a\n", "b\n") for r in records), encoding="utf-8")
+            name_map.write_text("gpm_pair_000000001a\tc1\n", encoding="utf-8")
+            restore.write_text("# stub\n", encoding="utf-8")
+            with patch.dict(os.environ, {"PATH": str(root) + os.pathsep + os.environ.get("PATH", "")}):
+                _master, tasks = namespace["write_self_batch_scripts"](
+                    run_dir, target, query, name_map, restore, TOOLS / "self_alignment_batches.py",
+                    threads="8", minimap_preset="asm10", self_min_chain_score=200, self_minimizers=100,
+                )
+            manifest = json.loads((run_dir / "self_batch_manifest.json").read_text(encoding="utf-8"))
+            counts = [len(batch["entries"]) for batch in manifest["batches"]]
+            self.assertEqual(counts, [64, 64, 2])
+            self.assertEqual(len(tasks), 3)
 
 
 if __name__ == "__main__":

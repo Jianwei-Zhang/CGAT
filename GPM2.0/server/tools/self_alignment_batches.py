@@ -46,6 +46,7 @@ from pathlib import Path
 
 INDEX_LIMIT_BASES = 8_000_000_000
 INDEX_MAX_THREADS = 8
+SELF_MAX_SECONDARY = 5
 STREAM_CHUNK_BYTES = 1024 * 1024
 OUTPUTS = ("raw.paf", "result.paf", "stderr.log")
 
@@ -470,10 +471,12 @@ def run_batch(manifest_path: Path, batch_index: int) -> None:
         with exclusive_lock(output.parent / ".self_batch_merge.lock"):
             (output.parent / "self_batch_result.json").unlink(missing_ok=True)
         attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=directory))
+        max_secondary = manifest.get("max_secondary", SELF_MAX_SECONDARY)
         command = [
             str(tool), "-c", "-x", manifest["preset"], *mapping_flags(manifest), "-X", "--no-hash-name",
             "-m", str(manifest["min_chain_score"]),
             "-n", str(manifest["minimizers"]),
+            *(["-N", str(max_secondary)] if max_secondary is not None else []),
             "-t", str(min(threads, len(query_lengths))), str(index), str(query),
         ]
         atomic_json(attempt / "command.json", command)

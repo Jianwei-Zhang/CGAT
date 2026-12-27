@@ -38,6 +38,8 @@ except ModuleNotFoundError:
 
 THREAD_ARGUMENT = object()
 SELF_BATCH_BASES = 20_000_000
+SELF_BATCH_MAX_RECORDS = 64
+SELF_MAX_SECONDARY = 5
 _FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 threads = "1"
 
@@ -392,6 +394,7 @@ def write_run_command_script(
     self_name_map=None,
     self_restore_script=None,
     mapper_policy=None,
+    self_max_secondary=SELF_MAX_SECONDARY,
 ):
     lines = ["#!/usr/bin/env bash", "set -euo pipefail", f"cd {shlex.quote(str(run_dir))}"]
     args = ["minimap2", "-c", "-x", minimap_preset, *mapping_flags(mapper_policy or {})]
@@ -404,6 +407,7 @@ def write_run_command_script(
             "-X", "--no-hash-name",
             "-m", str(self_min_chain_score),
             "-n", str(self_minimizers),
+            "-N", str(self_max_secondary),
         ])
         args.extend(["-t", THREAD_ARGUMENT, str(left_fa), str(right_fa)])
         restore_args = ["python3", str(self_restore_script), str(self_name_map)]
@@ -442,6 +446,7 @@ def write_self_batch_scripts(
     self_minimizers,
     mapper_policy=None,
     *,
+    self_max_secondary=SELF_MAX_SECONDARY,
     tool_sha256=None,
     batch_runner_sha256=None,
     target_sha256=None,
@@ -474,13 +479,13 @@ def write_self_batch_scripts(
     current = []
     bases = 0
     for name, sequence in iter_fasta_records(query_fasta):
-        if current and bases + len(sequence) > SELF_BATCH_BASES:
+        if current and (bases + len(sequence) > SELF_BATCH_BASES or len(current) >= SELF_BATCH_MAX_RECORDS):
             groups.append(current)
             current = []
             bases = 0
         current.append((name, sequence))
         bases += len(sequence)
-        if bases >= SELF_BATCH_BASES:
+        if bases >= SELF_BATCH_BASES or len(current) >= SELF_BATCH_MAX_RECORDS:
             groups.append(current)
             current = []
             bases = 0
@@ -517,6 +522,7 @@ def write_self_batch_scripts(
                 "preset": minimap_preset,
                 "min_chain_score": self_min_chain_score,
                 "minimizers": self_minimizers,
+                "max_secondary": int(self_max_secondary),
             }
         )
         batch_rows.append(
@@ -565,6 +571,7 @@ def write_self_batch_scripts(
         "preset": minimap_preset,
         "min_chain_score": int(self_min_chain_score),
         "minimizers": int(self_minimizers),
+        "max_secondary": int(self_max_secondary),
         "identities": identities,
         "target_lengths": target_lengths,
         "batches": batch_rows,

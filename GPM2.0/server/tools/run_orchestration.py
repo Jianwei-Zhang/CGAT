@@ -171,9 +171,9 @@ def build_unit_plan(
     items.extend(
         [
             UnitPlanItem(ASSIGN_UNIT_ID, reference_ids),
+            UnitPlanItem(LGZ_PREPARE_UNIT_ID, (ASSIGN_UNIT_ID,)),
             *(UnitPlanItem(unit_id, (ASSIGN_UNIT_ID,)) for unit_id in q0_chromosome_ids),
-            UnitPlanItem(LGZ_PREPARE_UNIT_ID, q0_chromosome_ids),
-            UnitPlanItem(LGZ_STEP1_UNIT_ID, (LGZ_PREPARE_UNIT_ID,)),
+            UnitPlanItem(LGZ_STEP1_UNIT_ID, (LGZ_PREPARE_UNIT_ID, *q0_chromosome_ids)),
             UnitPlanItem(LGZ_STEP2_UNIT_ID, (LGZ_STEP1_UNIT_ID,)),
             UnitPlanItem(
                 LGZ_STEP3_UNIT_ID,

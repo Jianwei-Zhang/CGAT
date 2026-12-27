@@ -326,6 +326,169 @@ class Q0SchedulingTests(unittest.TestCase):
                 with self.assertRaisesRegex(OrchestrationContractError, "alignment output is missing"):
                     manager.commit(prepared)
 
+    def test_lgz_prepare_before_q0_chr_partial_resume_and_breakpoints(self):
+        helper = runner_fixtures.RunAllRunnerTests()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            server = helper.make_workspace(
+                root,
+                [
+                    ("ref:ds", "exit 99"),
+                    ("assign", "exit 99"),
+                    ("lgz_prepare", "exit 99"),
+                    ("q0_chr:Chr1", "exit 99"),
+                    ("grt_step1", "exit 99"),
+                ],
+            )
+            environment = helper.configure_chromosome_inputs(server, root, ["Chr1"])
+            # Configure ref:ds inputs and command
+            (server / "data/reference").mkdir(parents=True, exist_ok=True)
+            (server / "data/datasets").mkdir(parents=True, exist_ok=True)
+            (server / "data/reference/ref.fa").write_text(">Chr1\nAAAAAAAAAA\n")
+            (server / "data/reference/ref.fa.fai").write_text("Chr1\t10\t6\t10\t11\n")
+            (server / "data/datasets/ds.fa").write_text(">ctg\nAAAAAAAAAA\n")
+            (server / "data/datasets/ds.fa.fai").write_text("ctg\t10\t5\t10\t11\n")
+            (server / "metadata/reference.tsv").write_text(
+                "reference_name\tspecies_name\tassembly_label\tfasta_relpath\tfai_relpath\n"
+                "ref\tunknown\tref\tdata/reference/ref.fa\tdata/reference/ref.fa.fai\n"
+            )
+            (server / "metadata/datasets.tsv").write_text(
+                "dataset_name\tassembler\tassembler_version\tfasta_relpath\tfai_relpath\tself_alignment_available\n"
+                "ds\tds\t\tdata/datasets/ds.fa\tdata/datasets/ds.fa.fai\ttrue\n"
+            )
+            ref_run = server / "runs/ds_vs_ref"
+            ref_run.mkdir(parents=True, exist_ok=True)
+            (ref_run / "command.sh").write_text(
+                "#!/bin/bash\nset -euo pipefail\n"
+                f"printf %s {shlex.quote(PAF)} > {shlex.quote(str(ref_run / 'result.paf'))}\n"
+                f"printf '2.28\\n' > {shlex.quote(str(ref_run / 'tool_version.txt'))}\n"
+                f"echo ref >> {shlex.quote(str(server / 'order'))}\n"
+            )
+            # Configure assign (commits via outer checkpoint using existing fixture outputs)
+            (server / "data/reference/chrs").mkdir(parents=True, exist_ok=True)
+            (server / "data/reference/chrs/Chr1.fa").write_text(">Chr1\nAAAAAAAAAA\n")
+            (server / "data/partitions/chr/Chr1").mkdir(parents=True, exist_ok=True)
+            (server / "data/partitions/chr/Chr1/ds.fa").write_text(">ctg\nAAAAAAAAAA\n")
+            (server / "metadata/reference_chr_locator.tsv").write_text(
+                "reference_chr_name\tfasta_relpath\nChr1\tdata/reference/chrs/Chr1.fa\n"
+            )
+            (server / "metadata/source_seq_locator.tsv").write_text(
+                "dataset_name\tseq_name\tfasta_relpath\nds\tctg\tdata/partitions/chr/Chr1/ds.fa\n"
+            )
+            (server / "metadata/source_seq_n_regions.tsv").write_text(
+                "dataset_name\tseq_name\tstart_bp\tend_bp\tlength_bp\n"
+            )
+            (server / "metadata/package.tsv").write_text(
+                "workflow\tchr_assignment_min_coverage_percent\ngpm_grt_precomputed_v2\t60\n"
+            )
+            (server / ".prepare_lib/tools").mkdir(parents=True, exist_ok=True)
+            (server / ".prepare_lib/tools/track_member_order.py").write_text("# stub\n")
+            (server / "assign_chr_groups.sh").write_text(
+                f"#!/bin/bash\nset -euo pipefail\necho assign >> {shlex.quote(str(server / 'order'))}\n"
+            )
+            # Configure lgz_prepare to publish valid donor_freeze checkpoint + stage_status + q0.fa
+            prep_script = server / "prepare_lgz_inputs.sh"
+            prep_script.write_text(
+                "#!/bin/bash\nset -euo pipefail\n"
+                f"{shlex.quote(sys.executable)} -c "
+                + shlex.quote(
+                    "import hashlib, json; from pathlib import Path; "
+                    f"root = Path({str(server)!r}); "
+                    "(root / 'grt/q').mkdir(parents=True, exist_ok=True); "
+                    "(root / 'grt/checkpoints').mkdir(parents=True, exist_ok=True); "
+                    "q0 = root / 'grt/q/q0.fa'; q0.write_text('>Chr1\\nAAAAAAAAAA\\n'); "
+                    "q0_sha = hashlib.sha256(q0.read_bytes()).hexdigest(); "
+                    "cp = root / 'grt/checkpoints/donor_freeze.json'; "
+                    "cp.write_text(json.dumps({'workflow':'gpm_grt_precomputed_v2','stage':'donor_freeze',"
+                    "'status':'success','input_fingerprint':'fp','output_hashes':{'grt/q/q0.fa':q0_sha}})); "
+                    "cp_sha = hashlib.sha256(cp.read_bytes()).hexdigest(); "
+                    "(root / 'metadata/grt_stage_status.tsv').write_text("
+                    "'stage\\tstatus\\tcheckpoint_relpath\\tcheckpoint_sha256\\n'"
+                    "f'donor_freeze\\tsuccess\\tgrt/checkpoints/donor_freeze.json\\t{cp_sha}\\n')"
+                )
+                + f"\necho lgz_prepare >> {shlex.quote(str(server / 'order'))}\n"
+            )
+            # Configure q0_chr:Chr1
+            run_dir = server / "runs/chr_Chr1"
+            op = run_dir / "ds_vs_self/command.sh"
+            op.write_text(
+                "#!/bin/bash\nset -euo pipefail\n"
+                f"printf %s {shlex.quote(PAF)} > result.paf\n"
+                f"echo q0_chr >> {shlex.quote(str(server / 'order'))}\n"
+            )
+            (run_dir / "q0_generated_command.sh").write_text(f"bash {shlex.quote(str(op))}\n")
+            (run_dir / "q0_command.sh").write_text("exit 99\n")
+            (run_dir / "generated_command.sh").write_text("# empty\n")
+            (run_dir / "command.sh").write_text("# empty\n")
+            (run_dir / "q0_alignment_tasks.json").write_text(
+                json.dumps({"version": 3, "tasks": [
+                    {"command": op.relative_to(server).as_posix(), "max_threads": 1, "priority": 0}
+                ]})
+            )
+            # Configure grt_step1 (simple witness script validating q0.fa & q0_chr PAF exist)
+            step1_script = server / "run_lgz_step1.sh"
+            step1_script.write_text(
+                "#!/bin/bash\nset -euo pipefail\n"
+                f"test -s {shlex.quote(str(server / 'grt/q/q0.fa'))}\n"
+                f"test -s {shlex.quote(str(run_dir / 'ds_vs_self/result.paf'))}\n"
+                f"echo step1 >> {shlex.quote(str(server / 'order'))}\n"
+            )
+            # Stage 1: Run prefix plan up through lgz_prepare ONLY (skipping q0_chr:*).
+            (server / ".run_all/plan.tsv").write_text(
+                "unit_id\tcommand_relpath\tdetail_log_relpath\n"
+                "ref:ds\truns/ds_vs_ref/command.sh\tlogs/run_all.log\n"
+                "assign\tassign_chr_groups.sh\tlogs/run_all.log\n"
+                "lgz_prepare\tprepare_lgz_inputs.sh\tlogs/run_all.log\n"
+            )
+            first = helper.run_runner(server, env=environment)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            self.assertEqual((server / "order").read_text().splitlines(), ["ref", "assign", "lgz_prepare"])
+            self.assertFalse((run_dir / "ds_vs_self/result.paf").exists())
+
+            # Stage 2: Switch to full plan (ref -> assign -> lgz_prepare -> q0_chr:Chr1 -> step1_witness) and resume.
+            (server / ".run_all/plan.tsv").write_text(
+                "unit_id\tcommand_relpath\tdetail_log_relpath\n"
+                "ref:ds\truns/ds_vs_ref/command.sh\tlogs/run_all.log\n"
+                "assign\tassign_chr_groups.sh\tlogs/run_all.log\n"
+                "lgz_prepare\tprepare_lgz_inputs.sh\tlogs/run_all.log\n"
+                "q0_chr:Chr1\truns/chr_Chr1/q0_command.sh\tlogs/run_all.log\n"
+                "step1_witness\trun_lgz_step1.sh\tlogs/run_all.log\n"
+            )
+            second = helper.run_runner(server, env=environment)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertIn("[SKIP_VALID] [ref:ds]", second.stdout)
+            self.assertIn("[SKIP_VALID] [assign]", second.stdout)
+            self.assertIn("[SKIP_VALID] [lgz_prepare]", second.stdout)
+            self.assertNotIn("[SKIP_VALID] [q0_chr:Chr1]", second.stdout)
+            self.assertEqual(
+                (server / "order").read_text().splitlines(),
+                ["ref", "assign", "lgz_prepare", "q0_chr", "step1"],
+            )
+
+            # Stage 3: Verify --from-stage lgz_prepare runs lgz_prepare -> q0_chr:Chr1 -> step1_witness.
+            (server / "order").unlink()
+            from_prep = subprocess.run(
+                [sys.executable, str(runner_fixtures.RUNNER), "--server-dir", str(server),
+                 "--log-style", "detailed", "--from-stage", "lgz_prepare"],
+                env=environment, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(from_prep.returncode, 0, from_prep.stdout + from_prep.stderr)
+            self.assertIn("[SKIP_BREAKPOINT] [ref:ds]", from_prep.stdout)
+            self.assertIn("[SKIP_BREAKPOINT] [assign]", from_prep.stdout)
+            self.assertEqual((server / "order").read_text().splitlines(), ["lgz_prepare", "q0_chr", "step1"])
+
+            # Stage 4: Verify --from-stage step1_witness (and alias check via grt_step1) skips q0_chr too.
+            (server / "order").unlink()
+            from_step1 = subprocess.run(
+                [sys.executable, str(runner_fixtures.RUNNER), "--server-dir", str(server),
+                 "--log-style", "detailed", "--from-stage", "step1_witness"],
+                env=environment, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(from_step1.returncode, 0, from_step1.stdout + from_step1.stderr)
+            self.assertIn("[SKIP_BREAKPOINT] [lgz_prepare]", from_step1.stdout)
+            self.assertIn("[SKIP_BREAKPOINT] [q0_chr:Chr1]", from_step1.stdout)
+            self.assertEqual((server / "order").read_text().splitlines(), ["step1"])
+
 
 if __name__ == "__main__":
     unittest.main()
