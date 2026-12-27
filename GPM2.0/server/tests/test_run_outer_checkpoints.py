@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 from server.tools.lgz_core.repair_common import PATCH_CUT_POLICY, STEP1_CONTROLLER
 from server.tools.lgz_core.structural_support import POLICY as REPAIR_POLICY
 from server.tools.lgz_core.stage_io import STEP1_BACKLINK_VERSION
+from server.tools.lgz_core.stage_alignment import REFILL_ADMISSION, REFILL_RANKING
 from server.tools.run_outer_checkpoints import OuterCheckpointManager
 from server.tools.run_orchestration import OrchestrationContractError, validate_paf
 
@@ -61,7 +62,27 @@ class OuterCheckpointTests(unittest.TestCase):
             if include_backlink:
                 payload["applied_candidate_backlink_version"] = STEP1_BACKLINK_VERSION
             return payload
-        return {"correction_parameters": {"source_structural_support": REPAIR_POLICY}}
+        return {
+            "correction_parameters": {"source_structural_support": REPAIR_POLICY},
+            "refill_parameters": {"admission": REFILL_ADMISSION, "ranking": REFILL_RANKING},
+        }
+
+    def test_pre_audit_decisions_cannot_resume_as_current(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = OuterCheckpointManager(root)
+            for stage in ('step1', 'step2'):
+                payload = self._current_repair_payload(stage)
+                write(root / f'grt/checkpoints/{stage}.json', json.dumps(dict(fingerprint_payload=payload, output_hashes={})))
+            manager.record_lgz_outputs('grt_step12')
+            self.assertTrue(manager.fast_validate('grt_step12')[0])
+            path = manager.checkpoint_path('grt_step12')
+            current = json.loads(path.read_bytes())
+            for stage in ('step1', 'step2'):
+                write(path, json.dumps({**current, stage+'_decision_policy': 'repair_decisions_v17'}))
+                valid, reason = manager.fast_validate('grt_step12')
+                self.assertFalse(valid)
+                self.assertIn(stage+' repair decision policy differs', reason)
 
     def test_step1_mode_change_invalidates_fast_resume_without_invalidating_prepare(self):
         with tempfile.TemporaryDirectory() as tmp:

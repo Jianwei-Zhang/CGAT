@@ -77,6 +77,8 @@ try:
     from lgz_core.stage_io import cached_or_sha256, copytree_hardlink, read_cache_output_hashes
     from lgz_core.source_intervals import SourceAuthorization, attach_authorizations
     from lgz_core.structural_support import project_edge
+    from lgz_core.splice import clean_window, consumed, homologous, inward_ops
+    from lgz_core.contract.step1_ledger import current_decision_policy
     from lgz_core.mummer import (
         command_identity,
         mummer_parameters,
@@ -98,6 +100,8 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
     from .lgz_core.stage_io import cached_or_sha256, copytree_hardlink, read_cache_output_hashes
     from .lgz_core.source_intervals import SourceAuthorization, attach_authorizations
     from .lgz_core.structural_support import project_edge
+    from .lgz_core.splice import clean_window, consumed, homologous, inward_ops
+    from .lgz_core.contract.step1_ledger import current_decision_policy
     from .lgz_core.mummer import (
         command_identity,
         mummer_parameters,
@@ -108,15 +112,17 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
 
 
 ENGINE_VERSION = 1
-STEP3_PROTOCOL_SHA256 = sha256(b"step3/v3:distinct-splices:two-tip-preflight:sealed-q2:locality-hull").hexdigest()
+STEP3_PROTOCOL_SHA256 = sha256(b"step3/v4:terminal_unique_anchor_v2:fenced-extraction:interrupted-tip:sealed-q2").hexdigest()
 END_SEARCH_WINDOW = 2_000
+INTERRUPTED_WINDOW = 5_000
 PROFILE_WINDOW = 5_000
 PROFILE_BIN_BP = 200
 ALIGNMENT_QUERY_WINDOW = 5_000_000
 TERMINAL_REFERENCE_BATCH = mummer_parameters(1)["nucmer"]["batch"]
 MAX_EXTRACT_LENGTH = 5_000_000
 OVERLAP_ANCHOR_MAX_BP = 500_000
-MAX_TERMINAL_DISPLACEMENT = 100
+MAX_SCREEN_DIAGONAL = 100
+MAX_TERMINAL_DISPLACEMENT = 500
 MUMMER_MIN_CLUSTER = 1_000
 MUMMER_MIN_MATCH = 100
 MUMMER_MIN_ALIGNMENT = 10_000
@@ -308,14 +314,18 @@ def terminal_signal(
         # Interrupted tracts: require the same number of exact motif copies
         # within a compact cluster (>=75% motif bases). Never count scattered
         # interstitial hits across the full extract as a terminal signal.
+        outer_length = min(INTERRUPTED_WINDOW, len(sequence))
+        outer_offset = 0 if terminal == '5prime' else len(sequence)-outer_length
+        outer = sequence[outer_offset:outer_offset+outer_length].upper()
         for rule in rules:
             motif = str(rule["motif"])
             minimum = int(rule["chromosome_min_repeat"])
-            positions = [m.start() for m in re.finditer(re.escape(motif), window)]
+            positions = [m.start() for m in re.finditer(re.escape(motif), outer)]
             for i in range(len(positions) - minimum + 1):
                 start = positions[i]
                 end = positions[i + minimum - 1] + len(motif)
-                if 4 * minimum * len(motif) >= 3 * (end - start):
+                if (end-start > minimum*len(motif) and 4 * minimum * len(motif) >= 3 * (end-start)):
+                    offset, window_length = outer_offset, outer_length
                     matches.append(dict(rule_id=rule["rule_id"], start0=start, end0=end,
                                         length=minimum * len(motif), repeat_count=minimum))
                     break
@@ -974,6 +984,26 @@ class _TerminalWindow:
         return self[:]
 
 
+def _bound_terminal_context(auth, member, orientation, terminal, start, stop, anchor_start, anchor_end):
+    """Re-extract on the physical-tip side BEFORE signal detection and remapping.
+
+    Only the interior context may shrink. A junction in the extension or in
+    the minimum splice witness remains in the hull for the normal hard veto.
+    """
+    for lo, hi in auth.terminal_fences(member['dataset_name'], member['contig_name']):
+        if compose_orientation(member['orientation'], orientation) == '+':
+            offset = int(member['source_start'])-1
+            lo, hi = lo-offset, hi-offset
+        else:
+            end = int(member['source_end'])
+            lo, hi = end-hi, end-lo
+        if terminal == '5prime' and anchor_start-1+MINIMAP_MIN_OVERLAP <= lo < stop:
+            stop = lo
+        if terminal == '3prime' and start-1 < hi <= anchor_end-MINIMAP_MIN_OVERLAP:
+            start = hi+1
+    return start, stop
+
+
 def extract_terminal_candidates(
     chromosome: str,
     terminal: str,
@@ -982,7 +1012,7 @@ def extract_terminal_candidates(
     members_by_record: dict[str, dict[str, str]],
     donor_records: dict[str, str],
     rules: list[dict[str, object]],
-    *, lazy=False,
+    *, lazy=False, authorization=None,
 ) -> list[dict[str, object]]:
     grouped: dict[str, list[dict[str, object]]] = defaultdict(list)
     for alignment in alignments:
@@ -1021,6 +1051,12 @@ def extract_terminal_candidates(
                 extract_start = max(aligned_start, aligned_end - OVERLAP_ANCHOR_MAX_BP + 1)
                 extract_end = min(record_length, aligned_end + MAX_EXTRACT_LENGTH)
             orientation = str(selected["orientation"])
+            member = members_by_record[ref_record]
+            initial = extract_start, extract_end
+            if authorization:
+                extract_start, extract_end = _bound_terminal_context(authorization, member, orientation,
+                    terminal, extract_start, extract_end, aligned_start, aligned_end)
+            rebound = initial != (extract_start, extract_end)
             lo, hi = oriented_interval_to_record(record_length, orientation, extract_start, extract_end)
             window = _TerminalWindow(record_sequence, lo - 1, hi, orientation)
             extract_sequence = str(window)
@@ -1028,7 +1064,6 @@ def extract_terminal_candidates(
             reaches_tip = extract_start == 1 if terminal == "5prime" else extract_end == record_length
             if not reaches_tip:
                 telomere["present"] = False  # a capped internal window is not a physical tip
-            member = members_by_record[ref_record]
             source_start, source_end, source_orientation = source_interval_for_oriented_record(
                 member,
                 record_length,
@@ -1059,7 +1094,7 @@ def extract_terminal_candidates(
                     "ref_record": ref_record,
                     "source_dataset": member["dataset_name"],
                     "source_contig": member["contig_name"],
-                    "anchor_source_interval": member_source_interval(member,
+                    "anchor_source_interval": (source_start, source_end) if rebound else member_source_interval(member,
                         min(lo,int(selected['ref_min'])), max(hi,int(selected['ref_max']))),
                     "extract_source_start": source_start,
                     "extract_source_end": source_end,
@@ -1311,35 +1346,23 @@ def _discriminating_anchor(h, query, target, left):
     addition to MAPQ. This is local discrimination, not a genome-wide proof.
     """
     size = MINIMAP_MIN_OVERLAP
-    q, t = (h["a"], h["c"]) if left else (h["b"], h["d"])
-    paired = columns = matches = 0
-    words = []
-    for length, op in (h["ops"] if left else reversed(h["ops"])):
-        n = min(size - paired, length) if op in "M=X" else length
-        dq, dt = (0 if op == "D" else n), (0 if op == "I" else n)
-        if not left:
-            q -= dq
-            t -= dt
-        columns += n
-        if op in "M=X":
-            a = query[q:q+n]
-            b = target[t:t+n]
-            equal = sum(x == y and x in "ACGT" for x, y in zip(a, b))
-            if (op == "=" and equal != n) or (op == "X" and equal):
-                return False
-            matches += equal
-            for i in range(0, n - 30, 97):
-                word = a[i:i+31]
-                if word == b[i:i+31] and set(word) == set("ACGT"):
-                    words.append((q+i, word))
-            paired += n
-        if left:
-            q += dq
-            t += dt
-        if paired == size:
-            break
-    if paired < size or matches < MINIMAP_MIN_IDENTITY * columns:
+    ops = inward_ops(h['ops'], size, reverse=not left)
+    nq, nt = consumed(ops)
+    q0 = query[h['a']:h['a']+nq] if left else query[h['b']-nq:h['b']][::-1]
+    t0 = target[h['c']:h['c']+nt] if left else target[h['d']-nt:h['d']][::-1]
+    if not clean_window(q0, t0, ops):
         return False
+    # Seed offsets are on the oriented extract, not the reversed walk.
+    q = t = 0
+    words = []
+    for n, op in ops:
+        if op in 'M=X':
+            for i in range(0, n-30, 97):
+                word = q0[q+i:q+i+31]
+                if word == t0[t+i:t+i+31] and set(word) == set('ACGT'):
+                    words.append((q+i, word if left else word[::-1]))
+        q += 0 if op == 'D' else n
+        t += 0 if op == 'I' else n
     first = None
     for pos, word in words:
         if first is not None and abs(pos - first) < 500:
@@ -1393,13 +1416,16 @@ def _terminal_splice(candidate, row, chromosome_length, target, rules):
     diagonal = (qa - sa) - (start - ta) if left else (qb - sb) - (end - tb)
     if (min(qb, sb) - max(qa, sa) < MINIMAP_MIN_OVERLAP
             or min(end, tb) - max(start, ta) < MINIMAP_MIN_OVERLAP
-            or abs(diagonal) > MAX_TERMINAL_DISPLACEMENT):
+            or abs(diagonal) > MAX_SCREEN_DIAGONAL):
         return "terminal_screen_locus_disagrees"
     used = query[:h["a"]] if left else query[h["b"]:]
     if len(used) <= displaced:
         return "validated_overlap_does_not_extend_terminal"
     if not _discriminating_anchor(h, query, target, left):
         return "terminal_anchor_not_discriminating"
+    if displaced and not homologous(target[:displaced][::-1] if left else target[-displaced:],
+                                    used[-2*displaced:][::-1] if left else used[:2*displaced]):
+        return 'terminal_displaced_tip_not_conserved'
     tip = candidate_terminal_signal(used, candidate["terminal"], rules)
     if not tip["present"]:
         return "telomere_repeat_not_in_contribution"
@@ -1539,12 +1565,12 @@ def terminal_preflight(candidate, other, spans, q2, rules):
         start = row["used_record_start"] - row["extract_record_start"]
         stop = row["used_record_end"] - row["extract_record_start"] + 1
         if end == "5prime":
-            stop = min(stop, start + END_SEARCH_WINDOW)
+            stop = min(stop, start + INTERRUPTED_WINDOW)
         else:
-            start = max(start, stop - END_SEARCH_WINDOW)
+            start = max(start, stop - INTERRUPTED_WINDOW)
         return row["extract_sequence"][start:stop]
     for end, edited in (("5prime", left), ("3prime", right)):
-        retained = q2[a:min(b, a+END_SEARCH_WINDOW)] if end == "5prime" else q2[max(a, b-END_SEARCH_WINDOW):b]
+        retained = q2[a:min(b, a+INTERRUPTED_WINDOW)] if end == "5prime" else q2[max(a, b-INTERRUPTED_WINDOW):b]
         window = contribution(left, end) + retained + contribution(right, end)
         before = terminal_signal(q2, end, rules)["present"]
         after = terminal_signal(window, end, rules)["present"]
@@ -2087,6 +2113,8 @@ def run_step3(
         },
         "parameters": {
             "end_search_window": END_SEARCH_WINDOW,
+            "interrupted_window": INTERRUPTED_WINDOW, "max_screen_diagonal": MAX_SCREEN_DIAGONAL,
+            "anchor_proof": "terminal_unique_anchor_v2",
             "alignment_query_window": ALIGNMENT_QUERY_WINDOW,
             "max_extract_length": MAX_EXTRACT_LENGTH,
             "overlap_anchor_max_bp": OVERLAP_ANCHOR_MAX_BP,
@@ -2236,7 +2264,7 @@ def run_step3(
                 donor_lengths,
             )
             terminal_candidates = extract_terminal_candidates(
-                chromosome, terminal, object_id, alignments, members_by_record, donor_records, rules, lazy=True,
+                chromosome, terminal, object_id, alignments, members_by_record, donor_records, rules, lazy=True, authorization=authorization,
             )
             row["candidate_count"] = len(terminal_candidates)
             row["mummer_query_relpath"] = query_relpath
@@ -3194,7 +3222,8 @@ def published_q2_input(server_dir, donor_set_id, authorization, q2_rows):
         != authorization.assignment_policy.binding
     ):
         fail("Step2 assignment authority differs from prepare")
-    if checkpoint["fingerprint_payload"].get("refill_storage") != "indexed_alternatives_v1":
+    if (checkpoint["fingerprint_payload"].get("refill_storage") != "indexed_alternatives_v1" or
+            not current_decision_policy('step2', checkpoint['fingerprint_payload'])):
         fail("obsolete Step2 decision policy; rerun Step2")
     hashes = checkpoint["output_hashes"]
     stamps = checkpoint.get("output_stamps") or read_stage_stamps(

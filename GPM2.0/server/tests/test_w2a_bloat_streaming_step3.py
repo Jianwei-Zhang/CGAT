@@ -202,7 +202,7 @@ class TerminalTests(unittest.TestCase):
 
     def test_partial_source_cut_falls_through_before_live_commit(self):
         helper = safety.TerminalTests()
-        fixture = helper.fixture('5prime', safety.dna(15000, 41), helper.tip, tail=12)
+        fixture = helper.fixture('5prime', safety.dna(15000, 41), helper.tip + 'G'*12, tail=12)
         c = helper.validate(fixture)
         self.assertEqual(c['outcome'], 'candidate')
         self.assertEqual(c['q2_cut_after'], 12)
@@ -214,7 +214,7 @@ class TerminalTests(unittest.TestCase):
 
     def test_distinct_screen_geometries_and_live_competition(self):
         helper = safety.TerminalTests()
-        fixture = helper.fixture('5prime', safety.dna(15000, 51), helper.tip, tail=10)
+        fixture = helper.fixture('5prime', safety.dna(15000, 51), helper.tip + 'G'*10, tail=10)
         c = helper.validate(fixture)
         hit = dict(ref_record='r', ref_min=c['screen_record_start'], ref_max=c['screen_record_end'],
                    query_min=11, query_max=15010, ref_aligned=15000, query_aligned=15000,

@@ -15,7 +15,7 @@ from . import q0_regional_execution as resources
 RETRY_SECONDS = 30
 
 
-def _scheduler_sample():
+def _scheduler_sample(details=None):
     probe = os.environ.get("GPM_JOB_MEMORY_PROBE")
     try:
         if probe and os.path.isabs(probe):
@@ -46,6 +46,9 @@ def _scheduler_sample():
                 )
                 (job,) = json.loads(raw)["data"]["successData"]
                 _, limit = resources.checked_job_allocation(job)
+                if details is not None:
+                    group = job['resGroups'][0]
+                    details.append(f"resAlloc.mem={group['resAlloc']['mem']} resLimit.mem={group['resLimit']['mem']} MiB")
                 usages = job["resGroups"][0].get("nodeResUsages", [])
                 if not usages:  # verified allocation, no telemetry yet
                     return None, "donau", limit
@@ -60,8 +63,8 @@ def _scheduler_sample():
     return None, "launcher_unavailable" if probe else "scheduler_unavailable", None
 
 
-def scheduler_headroom(*, include_limit=False):
-    row = _scheduler_sample()
+def scheduler_headroom(*, include_limit=False, details=None):
+    row = _scheduler_sample(details) if details is not None else _scheduler_sample()
     return row if include_limit else row[:2]
 
 
@@ -75,6 +78,9 @@ class Sample(NamedTuple):
     own_source: str
     # Verified total allocation, not additional available bytes.
     limit: int | None = None
+    grant_detail: str = ""
+    # A hard ceiling, never a scheduler grant or evidence of job ownership.
+    cgroup_limit: int | None = None
 
     def effective(self):
         if self.bound is not None and self.host is not None and self.host < self.bound:
@@ -84,7 +90,8 @@ class Sample(NamedTuple):
 
 def sample(envelopes, reason):
     limits = [(r["available_bytes"], r["source"]) for r in envelopes]
-    room, source, *limit = scheduler_headroom(include_limit=True)
+    details = []
+    room, source, *limit = scheduler_headroom(include_limit=True, details=details)
     if room is not None:
         limits.append((room, source))
     cap, origin = scope.declared_cap(os.environ, Path("/proc"))
@@ -105,7 +112,7 @@ def sample(envelopes, reason):
         else (None, source if source == "launcher_unavailable" else reason or source)
     )
     return Sample(
-        bound, kind, host_available(), room, source, limit[0] if limit else None
+        bound, kind, host_available(), room, source, limit[0] if limit else None, " ".join(details)
     )
 
 

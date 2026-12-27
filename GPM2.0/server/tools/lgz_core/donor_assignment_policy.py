@@ -117,18 +117,13 @@ def assess_donor(profile, *, target_chr, role, anchor_proof=None):
     terminal = role == "terminal_addition"
 
     def proven(kind):
-        return (
-            isinstance(anchor_proof, AnchorProof)
-            and anchor_proof.kind == kind
-            and anchor_proof.target == target_chr
-            and len(set(anchor_proof.evidence_ids)) >= (1 if terminal else 2)
-        )
+        return _proven(anchor_proof, kind, target_chr, terminal, role)
 
     if target_chr in rows:
         if not strong:
             return Decision("allowed", 0, "assigned_to_target")
         if not terminal and proven("two_discriminating_target_flanks_v1"):
-            return Decision("allowed", 1, "two_discriminating_target_flanks_v1")
+            return Decision("allowed", 1, anchor_proof.kind)
         return Decision(
             "rejected",
             1,
@@ -147,10 +142,10 @@ def assess_donor(profile, *, target_chr, role, anchor_proof=None):
     )
 
 
-def _proven(anchor_proof, kind, target_chr, terminal):
+def _proven(anchor_proof, kind, target_chr, terminal, role):
     return (
         isinstance(anchor_proof, AnchorProof)
-        and anchor_proof.kind == kind
+        and (anchor_proof.kind == kind or (role != 'guide' and anchor_proof.kind == kind[:-1]+'2'))
         and anchor_proof.target == target_chr
         and len(set(anchor_proof.evidence_ids)) >= (1 if terminal else 2)
     )
@@ -174,16 +169,26 @@ def assess_donor_v2(profile, locality, *, target_chr, role, anchor_proof=None):
     if status == "allowed":
         return Decision("allowed", 0, reason)
     if status == "needs_proof":
-        if not terminal and _proven(anchor_proof, "two_discriminating_target_flanks_v1", target_chr, False):
-            return Decision("allowed", 1, "two_discriminating_target_flanks_v1")
+        if not terminal and _proven(anchor_proof, "two_discriminating_target_flanks_v1", target_chr, False, role):
+            return Decision("allowed", 1, anchor_proof.kind)
         return Decision("rejected", 1, "ambiguous_assignment_single_terminal_anchor" if terminal else reason)
     decision = assess_donor(profile, target_chr=target_chr, role=role, anchor_proof=anchor_proof)
     if decision.status == "allowed" and (localized or reason == "repeat_abstained"):
         # A whole-contig label does not locate a repeat or an out-of-core tail.
         kind = "terminal_unique_anchor_v1" if terminal else "two_discriminating_target_flanks_v1"
-        if _proven(anchor_proof, kind, target_chr, terminal):
+        if _proven(anchor_proof, kind, target_chr, terminal, role):
             return Decision("allowed", 2, "unlocalized_interval_with_proof")
         return Decision("rejected", 2, "unlocalized_interval_without_proof")
+    return decision
+
+
+def screen_proof_free_addition(decision, locus, candidate, role):
+    """A target assignment or contiguous locality core can span unsupported bases."""
+    from .splice_proof import insert_screen
+
+    if (role == 'addition' and decision.status == 'allowed' and candidate.get('source_start')
+            and candidate.get('source_end') and insert_screen(locus, candidate) is None):
+        return Decision('rejected', 5, 'exclusive_foreign_insert')
     return decision
 
 
@@ -235,6 +240,8 @@ class AssignmentPolicy:
         ):
             proof = self.locus.prove(candidate, role, self.paths)
             decision = assess_donor(profile, target_chr=target, role=role, anchor_proof=proof)
+        if not preliminary and self.locus and not candidate.get('assignment_anchor_proof'):
+            decision = screen_proof_free_addition(decision, self.locus, candidate, role)
         candidate["assignment_decision"] = dict(
             **self.binding,
             role=role,
@@ -275,8 +282,13 @@ class AssignmentPolicy:
         audit = json.loads(workspace_join(root, f"grt/evidence/{stage}/assignment_decisions.json").read_bytes())
         used = set()
         for c in audit:
+            # Proof-free additions now depend on their sealed native rows too.
+            if c['assignment_decision']['role'] == 'addition' and c.get('source_start') and c.get('source_end'):
+                used.add(c['source_dataset'])
             if p := c.get("assignment_anchor_proof"):
-                used.update(s["segment"]["dataset_name"] for flank in p["flanks"] for s in flank)
+                for flank in p["flanks"]:
+                    placements = flank['placements'] if p['schema'].endswith('_v2') else flank
+                    used.update(s["segment"]["dataset_name"] for s in placements)
         verified = set()
         stamps = None
         matrix = None
@@ -374,6 +386,8 @@ class LocusAssignmentPolicy(AssignmentPolicy):
         if not preliminary and self.locus and decision.reason in PROOF_REASONS_V2:
             proof = self.locus.prove(candidate, role, self.paths)
             decision = assess_donor_v2(profile, local, target_chr=target, role=role, anchor_proof=proof)
+        if not preliminary and self.locus and not candidate.get('assignment_anchor_proof'):
+            decision = screen_proof_free_addition(decision, self.locus, candidate, role)
         candidate["assignment_decision"] = dict(
             **self.binding,
             role=role,
@@ -412,6 +426,8 @@ def audit_rows(candidates):
                 "minimap_evidence_id",
                 "evidence_id",
                 "minimap_line",
+                "validation_left_line", "validation_right_line",
+                "left_paf_line", "right_paf_line", "overlap_bp",
                 "target_start",
                 "target_end",
                 "input_start",
@@ -620,9 +636,26 @@ class LocusEvidence:
             self.competition[ds] = limit
         return self.competition[ds]
 
+    def _load_reference(self):
+        from .stage_io import sha256_file
+        if self.reference is None:
+            try:
+                from runtime_verification import verify_sealed_file
+            except ModuleNotFoundError:
+                from ..runtime_verification import verify_sealed_file
+            if not verify_sealed_file(
+                self.refpath,
+                self.inputs.get(self.refpath),
+                stamp=self._stamp_for(self.refpath),
+                check_header=True,
+                hasher=sha256_file,
+            ):
+                raise Q0EvidenceError("full reference changed")
+            from .repair_structural import _open_reference_fasta
+            self.reference = _open_reference_fasta(self.refpath, fai_path=getattr(self, "reffaipath", None))
+
     def compare_anchor(self, chrom, donor, retained, *, audit=None):
         from .structural_support import unique_projection, source_bases, project_edge, flank_columns
-        from .stage_io import read_fasta, sha256_file
 
         n = donor["length"]
         seq, refseq = [source_bases(seg, self.sources, 0, n) for seg in (donor, retained)]
@@ -637,21 +670,7 @@ class LocusEvidence:
             rows = self.alignments(seg["dataset_name"], seg["contig_name"])
             if not rows:
                 return _proof_failure(audit, "proof_no_reference_hit")
-            if self.reference is None:
-                try:
-                    from runtime_verification import verify_sealed_file
-                except ModuleNotFoundError:
-                    from ..runtime_verification import verify_sealed_file
-                if not verify_sealed_file(
-                    self.refpath,
-                    self.inputs.get(self.refpath),
-                    stamp=self._stamp_for(self.refpath),
-                    check_header=True,
-                    hasher=sha256_file,
-                ):
-                    raise Q0EvidenceError("full reference changed")
-                from .repair_structural import _open_reference_fasta
-                self.reference = _open_reference_fasta(self.refpath, fai_path=getattr(self, "reffaipath", None))
+            self._load_reference()
             limit = self.secondary_limit(seg["dataset_name"])
             if not limit:
                 return _proof_failure(audit, "proof_secondary_unknown")
@@ -696,6 +715,34 @@ class LocusEvidence:
         return results
 
     def prove(self, c, role, paths):
+        from .splice_proof import witnesses, insert_screen
+        proof = self._prove_v1(c, role, paths)
+        terminal = role == 'terminal_addition'
+        retry = {'proof_low_identity', 'proof_nonunique_kmer', 'proof_projection'}
+        if terminal:
+            retry.add('proof_incomplete_flank')
+        if not proof:
+            if role == 'guide' or c.get('proof_failure') not in retry:
+                return None
+            flanks = witnesses(self, c, paths[c['chr']], terminal)
+            if not flanks:
+                return None
+            kind = 'terminal_unique_anchor_v2' if terminal else 'two_discriminating_target_flanks_v2'
+            c.pop('proof_failure', None)
+            c['assignment_anchor_proof'] = dict(schema=kind, flanks=flanks,
+                alignment=c['terminal_alignment'] if terminal else c['anchor_lines'])
+            proof = AnchorProof(c['chr'], kind, tuple(sha256(snapshot_bytes(f)).hexdigest() for f in flanks))
+        # Both routes prove the flanks, not the intervening physical insert.
+        if role == 'addition':
+            bound = c['assignment_anchor_proof']
+            screen = insert_screen(self, c, bound['flanks'])
+            if screen is None:
+                del c['assignment_anchor_proof']
+                return _proof_failure(c, 'proof_' + proof.kind[-2:] + '_foreign_insert')
+            bound['insert_screen'] = screen
+        return proof
+
+    def _prove_v1(self, c, role, paths):
         c.pop("proof_failure", None)
         c.pop("assignment_anchor_proof", None)
         from .stage_io import slice_path, slice_segment

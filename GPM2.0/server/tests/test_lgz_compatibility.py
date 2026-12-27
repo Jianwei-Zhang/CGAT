@@ -33,6 +33,8 @@ LGZ_CORE_ONLY = {
     "reference_locality",
     "reference_rows",
     "source_store",
+    "splice",
+    "splice_proof",
 }
 sys.path.insert(0, str(TOOLS))
 

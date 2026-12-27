@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 from collections import defaultdict
-from itertools import takewhile
+from .splice import anchor_stats, conserved_ends, homologous, repetitive, continuous_overlap, extra_copy
 from pathlib import Path
 from typing import Iterable
 
@@ -17,16 +17,26 @@ from .stage_schema import *
 from .stage_io import *
 from .flank_pairs import DonorGaps, RejectionTable, RightEvidence, PairIndex
 
-REFILL_ADMISSION = dict(policy="paired_cigar_v2", min_identity=0.90, seam_bp=100,
+LEGACY_REFILL_ADMISSION = dict(policy="paired_cigar_v2", min_identity=0.90, seam_bp=100,
                         max_trim_bp=100, max_trim_fraction=0.01, intact_flush=True)
+
+
+REFILL_ADMISSION = dict(policy="paired_cigar_v3", min_identity=0.90, seam_bp=100,
+                        contiguous=10, seam_identity=0.95, max_indel=10,
+                        max_trim_bp=5000, trim_fractions=[0.25, 0.5],
+                        displaced_bases="all_tips_anchored_edit_distance_v2", max_overlap_bp=50000,
+                        overlap_concordance="continuous_500bp_v1", retained_context_bp=2000,
+                        local_copies="seeded_edit_distance_v1", insert_screen="exclusive_foreign_v1",
+                        local_repeat_radius=50000, proof="two_discriminating_target_flanks_v2")
+REFILL_RANKING = "positive_then_overlap_tier_flush_identity_unique_locus_v3"
 
 
 def probe_edit(frame, row):
     from copy import copy
     # Test equal rivals against the same live occupancy, without committing
-    # either one. Only the four append-only ledgers of EditFrame are mutable.
+    # either one. Only the append-only ledgers of EditFrame are mutable.
     probe = copy(frame)
-    for name in ("edits", "targets", "removals", "additions"):
+    for name in ("edits", "targets", "removals", "additions", "contexts"):
         ledger = getattr(frame, name)
         setattr(probe, name, defaultdict(list, {k: list(v) for k, v in ledger.items()}))
     return probe.try_accept(dict(row))
@@ -47,10 +57,8 @@ def paired_cigar(line):
     return h
 
 
-def refill_flank_rejection(row, query, donor, *, strict=True):
+def refill_flank_rejection(row, query, donor, *, strict=False):
     """Replay a flank in increasing donor coordinates, checking the actual cut base."""
-    from .structural_support import project_edge
-
     try:
         h = paired_cigar(row.get("raw", ""))
     except ValueError:
@@ -61,31 +69,183 @@ def refill_flank_rejection(row, query, donor, *, strict=True):
         return "refill_cigar_invalid"
     left = row["side"] == "L"
     trim = len(query) - h["b"] if left else h["a"]
-    if trim > min(REFILL_ADMISSION["max_trim_bp"], len(query) * REFILL_ADMISSION["max_trim_fraction"]):
+    if trim > 5000 or trim * (4 if trim <= 500 else 2) > len(query):
         return "refill_excessive_flank_trim"
     if strict and trim:
         return "refill_nonflush_crossing_gap"
-    floor = REFILL_ADMISSION["min_identity"]
-    if h["m"] < floor * h["k"]:
+    minimum = 1000 if not trim else (3000 if trim > 500 else min(3000, max(1000, len(query)//2)))
+    percent = 90 if trim <= 100 else 95
+    if 100*h['m'] < percent*h['k']:
         return "refill_low_identity"
-    # On minus the left inner base is the *first* donor base, not the last.
-    at_end = left == (h["strand"] == "+")
-    base = h["b"] - 1 if left else h["a"]
-    edge = h["d"] - 1 if at_end else h["c"]
-    seam = REFILL_ADMISSION["seam_bp"]
-    ops = h["ops"]
-    inner_ops = reversed(ops) if at_end else iter(ops)
-    if (project_edge(h, base) != edge or
-            sum(n for n, _ in takewhile(lambda item: item[1] in "M=X", inner_ops)) < seam):
-        return "refill_cigar_invalid"
-    if sum(n for n, op in ops if op in "M=X") < MIN_ALIGNMENT_LENGTH:
+    at_end = left == (h['strand'] == '+')
+    paired, m, clean = anchor_stats(h, query, donor, at_end)
+    if paired < minimum:
         return "refill_insufficient_paired_columns"
-    q_raw = query[h["b"] - seam : h["b"]] if left else query[h["a"] : h["a"] + seam]
-    q_inner = (reverse_complement(q_raw) if h["strand"] == "-" else q_raw).upper()
-    t_inner = (donor[h["d"] - seam : h["d"]] if at_end else donor[h["c"] : h["c"] + seam]).upper()
-    if q_inner != t_inner or re.search("[^ACGT]", q_inner):
+    if not clean:
         return "refill_seam_mismatch"
+    if m != h['m'] or row.get('block_length', h['k']) != h['k'] or row.get('qlen', h['qn']) != h['qn']:
+        return "refill_cigar_invalid"
+    row.update(paired=paired, identity=m/h['k'], trim=trim, mapq=h['mq'])
     return ""
+
+
+def _offset(row):
+    # Compare cut-side diagonals. End clipping on the same diagonal is not
+    # another repeat copy; a different cut with the same outer start can be.
+    left = row['side'].startswith('L')
+    at_end = left == (row['strand'] == '+')
+    clip = row['qlen']-row['qend'] if left else row['qstart']
+    edge = row['tend']+clip if at_end else row['tstart']-clip
+    return row['target'], row['strand'], edge
+
+
+def _competition(rows, observations):
+    groups = defaultdict(list)
+    for hit in observations:
+        groups[hit['target']].append(hit)
+
+    def competitive(hits):
+        best = max(hits, key=lambda r: (r['block_length'], r['identity']))
+        return {_offset(r) for r in hits if 100*r['block_length'] >= 85*best['block_length']
+                and r['identity'] >= best['identity'] - .02}
+
+    local = {target: competitive(hits) for target, hits in groups.items()}
+    global_offsets = competitive(observations)
+    for row in rows:
+        row['rival'] = local[row['target']] != {_offset(row)}
+        row['global_rival'] = global_offsets != {_offset(row)}
+
+
+def _reused_working_anchor(hit, gap, query, working):
+    """A unique donor diagonal need not identify a unique local Q copy.
+
+    A neighboring component can contain the same long tract (and the
+    donor can skip the only unique tip). Check the aligned tract, excluding
+    the unaligned tip, in bounded context on both strands, once per hit.
+    """
+    if 'working_rival' in hit:
+        return hit['working_rival']
+    anchor = query[hit['qstart']:hit['qend']].upper()
+    if repetitive(anchor):
+        hit['working_rival'] = True
+        return True
+    if working is None:
+        return False
+    origin = gap['start0']-len(query) if hit['side']=='L' else gap['end0']
+    position = origin+hit['qstart']
+    radius = REFILL_ADMISSION['local_repeat_radius']
+    lo = max(0, position-radius)
+    seq = working[gap['chr']][lo:position+len(anchor)+radius].upper()
+    hit['working_rival'] = extra_copy(anchor, seq, (position-lo,))
+    return hit['working_rival']
+
+
+def _overlap_rival(ql, qr, donor, start, stop, left, right, *, historical=False):
+    k = stop-start
+    # Coordinates below are relative to the first base of the shared tract.
+    # Discount only the expected copies on each side of the join.
+    witnesses = [(ql[-k:], 0)]
+    for hit, seq in ((left, ql), (right, qr)):
+        n = hit['qend']-hit['qstart']
+        if n != k:
+            witnesses.append((seq[-n:], k-n) if hit is left else (seq[:n], 0))
+    spaces = [(ql, len(ql)-k), (qr, 0)]
+    ambiguous = min(left['mapq'], right['mapq']) == 0
+    # An internal hit cannot witness its junction, even at high MAPQ.
+    internal = any(start <= h['tstart'] and h['tend'] <= stop for h in (left, right))
+    if ambiguous or (internal and not historical):
+        arms = [(ql[-k-2000:-k], -2000), (qr[k:k+2000], k)]
+        radius = max(30000, 2*k+10000) if ambiguous else 2200
+        lo = max(0, start-radius)
+        window = donor[lo:stop+radius].upper()
+        cut = start-lo
+        if left['strand'] == '-':
+            cut = len(window)-(stop-lo)
+            window = reverse_complement(window)
+        # A lone shared unit is not evidence for either junction. Verify
+        # both 2 kb arms outward from the oriented donor boundaries.
+        if (cut < 2000 or len(window)-cut-k < 2000 or
+                not homologous(arms[0][0][::-1], window[max(0,cut-2200):cut][::-1]) or
+                not homologous(arms[1][0], window[cut+k:cut+k+2200])):
+            return True
+        if ambiguous:
+            # MQ0 additionally requires both arms to discriminate local copies.
+            if any(repetitive(arm) for arm, _ in arms):
+                return True
+            witnesses.extend(arms)
+            spaces.append((window, cut))
+    return any(extra_copy(word, seq, (origin+offset,)) for word, offset in witnesses for seq, origin in spaces)
+
+
+def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working, *, historical=False):
+    if left['rival'] or right['rival']:
+        return 'refill_ambiguous_rival_locus'
+    l, r = left['trim'], right['trim']
+    ql, qr = queries[left['query']], queries[right['query']]
+    if not overlap:
+        ambiguous = min(left['mapq'], right['mapq']) == 0
+        if (l or r or (ambiguous and not historical)) and any(
+                _reused_working_anchor(hit,gap,q,working) for hit,q in ((left,ql),(right,qr))):
+            return 'refill_ambiguous_rival_locus'
+        if not (l or r):
+            return ''
+        if stop-start < l+r:
+            return 'refill_unverified_flank_loss'
+        fill = donor[start:stop]
+        if left['strand'] == '-':
+            fill = reverse_complement(fill)
+        return '' if conserved_ends(ql[len(ql)-l:], qr[:r], fill) else 'refill_unverified_flank_loss'
+    if left['global_rival'] or right['global_rival']:
+        return 'refill_ambiguous_rival_locus'
+    for hit, query in ((left, ql), (right, qr)):
+        if (hit['paired'] < 5000 or hit['identity'] < .97 or hit['trim'] > 1000 or
+                not anchor_stats(paired_cigar(hit['raw']), query, donor,
+                                 (hit['side']=='L') == (hit['strand']=='+'), exact=10)[2]):
+            return 'refill_overlap_weak_anchor'
+    k = stop-start
+    if k < l+r:
+        return 'refill_unverified_flank_loss'
+    # For an overlap the clipped tips correspond to the opposite retained
+    # side, not to the shared tract itself. Check both independent witnesses.
+    if l or r:
+        before, after = donor[max(0,start-1100):start], donor[stop:stop+1100]
+        if left['strand'] == '-':
+            before, after = reverse_complement(after), reverse_complement(before)
+        if ((l and not homologous(ql[-l:], after)) or
+                (r and not homologous(qr[:r][::-1], before[::-1]))):
+            return 'refill_unverified_flank_loss'
+    # The mapping queries are capped at 10 kb. Read larger witnesses from
+    # the SAME working chromosome; the frame checks actual component bounds.
+    if working is not None:
+        seq = working[gap['chr']]
+        a, b = gap['start0']-l, gap['end0']+r
+        radius = max(30000, 2*k+10000)
+        ql, qr = seq[max(0,a-radius):a].upper(), seq[b:b+radius].upper()
+    else:
+        ql, qr = ql[:len(ql)-l], qr[r:]
+    if min(len(ql), len(qr)) < k+2000:
+        return 'refill_overlap_insufficient_retained_context'
+    if ((l and not homologous(queries[left['query']][-l:], qr[k:])) or
+            (r and not homologous(queries[right['query']][:r][::-1], ql[:-k][::-1]))):
+        return 'refill_unverified_flank_loss'
+    x, y, z = ql[-k:], qr[:k], donor[start:stop]
+    if left['strand'] == '-':
+        z = reverse_complement(z)
+    if not continuous_overlap(x, y, z):
+        return 'refill_overlap_discordant'
+    if (any(repetitive(w) for w in (ql[-k-2000:], qr[:k+2000])) or
+            any(repetitive(w) for w in (x,y,z) if k >= 20) or
+            _overlap_rival(ql, qr, donor, start, stop, left, right, historical=historical) or
+            (4 <= k < 20 and any(z[p:] == z[:-p] for p in range(1,k//2+1)))):
+        return 'refill_overlap_repetitive'
+    return ''
+
+
+def flush_only_gap(gap):
+    origin = gap.get('origin', {})
+    return bool(gap.get('crossing_alignment') or origin.get('coalesced_object_ids')
+                or origin.get('crossing_alignment'))
+
 
 def build_flanks(
     q_version: str,
@@ -197,7 +357,7 @@ def build_candidates(
     rejection_table: RejectionTable | None = None,
     defer_fills: bool = False,
     refill_queries: dict[str, str] | None = None,
-    candidate_sink=None, paf_bindings=None,
+    candidate_sink=None, paf_bindings=None, working_records=None,
     corrected_gap_ids: frozenset[str] = frozenset(),
 ) -> tuple[list[dict[str, object]], RejectionTable]:
     """Keep legacy encounter order without allocating a dictionary per rejected pair.
@@ -209,7 +369,17 @@ def build_candidates(
     candidates = []
     with table.open("ab") as out:
         groups = defaultdict(list) if candidate_sink is None else candidate_sink
+        blocked = {g['object_id'] for g in gaps if flush_only_gap(g)}
         for row in paf_rows:
+            if refill_queries is not None:
+                # A competitor need not itself pass the seam/clip gate.
+                observation = {k: row[k] for k in ('object_id','side','target','strand','qlen','qstart','qend',
+                                                    'tstart','tend','block_length','identity')}
+                observation['side'] += '_all'
+                if candidate_sink is None:
+                    groups[row['object_id'], observation['side']].append(observation)
+                else:
+                    candidate_sink.add_hit(observation)
             if int(row["block_length"]) < MIN_ALIGNMENT_LENGTH:
                 reason = "alignment_length_lt_1000"
             elif float(row["identity"]) < MIN_IDENTITY:
@@ -217,7 +387,7 @@ def build_candidates(
             elif refill_queries is not None:
                 reason = refill_flank_rejection(
                     row, refill_queries[row["query"]], donor_records[row["target"]],
-                    strict=row["object_id"] not in corrected_gap_ids,
+                    strict=row["object_id"] in blocked,
                 )
             else:
                 reason = ""
@@ -240,6 +410,10 @@ def build_candidates(
             lefts = groups.get((object_id, "L"), [])
             if not lefts:
                 continue
+            rescue = refill_queries is not None and object_id not in blocked
+            if refill_queries is not None:
+                for side, hits in [('L', lefts), ('R', rights)]:
+                    _competition(hits, groups.get((object_id, side+'_all'), []))
             by_target = defaultdict(list)
             prefix = table.prefix(stage, gap["chr"], object_id)
             if table.compact:
@@ -251,16 +425,22 @@ def build_candidates(
                 evidence = RightEvidence(rights)
             for left in lefts:
                 overrides = []
-                for i, right in (index.possible(left) if table.compact else by_target.get(left["target"], ())):
+                limit = REFILL_ADMISSION['max_overlap_bp'] if rescue else 0
+                pairs = index.possible(left, overlap=limit) if table.compact else by_target.get(left["target"], ())
+                for i, right in pairs:
                     target = str(left["target"])
                     lower, upper = (left, right) if left["strand"] == "+" else (right, left)
                     local_start, local_end = int(lower["tend"]) + 1, int(upper["tstart"])
+                    span = local_end-local_start+1
+                    overlap = -limit <= span < 0
+                    if overlap:
+                        local_start, local_end = local_end+1, local_start-1
                     fragment = None
                     if left["strand"] != right["strand"]:
                         reason = "anchor_strands_disagree"
                     elif local_start > local_end:
                         reason = "empty_or_overlapping_donor_interval"
-                    elif local_end - local_start + 1 > max_fill_length:
+                    elif not overlap and span > max_fill_length:
                         reason = f"fill_length_gt_{max_fill_length}"
                     else:
                         if fragments_by_record is not None:
@@ -271,9 +451,13 @@ def build_candidates(
                             reason = "donor_interval_not_within_fragment"
                         elif donor_gaps.crosses(target, local_start - 1, local_end):
                             reason = "donor_interval_crosses_unresolved_gap"
-                        elif (refill_queries is not None and object_id not in corrected_gap_ids
+                        elif (refill_queries is not None and (object_id not in corrected_gap_ids or overlap
+                              or left["trim"] or right["trim"])
                               and re.search("[^ACGTacgt]", donor_records[target][local_start - 1:local_end])):
                             reason = "refill_ambiguous_insert"
+                        elif refill_queries is not None:
+                            reason = _refill_pair(left, right, gap, refill_queries, donor_records[target],
+                                                  local_start-1, local_end, overlap, working_records)
                         else:
                             reason = ""
                     if reason:
@@ -325,6 +509,13 @@ def build_candidates(
                         "donor_reuse": False,
                         "donor_reuse_of": "",
                     }
+                    if refill_queries is not None:
+                        candidate['anchor_lines'] = [left['raw'], right['raw']]
+                        candidate['overlap_bp'] = -span if overlap else 0
+                        if overlap:
+                            # Both verified copies out, a single donor copy in.
+                            candidate['trim_left'] += -span
+                            candidate['trim_right'] += -span
                     candidate["_fill_slice"] = (target, local_start - 1, local_end, left["strand"])
                     if not defer_fills:
                         materialize_fill(candidate, donor_records)

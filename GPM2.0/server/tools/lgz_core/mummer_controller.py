@@ -33,6 +33,7 @@ class Work:
     bypassed_at: float | None = None
     bypasses: int = 0
     aged_backfills: int = 0
+    cache_probe: bool = False
 
 
 class ProbeService:
@@ -183,7 +184,7 @@ class Controller:
             if t:
                 t.high = peak
 
-    def submit_task(self, size, query, fn, args, key, cohort, io_budget=0, probe=(), *, base=None):
+    def submit_task(self, size, query, fn, args, key, cohort, io_budget=0, probe=(), *, base=None, cache_probe=False):
         task_base = self.legacy.base(size, query) if base is None else base
         t = Task(key, cohort, size, task_base, next(self.tickets))
         if self.mode == "shadow":
@@ -230,10 +231,11 @@ class Controller:
             work_class = cohort[0] if cohort[0] in {"resolver", "mm2_screen"} else "nucmer"
             return self.legacy.submit(
                 size, query, shadow, (), query_scope=cohort[2],
+                **({"cache_probe": True} if cache_probe else {}),
                 **({"work_class": work_class} if work_class != "nucmer" else {}),
                 **({"base": base} if base is not None else {}),
             )
-        work = Work(t, fn, args, Future(), time.monotonic(), query, io_budget, probe)
+        work = Work(t, fn, args, Future(), time.monotonic(), query, io_budget, probe, cache_probe=cache_probe)
         with self.lock:
             if self.failure or self.stop.is_set():
                 work.future.set_exception(self.failure or RuntimeError("MUMmer controller closed"))
@@ -534,6 +536,7 @@ class Controller:
             work_class = w.task.cohort[0] if w.task.cohort[0] in {"resolver", "mm2_screen"} else "nucmer"
             f = self.legacy.submit(
                 w.task.size, w.query, w.fn, w.args, query_scope=w.task.cohort[2],
+                **({"cache_probe": True} if w.cache_probe else {}),
                 **({"work_class": work_class} if work_class != "nucmer" else {}),
                 **({"base": w.task.base} if work_class == "mm2_screen" else {}),
             )

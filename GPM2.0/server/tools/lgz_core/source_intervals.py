@@ -215,10 +215,28 @@ class SourceAuthorization:
         return {chromosome: [(i.start, i.end) for i in merged_intervals(protected[chromosome])]
                 for chromosome in lengths}
 
+    def terminal_fences(self, dataset, contig):
+        """Physical-source barriers for planning a bounded terminal remap."""
+        yield from self.fences.get(SourceKey(dataset, contig), ())
+        policy = self.assignment_policy
+        if policy and policy.locality_active:
+            profile = policy.locality().profiles.get((dataset, contig), {})
+            yield from profile.get('junctions', ())
+
     def frame(self, paths, donor_set_id, working_version):
         if self.assignment_policy:
             self.assignment_policy.paths = paths
         return EditFrame(self, paths, donor_set_id, working_version)
+
+
+def retained_context(target):
+    a, b = target
+    return ((a-2000, a), (b, b+2000))
+
+
+def context_conflict(target, reads, writes, reserved):
+    return (any(overlaps(target, context) for context in reserved) or
+            any(overlaps(write, context) for write in writes for context in reads))
 
 
 class EditFrame:
@@ -232,6 +250,7 @@ class EditFrame:
         self.snapshot = stable_id("source-state", [working_version, [asdict(span) for span in self.spans], self.lengths])
         self.removals = defaultdict(list)
         self.targets = defaultdict(list)
+        self.contexts = defaultdict(list)
         self.additions = defaultdict(list)
 
     def _target(self, candidate):
@@ -260,6 +279,30 @@ class EditFrame:
         if any(overlaps(target, other) for other in self.targets[chromosome]):
             return reject("source_guard_target_overlap")
         source = SourceKey(str(candidate["source_dataset"]), str(candidate["source_contig"]))
+        reads = ()
+        if candidate.get('action') == 'refill' and 'overlap_bp' in candidate:
+            # A donor interval shifted away from its live coordinates is
+            # still incident if it belongs to either flanking component.
+            k = candidate['overlap_bp']
+            a, b = int(candidate['target_start'])-1, int(candidate['target_end'])
+            sides = [None, None]
+            for span in self.spans:
+                if span.chromosome == chromosome:
+                    if span.query.start < a <= span.query.end:
+                        sides[0] = span
+                    if span.query.start <= b < span.query.end:
+                        sides[1] = span
+                if k and source == span.source:
+                    return reject('donor_interval_still_present_in_live_path')
+            if any(span and source == span.source for span in sides):
+                return reject('donor_interval_still_present_in_live_path')
+            if k:
+                reads = retained_context(target)
+            if reads and (not all(sides) or self.additions[source] or
+                          reads[0][0] < sides[0].query.start or reads[1][1] > sides[1].query.end):
+                return reject('refill_overlap_insufficient_retained_context')
+        if context_conflict(target, reads, self.targets[chromosome], self.contexts[chromosome]):
+            return reject('refill_retained_context_conflict')
         removing_only = candidate.get("interval_edit_kind") == "remove"
         if candidate.get("source_consumable") is False and not removing_only:
             raise Q0EvidenceError("source-free edit must declare its actual removal semantics")
@@ -355,6 +398,9 @@ class EditFrame:
                         released_source_intervals=[{"source": asdict(key), "intervals": [asdict(i) for interval in merged_intervals(intervals)
                             for i in subtract_intervals(interval, (addition,) if key == source and addition else ())]}
                             for key, intervals in sorted(removed.items())])
+        if reads:
+            decision['retained_context'] = [list(pair) for pair in reads]
+            self.contexts[chromosome].extend(reads)
         self.targets[chromosome].append(target)
         self.removals[chromosome].append(target)
         if addition is not None:
