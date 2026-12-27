@@ -44,7 +44,9 @@ LGZ_QC_MEMORY_GB="80"
 LGZ_KMER_SIZE="21"
 LGZ_REFILL_MAX_LENGTH="1000000"
 LGZ_EXECUTION_PROFILE="optimized"
-CHR_ASSIGNMENT_POLICY="v2"
+# Default GPM manual assembly partitions to v1 (full contig visibility, including MAPQ=0 repeats),
+# while keeping strict v2 backend locality for automated LGZ donor authorization and scoping.
+CHR_ASSIGNMENT_POLICY="v1"
 DONOR_POLICY="donor_locus_policy_v2"
 DONOR_SCOPE_POLICY="safe_donor_pool_v2"
 LGZ_STEP1_MUMMER_SCOPE="gap-screen"
