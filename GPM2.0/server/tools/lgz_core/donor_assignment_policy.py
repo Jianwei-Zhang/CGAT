@@ -178,9 +178,8 @@ def assess_donor_v2(profile, locality, *, target_chr, role, anchor_proof=None):
             return Decision("allowed", 1, "two_discriminating_target_flanks_v1")
         return Decision("rejected", 1, "ambiguous_assignment_single_terminal_anchor" if terminal else reason)
     decision = assess_donor(profile, target_chr=target_chr, role=role, anchor_proof=anchor_proof)
-    if decision.reason == "grt_promoted" and localized:
-        # A localized contig (e.g. a 50/50 chimera without frozen rows) never
-        # receives a blind free pass outside its arms.
+    if decision.status == "allowed" and (localized or reason == "repeat_abstained"):
+        # A whole-contig label does not locate a repeat or an out-of-core tail.
         kind = "terminal_unique_anchor_v1" if terminal else "two_discriminating_target_flanks_v1"
         if _proven(anchor_proof, kind, target_chr, terminal):
             return Decision("allowed", 2, "unlocalized_interval_with_proof")
@@ -333,18 +332,21 @@ class LocusAssignmentPolicy(AssignmentPolicy):
         self.locality_loader = locality_loader
 
     def locality_decision(self, candidate, role, target):
-        from .reference_locality import relied_interval
+        from .reference_locality import relied_intervals
 
         ds, q = candidate["source_dataset"], candidate["source_contig"]
         locality = self.locality()
-        interval = relied_interval(candidate)
-        if interval is None:
+        intervals = relied_intervals(candidate)
+        if not intervals:
             gate = locality.contig_gate(ds, q, target)
             if gate.status != "defer":
                 return gate, None, False
             profile = locality.profiles.get((ds, q))
             return gate, (0, profile["length"]) if profile else None, True
-        return locality.authorize_donor_interval(ds, q, interval[0], interval[1], target, role), interval, False
+        # Never let a broad fallback mask a hard denial on the actual insert.
+        decisions = [locality.authorize_donor_interval(ds, q, lo, hi, target, role) for lo, hi in intervals]
+        priority = {"rejected": 0, "needs_proof": 1, "fallback": 2, "allowed": 3}
+        return min(decisions, key=lambda d: priority[d.status]), intervals[0], False
 
     def check(self, candidate, role, *, preliminary=False, proof=None):
         target = candidate["chr"]
@@ -415,6 +417,7 @@ def audit_rows(candidates):
                 "orientation",
                 "extract_source_start",
                 "extract_source_end",
+                "anchor_source_interval",
                 "source_start",
                 "source_end",
                 "assignment_decision",
@@ -422,6 +425,7 @@ def audit_rows(candidates):
                 "assignment_anchor_proof",
                 "report_outer_intervals",
                 "terminal",
+                "q2_cut_after",
                 "rank",
                 "event_id",
             )
@@ -710,16 +714,19 @@ class LocusEvidence:
             if not c.get("terminal_alignment"):
                 return None
             h = paf_fields(c["terminal_alignment"])
+            left = c.get("terminal") == "5prime" and "q2_cut_after" in c
+            ops = h["ops"] if left else reversed(h["ops"])
             if (
-                sum(size for size, op in takewhile(lambda o: o[1] in "M=X", reversed(h["ops"]))) < n
+                sum(size for size, op in takewhile(lambda o: o[1] in "M=X", ops)) < n
                 or 100 * h["m"] < 99 * h["k"]
                 or h["strand"] != "+"
             ):
                 return None
-            if any(a < h["b"] and h["b"] - n < b for a, b in c.get("report_outer_intervals", ())):
+            start = h["a"] if left else h["b"] - n
+            if any(a < start + n and start < b for a, b in c.get("report_outer_intervals", ())):
                 return None
-            end = (c["extract_source_start"] - 1 if ori == "+" else length - c["extract_source_end"]) + h["b"]
-            pairs = [(end - n, c["target_end"] - n)]
+            offset = c["extract_source_start"] - 1 if ori == "+" else length - c["extract_source_end"]
+            pairs = [(offset + start, c["target_start"] - 1 if left else c["target_end"] - n)]
         else:
             lo, hi = int(c["source_start"]) - 1, int(c["source_end"])
             if ori == "-":

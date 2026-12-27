@@ -33,10 +33,14 @@ class GrtTelomereFinalizeTests(unittest.TestCase):
         server = helper.make_server(root, prepare=False)
         support_path = server / "data/datasets/support.fa"
         support_records = read_fasta(support_path)
+        # Use genuine paired bases for the simulated validation hits. Step 1
+        # inserts these 200 support bases between p_cover and p_partial.
+        primary = dict(read_fasta(server / "data/datasets/primary.fa"))
+        prefix = primary["p_cover"] + dict(support_records)["s_unplaced"][10000:10200] + primary["p_partial"][:2800]
         support_records.extend(
             [
-                ("s_tel_assigned", "TTTAGGG" * 100 + "G" * 19_300),
-                ("s_tel_unplaced", "G" * 19_300 + "CCCTAAA" * 100),
+                ("s_tel_assigned", "TTTAGGG" * 100 + "G" * 4300 + prefix),
+                ("s_tel_unplaced", "G" * 12000 + primary["p_third"][-3000:] + "G" * 4300 + "CCCTAAA" * 100),
             ]
         )
         prepare_fixture.write_fasta(support_path, support_records)
@@ -167,11 +171,11 @@ if '__5prime__' in target_name:
     qstart, qend = qlen - 15000, qlen
     tstart, tend = 0, 15000
 else:
-    qstart, qend = 0, 15000
-    tstart, tend = tlen - 15000, tlen
+    qstart, qend = 12000, 15000
+    tstart, tend = tlen - 3000, tlen
 line = (
     f'{query_name}\t{qlen}\t{qstart}\t{qend}\t+\t{target_name}\t{tlen}'
-    f'\t{tstart}\t{tend}\t15000\t15000\t60\tcg:Z:15000M\n'
+    f'\t{tstart}\t{tend}\t{tend-tstart}\t{tend-tstart}\t60\tcg:Z:{tend-tstart}M\n'
 )
 with open(out, 'w', encoding='utf-8', newline='') as handle:
     handle.write(line)
@@ -330,7 +334,7 @@ print(
             q3 = dict(read_fasta(server / "grt/q/q3.fa"))
             self.assertEqual(len(q3["Chr01"]), len(q2["Chr01"]) + 5_000)
             self.assertTrue(q3["Chr01"].startswith("TTTAGGG" * 100))
-            self.assertTrue(q3["Chr01"].endswith(q2["Chr01"][-700:]))
+            self.assertEqual(q3["Chr01"][5000:], q2["Chr01"])
 
             events = [
                 json.loads(line)
@@ -365,8 +369,8 @@ print(
             facts=project_report_facts(collect_lgz_result(server,record))
             data=terminal_scene(facts); by_chr={r["chr"]:r["ends"] for r in data}
             left=by_chr["Chr01"]["5prime"]; right=by_chr["Chr01"]["3prime"]
-            self.assertEqual(left["selected"]["cut"],15000)
-            self.assertEqual(left["selected"]["span"],[0,20000])
+            self.assertEqual(left["selected"]["cut"],0)
+            self.assertEqual(left["selected"]["span"],[0,5000])
             self.assertEqual(left["q3_signals"],[[0,700]])
             self.assertEqual(left["candidates"][0]["signals"],[[0,700]])
             hit = left["candidates"][0]["alignment"]["hits"][0]
@@ -382,20 +386,11 @@ print(
             self.assertEqual(preview.count('<button class="tel-end"'),4)
             self.assertEqual(preview.count('>TEL</button>'),1)
             self.assertEqual(preview.count('<polygon'),2)
-            superseded_patch = next(
-                row
-                for row in events
-                if row["stage"] == "step1" and row["status"] == "superseded"
-            )
-            replacing_tel = next(
-                row
-                for row in accepted
-                if row["event_id"] == superseded_patch["superseded_by_event_id"]
-            )
-            self.assertEqual(superseded_patch["final_path_segment_id"], "")
-            self.assertIn(
-                superseded_patch["event_id"], replacing_tel["superseded_event_ids"]
-            )
+            # The overlap includes the Step 1 patch. Extending must retain
+            # its original bases and provenance, not supersede the patch.
+            patch = next(row for row in events if row["stage"] == "step1" and row["status"] == "accepted")
+            self.assertTrue(patch["final_path_segment_id"])
+            self.assertNotIn(patch["event_id"], accepted[0].get("superseded_event_ids", []))
 
             terminal_rows = prepare_fixture.read_tsv(
                 server / "grt/evidence/step3/terminal_status.tsv"

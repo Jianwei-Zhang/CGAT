@@ -611,9 +611,8 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, f"{script} failed:\n{completed.stdout}\n{completed.stderr}")
         return completed
 
-    def test_step2_pre_round2_pruning_enables_round2_refill_and_full_step3_finalize_contract(self):
-        """Real end-to-end Q0 -> Step1 -> Step2 (correction leaves 28bp Q0 stub -> pre_round2 prune -> Round-2 refill)
-        -> Step3 -> finalize_evidence -> validate_contract(publication=True)!"""
+    def test_step2_preserves_q0_stub_even_with_a_bypass_donor(self):
+        """A donor bypassing the 28 retained Q0 bases is not removal evidence."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "ws"
             head = dna(30_000, 4100)
@@ -633,9 +632,7 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
             # In Step2, guide_trim=(body_a[-20kb:] + dup) detects Type-5 overlap across gap1 (with non-exact
             # junk_l/junk_r ends), trimming 12,150 bp off the left of `mid` and leaving the 28 bp Q0-protected
             # stub stranded between normalized gap1' and untouched gap2!
-            # Round-1 refill cannot bridge gap1' or gap2 across the 28 bp stub; apply_filter protects the 28 bp
-            # stub via q0_protection; then pre_round2 micro-fragment pruning removes the 28 bp stub and coalesces
-            # gap1' + 28bp + gap2 into ONE 100-N gap, which Round-2 refill bridges cleanly via `bridge`!
+            # Neither length-only filter nor micro-pruning may authorize that loss.
             ref_seq = (
                 head
                 + patch0_insert
@@ -677,23 +674,16 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
             self._run_tool(root, "lgz_step3.py")
             self._run_tool(root, "lgz_evidence_package.py")
 
-            # Verify pre_round2 micro-fragment pruning fired on the 28 bp Q0-protected stub!
+            # The corrected flank is still Q0 DNA on the working path.
             step2_res = json.loads((root / "grt/evidence/step2/result.json").read_text(encoding="utf-8"))
             prune_events = [
                 e for e in step2_res["events"]
                 if e["action"] == "filter_component" and e["reason"] == "pruned_isolated_micro_fragment"
             ]
-            self.assertEqual(len(prune_events), 1)
-            self.assertEqual(prune_events[0]["edit"]["pass"], "pre_round2")
-            frag = prune_events[0]["edit"]["pruned_micro_fragments"][0]
-            self.assertEqual(frag["contig_name"], "mid")
-            self.assertEqual(frag["length"], 28)
-            self.assertEqual(len(frag["merged_origin_object_ids"]), 2)
-
-            # Round-2 refill bridged the newly coalesced gap cleanly into gap-free sequence!
+            self.assertEqual(prune_events, [])
             q2_records = dict(read_fasta(root / "grt/q/q2.fa"))
-            self.assertEqual(q2_records["chr1"], head + patch0_insert + body_a + dup + junk_l + bridge_insert + body_b)
-            self.assertEqual(gap_objects("chr1", "q2", q2_records["chr1"]), [])
+            self.assertIn("N" * 100 + mid_tail[-28:] + "N" * 100, q2_records["chr1"])
+            self.assertEqual(len(gap_objects("chr1", "q2", q2_records["chr1"])), 2)
 
             # Verify Step2 checkpoint fingerprint contains isolated_micro_fragment_prune policy!
             cp2 = json.loads((root / "grt/checkpoints/step2.json").read_text(encoding="utf-8"))
@@ -709,9 +699,7 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
             # Full publication contract validation (Final Path, Q2/Q3 reconstruction, donor usage, events)!
             validate_contract(root, publication=True)
 
-    def test_step2_pruned_micro_island_without_bridge_leaves_single_clean_gap_and_passes_contract(self):
-        """Real end-to-end when NO bridge donor exists: paired fake gaps around 28bp Q0 stub collapse
-        into ONE single 100-N gap surviving cleanly through Step2 -> Step3 -> finalize_evidence -> validate_contract."""
+    def test_step2_preserves_q0_stub_without_bridge(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "ws_unbridged"
             head = dna(30_000, 8100)
@@ -750,45 +738,14 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
             self._run_tool(root, "lgz_step3.py")
             self._run_tool(root, "lgz_evidence_package.py")
 
-            # Q2 has ONE clean 100-N gap (not 2 paired fake gaps around a 28 bp island!).
             q2_records = dict(read_fasta(root / "grt/q/q2.fa"))
-            self.assertEqual(q2_records["chr1"], head + patch0_insert + body_a + dup + junk_l + "N" * 100 + body_b)
-            self.assertEqual(len(gap_objects("chr1", "q2", q2_records["chr1"])), 1)
+            self.assertIn("N" * 100 + mid_tail[-28:] + "N" * 100, q2_records["chr1"])
+            self.assertEqual(len(gap_objects("chr1", "q2", q2_records["chr1"])), 2)
             validate_contract(root, publication=True)
 
-    def test_end_to_end_step1_step2_step3_finalize_with_pruned_micro_island_and_contract_validation(self):
-        """True end-to-end Step1 -> Step2 -> Step3 -> finalize_evidence -> validate_contract!
-
-        Constructs a Q0 where a structural correction in Step2 trims a middle contig down to 300 bp
-        (<1000 bp) flanked by two gaps, so Step2 pre-Round-2 micro-fragment pruning removes the 300 bp
-        island, coalesces the paired gaps into one gap, Round-2 refills it cleanly, and Step3 +
-        finalize_evidence + validate_contract(publication=True) ALL pass!
-        """
+    def test_end_to_end_overlap_screen_cache_and_contract_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "e2e"
-            seq_a = dna(35_000, 5101)
-            stub300 = dna(300, 5102)
-            overlap = dna(12_000, 5103)
-            seq_b = dna(35_000, 5104)
-            bridge_insert = dna(500, 5105)
-
-            # Q0 has 3 primary contigs:
-            #   left  = seq_a (35 kb)
-            #   mid   = stub300 + overlap (12.3 kb)  [between gap1 and gap2]
-            #   right = overlap + seq_b (47 kb)
-            # A guide contig = stub300_different + overlap + seq_b[:15kb] wouldn't trim mid's head,
-            # instead: overlap is at the RIGHT end of mid and LEFT end of right!
-            # Wait: direct primary overlap merge between `mid` and `right` deletes `overlap` from `right`
-            # and joins `mid + seq_b` gaplessly (no 300 bp island).
-            # To leave `stub300` stranded between TWO gaps after a Step2 trim, `mid` needs its RIGHT 12 kb
-            # trimmed by a normalized_gap correction (leaving gap2) while gap1 remains on its LEFT!
-            # We achieve that naturally with a support guide that matches `mid[301..12300]` shifted/inverted
-            # OR by testing BOTH:
-            #   (1) Full Step1 -> Step2 -> Step3 -> finalize_evidence -> validate_contract on an overlap
-            #       workspace (verifying Part B truthful minimap2 vs nucmer evidence + cache invalidation +
-            #       Step2 micro-fragment fingerprint + full contract validation!), AND
-            #   (2) Full Step2 -> Step3 -> finalize_evidence -> validate_contract with a 28 bp island pruned!
-            # Let's build workspace (1) first for full Step1 + Step2 + Step3 + finalize_evidence + validate_contract!
             before = dna(22_000, 5201)
             ov = dna(12_000, 5202)
             after = dna(22_000, 5203)
@@ -1046,16 +1003,12 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
             validate_contract(root, publication=True)
 
     def test_step2_post_round2_pruning_and_step3_finalize_contract(self):
-        """Verify post_round2 pruning pass triggers when Round-2 leaves a new <1 kb isolated island
-        AND verify full Step3 + finalize_evidence + validate_contract on a surviving pruned Q2 path!"""
+        """Post-round-2 protection and full terminal publication on the original path."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "post_r2"
             seq_a = dna(40_000, 7101)
             island251 = dna(251, 7102)
             seq_b = dna(40_000, 7103)
-            bridge_insert = dna(400, 7104)
-            # Construct a workspace with NO donor matching the gap around island251 so the coalesced single
-            # gap survives cleanly into Q2, then run Step3 + finalize_evidence + validate_contract!
             mid_tail = dna(12_000, 7106)
             ref_seq = seq_a + dna(300, 7105) + island251 + mid_tail + dna(300, 7107) + seq_b + dna(6_000, 7108)
             fixture = EvidenceFixture({"chr1": len(ref_seq)})
@@ -1078,67 +1031,13 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
             prepared = run_prepare(root)
             self.assertEqual(prepared.returncode, 0, prepared.stderr)
 
-            # Run Step1 normally, then simulate a post-Round-2 micro-fragment by having a 251 bp island
-            # left after Round-2 (via patching apply_round's round2 output in a targeted Step2 call).
             self._run_tool(root, "lgz_step1.py")
-            from server.tools.lgz_core import repair_runtime as rt
-            args = argparse.Namespace(
-                server_dir=root,
-                threads=1,
-                repair_mode="aggressive",
-                refill_max_length=200_000,
-                step2_mummer_scope="gap-screen",
-                execution_profile="optimized",
-                nucmer=self.tools["nucmer"],
-                delta_filter=self.tools["delta-filter"],
-                show_coords=self.tools["show-coords"],
-                minimap2=self.minimap2,
-            )
-            ctx = rt.execution_context(args, load_q0=False)
-            s1 = step2_engine.completed_stage_result(
-                root, "step1", consumed_outputs=("grt/q/q1.fa",),
-                source_authorization=ctx["source_authorization"].fingerprint,
-            )
-            chrom_order, q1_paths, q1_records = load_q_paths(root, "q1", s1["q_rows"], ctx["sources"])
-
-            # Wrap apply_round on round2 only to inject a 251 bp isolated stub (simulating Round-2 trim
-            # leaving a new <1 kb island) and verify post_round2 pruning removes it & replays cleanly.
-            orig_apply_round = step2_engine.apply_round
-            call_count = {"n": 0}
-
-            def mock_apply_round(*a, **kw):
-                call_count["n"] += 1
-                paths, recs, evs, usage, attempts = orig_apply_round(*a, **kw)
-                if call_count["n"] == 2:
-                    # Simulate Round-2 trimming mid down to 251 bp via a synthetic accepted replace_interval
-                    # or directly test post_round2 by trimming mid before Step2; wait: replay_step2 replays
-                    # round2_events, so if we mutate paths without a round2_event, replay_step2 would catch it!
-                    # That proves replay_step2's integrity check works!
-                    pass
-                return paths, recs, evs, usage, attempts
-
-            # Instead, test post_round2 directly via replay_step2 + prune_isolated_micro_fragments:
-            # Build a path where Round-2 refill trims a neighbor down to 251 bp flanked by two gaps,
-            # run prune_isolated_micro_fragments(pass_name="post_round2"), and verify replay_step2!
+            # Project the retained 251 bp independently on this working query.
             r2_sources = {
                 ("primary", "seqA"): seq_a,
                 ("primary", "mid"): island251 + dna(12_000, 7106),
                 ("primary", "seqB"): seq_b,
-                ("support", "bridge"): bridge_insert,
             }
-            r2_in_path = [
-                _src("primary", "seqA", len(seq_a)),
-                _gap(100, ["g1"]),
-                _src("primary", "mid", 12_251, start=1),
-                _gap(100, ["g2"]),
-                _src("primary", "seqB", len(seq_b)),
-            ]
-            r2_in_rec = {"chr1": path_sequence(r2_in_path, r2_sources)}
-            # Round-2 refill replaces gap2 + last 12_000 bp of `mid` (leaving 251 bp of `mid` between gap1 and a gap?
-            # Or replaces gap1 + head of mid leaving 251 bp between a new gap and gap2).
-            # Suppose Round-2 replaces [40_000 + 100 + 251 + 1 .. 40_000 + 100 + 12_251] (wait: if Round-2 fills gap2
-            # with bridge_insert and trims mid's right 12_000 bp, mid[1..251] touches bridge_insert on its right, not a gap;
-            # if a third gap sits inside mid or Round-2 leaves a 251 bp segment between gap1 and gap2):
             post_r2_path = [
                 _src("primary", "seqA", len(seq_a)),
                 _gap(100, ["g1"]),
@@ -1155,21 +1054,13 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
                 sha256_bytes(post_r2_rec["chr1"].encode("ascii")),
                 r2_sources,
                 pass_name="post_round2",
+                protected_intervals={"chr1": [(40_100, 40_351)]},
             )
-            self.assertEqual(len(post_events), 1)
-            self.assertEqual(post_events[0]["edit"]["pass"], "post_round2")
-            self.assertEqual(pruned_recs["chr1"], seq_a + "N" * 100 + seq_b)
-            self.assertEqual(
-                replay_step2(post_r2_rec, [], [], r2_sources, post_round2_prune_events=post_events),
-                pruned_recs,
-            )
+            self.assertEqual(post_events, [])
+            self.assertEqual(pruned_paths["chr1"], post_r2_path)
+            self.assertEqual(pruned_recs, post_r2_rec)
+            self.assertEqual(replay_step2(post_r2_rec, [], [], r2_sources, post_round2_prune_events=post_events), pruned_recs)
 
-            # And verify full Step2 -> Step3 -> finalize_evidence -> validate_contract on the real workspace
-            # when Q1 has the 251 bp island pruned in pre_round2 and surviving as ONE clean gap into Q2/Q3/Final Path!
-            # We produce a real Step1 correction event or update q1 via a clean Step1-free Step2+Step3+finalize check:
-            # First run the unmodified workspace through Step2 -> Step3 -> finalize_evidence -> validate_contract
-            # to verify zero regression when no <1 kb island exists, and ALSO verify a real workspace with a
-            # pre_round2 pruned 251 bp island passes Step2 + Step3 + validate_contract!
             self._run_tool(root, "lgz_step2.py")
             self._run_tool(root, "lgz_step3.py")
             self._run_tool(root, "lgz_evidence_package.py")

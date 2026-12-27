@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 from collections import defaultdict
+from itertools import takewhile
 from pathlib import Path
 from typing import Iterable
 
@@ -15,6 +16,83 @@ from .common import *
 from .stage_schema import *
 from .stage_io import *
 from .flank_pairs import DonorGaps, RejectionTable, RightEvidence
+
+REFILL_ADMISSION = dict(policy="paired_cigar_v2", min_identity=0.90, seam_bp=100,
+                        max_trim_bp=100, max_trim_fraction=0.01, intact_flush=True)
+
+
+def paired_cigar(line):
+    """Parse one DNA cg tag; PAF endpoints alone cannot authorize a splice."""
+    from .structural_support import paf_fields
+
+    if sum(field.startswith("cg:") for field in line.split("\t")[12:]) != 1:
+        raise ValueError("missing or duplicate cg")
+    h = paf_fields(line)
+    exact = sum(n for n, op in h["ops"] if op == "=")
+    possible = exact + sum(n for n, op in h["ops"] if op == "M")
+    if (h["k"] != sum(n for n, _ in h["ops"]) or not exact <= h["m"] <= possible
+            or not any(op in "M=X" for _, op in h["ops"])):
+        raise ValueError("inconsistent alignment columns")
+    return h
+
+
+def refill_flank_rejection(row, query, donor, *, strict=True):
+    """Replay a flank in increasing donor coordinates, checking the actual cut base."""
+    from .structural_support import project_edge
+
+    try:
+        h = paired_cigar(row.get("raw", ""))
+    except ValueError:
+        return "refill_cigar_invalid"
+    if ((h["q"], h["t"], h["qn"], h["tn"], h["strand"], h["a"], h["b"], h["c"], h["d"]) !=
+            (row["query"], row["target"], len(query), len(donor), row["strand"],
+             row["qstart"], row["qend"], row["tstart"], row["tend"])):
+        return "refill_cigar_invalid"
+    left = row["side"] == "L"
+    trim = len(query) - h["b"] if left else h["a"]
+    if trim > min(REFILL_ADMISSION["max_trim_bp"], len(query) * REFILL_ADMISSION["max_trim_fraction"]):
+        return "refill_excessive_flank_trim"
+    if strict and trim:
+        return "refill_nonflush_crossing_gap"
+    floor = REFILL_ADMISSION["min_identity"]
+    if h["m"] < floor * h["k"]:
+        return "refill_low_identity"
+    # On minus the left inner base is the *first* donor base, not the last.
+    at_end = left == (h["strand"] == "+")
+    base = h["b"] - 1 if left else h["a"]
+    edge = h["d"] - 1 if at_end else h["c"]
+    seam = REFILL_ADMISSION["seam_bp"]
+    ops = h["ops"]
+    inner_ops = reversed(ops) if at_end else iter(ops)
+    if (project_edge(h, base) != edge or
+            sum(n for n, _ in takewhile(lambda item: item[1] in "M=X", inner_ops)) < seam):
+        return "refill_cigar_invalid"
+    q = query[h["a"]:h["b"]].upper()
+    if h["strand"] == "-":
+        q = reverse_complement(q)
+    t = donor[h["c"]:h["d"]].upper()
+    inner = slice(-seam, None) if at_end else slice(None, seam)
+    if q[inner] != t[inner] or re.search("[^ACGT]", q[inner]):
+        return "refill_seam_mismatch"
+    i = j = paired = matches = 0
+    for n, op in ops:
+        if op in "M=X":
+            paired += n
+            equal = sum(a == b and a in "ACGT" for a, b in zip(q[i:i+n], t[j:j+n]))
+            if (op == "=" and equal != n) or (op == "X" and equal):
+                return "refill_cigar_invalid"
+            matches += equal
+        if op != "D":
+            i += n
+        if op != "I":
+            j += n
+    if paired < MIN_ALIGNMENT_LENGTH:
+        return "refill_insufficient_paired_columns"
+    if matches < floor * h["k"]:
+        return "refill_low_identity"
+    if h["m"] > matches:
+        return "refill_cigar_invalid"
+    return ""
 
 def build_flanks(
     q_version: str,
@@ -58,8 +136,6 @@ def iter_paf(
             fields = line.split("\t")
             if len(fields) < 12:
                 fail(f"invalid Step1 PAF row at {path}:{line_number}")
-            if not any(field.startswith("cg:Z:") for field in fields[12:]):
-                fail(f"Step1 PAF row lacks the required -c CIGAR tag at {path}:{line_number}")
             query, strand, target = fields[0], fields[4], fields[5]
             if query not in query_map:
                 fail(f"Step1 PAF has unknown flank query at {path}:{line_number}: {query}")
@@ -78,6 +154,8 @@ def iter_paf(
             if tlen != target_lengths[target] or block_length < 1 or matches < 0 or matches > block_length:
                 fail(f"Step1 PAF has inconsistent lengths at {path}:{line_number}")
             gap, side = query_map[query]
+            if not gap.get("refill_admission") and not any(field.startswith("cg:Z:") for field in fields[12:]):
+                fail(f"Step1 PAF row lacks the required -c CIGAR tag at {path}:{line_number}")
             yield {
                 "line_number": line_number,
                 "raw": line,
@@ -121,6 +199,8 @@ def build_candidates(
     max_fill_length: int = MAX_FILL_LENGTH,
     rejection_table: RejectionTable | None = None,
     defer_fills: bool = False,
+    refill_queries: dict[str, str] | None = None,
+    corrected_gap_ids: frozenset[str] = frozenset(),
 ) -> tuple[list[dict[str, object]], RejectionTable]:
     """Keep legacy encounter order without allocating a dictionary per rejected pair.
 
@@ -136,7 +216,14 @@ def build_candidates(
                 reason = "alignment_length_lt_1000"
             elif float(row["identity"]) < MIN_IDENTITY:
                 reason = "alignment_identity_lt_0.40"
+            elif refill_queries is not None:
+                reason = refill_flank_rejection(
+                    row, refill_queries[row["query"]], donor_records[row["target"]],
+                    strict=row["object_id"] not in corrected_gap_ids,
+                )
             else:
+                reason = ""
+            if not reason:
                 groups[str(row["object_id"]), str(row["side"])].append(row)
                 continue
             left = row["line_number"] if row["side"] == "L" else ""
@@ -176,6 +263,9 @@ def build_candidates(
                             reason = "donor_interval_not_within_fragment"
                         elif donor_gaps.crosses(target, local_start - 1, local_end):
                             reason = "donor_interval_crosses_unresolved_gap"
+                        elif (refill_queries is not None and object_id not in corrected_gap_ids
+                              and re.search("[^ACGTacgt]", donor_records[target][local_start - 1:local_end])):
+                            reason = "refill_ambiguous_insert"
                         else:
                             reason = ""
                     if reason:
