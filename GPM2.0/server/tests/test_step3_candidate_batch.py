@@ -145,4 +145,6 @@ class TerminalBatchTests(unittest.TestCase):
             start, stop = c["extract_record_start"], c["extract_record_end"]
             self.assertEqual(c["extract_sequence"], reverse(sequence)[start-1:stop])
             self.assertEqual((c["extract_source_start"], c["extract_source_end"]), (len(sequence)-stop+1, len(sequence)-start+1))
-            self.assertEqual([len(call.args[0]) for call in rc.call_args_list], [18000])
+            expected = (1, 38000) if end == "5prime" else (18001, 42000)
+            self.assertEqual((start, stop), expected)
+            self.assertEqual([len(call.args[0]) for call in rc.call_args_list], [stop - start + 1])

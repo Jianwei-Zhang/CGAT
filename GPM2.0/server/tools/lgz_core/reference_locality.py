@@ -1432,6 +1432,11 @@ class IntervalDecision:
         return dict(status=self.status, reason=self.reason, cls=self.cls, localized=self.localized)
 
 
+def _unlocalized_contig(cls):
+    reason = "repeat_abstained" if cls == "short_or_repeat_abstain" else "reference_absent"
+    return IntervalDecision("fallback", reason, cls, False)
+
+
 def group_targets(summary, length, coverage_percent):
     """v2 group rule (shared with adaptive screening): eligible+threshold, plus the mount."""
     out = {}
@@ -1557,7 +1562,7 @@ class ReferenceLocality:
             return IntervalDecision("fallback", "locality_unknown_source", "unknown", False)
         localized = c["cls"] not in NON_LOCALIZED
         if not localized:
-            return IntervalDecision("fallback", "unlocalized_contig", c["cls"], False)
+            return _unlocalized_contig(c["cls"])
         loci = c["loci"]
         if (len(loci) == 1 and loci[0]["kind"] == "exclusive" and loci[0]["cores"] == [[0, c["length"]]]
                 and not c["junctions"]):
@@ -1576,11 +1581,17 @@ class ReferenceLocality:
             raise LocalityError("donor interval exceeds its source contig")
         localized = c["cls"] not in NON_LOCALIZED
         if not localized:
-            return IntervalDecision("fallback", "unlocalized_contig", c["cls"], False)
+            return _unlocalized_contig(c["cls"])
         for lo, hi in c["junctions"]:
             crossing = (used_lo < hi and lo < used_hi) if lo < hi else (used_lo < lo < used_hi)
             if crossing:
                 return IntervalDecision("rejected", "donor_crosses_suspected_junction", c["cls"], True)
+        # Partial overlap is not an unlocalized tail. Check all foreign cores
+        # before accepting a target core, independent of their ordering.
+        for locus in c["loci"]:
+            if (locus["kind"] == "exclusive" and target_chr not in locus["chrs"]
+                    and any(used_lo < hi and lo < used_hi for lo, hi in locus["cores"])):
+                return IntervalDecision("rejected", "donor_in_foreign_arm", c["cls"], True)
         for locus in c["loci"]:
             for clo, chi in locus["cores"]:
                 if clo <= used_lo and used_hi <= chi:
@@ -1591,8 +1602,6 @@ class ReferenceLocality:
                         if role == "terminal_addition":
                             return IntervalDecision("rejected", "ambiguous_assignment_single_terminal_anchor", c["cls"], True)
                         return IntervalDecision("needs_proof", "minority_arm_without_two_flanks", c["cls"], True)
-                    if locus["kind"] == "exclusive":
-                        return IntervalDecision("rejected", "donor_in_foreign_arm", c["cls"], True)
                     return IntervalDecision("fallback", "foreign_co_mapping_locus", c["cls"], True)
         return IntervalDecision("fallback", "unlocalized_interval", c["cls"], True)
 
@@ -2267,16 +2276,22 @@ def _pair(candidate, lo_key, hi_key):
     return int(lo) - 1, int(hi)
 
 
-def relied_interval(candidate):
-    """Actual relied-on source interval, 0-based half-open; ``None`` if the candidate has none.
-
-    The used interval (``used_source_*``, else ``source_*``) joined with the
-    extraction actually anchored on (``extract_source_*``) -- never a broad
-    search window.
-    """
+def relied_intervals(candidate):
+    """Forward-source half-open spans, including the complete supporting hull first."""
     used = _pair(candidate, "used_source_start", "used_source_end") or _pair(candidate, "source_start", "source_end")
     extract = _pair(candidate, "extract_source_start", "extract_source_end")
     pairs = [p for p in (used, extract) if p is not None]
+    anchor = candidate.get("anchor_source_interval")
+    if anchor is not None:
+        # member_source_interval already normalized reverse members, 1-based closed.
+        if not isinstance(anchor, (tuple, list)) or len(anchor) != 2:
+            raise LocalityError("invalid donor anchor source interval")
+        pairs.append((int(anchor[0]) - 1, int(anchor[1])))
     if not pairs:
-        return None
-    return min(p[0] for p in pairs), max(p[1] for p in pairs)
+        return ()
+    hull = min(p[0] for p in pairs), max(p[1] for p in pairs)
+    return tuple(dict.fromkeys((hull, *pairs)))
+
+
+def relied_interval(candidate):
+    return next(iter(relied_intervals(candidate)), None)

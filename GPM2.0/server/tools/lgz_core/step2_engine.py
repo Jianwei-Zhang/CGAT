@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from itertools import chain
+from copy import copy
+from heapq import heappop, heappush
+from itertools import chain, groupby
 
 try:
     from workspace_layout import workspace_join
@@ -88,6 +90,7 @@ def prune_isolated_micro_fragments(
     q_input_version: str = "q1",
     q_output_version: str = "q2",
     min_fragment_bp: int = MIN_ISOLATED_MICRO_FRAGMENT_BP,
+    protected_intervals=None,
 ) -> tuple[dict[str, list[dict[str, object]]], dict[str, str], list[dict[str, object]]]:
     """Remove strictly interior <1 kb non-gap segments flanked by gaps on both sides.
 
@@ -101,6 +104,7 @@ def prune_isolated_micro_fragments(
     for chromosome in chromosome_order:
         path = input_paths[chromosome]
         sequence = input_records[chromosome]
+        protected = (protected_intervals or {}).get(chromosome, ())
         spans: list[tuple[int, int]] = []
         cursor = 0
         for segment in path:
@@ -118,6 +122,7 @@ def prune_isolated_micro_fragments(
             and path[index - 1]["segment_kind"] == "gap"
             and path[index + 1]["segment_kind"] == "gap"
             and not _is_protected_micro_fragment(path[index])
+            and not any(lo < spans[index][1] and spans[index][0] < hi for lo, hi in protected)
         }
         while pruned_set:
             retained_seq = [
@@ -453,6 +458,8 @@ def run_refill_alignment(
     threads: int,
     *,
     assignment_policy=None,
+    resolve_origins=None,
+    corrected_origins=frozenset(),
     loaded_donor_records: dict[str, str] | None = None,
     rejection_table: RejectionTable | None = None,
     round_name: str = "round1",
@@ -469,6 +476,17 @@ def run_refill_alignment(
     flank_records, gaps, query_map = build_flanks(
         working_q_version, chromosome_order, records
     )
+    if resolve_origins:
+        resolve_origins(gaps)
+    # Step 1 crossing hints are not a stable Q1 identifier. Fail closed on
+    # ALL intact or coalesced origins, including after renumbering in round 2.
+    corrected_gap_ids = set()
+    for gap in gaps:
+        gap["refill_admission"] = True
+        origin = gap.get("origin", {})
+        if (origin.get("object_id") in corrected_origins and not origin.get("coalesced_object_ids")
+                and not origin.get("crossing_alignment") and not gap.get("crossing_alignment")):
+            corrected_gap_ids.add(gap["object_id"])
     round_dir = temporary / "refill" / round_name
     round_dir.mkdir(parents=True, exist_ok=True)
     if not flank_records or not donor_members:
@@ -570,6 +588,7 @@ def run_refill_alignment(
     candidates, rejections = build_candidates(
         "step2", paf_rows, gaps, members_by_record, donor_records,
         max_fill_length=max_fill_length, rejection_table=rejection_table, defer_fills=True,
+        refill_queries=dict(flank_records), corrected_gap_ids=frozenset(corrected_gap_ids),
     )
     for candidate in candidates:
         candidate.update(
@@ -580,7 +599,9 @@ def run_refill_alignment(
                 "input_end": int(candidate["target_end"]) + int(candidate["trim_right"]),
                 "left_line": candidate["left_paf_line"],
                 "right_line": candidate["right_paf_line"],
-                "validation_passed": True,
+                # Pair evidence alone does not resolve competition or occupancy.
+                "validation_passed": False,
+                "flush_required": candidate["object_id"] not in corrected_gap_ids,
                 "outcome": "candidate",
                 "reason": "",
                 "event_id": "",
@@ -590,6 +611,83 @@ def run_refill_alignment(
     if assignment_policy:
         assignment_policy.annotate(candidates,"addition",preliminary=True)
     return gaps, candidates, artifact_identities, rejections
+
+
+def refill_rank_key(row):
+    # Keep assignment authority first. Within one per mille of perfect (or
+    # the same lower identity band), losing real flank DNA is not a bonus.
+    identity = float(row["identity"])
+    mapq = int(row["mapq"])
+    return (
+        row.get("assignment_decision", {}).get("tier", 0),
+        -min(999, int(identity * 1000)),
+        int(row["trim_left"]) + int(row["trim_right"]),
+        -identity, -int(row["aligned_length"]), -(mapq if mapq < 255 else 0),
+    )
+
+
+def _probe_refill(frame, row):
+    # Test equal rivals against the same live occupancy, without committing
+    # either one. Only the four append-only ledgers of EditFrame are mutable.
+    probe = copy(frame)
+    for name in ("edits", "targets", "removals", "additions"):
+        ledger = getattr(frame, name)
+        setattr(probe, name, defaultdict(list, {k: list(v) for k, v in ledger.items()}))
+    return probe.try_accept(dict(row))
+
+
+def arbitrate_refills(candidates, source_guard, rejection_table):
+    """Rank one head per gap; never resolve a biological tie by donor name."""
+    policy = source_guard.authorization.assignment_policy
+    if policy:
+        policy.annotate(candidates, "addition")
+    groups = defaultdict(list)
+    for row in candidates:
+        if row["outcome"] == "candidate":
+            groups[row["object_id"]].append(row)
+    heads = []
+
+    def advance(key, queue):
+        item = next(queue, None)
+        if item:
+            score, rivals = item
+            # Tiers and displacement are local to a gap, not a priority
+            # boost over a better-supported edit elsewhere.
+            heappush(heads, (score[3:], key, list(rivals), queue))
+
+    for key, rows in groups.items():
+        rows.sort(key=lambda r: (refill_rank_key(r), r["candidate_id"]))
+        advance(key, groupby(rows, key=refill_rank_key))
+    with rejection_table.append_late() as emit:
+        while heads:
+            _, key, rivals, queue = heappop(heads)
+            if len(rivals) > 1:
+                for row in rivals:
+                    reason = _probe_refill(source_guard, row)
+                    if reason:
+                        row.update(outcome="conflicted", reason=reason)
+            legal = [r for r in rivals if r["outcome"] == "candidate"]
+            loci = {(r["source_dataset"], r["source_contig"], r["source_start"], r["source_end"],
+                     r["orientation"], r["trim_left"], r["trim_right"]) for r in legal}
+            if len(loci) > 1:
+                for row in groups[key]:
+                    if row["outcome"] == "candidate":
+                        row.update(outcome="rejected", validation_passed=False, reason="refill_ambiguous_rival_locus")
+                        emit(row)
+                continue
+            if legal:
+                winner = legal[0]
+                reason = source_guard.try_accept(winner)
+                if not reason:
+                    winner.update(outcome="accepted", validation_passed=True,
+                                  reason="accepted_by_global_interval_arbitration")
+                    for row in groups[key]:
+                        if row["outcome"] == "candidate":
+                            row.update(outcome="rejected", reason="lower_ranked_candidate_for_object")
+                    continue
+                winner.update(outcome="conflicted", reason=reason)
+            advance(key, queue)
+    return sorted(candidates, key=lambda r: (r["chr"], int(r["target_start"]), r["candidate_id"]))
 
 
 
@@ -1206,6 +1304,9 @@ def run_step2(
             "keep_all_chains": True,
             "min_alignment": REFILL_MIN_ALIGNMENT,
             "min_identity": REFILL_MIN_IDENTITY,
+            "admission": REFILL_ADMISSION,
+            "ranking": "tier_identity_per_mille_displacement_unique_live_locus_v2",
+            "locality": "anchor_hull_and_abstention_proof_v2",
             "max_fill_length": refill_max_length,
             "rounds": 2,
             "post_round1_filter_min_component_length": MIN_COMPONENT_LENGTH,
@@ -1217,6 +1318,7 @@ def run_step2(
             "min_bp": MIN_ISOLATED_MICRO_FRAGMENT_BP,
             "connector_length": FILTER_CONNECTOR_LENGTH,
             "passes": ["pre_round2", "post_round2"],
+            "protection": "projected_q0_intersections_v2",
         },
         "consumed_intervals_sha256": json_hash(consumed),
     }
@@ -1378,6 +1480,10 @@ def run_step2(
         # Write directly to the disk-backed, unpublished stage directory, never TMPDIR.
         rejection_table = RejectionTable(REJECTION_FIELDS, temporary / "refill_rejections.tsv")
         chromosome_sha256_cache: dict[tuple[str, int, int], str] = {}
+        corrected_origins = frozenset(
+            origin["object_id"] for origin in gap_origins.values()
+            if origin.get("correction_candidate_id") and not origin.get("coalesced_object_ids")
+        )
         corrected_gaps, refill_candidates, refill_artifacts, _ = run_refill_alignment(
             server_dir,
             temporary,
@@ -1391,22 +1497,21 @@ def run_step2(
             minimap,
             threads,
             round_name="round1", assignment_policy=authorization.assignment_policy,
+            resolve_origins=lambda rows: attach_gap_origins(rows, gap_origins), corrected_origins=corrected_origins,
             loaded_donor_records=donor_records,
             rejection_table=rejection_table,
             max_fill_length=refill_max_length,
             execution_profile=execution_profile,
             chromosome_sha256_cache=chromosome_sha256_cache,
         )
-        attach_gap_origins(corrected_gaps, gap_origins)
         annotate_gap_path_origins(corrected_paths, corrected_gaps)
         with rejection_table.append_late() as emit:
             reject_candidates_spanning_other_gaps(refill_candidates, corrected_gaps, emit=emit)
         annotate_candidate_fragments(
             refill_candidates, donor_members, fragment_rows
         )
-        refill_candidates = arbitrate(
-            refill_candidates,
-            [*consumed, *accepted_correction_intervals],
+        refill_candidates = arbitrate_refills(
+            refill_candidates, rejection_table=rejection_table,
             source_guard=authorization.frame(corrected_paths, donor_set["donor_set_id"], "q1_corrected"),
         )
         for candidate in refill_candidates:
@@ -1437,6 +1542,9 @@ def run_step2(
             row["parameters_json"] = canonical_json(
                 {
                     **fingerprint_payload["refill_parameters"],
+                    "anchor_source_interval": candidate["anchor_source_interval"],
+                    "flush_required": candidate["flush_required"],
+                    "paf_lines": [candidate["left_line"], candidate["right_line"]],
                     "working_query_space": "q1_after_mummer_corrections",
                     "target_projection": "origin_q1_gap",
                     "flank_projection_relpath": refill_artifacts[str(candidate["chr"])]["flank_projection_relpath"],
@@ -1496,6 +1604,7 @@ def run_step2(
             q_input_sha256,
             sources,
             pass_name="pre_round2",
+            protected_intervals=authorization.protected_query_intervals(filter_paths_result),
             stage="step2",
             q_input_version="q1",
             q_output_version="q2",
@@ -1548,37 +1657,21 @@ def run_step2(
             minimap,
             threads,
             round_name="round2", assignment_policy=authorization.assignment_policy,
+            resolve_origins=lambda rows: attach_gap_origins_from_paths(pre_round2_paths, rows, gaps),
+            corrected_origins=corrected_origins,
             loaded_donor_records=donor_records,
             rejection_table=rejection_table,
             max_fill_length=refill_max_length,
             execution_profile=execution_profile,
             chromosome_sha256_cache=chromosome_sha256_cache,
         )
-        attach_gap_origins_from_paths(
-            pre_round2_paths,
-            round2_gaps,
-            gaps,
-        )
         with rejection_table.append_late() as emit:
             reject_candidates_spanning_other_gaps(round2_candidates, round2_gaps, emit=emit)
         annotate_candidate_fragments(
             round2_candidates, donor_members, fragment_rows
         )
-        round1_consumed = [
-            {
-                "candidate_id": row["candidate_id"],
-                "source_dataset": row["source_dataset"],
-                "source_contig": row["source_contig"],
-                "source_start": row["source_start"],
-                "source_end": row["source_end"],
-                "stage": "step2",
-            }
-            for row in refill_candidates
-            if row["outcome"] == "accepted"
-        ]
-        round2_candidates = arbitrate(
-            round2_candidates,
-            [*consumed, *accepted_correction_intervals, *round1_consumed],
+        round2_candidates = arbitrate_refills(
+            round2_candidates, rejection_table=rejection_table,
             source_guard=authorization.frame(pre_round2_paths, donor_set["donor_set_id"], "q1_corrected_filtered"),
         )
         for candidate in round2_candidates:
@@ -1608,6 +1701,9 @@ def run_step2(
             row["parameters_json"] = canonical_json(
                 {
                     **fingerprint_payload["refill_parameters"],
+                    "anchor_source_interval": candidate["anchor_source_interval"],
+                    "flush_required": candidate["flush_required"],
+                    "paf_lines": [candidate["left_line"], candidate["right_line"]],
                     "working_query_space": "q1_after_correction_round1_filter",
                     "target_projection": "origin_q1_gap",
                     "flank_projection_relpath": round2_artifacts[str(candidate["chr"])]["flank_projection_relpath"],
@@ -1653,6 +1749,7 @@ def run_step2(
             q_input_sha256,
             sources,
             pass_name="post_round2",
+            protected_intervals=authorization.protected_query_intervals(output_paths),
             stage="step2",
             q_input_version="q1",
             q_output_version="q2",

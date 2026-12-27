@@ -75,6 +75,7 @@ try:
     from lgz_core.common import *
     from lgz_core.stage_io import cached_or_sha256, copytree_hardlink, read_cache_output_hashes
     from lgz_core.source_intervals import SourceAuthorization, attach_authorizations
+    from lgz_core.structural_support import project_edge
     from lgz_core.mummer import (
         command_identity,
         mummer_parameters,
@@ -95,6 +96,7 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
     from .lgz_core.common import *
     from .lgz_core.stage_io import cached_or_sha256, copytree_hardlink, read_cache_output_hashes
     from .lgz_core.source_intervals import SourceAuthorization, attach_authorizations
+    from .lgz_core.structural_support import project_edge
     from .lgz_core.mummer import (
         command_identity,
         mummer_parameters,
@@ -105,14 +107,15 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
 
 
 ENGINE_VERSION = 1
-# Preserve the v1 wire ID on both architectures; bump only for algorithm changes.
-STEP3_PROTOCOL_SHA256 = '2a221208c98af39992713e8a5ba78a24bfc6a54006e04478e2b1e49a5c8aaace'
+STEP3_PROTOCOL_SHA256 = sha256(b"step3/v2:outer-tip:collinear-cigar:retain-q2:locality-hull").hexdigest()
 END_SEARCH_WINDOW = 2_000
 PROFILE_WINDOW = 5_000
 PROFILE_BIN_BP = 200
 ALIGNMENT_QUERY_WINDOW = 5_000_000
 TERMINAL_REFERENCE_BATCH = mummer_parameters(1)["nucmer"]["batch"]
 MAX_EXTRACT_LENGTH = 5_000_000
+OVERLAP_ANCHOR_MAX_BP = 500_000
+MAX_TERMINAL_DISPLACEMENT = 100
 MUMMER_MIN_CLUSTER = 1_000
 MUMMER_MIN_MATCH = 100
 MUMMER_MIN_ALIGNMENT = 10_000
@@ -292,8 +295,29 @@ def terminal_signal(
 ) -> dict[str, object]:
     window_length = min(END_SEARCH_WINDOW, len(sequence))
     offset = 0 if terminal == "5prime" else len(sequence) - window_length
-    window = sequence[offset : offset + window_length]
+    window = sequence[offset : offset + window_length].upper()
     matches = tandem_matches(window, rules, "chromosome_min_repeat", False)
+    if not matches:
+        # Locked custom rules can have a lower donor count than chromosome
+        # count. Honor strict donor tracts on this same physical tip in Q3.
+        strict = [r for r in rules if "donor_min_repeat" in r and "min_telomere_bp" in r
+                  and int(r["donor_min_repeat"]) < int(r["chromosome_min_repeat"])]
+        matches = tandem_matches(window, strict, "donor_min_repeat", True)
+    if not matches:
+        # Interrupted tracts: require the same number of exact motif copies
+        # within a compact cluster (>=75% motif bases). Never count scattered
+        # interstitial hits across the full extract as a terminal signal.
+        for rule in rules:
+            motif = str(rule["motif"])
+            minimum = int(rule["chromosome_min_repeat"])
+            positions = [m.start() for m in re.finditer(re.escape(motif), window)]
+            for i in range(len(positions) - minimum + 1):
+                start = positions[i]
+                end = positions[i + minimum - 1] + len(motif)
+                if 4 * minimum * len(motif) >= 3 * (end - start):
+                    matches.append(dict(rule_id=rule["rule_id"], start0=start, end0=end,
+                                        length=minimum * len(motif), repeat_count=minimum))
+                    break
     return {
         "report_signal_intervals": sorted({(offset + int(r["start0"]), offset + int(r["end0"])) for r in matches}),
         "present": bool(matches),
@@ -310,21 +334,18 @@ def candidate_terminal_signal(
     terminal: str,
     rules: list[dict[str, object]],
 ) -> dict[str, object]:
-    matches = tandem_matches(sequence, rules, "donor_min_repeat", True)
-    boundary = max(1, len(sequence) // 10)
-    if terminal == "5prime":
-        terminal_matches = [row for row in matches if int(row["start0"]) < boundary]
-    else:
-        terminal_matches = [row for row in matches if int(row["end0"]) > len(sequence) - boundary]
-    return {
-        "report_outer_intervals": sorted({(int(r["start0"]), int(r["end0"])) for r in terminal_matches}),
-        "present": bool(terminal_matches),
-        "matched_rule_ids": sorted({str(row["rule_id"]) for row in terminal_matches}),
-        "max_telomere_bp": max((int(row["length"]) for row in terminal_matches), default=0),
-        "max_repeat_count": max(
-            (int(row["repeat_count"]) for row in terminal_matches), default=0
-        ),
-    }
+    signal = terminal_signal(sequence, terminal, rules)
+    signal["report_outer_intervals"] = signal.pop("report_signal_intervals")
+    # Retain full strict-tract measurements for reporting, even if a long
+    # tract continues past the tip window. Never admit on an internal hit.
+    if signal["present"] and len(sequence) > END_SEARCH_WINDOW:
+        exact = tandem_matches(sequence, rules, "donor_min_repeat", True)
+        strict = [r for r in exact if r["start0"] < signal["window_end"] and r["end0"] >= signal["window_start"]]
+        if strict:
+            signal["report_outer_intervals"] = sorted({(r["start0"], r["end0"]) for r in strict})
+            signal["max_telomere_bp"] = max(r["length"] for r in strict)
+            signal["max_repeat_count"] = max(r["repeat_count"] for r in strict)
+    return signal
 
 
 def oriented_interval_to_record(
@@ -972,8 +993,8 @@ def extract_terminal_candidates(
                     int(value[0]["line_number"]),
                 ),
             )
-            extract_start = max(1, aligned_end - MAX_EXTRACT_LENGTH + 1)
-            extract_end = aligned_end
+            extract_start = max(1, aligned_start - MAX_EXTRACT_LENGTH)
+            extract_end = min(aligned_end, aligned_start + OVERLAP_ANCHOR_MAX_BP - 1)
         else:
             selected, aligned_start, aligned_end = max(
                 oriented_rows,
@@ -984,14 +1005,17 @@ def extract_terminal_candidates(
                     -int(value[0]["line_number"]),
                 ),
             )
-            extract_start = aligned_start
-            extract_end = min(record_length, aligned_start + MAX_EXTRACT_LENGTH - 1)
+            extract_start = max(aligned_start, aligned_end - OVERLAP_ANCHOR_MAX_BP + 1)
+            extract_end = min(record_length, aligned_end + MAX_EXTRACT_LENGTH)
         orientation = str(selected["orientation"])
         lo, hi = oriented_interval_to_record(record_length, orientation, extract_start, extract_end)
         extract_sequence = record_sequence[lo - 1:hi]
         if orientation == "-":
             extract_sequence = reverse_complement(extract_sequence)
         telomere = candidate_terminal_signal(extract_sequence, terminal, rules)
+        reaches_tip = extract_start == 1 if terminal == "5prime" else extract_end == record_length
+        if not reaches_tip:
+            telomere["present"] = False  # a capped internal window is not a physical tip
         member = members_by_record[ref_record]
         source_start, source_end, source_orientation = source_interval_for_oriented_record(
             member,
@@ -1029,6 +1053,8 @@ def extract_terminal_candidates(
                 "extract_source_end": source_end,
                 "extract_record_start": extract_start,
                 "extract_record_end": extract_end,
+                "screen_record_start": aligned_start,
+                "screen_record_end": aligned_end,
                 "orientation": source_orientation,
                 "record_alignment_orientation": orientation,
                 "extract_sequence": extract_sequence,
@@ -1266,56 +1292,142 @@ def terminal_candidate_alignments(server_dir, candidates, input_records, q2_sha2
             yield candidate, directory, hit, rows, directory.parent.name
 
 
+def _discriminating_anchor(h, query, target, left):
+    """Verify the splice-side 3 kb, not just the mean over a long overlap.
+
+    Require two spaced exact words unique in both searched sequences, in
+    addition to MAPQ. This is local discrimination, not a genome-wide proof.
+    """
+    size = MINIMAP_MIN_OVERLAP
+    q, t = (h["a"], h["c"]) if left else (h["b"], h["d"])
+    paired = columns = matches = 0
+    words = []
+    for length, op in (h["ops"] if left else reversed(h["ops"])):
+        n = min(size - paired, length) if op in "M=X" else length
+        dq, dt = (0 if op == "D" else n), (0 if op == "I" else n)
+        if not left:
+            q -= dq
+            t -= dt
+        columns += n
+        if op in "M=X":
+            a = query[q:q+n]
+            b = target[t:t+n]
+            equal = sum(x == y and x in "ACGT" for x, y in zip(a, b))
+            if (op == "=" and equal != n) or (op == "X" and equal):
+                return False
+            matches += equal
+            for i in range(0, n - 30, 97):
+                word = a[i:i+31]
+                if word == b[i:i+31] and set(word) == set("ACGT"):
+                    words.append((q+i, word))
+            paired += n
+        if left:
+            q += dq
+            t += dt
+        if paired == size:
+            break
+    if paired < size or matches < MINIMAP_MIN_IDENTITY * columns:
+        return False
+    first = None
+    for pos, word in words:
+        if first is not None and abs(pos - first) < 500:
+            continue
+        rc = reverse_complement(word)
+        if all(seq.find(word) == seq.rfind(word) and rc not in seq
+               for seq in (query, target)):
+            if first is not None:
+                return True
+            first = pos
+    return False
+
+
+def _terminal_splice(candidate, row, chromosome_length, target, rules):
+    left = candidate["terminal"] == "5prime"
+    start, end = int(row["target_start"]) - 1, int(row["target_end"])
+    displaced = start if left else chromosome_length - end
+    if not 0 <= displaced <= MAX_TERMINAL_DISPLACEMENT:
+        return "terminal_overlap_too_internal"
+    query = candidate["extract_sequence"]
+    try:
+        h = paired_cigar(row.get("raw_line", ""))
+    except ValueError:
+        return "terminal_cigar_invalid"
+    offset = 0 if left else max(0, chromosome_length - ALIGNMENT_QUERY_WINDOW)
+    if (h["strand"] != "+" or h["q"] != candidate["candidate_id"] or h["qn"] != len(query)
+            or h["tn"] != min(chromosome_length, ALIGNMENT_QUERY_WINDOW)
+            or (h["a"], h["b"]) != (row["query_start0"], row["query_end0"])
+            or (offset + h["c"], offset + h["d"]) != (start, end)
+            or h["mq"] != row["mapq"] or h["m"] < MINIMAP_MIN_IDENTITY * h["k"]):
+        return "terminal_cigar_invalid"
+    # Project the first/last paired BASE. A terminal I or D does not
+    # establish the boundary even if the two endpoint hulls look plausible.
+    edge = h["a"] if left else h["b"] - 1
+    projected = project_edge(h, edge)
+    if projected != (h["c"] if left else h["d"] - 1):
+        return "terminal_cigar_invalid"
+    if target is None or len(target) != h["tn"] or rules is None:
+        return "terminal_splice_evidence_missing"
+    if query[edge] not in "ACGT" or query[edge] != target[projected]:
+        return "terminal_boundary_mismatch"
+    # Compare the same oriented donor and Q2 diagonals at the outward edge.
+    # The screen can cover much more of the interior than the extract.
+    q0 = int(candidate["extract_record_start"]) - 1
+    qa, qb = q0 + h["a"], q0 + h["b"]
+    if "screen_record_start" not in candidate or "screen_record_end" not in candidate:
+        return "terminal_screen_locus_missing"
+    sa, sb = int(candidate["screen_record_start"]) - 1, int(candidate["screen_record_end"])
+    ta = int(candidate.get("mummer_target_start", candidate.get("mummer_query_start", 0) + offset)) - 1
+    tb = int(candidate.get("mummer_target_end", candidate.get("mummer_query_end", 0) + offset))
+    diagonal = (qa - sa) - (start - ta) if left else (qb - sb) - (end - tb)
+    if (min(qb, sb) - max(qa, sa) < MINIMAP_MIN_OVERLAP
+            or min(end, tb) - max(start, ta) < MINIMAP_MIN_OVERLAP
+            or abs(diagonal) > MAX_TERMINAL_DISPLACEMENT):
+        return "terminal_screen_locus_disagrees"
+    used = query[:h["a"]] if left else query[h["b"]:]
+    if len(used) <= displaced:
+        return "validated_overlap_does_not_extend_terminal"
+    if not _discriminating_anchor(h, query, target, left):
+        return "terminal_anchor_not_discriminating"
+    tip = candidate_terminal_signal(used, candidate["terminal"], rules)
+    if not tip["present"]:
+        return "telomere_repeat_not_in_contribution"
+    shift = 0 if left else h["b"]
+    candidate.update(matched_rule_ids=tip["matched_rule_ids"], telomere_bp=tip["max_telomere_bp"],
+                     telomere_repeat_count=tip["max_repeat_count"],
+                     report_outer_intervals=[(a + shift, b + shift) for a, b in tip["report_outer_intervals"]])
+    cut = offset + projected + (0 if left else 1)
+    return cut, displaced, used
+
+
 def validate_candidate_alignment(
     candidate: dict[str, object],
     rows: list[dict[str, object]],
     member: dict[str, str],
     record_length: int,
     chromosome_length: int,
+    *, q2_sequence=None, rules=None,
 ) -> None:
-    valid = [
-        row
-        for row in rows
-        if row["strand"] == "+"
-        and float(row["identity"]) >= MINIMAP_MIN_IDENTITY
-        and int(row["overlap"]) >= MINIMAP_MIN_OVERLAP
-        and int(row["mapq"]) >= MINIMAP_MIN_MAPQ
-    ]
-    if not valid:
-        candidate["outcome"] = "rejected"
-        candidate["reason"] = "no_high_stringency_terminal_overlap"
-        return
-    best = max(
-        valid,
-        key=lambda row: (
-            float(row["score"]),
-            int(row["overlap"]),
-            float(row["identity"]),
-            int(row["mapq"]),
-            -int(row["line_number"]),
-        ),
-    )
-    extract_start = int(candidate["extract_record_start"])
-    extract_end = int(candidate["extract_record_end"])
-    if candidate["terminal"] == "5prime":
-        used_oriented_start = extract_start
-        used_oriented_end = extract_start + int(best["query_end0"]) - 1
-        extension_length = used_oriented_end - used_oriented_start + 1 - int(best["target_end"])
-        used_sequence = str(candidate["extract_sequence"])[: int(best["query_end0"])]
+    left = candidate["terminal"] == "5prime"
+    target = None
+    if q2_sequence is not None:
+        target = q2_sequence[:ALIGNMENT_QUERY_WINDOW] if left else q2_sequence[-ALIGNMENT_QUERY_WINDOW:]
+    valid = [r for r in rows if r["strand"] == "+" and float(r["identity"]) >= MINIMAP_MIN_IDENTITY
+             and int(r["overlap"]) >= MINIMAP_MIN_OVERLAP and MINIMAP_MIN_MAPQ <= int(r["mapq"]) < 255]
+    valid.sort(key=lambda r: (r["target_start"] if left else -r["target_end"], -r["identity"],
+                              -r["overlap"], -r["mapq"], r["line_number"]))
+    reason = "no_high_stringency_terminal_overlap"
+    for best in valid:
+        splice = _terminal_splice(candidate, best, chromosome_length, target, rules)
+        if not isinstance(splice, str):
+            break
+        reason = splice
     else:
-        used_oriented_start = extract_start + int(best["query_end0"])
-        used_oriented_end = extract_end
-        extension_length = (
-            used_oriented_end
-            - used_oriented_start
-            + 1
-            - (chromosome_length - int(best["target_end"]))
-        )
-        used_sequence = str(candidate["extract_sequence"])[int(best["query_end0"]) :]
-    if used_oriented_start > used_oriented_end or extension_length <= 0:
-        candidate["outcome"] = "rejected"
-        candidate["reason"] = "validated_overlap_does_not_extend_terminal"
+        candidate.update(outcome="rejected", reason=reason)
         return
+    cut, displaced, used_sequence = splice
+    extension_length = len(used_sequence) - displaced
+    used_oriented_start = int(candidate["extract_record_start"]) + (0 if left else int(best["query_end0"]))
+    used_oriented_end = used_oriented_start + len(used_sequence) - 1
     local_start, local_end = oriented_interval_to_record(
         record_length,
         str(candidate["record_alignment_orientation"]),
@@ -1337,6 +1449,8 @@ def validate_candidate_alignment(
             "target_start": int(best["target_start"]),
             "target_end": int(best["target_end"]),
             "extension_length": extension_length,
+            "q2_cut_after": cut,
+            "q2_displaced_bp": displaced,
             "used_sequence_sha256": sha256_bytes(used_sequence.encode("ascii")),
             "outcome": "candidate",
             "reason": "passed_mummer_telomere_and_minimap_validation",
@@ -1346,18 +1460,24 @@ def validate_candidate_alignment(
 
 def candidate_rank_key(candidate: dict[str, object]) -> tuple[object, ...]:
     return (
-        -int(candidate.get("telomere_bp", 0)),
-        -int(candidate.get("telomere_repeat_count", 0)),
-        -int(candidate.get("minimap_overlap", 0)),
+        int(candidate.get("q2_displaced_bp", 0)),
         -float(candidate.get("minimap_identity", 0.0)),
+        -int(candidate.get("minimap_overlap", 0)),
         -int(candidate.get("minimap_mapq", 0)),
         -float(candidate.get("mummer_identity", 0.0)),
         -int(candidate.get("mummer_aligned_length", 0)),
+        -int(candidate.get("telomere_bp", 0)),
+        -int(candidate.get("telomere_repeat_count", 0)),
         str(candidate["source_dataset"]),
         str(candidate["source_contig"]),
         int(candidate.get("used_source_start", candidate["extract_source_start"])),
         str(candidate["candidate_id"]),
     )
+
+
+def _terminal_cut(candidate):
+    # Historical decisions stored the cut directly in target_end.
+    return int(candidate.get("q2_cut_after", candidate["target_end"]))
 
 
 def arbitrate_terminal_candidates(
@@ -1405,22 +1525,20 @@ def arbitrate_terminal_candidates(
                 other_terminal = "3prime" if terminal == "5prime" else "5prime"
                 other = accepted_by_chr[chromosome].get(other_terminal)
                 if other is not None:
-                    left_cut = (
-                        int(candidate["target_end"])
-                        if terminal == "5prime"
-                        else int(other["target_end"])
-                    )
-                    right_cut = (
-                        int(other["target_end"])
-                        if terminal == "5prime"
-                        else int(candidate["target_end"])
-                    )
+                    left_cut = _terminal_cut(candidate if terminal == "5prime" else other)
+                    right_cut = _terminal_cut(other if terminal == "5prime" else candidate)
                     if left_cut > right_cut:
                         candidate["outcome"] = "conflicted"
                         candidate["reason"] = f"terminal_edits_overlap:{other['candidate_id']}"
                         continue
                 if source_guard is not None:
-                    rejection = source_guard.try_accept(candidate)
+                    # EditFrame reads target_end as a half-open cut on both
+                    # ends. Keep the real alignment span for audit and proof.
+                    guard_row = dict(candidate, target_end=_terminal_cut(candidate))
+                    rejection = source_guard.try_accept(guard_row)
+                    for field in ("source_interval_authorization", "assignment_decision", "assignment_anchor_proof"):
+                        if field in guard_row:
+                            candidate[field] = guard_row[field]
                     if rejection:
                         candidate["outcome"] = "conflicted"
                         candidate["reason"] = rejection
@@ -1492,8 +1610,8 @@ def apply_telomere_candidates(
     for chromosome in chromosome_order:
         left = accepted.get((chromosome, "5prime"))
         right = accepted.get((chromosome, "3prime"))
-        left_cut = int(left["target_end"]) if left is not None else 0
-        right_cut = int(right["target_end"]) if right is not None else len(input_records[chromosome])
+        left_cut = _terminal_cut(left) if left is not None else 0
+        right_cut = _terminal_cut(right) if right is not None else len(input_records[chromosome])
         if not 0 <= left_cut <= right_cut <= len(input_records[chromosome]):
             fail(f"terminal edits overlap or exceed q2 for {chromosome}")
         path: list[dict[str, object]] = []
@@ -1736,7 +1854,7 @@ def build_events_usage_attempts(
                     "terminal": terminal,
                     "alignment_target_start": int(accepted["target_start"]),
                     "alignment_target_end": int(accepted["target_end"]),
-                    "q2_cut_after": int(accepted["target_end"]),
+                    "q2_cut_after": _terminal_cut(accepted),
                     "replacement_sequence_sha256": accepted["used_sequence_sha256"],
                 }
             events.append(event)
@@ -1873,6 +1991,8 @@ def run_step3(
             "end_search_window": END_SEARCH_WINDOW,
             "alignment_query_window": ALIGNMENT_QUERY_WINDOW,
             "max_extract_length": MAX_EXTRACT_LENGTH,
+            "overlap_anchor_max_bp": OVERLAP_ANCHOR_MAX_BP,
+            "max_terminal_displacement": MAX_TERMINAL_DISPLACEMENT,
             "candidate_min_alignment": CANDIDATE_MIN_ALIGNMENT,
             "candidate_min_identity": CANDIDATE_MIN_IDENTITY,
             "mummer": mummer_parameters(threads),
@@ -2091,6 +2211,7 @@ def run_step3(
                 member,
                 donor_lengths[str(candidate["ref_record"])],
                 len(input_records[str(candidate["chr"])]),
+                q2_sequence=input_records[str(candidate["chr"])], rules=rules,
             )
 
         if authorization.assignment_policy:
@@ -2254,6 +2375,9 @@ def run_step3(
                         "min_identity": MINIMAP_MIN_IDENTITY,
                         "min_overlap": MINIMAP_MIN_OVERLAP,
                         "min_mapq": MINIMAP_MIN_MAPQ,
+                        "max_terminal_displacement": MAX_TERMINAL_DISPLACEMENT,
+                        "q2_cut_after": candidate.get("q2_cut_after"),
+                        "q2_displaced_bp": candidate.get("q2_displaced_bp"),
                     },
                     raw_relpath=str(candidate["minimap_paf_relpath"]),
                     raw_sha256=str(candidate["minimap_paf_sha256"]),

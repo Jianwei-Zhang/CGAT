@@ -261,7 +261,8 @@ class AuthorizationTests(unittest.TestCase):
         self.assertEqual(self.auth("tie", 0, 100_000, "chr1D").status, "fallback")
         self.assertEqual(self.auth("partial", 100_000, 200_000, "chr1").status, "allowed")
         self.assertEqual(self.auth("partial", 600_000, 700_000, "chr1").reason, "unlocalized_interval")
-        self.assertEqual(self.auth("repeat", 0, 10_000, "chr1").reason, "unlocalized_contig")
+        self.assertEqual(self.auth("repeat", 0, 10_000, "chr1").reason, "repeat_abstained")
+        self.assertEqual(self.auth("unaligned", 0, 10, "chr1").reason, "reference_absent")
         self.assertFalse(self.auth("unaligned", 0, 10, "chr1").localized)
         with self.assertRaises(rl.LocalityError):
             self.auth("PS", 0, M + 1, "chr1A")
