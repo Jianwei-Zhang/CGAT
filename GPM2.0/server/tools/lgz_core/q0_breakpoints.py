@@ -7,6 +7,8 @@ from .q0_sources import Interval, Q0EvidenceError
 
 SCHEMA = "lgz_q0_reviewed_breakpoints_v1"
 CONSTRUCTION = "lgz_q0_dataset_backbone_v2"
+HYBRID_CONSTRUCTION = "lgz_q0_dataset_backbone_v3"
+HYBRID_SELECTOR = "cgat-coverage-backbone-v4"
 SELECTOR = "cgat-coverage-backbone-v3"
 MIN_INTRA_WITNESS_SEPARATION_BP = 500_000
 MAX_BRACKET_BP = 10_000
@@ -327,11 +329,56 @@ def clip_hit(hit, lo, hi, cigar):
     return (l, r, st, t, first, last, mq, win) if first is not None else None
 
 
+def trim_domains(decisions, lengths):
+    from .common import canonical_json, sha256_bytes
+    domains = {}
+    for trim in decisions.get('placement_trims', ()):
+        require(
+            isinstance(trim, dict)
+            and set(trim) == {
+                'chromosome', 'dataset', 'contig', 'strand',
+                'parent_domain', 'trimmed_domain', 'reason', 'seam_proof_sha256',
+            },
+            'invalid trim schema',
+        )
+        key = trim['dataset'], trim['contig']
+        chrom, st = trim['chromosome'], trim['strand']
+        parent = Interval(**trim['parent_domain'])
+        span = Interval(**trim['trimmed_domain'])
+        require(decisions['schema'] == HYBRID_CONSTRUCTION and key not in domains
+                and key in lengths and parent == Interval(0, lengths[key])
+                and st in ('+', '-') and parent.contains(span) and parent != span
+                and (span.start == 0 or span.end == parent.end)
+                and trim['reason'] == 'protected_anomaly_outside_placement', 'invalid trim domain')
+        search = decisions['searches'][chrom]
+        plan = search.get('hybrid_span_replacement', {})
+        seams = plan.get('seams', [])
+        incoming = [chrom, *key, span.start, span.end, st]
+        require(plan.get('incoming') == incoming and len(seams) == 1
+                and seams[0]['support'] >= 3 and incoming in seams[0]['window']['placements']
+                and sha256_bytes(canonical_json(seams).encode()) == trim.get('seam_proof_sha256'),
+                'unbound placement trim')
+        slices, joins = (search['path'][k] for k in ('slices','joins'))
+        ids = [s['placement_id'] for s in slices]
+        require(ids.count(incoming) == 1 and incoming in (ids[0], ids[-1]) and len(ids) > 1
+                and len(joins) == len(ids)-1, 'incomplete trimmed placement')
+        idx = ids.index(incoming)
+        edge = 0 if idx == 0 else len(ids)-2
+        require(Interval(**slices[idx]['interval']) == span and joins[edge] == dict(
+            kind='reference_unknown', join_id=[chrom, *ids[edge:edge+2]], n_bp=100)
+            and ids[edge:edge+2] == seams[0]['window']['placements'], 'wrong trim switch')
+        domains[key] = (span, (chrom, st), plan['paf_offsets'])
+    return domains
+
+
 def validate_arm_index(decisions, cuts, lengths, resolve):
     """Index offsets are derived data, not evidence: verify their axis and source domain."""
     arms_by_key = {}
-    for (ds, q), fences in cuts.items():
-        allowed = set(arms(lengths[ds, q], fences))
+    trims = trim_domains(decisions, lengths)
+    require(not trims.keys() & cuts.keys(), 'trim is not a cut')
+    for ds, q in sorted(cuts.keys() | trims.keys()):
+        trim = trims.get((ds, q))
+        allowed = {trim[0]} if trim else set(arms(lengths[ds, q], cuts[ds, q]))
         entry = decisions["reference_row_index"][ds].get(q, {"arms": []})
         require(isinstance(entry, dict), "certified source lacks interval index")
         by_domain = {}
@@ -346,6 +393,8 @@ def validate_arm_index(decisions, cuts, lengths, resolve):
                     and axis[1] in ("+", "-"),
                     "wrong or duplicate indexed arm",
                 )
+                if trim:
+                    require(axis == trim[1] and [r[2] for r in arm['rows']] == trim[2], 'wrong trim offsets')
                 by_domain[span] = axis
                 require(bool(arm["rows"]), "indexed arm without evidence")
                 for a, b, pos in arm["rows"]:
@@ -363,6 +412,12 @@ def validate_arm_index(decisions, cuts, lengths, resolve):
                         and (10 <= int(z[11]) < 255 or int(z[11]) == 255 and b"\tzw:Z:gpm_window_" in raw),
                         "arm offset points to another PAF row",
                     )
+                    if trim:
+                        cigar = next((v[5:] for v in raw.split() if v.startswith(b'cg:Z:')), None)
+                        hit = clip_hit((a, b, axis[1], axis[0], int(z[7]), int(z[8]), int(z[11]), False),
+                                       span.start, span.end, cigar)
+                        require(hit and hit[:2] == (span.start, span.end), 'trim missing paired evidence')
+        require(not trim or set(by_domain) == allowed, 'missing trim index')
         arms_by_key[ds, q] = by_domain
     for chr_name, search in decisions["searches"].items():
         for item in (search["path"] or {}).get("slices", ()):

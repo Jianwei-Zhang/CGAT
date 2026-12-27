@@ -68,7 +68,11 @@ def collect_q0_decisions(root: Path, q0_stats=None):
             or row_hash(rows, Q_SEGMENT_FIELDS) != frozen["q0_rows_sha256"]):
         raise ValueError("q0 report selection/source mapping differs from the published freeze")
     construction = envelope["construction"]
-    backbone = construction.get("schema") in {"lgz_q0_dataset_backbone_v1", "lgz_q0_dataset_backbone_v2"}
+    backbone = construction.get("schema") in {
+        "lgz_q0_dataset_backbone_v1",
+        "lgz_q0_dataset_backbone_v2",
+        "lgz_q0_dataset_backbone_v3",
+    }
     if not backbone and construction.get("schema") != "lgz_q0_construction_v1":
         raise ValueError("unsupported q0 construction report schema")
     contributions = defaultdict(Counter)
@@ -104,10 +108,18 @@ def collect_q0_decisions(root: Path, q0_stats=None):
                         "source_interval": join.get("gap_interval"),
                         "coordinate_system": "source_0_based_half_open"})
             source_bp = {dataset: values["source_bp"] for (chr_name, dataset), values in contributions.items() if chr_name == name}
-            chromosome_rows.append({"chr": name, "status": "partial_path" if path is not None else "not_constructed",
+            chr_row = {"chr": name, "status": "partial_path" if path is not None else "not_constructed",
                 "source_bp_by_dataset": source_bp,
                 "input_gap_joins": per_chr_counts["input_assembly_gap"] if path is not None else None,
-                "unknown_joins": per_chr_counts["reference_unknown"] if path is not None else None})
+                "unknown_joins": per_chr_counts["reference_unknown"] if path is not None else None}
+            if search.get("hybrid_span_replacement"):
+                rep = search["hybrid_span_replacement"]
+                chr_row["hybrid_span_replacement"] = {
+                    "joins_removed": int(rep.get("joins_removed", 0)),
+                    "seam_count": len(rep.get("seams") or ()),
+                    "paired_gain_bp": int(rep.get("paired_gain_bp", 0)),
+                }
+            chromosome_rows.append(chr_row)
         for name in excluded:
             chromosome_rows.append({"chr": name, "status": "not_required_unplaced", "source_bp_by_dataset": {},
                 "input_gap_joins": None, "unknown_joins": None})
@@ -123,6 +135,12 @@ def collect_q0_decisions(root: Path, q0_stats=None):
                    "qc": construction.get("qc", "not_measured")}
         if fallback:
             summary["primary_scaffolds"] = len(fallback["records"])
+        trims = construction.get("placement_trims") or []
+        replacements = [s["hybrid_span_replacement"] for s in searches.values() if s.get("hybrid_span_replacement")]
+        if construction.get("schema") == "lgz_q0_dataset_backbone_v3" or trims or replacements:
+            summary["placement_trims_count"] = len(trims)
+            summary["hybrid_replacements_count"] = len(replacements)
+            summary["replacement_joins_removed"] = sum(int(r.get("joins_removed", 0)) for r in replacements)
         return {"mode": "unlocalized_primary_scaffolds" if fallback else "dataset_backbone",
                 "source": SELECTION, "source_sha256": selection_hash, "q0_sha256": q0_hash,
                 "summary": summary,

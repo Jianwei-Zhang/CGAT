@@ -336,6 +336,8 @@ class AssayMetrics:
     total_candidate_hits: int = 0
     outward_control_rescued: bool = False
 
+    diagnostics: dict | None = None
+
     def to_certificate_dict(self) -> dict[str, object]:
         return {
             "libraries": list(self.libraries),
@@ -375,6 +377,9 @@ class TargetSpec:
     ctrl_right_len: int = 0
     local_ctrl_right: int = 0
     outward_control_rescued: bool = False
+    source_start: int = 0
+    outward_left: int | None = None
+    outward_right: int | None = None
 
 
 @dataclass(frozen=True)
@@ -2160,6 +2165,7 @@ def _find_outward_cis_control(
     fasta_paths: Mapping[str, Path],
     fai_paths: Mapping[str, Path | None] | None,
     fai_cache: dict[Path, dict[str, _FaiEntry]],
+    centers=None,
 ) -> tuple[str, int] | None:
     """Step outward along the same contig arm to locate a unique cis-control window.
 
@@ -2177,6 +2183,8 @@ def _find_outward_cis_control(
         fai_paths=fai_paths,
         fai_cache=fai_cache,
     ):
+        if centers is not None:
+            centers[side] = cand.bracket[0]-_offset if side == "left" else cand.bracket[1]+_offset
         return w_seq, local_mid
     return None
 
@@ -2191,6 +2199,7 @@ def _find_nonhomologous_outward_cis_controls(
     fasta_paths: Mapping[str, Path],
     fai_paths: Mapping[str, Path | None] | None,
     fai_cache: dict[Path, dict[str, _FaiEntry]],
+    centers=None,
 ) -> tuple[tuple[str, int], tuple[str, int]] | None:
     """Find the closest pair of unique, mutually non-homologous outward cis-controls.
 
@@ -2247,6 +2256,8 @@ def _find_nonhomologous_outward_cis_controls(
         _lo, l_seq, l_mid, l_kmers = left_cands[l_idx]
         _ro, r_seq, r_mid, r_kmers = right_cands[r_idx]
         if _kmer_cross_overlap(l_kmers, r_kmers) < cfg.max_cross_shoulder_overlap:
+            if centers is not None:
+                centers.update(left=cand.bracket[0]-_lo, right=cand.bracket[1]+_ro)
             return (l_seq, l_mid), (r_seq, r_mid)
     return None
 
@@ -2319,6 +2330,7 @@ def build_local_assay_targets(
             ctrl_right_len = 0
             local_ctrl_right = 0
             ctrl_right_seq: str | None = None
+            centers = {}
             outward_control_rescued = False
 
             if cand.is_wide_bracket and pre_reason in {
@@ -2344,7 +2356,7 @@ def build_local_assay_targets(
                         sequences=sequences,
                         fasta_paths=fasta_paths,
                         fai_paths=fai_paths,
-                        fai_cache=fai_cache,
+                        fai_cache=fai_cache, centers=centers,
                     )
                     if pair is not None:
                         (ctrl_left_seq, local_ctrl_left), (ctrl_right_seq, local_ctrl_right) = pair
@@ -2371,7 +2383,7 @@ def build_local_assay_targets(
                             sequences=sequences,
                             fasta_paths=fasta_paths,
                             fai_paths=fai_paths,
-                            fai_cache=fai_cache,
+                            fai_cache=fai_cache, centers=centers,
                         )
                         if found_l is None:
                             if is_rescue:
@@ -2389,7 +2401,7 @@ def build_local_assay_targets(
                             sequences=sequences,
                             fasta_paths=fasta_paths,
                             fai_paths=fai_paths,
-                            fai_cache=fai_cache,
+                            fai_cache=fai_cache, centers=centers,
                         )
                         if found_r is None:
                             if is_rescue:
@@ -2530,6 +2542,7 @@ def build_local_assay_targets(
                     ctrl_right_len=ctrl_right_len,
                     local_ctrl_right=local_ctrl_right,
                     outward_control_rescued=outward_control_rescued,
+                    source_start=j_start, outward_left=centers.get("left"), outward_right=centers.get("right"),
                 )
             )
     return specs
@@ -2865,6 +2878,30 @@ def score_junction_alignments(
             right_shoulder_complexity=spec.right_shoulder_complexity,
             cross_shoulder_overlap=spec.cross_shoulder_overlap,
             total_candidate_hits=0,
+            diagnostics=dict(
+                libraries=list(library_hashes),
+                presets=list(library_presets),
+                platform=(
+                    "ont"
+                    if library_presets and all(p == "map-ont" for p in library_presets)
+                    else ("hybrid" if len(set(library_presets)) > 1 else (library_presets[0] if library_presets else "unknown"))
+                ),
+                inactive=True,
+                breaker=spec.pre_breaker_reason,
+                breaker_precedence=["pre_breaker", "max_candidate_hits", "excessive_control_depth"],
+                alt_loci={
+                    "left": (
+                        dict(dataset=spec.alt_left_source[0], contig=spec.alt_left_source[1], pos=spec.alt_left_source[2], mode="inactive")
+                        if spec.alt_left_source
+                        else dict(mode="inactive")
+                    ),
+                    "right": (
+                        dict(dataset=spec.alt_right_source[0], contig=spec.alt_right_source[1], pos=spec.alt_right_source[2], mode="inactive")
+                        if spec.alt_right_source
+                        else dict(mode="inactive")
+                    ),
+                },
+            ),
         )
 
     anchor = cfg.min_anchor_bp
@@ -2918,6 +2955,8 @@ def score_junction_alignments(
         breaker_reason = "excessive_hit_saturation"
 
     credible_spans = 0
+    ambiguous = 0
+    alt_counts = {side: dict(direct=0, shifted=0, clip=0) for side in ("left", "right")}
     proximal_left_controls = 0
     proximal_right_controls = 0
     outward_left_controls = 0
@@ -2963,6 +3002,7 @@ def score_junction_alignments(
                 break
         if is_span:
             credible_spans += 1
+            ambiguous += int(h.mq < 20 or h.mq == 255 or h.nm < best_alt_nm + cfg.min_alt_advantage_bp)
 
         qlen = group[0].qlen
         control_slack = cfg.ont_edge_slack_bp if is_ont else cfg.edge_slack_bp
@@ -3043,6 +3083,7 @@ def score_junction_alignments(
                             and (h.te - h.ts) >= 2 * anchor
                         )
                         if direct_span or shifted_span:
+                            alt_counts["left"]["direct" if direct_span else "shifted"] += 1
                             left_alternative += 1
                             break
             else:
@@ -3057,6 +3098,7 @@ def score_junction_alignments(
                     ):
                         lclip, rclip = _unexplained_clips(h, cfg.edge_slack_bp)
                         if lclip <= clip_budget and rclip >= anchor:
+                            alt_counts["left"]["clip"] += 1
                             left_alternative += 1
                             break
 
@@ -3078,6 +3120,7 @@ def score_junction_alignments(
                             and (h.te - h.ts) >= 2 * anchor
                         )
                         if direct_span or shifted_span:
+                            alt_counts["right"]["direct" if direct_span else "shifted"] += 1
                             right_alternative += 1
                             break
             else:
@@ -3092,6 +3135,7 @@ def score_junction_alignments(
                     ):
                         lclip, rclip = _unexplained_clips(h, cfg.edge_slack_bp)
                         if rclip <= clip_budget and lclip >= anchor:
+                            alt_counts["right"]["clip"] += 1
                             right_alternative += 1
                             break
 
@@ -3184,6 +3228,49 @@ def score_junction_alignments(
         cross_shoulder_overlap=spec.cross_shoulder_overlap,
         total_candidate_hits=total_hits,
         outward_control_rescued=spec.outward_control_rescued,
+        diagnostics=dict(
+            libraries=list(library_hashes),
+            presets=list(library_presets),
+            platform=(
+                "ont"
+                if library_presets and all(p == "map-ont" for p in library_presets)
+                else ("hybrid" if len(set(library_presets)) > 1 else (library_presets[0] if library_presets else "unknown"))
+            ),
+            alternatives=alt_counts,
+            alt_loci={
+                "left": (
+                    dict(dataset=spec.alt_left_source[0], contig=spec.alt_left_source[1], pos=spec.alt_left_source[2], mode="span" if altL_spans else "clip")
+                    if spec.alt_left_source
+                    else dict(mode="clip")
+                ),
+                "right": (
+                    dict(dataset=spec.alt_right_source[0], contig=spec.alt_right_source[1], pos=spec.alt_right_source[2], mode="span" if altR_spans else "clip")
+                    if spec.alt_right_source
+                    else dict(mode="clip")
+                ),
+            },
+            hit_cap=cfg.max_candidate_hits,
+            depth_cap=cfg.max_control_depth,
+            truncated=total_hits > relevant_count,
+            saturated=total_hits > cfg.max_candidate_hits,
+            breaker="max_candidate_hits" if total_hits > cfg.max_candidate_hits else breaker_reason,
+            breaker_precedence=["max_candidate_hits", "excessive_control_depth"],
+            depth_exceeded=max(left_controls, right_controls) > cfg.max_control_depth,
+            ambiguous_spans=ambiguous,
+            discriminating_spans=credible_spans - ambiguous,
+            controls={
+                side: dict(
+                    proximal=count,
+                    proximal_site=None if site is None else spec.source_start + site,
+                    outward=out,
+                    outward_site=center,
+                )
+                for side, count, site, out, center in (
+                    ("left", proximal_left_controls, ctrl_L, outward_left_controls, spec.outward_left),
+                    ("right", proximal_right_controls, ctrl_R, outward_right_controls, spec.outward_right),
+                )
+            },
+        ),
     )
 
 
@@ -3252,6 +3339,7 @@ def _merge_hifi_and_ont_metrics(
         cross_shoulder_overlap=ont.cross_shoulder_overlap,
         total_candidate_hits=hifi.total_candidate_hits + ont.total_candidate_hits,
         outward_control_rescued=ont.outward_control_rescued or hifi.outward_control_rescued,
+        diagnostics=dict(hifi=hifi.diagnostics, ont=ont.diagnostics),
     )
 
 
@@ -3499,6 +3587,67 @@ class _FastxLengthFilter:
         return b"".join(out)
 
 
+def _spawn_tee_consumers(
+    cmd_primary: list[str],
+    paf_primary,
+    err_primary,
+    cmd_secondary: list[str],
+    paf_secondary,
+    err_secondary,
+    q_depth: int,
+    abort_event: threading.Event,
+    tee_errors: list[BaseException],
+):
+    """Spawn primary & secondary minimap2 consumers fed via bounded queues."""
+    p1 = subprocess.Popen(cmd_primary, stdin=subprocess.PIPE, stdout=paf_primary, stderr=err_primary)
+    p2 = subprocess.Popen(cmd_secondary, stdin=subprocess.PIPE, stdout=paf_secondary, stderr=err_secondary)
+    assert p1.stdin is not None and p2.stdin is not None
+    q1: queue.Queue[bytes | None] = queue.Queue(maxsize=q_depth)
+    q2: queue.Queue[bytes | None] = queue.Queue(maxsize=q_depth)
+
+    def _sink_writer(q: queue.Queue[bytes | None], pipe) -> None:
+        broken = False
+        try:
+            while True:
+                item = q.get()
+                if item is None:
+                    break
+                if broken:
+                    continue
+                try:
+                    pipe.write(item)
+                except BrokenPipeError:
+                    broken = True
+        except BaseException as exc:
+            tee_errors.append(exc)
+            abort_event.set()
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    t1 = threading.Thread(target=_sink_writer, args=(q1, p1.stdin), name="chimera-tee-primary", daemon=True)
+    t2 = threading.Thread(target=_sink_writer, args=(q2, p2.stdin), name="chimera-tee-seam", daemon=True)
+    t1.start()
+    t2.start()
+
+    class _TeeSink:
+        def write(self, data: bytes) -> None:
+            if not data:
+                return
+            _put_with_abort(q1, data, abort_event)
+            _put_with_abort(q2, data, abort_event)
+
+        def close(self) -> None:
+            _send_sentinel(q1, abort_event)
+            _send_sentinel(q2, abort_event)
+            t1.join()
+            t2.join()
+
+    return p1, p2, _TeeSink(), (t1, t2)
+
+
 def stream_hash_and_align_library(
     read_path: Path,
     target_fasta: Path,
@@ -3517,8 +3666,20 @@ def stream_hash_and_align_library(
     kmer_size: int | None = None,
     window_size: int | None = None,
     max_secondary: int = 5,
+    secondary_target_fasta: Path | None = None,
+    secondary_out_paf: Path | None = None,
+    secondary_min_chain_score: int = 800,
+    secondary_min_dp_score: int = 800,
+    secondary_max_secondary: int = 5,
+    secondary_kmer_size: int | None = None,
+    secondary_window_size: int | None = None,
 ) -> str:
     """Stream ``read_path`` with decoupled async SHA-256 + multi-core decompression into minimap2.
+
+    When ``secondary_target_fasta`` and ``secondary_out_paf`` are provided, tees the same
+    decompressed read stream through bounded queues into a second independent minimap2
+    process targeting the compact seam panel (budgeting threads & memory across both
+    workers without polluting the primary breakpoint index or re-scanning the library).
 
     Uses ``-c`` for exact base-level identity (``nm / al``), ``-m`` / ``-s`` to reject
     short dispersed SINE/LINE repeat seeds before DP alignment, and memory-aware ``-K``
@@ -3565,6 +3726,18 @@ def stream_hash_and_align_library(
         else:
             use_python_filter = True
 
+    has_tee = secondary_target_fasta is not None and secondary_out_paf is not None
+    if has_tee:
+        seam_threads = max(1, min(2, mm2_threads // 4)) if mm2_threads >= 2 else 1
+        primary_mm2_threads = max(1, mm2_threads - seam_threads)
+        primary_batch = choose_minimap2_batch_size(memory_gb * 0.75 if memory_gb is not None else None)
+        seam_batch = choose_minimap2_batch_size(memory_gb * 0.25 if memory_gb is not None else None)
+    else:
+        seam_threads = 0
+        primary_mm2_threads = mm2_threads
+        primary_batch = batch_size
+        seam_batch = batch_size
+
     mm2_cmd = [
         mm2,
         "-x",
@@ -3579,9 +3752,9 @@ def stream_hash_and_align_library(
         "-s",
         str(max(40, min_dp_score)),
         "-K",
-        batch_size,
+        primary_batch,
         "-t",
-        str(mm2_threads),
+        str(primary_mm2_threads),
         "--secondary=yes",
         "-N",
         str(max(1, int(max_secondary))),
@@ -3590,6 +3763,385 @@ def stream_hash_and_align_library(
         str(target_fasta),
         "-",
     ]
+    seam_mm2_cmd = (
+        [
+            mm2,
+            "-x",
+            preset,
+            "-c",
+            *(["-k", str(secondary_kmer_size)] if secondary_kmer_size is not None else []),
+            *(["-w", str(secondary_window_size)] if secondary_window_size is not None else []),
+            "-f",
+            "100",
+            "-m",
+            str(max(40, secondary_min_chain_score)),
+            "-s",
+            str(max(40, secondary_min_dp_score)),
+            "-K",
+            seam_batch,
+            "-t",
+            str(seam_threads),
+            "--secondary=yes",
+            "-N",
+            str(max(1, int(secondary_max_secondary))),
+            "-p",
+            "0.5",
+            str(secondary_target_fasta),
+            "-",
+        ]
+        if has_tee
+        else None
+    )
+
+    if has_tee:
+        assert secondary_out_paf is not None and seam_mm2_cmd is not None
+        seam_err_path = secondary_out_paf.with_suffix(".mm2.stderr.log")
+        q_depth = max(2, int(queue_chunks))
+        abort_event = threading.Event()
+        hash_errors: list[BaseException] = []
+        tee_errors: list[BaseException] = []
+        hash_result: list[str] = []
+        stage_proc: subprocess.Popen[bytes] | None = None
+        filter_proc: subprocess.Popen[bytes] | None = None
+        mm2_proc: subprocess.Popen[bytes] | None = None
+        seam_proc: subprocess.Popen[bytes] | None = None
+        stage_rc = filter_rc = mm2_rc = seam_rc = 0
+        with (
+            out_paf.open("wb") as paf_out,
+            mm2_err_path.open("wb") as mm2_err,
+            secondary_out_paf.open("wb") as seam_paf_out,
+            seam_err_path.open("wb") as seam_err,
+            stage_err_path.open("wb") as stage_err,
+            filter_err_path.open("wb") as filter_err,
+        ):
+            try:
+                mm2_proc, seam_proc, tee_sink, tee_threads = _spawn_tee_consumers(
+                    mm2_cmd,
+                    paf_out,
+                    mm2_err,
+                    seam_mm2_cmd,
+                    seam_paf_out,
+                    seam_err,
+                    q_depth,
+                    abort_event,
+                    tee_errors,
+                )
+                if uses_file_path:
+                    assert stage_cmd is not None
+
+                    def _tee_file_hash_worker() -> None:
+                        h = hashlib.sha256()
+                        try:
+                            with read_path.open("rb") as hsrc:
+                                while True:
+                                    block = hsrc.read(chunk_bytes)
+                                    if not block:
+                                        break
+                                    h.update(block)
+                            hash_result.append(h.hexdigest())
+                        except BaseException as exc:
+                            hash_errors.append(exc)
+                            abort_event.set()
+
+                    hash_thread = threading.Thread(target=_tee_file_hash_worker, name="chimera-sha256", daemon=True)
+                    hash_thread.start()
+                    stage_proc = subprocess.Popen(stage_cmd, stdout=subprocess.PIPE, stderr=stage_err)
+                    assert stage_proc.stdout is not None
+                    src_pipe = stage_proc.stdout
+                    if filter_cmd is not None:
+                        filter_proc = subprocess.Popen(
+                            filter_cmd, stdin=stage_proc.stdout, stdout=subprocess.PIPE, stderr=filter_err
+                        )
+                        stage_proc.stdout.close()
+                        assert filter_proc.stdout is not None
+                        src_pipe = filter_proc.stdout
+                    flt = _FastxLengthFilter(min_len) if use_python_filter else None
+                    try:
+                        while not abort_event.is_set():
+                            buf = src_pipe.read(chunk_bytes)
+                            if not buf:
+                                break
+                            out_bytes = flt.feed(buf) if flt is not None else buf
+                            if out_bytes:
+                                tee_sink.write(out_bytes)
+                        if flt is not None and not abort_event.is_set():
+                            tail = flt.flush()
+                            if tail:
+                                tee_sink.write(tail)
+                    finally:
+                        try:
+                            src_pipe.close()
+                        except OSError:
+                            pass
+                        tee_sink.close()
+                    hash_thread.join()
+                    mm2_rc = mm2_proc.wait()
+                    seam_rc = seam_proc.wait()
+                    filter_rc = filter_proc.wait() if filter_proc is not None else 0
+                    stage_rc = stage_proc.wait()
+                else:
+                    hash_q: queue.Queue[bytes | None] = queue.Queue(maxsize=q_depth)
+                    pipe_q: queue.Queue[bytes | None] = queue.Queue(maxsize=q_depth)
+
+                    def _tee_hash_worker() -> None:
+                        h = hashlib.sha256()
+                        try:
+                            while True:
+                                item = hash_q.get()
+                                if item is None:
+                                    break
+                                h.update(item)
+                            hash_result.append(h.hexdigest())
+                        except BaseException as exc:
+                            hash_errors.append(exc)
+                            abort_event.set()
+
+                    if stage_cmd is not None:
+                        stage_proc = subprocess.Popen(
+                            stage_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stage_err
+                        )
+                        assert stage_proc.stdin is not None and stage_proc.stdout is not None
+                        stage_sink = stage_proc.stdin
+                        out_pipe = stage_proc.stdout
+                        if filter_cmd is not None:
+                            filter_proc = subprocess.Popen(
+                                filter_cmd, stdin=stage_proc.stdout, stdout=subprocess.PIPE, stderr=filter_err
+                            )
+                            stage_proc.stdout.close()
+                            assert filter_proc.stdout is not None
+                            out_pipe = filter_proc.stdout
+
+                        def _stage_feed() -> None:
+                            broken = False
+                            try:
+                                while True:
+                                    item = pipe_q.get()
+                                    if item is None:
+                                        break
+                                    if broken:
+                                        continue
+                                    try:
+                                        stage_sink.write(item)
+                                    except BrokenPipeError:
+                                        broken = True
+                            except BaseException as exc:
+                                tee_errors.append(exc)
+                                abort_event.set()
+                            finally:
+                                try:
+                                    stage_sink.close()
+                                except OSError:
+                                    pass
+
+                        def _stage_drain() -> None:
+                            flt = _FastxLengthFilter(min_len) if use_python_filter else None
+                            try:
+                                while not abort_event.is_set():
+                                    buf = out_pipe.read(chunk_bytes)
+                                    if not buf:
+                                        break
+                                    out_bytes = flt.feed(buf) if flt is not None else buf
+                                    if out_bytes:
+                                        tee_sink.write(out_bytes)
+                                if flt is not None and not abort_event.is_set():
+                                    tail = flt.flush()
+                                    if tail:
+                                        tee_sink.write(tail)
+                            except BaseException as exc:
+                                tee_errors.append(exc)
+                                abort_event.set()
+                            finally:
+                                try:
+                                    out_pipe.close()
+                                except OSError:
+                                    pass
+                                tee_sink.close()
+
+                        ht = threading.Thread(target=_tee_hash_worker, name="chimera-sha256", daemon=True)
+                        ft = threading.Thread(target=_stage_feed, name="chimera-stage-feed", daemon=True)
+                        dt = threading.Thread(target=_stage_drain, name="chimera-stage-drain", daemon=True)
+                        ht.start()
+                        ft.start()
+                        dt.start()
+                        try:
+                            with read_path.open("rb") as src:
+                                while not abort_event.is_set():
+                                    chunk = src.read(chunk_bytes)
+                                    if not chunk:
+                                        break
+                                    if not _put_with_abort(hash_q, chunk, abort_event):
+                                        break
+                                    if not _put_with_abort(pipe_q, chunk, abort_event):
+                                        break
+                        finally:
+                            _send_sentinel(hash_q, abort_event)
+                            _send_sentinel(pipe_q, abort_event)
+                            ht.join()
+                            ft.join()
+                            dt.join()
+                        mm2_rc = mm2_proc.wait()
+                        seam_rc = seam_proc.wait()
+                        filter_rc = filter_proc.wait() if filter_proc is not None else 0
+                        stage_rc = stage_proc.wait()
+                    else:
+                        if filter_cmd is not None:
+                            filter_proc = subprocess.Popen(
+                                filter_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=filter_err
+                            )
+                            assert filter_proc.stdin is not None and filter_proc.stdout is not None
+                            f_in, f_out = filter_proc.stdin, filter_proc.stdout
+
+                            def _f_drain() -> None:
+                                try:
+                                    while not abort_event.is_set():
+                                        buf = f_out.read(chunk_bytes)
+                                        if not buf:
+                                            break
+                                        tee_sink.write(buf)
+                                except BaseException as exc:
+                                    tee_errors.append(exc)
+                                    abort_event.set()
+                                finally:
+                                    try:
+                                        f_out.close()
+                                    except OSError:
+                                        pass
+                                    tee_sink.close()
+
+                            def _pipe_to_filter() -> None:
+                                broken = False
+                                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if use_python_zlib else None
+                                try:
+                                    while True:
+                                        item = pipe_q.get()
+                                        if item is None:
+                                            break
+                                        if broken:
+                                            continue
+                                        out_bytes = decomp.decompress(item) if decomp is not None else item
+                                        if out_bytes:
+                                            try:
+                                                f_in.write(out_bytes)
+                                            except BrokenPipeError:
+                                                broken = True
+                                    if not broken and decomp is not None:
+                                        tail = decomp.flush()
+                                        if tail:
+                                            try:
+                                                f_in.write(tail)
+                                            except BrokenPipeError:
+                                                pass
+                                except BaseException as exc:
+                                    tee_errors.append(exc)
+                                    abort_event.set()
+                                finally:
+                                    try:
+                                        f_in.close()
+                                    except OSError:
+                                        pass
+
+                            ht = threading.Thread(target=_tee_hash_worker, name="chimera-sha256", daemon=True)
+                            pt = threading.Thread(target=_pipe_to_filter, name="chimera-pipe", daemon=True)
+                            dt = threading.Thread(target=_f_drain, name="chimera-filter-drain", daemon=True)
+                            ht.start()
+                            pt.start()
+                            dt.start()
+                            try:
+                                with read_path.open("rb") as src:
+                                    while not abort_event.is_set():
+                                        chunk = src.read(chunk_bytes)
+                                        if not chunk:
+                                            break
+                                        if not _put_with_abort(hash_q, chunk, abort_event):
+                                            break
+                                        if not _put_with_abort(pipe_q, chunk, abort_event):
+                                            break
+                            finally:
+                                _send_sentinel(hash_q, abort_event)
+                                _send_sentinel(pipe_q, abort_event)
+                                ht.join()
+                                pt.join()
+                                dt.join()
+                            mm2_rc = mm2_proc.wait()
+                            seam_rc = seam_proc.wait()
+                            filter_rc = filter_proc.wait()
+                        else:
+                            def _pipe_to_tee() -> None:
+                                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if use_python_zlib else None
+                                flt = _FastxLengthFilter(min_len) if use_python_filter else None
+                                try:
+                                    while True:
+                                        item = pipe_q.get()
+                                        if item is None:
+                                            break
+                                        out_bytes = decomp.decompress(item) if decomp is not None else item
+                                        if flt is not None and out_bytes:
+                                            out_bytes = flt.feed(out_bytes)
+                                        if out_bytes:
+                                            tee_sink.write(out_bytes)
+                                    if not abort_event.is_set():
+                                        tail = decomp.flush() if decomp is not None else b""
+                                        if flt is not None:
+                                            tail = (flt.feed(tail) if tail else b"") + flt.flush()
+                                        if tail:
+                                            tee_sink.write(tail)
+                                except BaseException as exc:
+                                    tee_errors.append(exc)
+                                    abort_event.set()
+                                finally:
+                                    tee_sink.close()
+
+                            ht = threading.Thread(target=_tee_hash_worker, name="chimera-sha256", daemon=True)
+                            pt = threading.Thread(target=_pipe_to_tee, name="chimera-pipe-tee", daemon=True)
+                            ht.start()
+                            pt.start()
+                            try:
+                                with read_path.open("rb") as src:
+                                    while not abort_event.is_set():
+                                        chunk = src.read(chunk_bytes)
+                                        if not chunk:
+                                            break
+                                        if not _put_with_abort(hash_q, chunk, abort_event):
+                                            break
+                                        if not _put_with_abort(pipe_q, chunk, abort_event):
+                                            break
+                            finally:
+                                _send_sentinel(hash_q, abort_event)
+                                _send_sentinel(pipe_q, abort_event)
+                                ht.join()
+                                pt.join()
+                            mm2_rc = mm2_proc.wait()
+                            seam_rc = seam_proc.wait()
+            except BaseException:
+                abort_event.set()
+                for proc in (stage_proc, filter_proc, mm2_proc, seam_proc):
+                    if proc is not None and proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                raise
+        if hash_errors:
+            raise hash_errors[0]
+        if tee_errors:
+            raise tee_errors[0]
+        if stage_rc != 0:
+            raise Q0EvidenceError(
+                f"read streaming stage ({mode_name}) failed ({stage_rc}) for {read_path.name}: {_tail_text(stage_err_path)}"
+            )
+        if filter_rc != 0:
+            raise Q0EvidenceError(
+                f"read length filter failed ({filter_rc}) for {read_path.name}: {_tail_text(filter_err_path)}"
+            )
+        if mm2_rc != 0:
+            raise Q0EvidenceError(
+                f"minimap2 assay failed ({mm2_rc}) for {read_path.name}: {_tail_text(mm2_err_path)}"
+            )
+        if seam_rc != 0:
+            raise Q0EvidenceError(
+                f"minimap2 seam assay failed ({seam_rc}) for {read_path.name}: {_tail_text(seam_err_path)}"
+            )
+        if not hash_result:
+            raise Q0EvidenceError(f"failed to compute SHA-256 for {read_path}")
+        return hash_result[0]
 
     if uses_file_path:
         assert stage_cmd is not None
@@ -4015,6 +4567,405 @@ def fast_file_identity(path: Path) -> str:
     return digest.hexdigest()
 
 
+# ---------------------------------------------------------------------------
+# Compact switch-seam panel scoring & validation (independent of breakpoint index)
+# ---------------------------------------------------------------------------
+
+SEAM_SCHEMA = "lgz_q0_seam_proof_v1"
+SEAM_MIN_SPAN_ANCHOR_BP = 2_000
+SEAM_MIN_CONTROLS_EACH = 5
+SEAM_MIN_SPAN_MOLECULES = 3
+SEAM_MAX_CONTROL_DEPTH = 500
+SEAM_MAX_CANDIDATE_HITS = 25_000
+SEAM_MAX_TARGETS = 128
+SEAM_MAX_TOTAL_TARGET_BP = 4_000_000
+SEAM_MIN_ADVANTAGE_BP = 500
+
+
+def build_seam_panel_targets(
+    seam_panel: Mapping[str, Sequence[str]],
+    out_fasta: Path,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, list[str]], bool]:
+    """Write a compact deduplicated FASTA for candidate switch seams and their rivals.
+
+    Deduplicates sequence-identical targets by SHA-256 and caps total seams and target bp.
+    Returns ``(target_ids_by_seam, seq_id_to_seams, capped)``.
+    """
+    seq_to_id: dict[str, str] = {}
+    records: list[tuple[str, str]] = []
+    target_ids_by_seam: dict[str, tuple[str, ...]] = {}
+    seq_id_to_seams: dict[str, list[str]] = defaultdict(list)
+    total_bp = 0
+    capped = False
+
+    for seam_id in sorted(seam_panel):
+        if len(target_ids_by_seam) >= SEAM_MAX_TARGETS:
+            capped = True
+            break
+        seqs = [str(s).upper() for s in seam_panel[seam_id]]
+        if not seqs or not seqs[0]:
+            continue
+        new_bp = 0
+        pending: list[tuple[str, str, str]] = []
+        for s in seqs:
+            digest = sha256_bytes(s.encode("ascii"))
+            tid = seq_to_id.get(digest)
+            if tid is None:
+                tid = f"seam_seq_{digest[:16]}"
+                new_bp += len(s)
+            pending.append((digest, tid, s))
+        if total_bp + new_bp > SEAM_MAX_TOTAL_TARGET_BP:
+            capped = True
+            break
+        tids: list[str] = []
+        for digest, tid, s in pending:
+            if digest not in seq_to_id:
+                seq_to_id[digest] = tid
+                records.append((tid, s))
+                total_bp += len(s)
+            tids.append(tid)
+            if seam_id not in seq_id_to_seams[tid]:
+                seq_id_to_seams[tid].append(seam_id)
+        target_ids_by_seam[seam_id] = tuple(tids)
+
+    out_fasta.parent.mkdir(parents=True, exist_ok=True)
+    with out_fasta.open("w", encoding="utf-8", newline="") as handle:
+        for tid, seq in records:
+            handle.write(f">{tid}\n")
+            for pos in range(0, len(seq), 80):
+                handle.write(seq[pos : pos + 80] + "\n")
+    return target_ids_by_seam, dict(seq_id_to_seams), capped
+
+
+def parse_seam_paf(
+    paf_path: Path,
+    valid_targets: set[str],
+    seq_id_to_seams: Mapping[str, Sequence[str]],
+    *,
+    library_idx: int = 0,
+    max_hits_per_seam: int = SEAM_MAX_CANDIDATE_HITS,
+    min_al: int = 2 * SEAM_MIN_SPAN_ANCHOR_BP,
+    min_identity: float = 0.90,
+) -> tuple[list[ReadAlignment], dict[str, int]]:
+    """Parse PAF hits against the compact seam panel with independent per-seam caps."""
+    alignments: list[ReadAlignment] = []
+    counts_by_seam: dict[str, int] = defaultdict(int)
+    if not paf_path.is_file():
+        return alignments, counts_by_seam
+    with paf_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 12:
+                continue
+            target_id = parts[5]
+            if target_id not in valid_targets:
+                continue
+            try:
+                qlen, qs, qe = int(parts[1]), int(parts[2]), int(parts[3])
+                tlen, ts, te = int(parts[6]), int(parts[7]), int(parts[8])
+                nm, al, mq = int(parts[9]), int(parts[10]), int(parts[11])
+            except ValueError:
+                continue
+            if al < min_al or (nm / al if al > 0 else 0.0) < min_identity:
+                continue
+            seam_ids = seq_id_to_seams.get(target_id, ())
+            keep = False
+            for sid in seam_ids:
+                counts_by_seam[sid] += 1
+                if counts_by_seam[sid] <= max_hits_per_seam:
+                    keep = True
+            if keep:
+                alignments.append(
+                    ReadAlignment(
+                        read_id=parts[0],
+                        qlen=qlen,
+                        qs=qs,
+                        qe=qe,
+                        strand=parts[4],
+                        target_id=target_id,
+                        tlen=tlen,
+                        ts=ts,
+                        te=te,
+                        nm=nm,
+                        al=al,
+                        mq=mq,
+                        library_idx=library_idx,
+                    )
+                )
+    return alignments, dict(counts_by_seam)
+
+
+def score_seam_alignments(
+    seam_id: str,
+    targets: Sequence[str],
+    target_ids: Sequence[str],
+    alignments: Sequence[ReadAlignment],
+    *,
+    library_hashes: Sequence[str],
+    library_presets: Sequence[str],
+    assay_config: AssayConfig | None = None,
+    total_hits_override: int | None = None,
+    mapper_meta: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Score a hypothetical N-free switch seam against rival loci and parental controls."""
+    cfg = assay_config or AssayConfig()
+    dna = str(targets[0]).upper()
+    rivals = [str(s).upper() for s in targets[1:]]
+    primary_tid = target_ids[0]
+    rival_tids = set(target_ids[1:])
+    relevant_tids = {primary_tid, *rival_tids}
+
+    tlen = len(dna)
+    mid = tlen // 2
+    anchor = cfg.min_anchor_bp
+    span_anchor = SEAM_MIN_SPAN_ANCHOR_BP
+    ctrl_l = mid // 2
+    ctrl_r = mid + (tlen - mid) // 2
+    min_capable_len = 2 * span_anchor
+
+    by_read: dict[tuple[int, str], list[ReadAlignment]] = defaultdict(list)
+    relevant_count = 0
+    for aln in alignments:
+        if aln.target_id in relevant_tids:
+            relevant_count += 1
+            by_read[(aln.library_idx, aln.read_id)].append(aln)
+
+    total_hits = total_hits_override if total_hits_override is not None else relevant_count
+    breaker: str | None = "max_candidate_hits" if total_hits > SEAM_MAX_CANDIDATE_HITS else None
+
+    left_controls = 0
+    right_controls = 0
+    spans_by_lib: dict[int, set[str]] = defaultdict(set)
+    conflicting_spans = 0
+    ambiguous_spans = 0
+
+    for (lib_idx, read_id), group in sorted(by_read.items()):
+        preset = library_presets[lib_idx] if lib_idx < len(library_presets) else "map-hifi"
+        is_ont = preset == "map-ont"
+        min_id = cfg.ont_min_identity if is_ont else cfg.hifi_min_identity
+        min_span_id = cfg.ont_min_span_identity if is_ont else cfg.hifi_min_span_identity
+        comp_min_id = min(min_id, min_span_id)
+        span_max_clip = cfg.max_span_clip_fraction if is_ont else cfg.hifi_max_span_clip_fraction
+        control_slack = cfg.ont_edge_slack_bp if is_ont else cfg.edge_slack_bp
+        control_max_clip = max(cfg.max_clip_fraction, span_max_clip)
+
+        primary_hits = [h for h in group if h.target_id == primary_tid]
+        rival_hits = [h for h in group if h.target_id in rival_tids]
+        best_primary_nm = max((h.nm for h in primary_hits if h.identity >= comp_min_id), default=0)
+        best_rival_nm = max((h.nm for h in rival_hits if h.identity >= comp_min_id), default=0)
+
+        read_spanned = False
+        read_ambiguous = False
+        for h in primary_hits:
+            if (
+                h.identity >= min_span_id
+                and h.ts <= mid - span_anchor
+                and h.te >= mid + span_anchor
+                and _clip_ok(h, span_max_clip, cfg.edge_slack_bp)
+            ):
+                if best_rival_nm == 0 or h.nm >= best_rival_nm + SEAM_MIN_ADVANTAGE_BP:
+                    read_spanned = True
+                    break
+                if abs(h.nm - best_rival_nm) < SEAM_MIN_ADVANTAGE_BP:
+                    read_ambiguous = True
+        if read_spanned:
+            spans_by_lib[lib_idx].add(read_id)
+        elif read_ambiguous:
+            ambiguous_spans += 1
+
+        for r in rival_hits:
+            if (
+                r.identity >= min_span_id
+                and r.ts <= mid - span_anchor
+                and r.te >= mid + span_anchor
+                and _clip_ok(r, span_max_clip, cfg.edge_slack_bp)
+                and r.nm >= best_primary_nm
+            ):
+                conflicting_spans += 1
+                break
+
+        qlen = group[0].qlen
+        if qlen >= min_capable_len:
+            for h in primary_hits:
+                if (
+                    h.identity >= min_id
+                    and h.ts <= ctrl_l - anchor
+                    and h.te >= ctrl_l + anchor
+                    and _clip_ok(h, control_max_clip, control_slack)
+                ):
+                    left_controls += 1
+                    break
+            for h in primary_hits:
+                if (
+                    h.identity >= min_id
+                    and h.ts <= ctrl_r - anchor
+                    and h.te >= ctrl_r + anchor
+                    and _clip_ok(h, control_max_clip, control_slack)
+                ):
+                    right_controls += 1
+                    break
+
+    if breaker is None and max(left_controls, right_controls) > SEAM_MAX_CONTROL_DEPTH:
+        breaker = "excessive_control_depth"
+
+    same_library_spans = max((len(s) for s in spans_by_lib.values()), default=0)
+    powered = breaker is None and min(left_controls, right_controls) >= SEAM_MIN_CONTROLS_EACH
+    passed = powered and same_library_spans >= SEAM_MIN_SPAN_MOLECULES and conflicting_spans == 0
+
+    body: dict[str, object] = {
+        "schema": SEAM_SCHEMA,
+        "seam_id": seam_id,
+        "target_sha256": sha256_bytes(dna.encode("ascii")),
+        "rival_sha256s": [sha256_bytes(r.encode("ascii")) for r in rivals],
+        "target_bp": tlen,
+        "libraries": list(library_hashes),
+        "presets": list(library_presets),
+        "mapper": dict(mapper_meta or {}),
+        "thresholds": {
+            "min_controls_each": SEAM_MIN_CONTROLS_EACH,
+            "min_span_molecules": SEAM_MIN_SPAN_MOLECULES,
+            "min_span_anchor_bp": SEAM_MIN_SPAN_ANCHOR_BP,
+            "max_control_depth": SEAM_MAX_CONTROL_DEPTH,
+            "max_candidate_hits": SEAM_MAX_CANDIDATE_HITS,
+            "min_advantage_bp": SEAM_MIN_ADVANTAGE_BP,
+        },
+        "counts": {
+            "left_controls": left_controls,
+            "right_controls": right_controls,
+            "spanning_molecules": sum(len(s) for s in spans_by_lib.values()),
+            "same_library_spans": same_library_spans,
+            "spans_by_library": [len(spans_by_lib.get(i, ())) for i in range(len(library_hashes))],
+            "conflicting_spans": conflicting_spans,
+            "ambiguous_spans": ambiguous_spans,
+            "total_hits": total_hits,
+        },
+        "truncated": total_hits > relevant_count,
+        "saturated": total_hits > SEAM_MAX_CANDIDATE_HITS,
+        "breaker": breaker,
+        "powered": powered,
+        "passed": passed,
+    }
+    body["evidence_sha256"] = sha256_bytes(canonical_json(body).encode("utf-8"))
+    return body
+
+
+def seam_support(
+    seam_id: str,
+    targets: Sequence[str],
+    evidence: Mapping[str, object] | None,
+) -> int:
+    """Validate bound seam proof and return spanning molecule support (0 to abstain).
+
+    Missing optional evidence returns 0 cleanly. Malformed or altered bound evidence
+    raises ``Q0EvidenceError`` (fail-closed integrity error).
+    """
+    if evidence is None:
+        return 0
+    if not isinstance(evidence, Mapping):
+        raise Q0EvidenceError("seam proof must be a mapping")
+    if evidence.get("schema") != SEAM_SCHEMA or evidence.get("seam_id") != seam_id:
+        raise Q0EvidenceError("seam proof schema or identity mismatch")
+    if not targets:
+        raise Q0EvidenceError("seam targets cannot be empty")
+    dna = str(targets[0]).upper()
+    rivals = [str(r).upper() for r in targets[1:]]
+    if (
+        evidence.get("target_sha256") != sha256_bytes(dna.encode("ascii"))
+        or evidence.get("rival_sha256s") != [sha256_bytes(r.encode("ascii")) for r in rivals]
+        or evidence.get("target_bp") != len(dna)
+    ):
+        raise Q0EvidenceError("seam proof target binding mismatch")
+    expected_digest = evidence.get("evidence_sha256")
+    if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+        raise Q0EvidenceError("invalid seam proof evidence_sha256")
+    body = {k: v for k, v in evidence.items() if k != "evidence_sha256"}
+    if sha256_bytes(canonical_json(body).encode("utf-8")) != expected_digest:
+        raise Q0EvidenceError("seam proof digest mismatch (tampered evidence)")
+    libs = evidence.get("libraries")
+    presets = evidence.get("presets")
+    if (
+        not isinstance(libs, list)
+        or not libs
+        or not all(isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x) for x in libs)
+        or not isinstance(presets, list)
+        or len(presets) != len(libs)
+        or not all(p in {"map-hifi", "map-ont"} for p in presets)
+    ):
+        raise Q0EvidenceError("invalid seam proof library bindings")
+    thresholds = evidence.get("thresholds")
+    counts = evidence.get("counts")
+    if not isinstance(thresholds, Mapping) or not isinstance(counts, Mapping):
+        raise Q0EvidenceError("invalid seam proof thresholds or counts")
+    for key in ("left_controls", "right_controls", "spanning_molecules", "same_library_spans", "conflicting_spans", "ambiguous_spans", "total_hits"):
+        val = counts.get(key)
+        if type(val) is not int or val < 0:
+            raise Q0EvidenceError(f"invalid seam proof count: {key}")
+    if (
+        thresholds.get("min_controls_each", 0) < SEAM_MIN_CONTROLS_EACH
+        or thresholds.get("min_span_molecules", 0) < SEAM_MIN_SPAN_MOLECULES
+        or thresholds.get("min_span_anchor_bp", 0) < SEAM_MIN_SPAN_ANCHOR_BP
+        or thresholds.get("max_control_depth", SEAM_MAX_CONTROL_DEPTH + 1) > SEAM_MAX_CONTROL_DEPTH
+        or thresholds.get("max_candidate_hits", SEAM_MAX_CANDIDATE_HITS + 1) > SEAM_MAX_CANDIDATE_HITS
+    ):
+        raise Q0EvidenceError("weakened seam proof thresholds")
+    lc = counts["left_controls"]
+    rc = counts["right_controls"]
+    total_hits = counts["total_hits"]
+    same_lib = counts["same_library_spans"]
+    conflicts = counts["conflicting_spans"]
+    expected_breaker = (
+        "max_candidate_hits"
+        if total_hits > thresholds["max_candidate_hits"]
+        else ("excessive_control_depth" if max(lc, rc) > thresholds["max_control_depth"] else None)
+    )
+    expected_powered = expected_breaker is None and min(lc, rc) >= thresholds["min_controls_each"]
+    expected_passed = expected_powered and same_lib >= thresholds["min_span_molecules"] and conflicts == 0
+    if (
+        evidence.get("breaker") != expected_breaker
+        or evidence.get("powered") is not expected_powered
+        or evidence.get("passed") is not expected_passed
+    ):
+        raise Q0EvidenceError("inconsistent seam proof verdict")
+    return same_lib if expected_passed else 0
+
+
+def compact_assay_diagnostics(report: Mapping[str, object], *, max_items: int = 256) -> dict[str, object]:
+    """Extract a bounded, JSON-serializable summary of per-junction diagnostics for selection persistence."""
+    items = []
+    assessments = report.get("assessments") or ()
+    for entry in assessments[:max_items]:
+        cand = entry.get("candidate") or {}
+        assay = entry.get("assay") or {}
+        items.append(
+            {
+                "dataset": cand.get("dataset"),
+                "contig": cand.get("contig"),
+                "kind": cand.get("kind"),
+                "left_edge": cand.get("left_edge"),
+                "right_edge": cand.get("right_edge"),
+                "powered": assay.get("powered"),
+                "credible_spans": assay.get("credible_spans"),
+                "left_controls": assay.get("left_controls"),
+                "right_controls": assay.get("right_controls"),
+                "left_alternative": assay.get("left_alternative"),
+                "right_alternative": assay.get("right_alternative"),
+                "repeat_breaker_reason": assay.get("repeat_breaker_reason"),
+                "outward_control_rescued": assay.get("outward_control_rescued"),
+                "diagnostics": assay.get("diagnostics"),
+            }
+        )
+    return {
+        "schema": "cgat.q0_assay_diagnostics_summary.v1",
+        "candidate_count": int(report.get("candidate_count", 0)),
+        "proposed_count": int(report.get("proposed_count", 0)),
+        "skipped_count": int(report.get("skipped_count", 0)),
+        "truncated": len(assessments) > max_items,
+        "items": items,
+    }
+
+
 def run_local_read_assay(
     assessments: Sequence[OpposingAssessment],
     read_libraries: Sequence[Path],
@@ -4031,9 +4982,12 @@ def run_local_read_assay(
     minimap2_bin: str = "minimap2",
     samtools_bin: str = "samtools",
     min_read_len: int = 0,
+    seam_panel: Mapping[str, Sequence[str]] | None = None,
+    seam_results_out: dict[str, dict[str, object]] | None = None,
 ) -> list[AssayMetrics]:
     """Stage 3: Run concurrent single-pass streaming local minimap2 read assay for all candidates."""
-    if not assessments:
+    has_seams = bool(seam_panel)
+    if not assessments and not has_seams:
         return []
     if not read_libraries:
         raise Q0EvidenceError("local read assay requires at least one read library")
@@ -4056,14 +5010,27 @@ def run_local_read_assay(
 
     try:
         target_fasta = run_dir / "local_chimera_targets.fa"
-        specs = build_local_assay_targets(
-            assessments,
-            target_fasta,
-            fasta_paths=fasta_paths,
-            fai_paths=fai_paths,
-            sequences=sequences,
-            assay_config=cfg,
+        specs = (
+            build_local_assay_targets(
+                assessments,
+                target_fasta,
+                fasta_paths=fasta_paths,
+                fai_paths=fai_paths,
+                sequences=sequences,
+                assay_config=cfg,
+            )
+            if assessments
+            else []
         )
+
+        seam_fasta = run_dir / "local_seam_targets.fa"
+        seam_target_ids: dict[str, tuple[str, ...]] = {}
+        seam_seq_to_seams: dict[str, list[str]] = {}
+        if has_seams and seam_panel is not None:
+            seam_target_ids, seam_seq_to_seams, _seam_capped = build_seam_panel_targets(
+                seam_panel, seam_fasta
+            )
+        valid_seam_targets = set(seam_seq_to_seams)
 
         active_specs = [s for s in specs if s.pre_breaker_reason is None]
         valid_targets: set[str] = set()
@@ -4086,10 +5053,13 @@ def run_local_read_assay(
 
         all_alignments: list[ReadAlignment] = []
         total_hits_by_cand: dict[int, int] = defaultdict(int)
+        all_seam_alignments: list[ReadAlignment] = []
+        total_hits_by_seam: dict[str, int] = defaultdict(int)
         lib_hashes: list[str] = []
         min_span_len = 2 * min(cfg.min_anchor_bp, cfg.min_span_anchor_bp)
+        seam_min_al = 2 * SEAM_MIN_SPAN_ANCHOR_BP
 
-        if active_specs:
+        if active_specs or valid_seam_targets:
             total_threads = max(1, int(threads))
             workers = (
                 min(len(resolved_libs), max(1, total_threads // 2))
@@ -4107,13 +5077,15 @@ def run_local_read_assay(
                 lib_path: Path,
                 lib_preset: str,
                 lib_threads: int,
-            ) -> tuple[str, list[ReadAlignment], dict[int, int]]:
+            ) -> tuple[str, list[ReadAlignment], dict[int, int], list[ReadAlignment], dict[str, int]]:
                 out_paf = run_dir / f"assay_lib_{idx}.paf"
+                seam_paf = run_dir / f"seam_assay_lib_{idx}.paf"
                 is_ont = lib_preset == "map-ont"
                 if is_ont:
                     min_chain = max(40, min(200, int(0.2 * min_span_len)))
                     min_dp = max(40, min(400, int(0.4 * min_span_len)))
                     k_opt, w_opt, max_sec = None, None, 5
+                    seam_chain, seam_dp = 200, 400
                 elif min_span_len >= 1_000:
                     # Q30 HiFi reads (>=95% identity, >=1 kb span): -k 25 -w 25 -m 800 -s 800 -N 2
                     # gives ~2.7x faster exact -c alignment on repeat-rich genomes (e.g. maize LTRs)
@@ -4121,51 +5093,111 @@ def run_local_read_assay(
                     min_chain = 800
                     min_dp = 800
                     k_opt, w_opt, max_sec = 25, 25, 2
+                    seam_chain, seam_dp = 800, 800
                 else:
                     min_chain = max(40, min(400, int(0.4 * min_span_len)))
                     min_dp = max(40, min(600, int(0.6 * min_span_len)))
                     k_opt, w_opt, max_sec = None, None, 5
-                streamed_digest = stream_hash_and_align_library(
-                    lib_path,
-                    target_fasta,
-                    out_paf,
-                    preset=lib_preset,
-                    threads=lib_threads,
-                    memory_gb=per_worker_mem_gb,
-                    minimap2_bin=minimap2_bin,
-                    samtools_bin=samtools_bin,
-                    chunk_bytes=cfg.stream_chunk_bytes,
-                    queue_chunks=cfg.stream_queue_chunks,
-                    min_chain_score=min_chain,
-                    min_dp_score=min_dp,
-                    min_read_len=min_read_len,
-                    kmer_size=k_opt,
-                    window_size=w_opt,
-                    max_secondary=max_sec,
-                )
+                    seam_chain, seam_dp = 400, 600
+                if active_specs and valid_seam_targets:
+                    streamed_digest = stream_hash_and_align_library(
+                        lib_path,
+                        target_fasta,
+                        out_paf,
+                        preset=lib_preset,
+                        threads=lib_threads,
+                        memory_gb=per_worker_mem_gb,
+                        minimap2_bin=minimap2_bin,
+                        samtools_bin=samtools_bin,
+                        chunk_bytes=cfg.stream_chunk_bytes,
+                        queue_chunks=cfg.stream_queue_chunks,
+                        min_chain_score=min_chain,
+                        min_dp_score=min_dp,
+                        min_read_len=min_read_len,
+                        kmer_size=k_opt,
+                        window_size=w_opt,
+                        max_secondary=max_sec,
+                        secondary_target_fasta=seam_fasta,
+                        secondary_out_paf=seam_paf,
+                        secondary_min_chain_score=seam_chain,
+                        secondary_min_dp_score=seam_dp,
+                        secondary_max_secondary=5,
+                    )
+                elif active_specs:
+                    streamed_digest = stream_hash_and_align_library(
+                        lib_path,
+                        target_fasta,
+                        out_paf,
+                        preset=lib_preset,
+                        threads=lib_threads,
+                        memory_gb=per_worker_mem_gb,
+                        minimap2_bin=minimap2_bin,
+                        samtools_bin=samtools_bin,
+                        chunk_bytes=cfg.stream_chunk_bytes,
+                        queue_chunks=cfg.stream_queue_chunks,
+                        min_chain_score=min_chain,
+                        min_dp_score=min_dp,
+                        min_read_len=min_read_len,
+                        kmer_size=k_opt,
+                        window_size=w_opt,
+                        max_secondary=max_sec,
+                    )
+                else:
+                    streamed_digest = stream_hash_and_align_library(
+                        lib_path,
+                        seam_fasta,
+                        seam_paf,
+                        preset=lib_preset,
+                        threads=lib_threads,
+                        memory_gb=per_worker_mem_gb,
+                        minimap2_bin=minimap2_bin,
+                        samtools_bin=samtools_bin,
+                        chunk_bytes=cfg.stream_chunk_bytes,
+                        queue_chunks=cfg.stream_queue_chunks,
+                        min_chain_score=seam_chain,
+                        min_dp_score=seam_dp,
+                        min_read_len=min_read_len,
+                        max_secondary=5,
+                    )
                 expected = library_hashes.get(lib_path) if library_hashes else None
                 if expected is not None and expected != streamed_digest:
                     raise Q0EvidenceError(f"read library changed during streaming assay: {lib_path}")
-                lib_alns, lib_counts = parse_assay_paf(
-                    out_paf,
-                    valid_targets,
-                    library_idx=idx,
-                    max_hits_per_candidate=cfg.max_candidate_hits,
-                    specs_by_target=specs_by_target,
-                    is_ont=is_ont,
-                    min_al=min_span_len,
-                    min_identity=(
-                        min(cfg.ont_min_identity, cfg.ont_min_span_identity)
-                        if is_ont
-                        else min(cfg.hifi_min_identity, cfg.hifi_min_span_identity)
-                    ),
-                    assay_config=cfg,
+                min_id_floor = (
+                    min(cfg.ont_min_identity, cfg.ont_min_span_identity)
+                    if is_ont
+                    else min(cfg.hifi_min_identity, cfg.hifi_min_span_identity)
                 )
-                return streamed_digest, lib_alns, lib_counts
+                if active_specs:
+                    lib_alns, lib_counts = parse_assay_paf(
+                        out_paf,
+                        valid_targets,
+                        library_idx=idx,
+                        max_hits_per_candidate=cfg.max_candidate_hits,
+                        specs_by_target=specs_by_target,
+                        is_ont=is_ont,
+                        min_al=min_span_len,
+                        min_identity=min_id_floor,
+                        assay_config=cfg,
+                    )
+                else:
+                    lib_alns, lib_counts = [], {}
+                if valid_seam_targets:
+                    s_alns, s_counts = parse_seam_paf(
+                        seam_paf,
+                        valid_seam_targets,
+                        seam_seq_to_seams,
+                        library_idx=idx,
+                        max_hits_per_seam=SEAM_MAX_CANDIDATE_HITS,
+                        min_al=seam_min_al,
+                        min_identity=min_id_floor,
+                    )
+                else:
+                    s_alns, s_counts = [], {}
+                return streamed_digest, lib_alns, lib_counts, s_alns, s_counts
 
-            ordered_results: list[tuple[str, list[ReadAlignment], dict[int, int]] | None] = [
-                None
-            ] * len(resolved_libs)
+            ordered_results: list[
+                tuple[str, list[ReadAlignment], dict[int, int], list[ReadAlignment], dict[str, int]] | None
+            ] = [None] * len(resolved_libs)
 
             if workers == 1:
                 for idx, (lib_path, lib_preset) in enumerate(zip(resolved_libs, lib_presets)):
@@ -4189,17 +5221,35 @@ def run_local_read_assay(
 
             for entry in ordered_results:
                 assert entry is not None
-                streamed_digest, lib_alns, lib_counts = entry
+                streamed_digest, lib_alns, lib_counts, s_alns, s_counts = entry
                 lib_hashes.append(streamed_digest)
                 all_alignments.extend(lib_alns)
                 for cand_idx, count in lib_counts.items():
                     total_hits_by_cand[cand_idx] += count
+                all_seam_alignments.extend(s_alns)
+                for sid, count in s_counts.items():
+                    total_hits_by_seam[sid] += count
         else:
             for lib_path in resolved_libs:
                 digest = library_hashes.get(lib_path) if library_hashes else None
                 if digest is None:
                     digest = fast_file_identity(lib_path)
                 lib_hashes.append(digest)
+
+        if seam_results_out is not None and seam_panel is not None:
+            mapper_meta = {"tool": "minimap2", "max_secondary": 5}
+            for sid, tids in seam_target_ids.items():
+                seam_results_out[sid] = score_seam_alignments(
+                    sid,
+                    seam_panel[sid],
+                    tids,
+                    all_seam_alignments,
+                    library_hashes=lib_hashes,
+                    library_presets=lib_presets,
+                    assay_config=cfg,
+                    total_hits_override=total_hits_by_seam.get(sid, 0),
+                    mapper_meta=mapper_meta,
+                )
 
         return [
             score_junction_alignments(
@@ -4510,6 +5560,7 @@ def generate_q0_breakpoints_certificate(
     minimap2_bin: str | None = None,
     samtools_bin: str = "samtools",
     ont_reads: Sequence[Path] = (),
+    seam_panel: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[dict[str, object] | None, dict[str, object]]:
     """Run Stages 1-3 end-to-end and return ``(certificate_doc_or_None, report_dict)``.
 
@@ -4560,7 +5611,8 @@ def generate_q0_breakpoints_certificate(
         else all_assessments
     )
 
-    if short_circuit_no_opposing and not selected:
+    has_seams = bool(seam_panel)
+    if short_circuit_no_opposing and not selected and not has_seams:
         report = {
             "schema": "cgat.q0_chimera_assay_report.v1",
             "server_dir": str(server_dir),
@@ -4573,6 +5625,7 @@ def generate_q0_breakpoints_certificate(
             "skipped": [asdict(s) for s in stage12["skipped"]],
             "assessments": [],
             "review_diagnostics": [],
+            "seam_assays": {},
         }
         return None, report
 
@@ -4589,7 +5642,7 @@ def generate_q0_breakpoints_certificate(
     )
 
     resolved_mm2 = resolve_minimap2(server_dir, explicit=minimap2_bin, paf_paths=pafs)
-    if selected and not resolved_mm2:
+    if (selected or has_seams) and not resolved_mm2:
         raise Q0EvidenceError("minimap2 executable not found")
 
     direct_ont_set = (
@@ -4607,7 +5660,8 @@ def generate_q0_breakpoints_certificate(
     )
     hifi_indices = [i for i in range(len(selected)) if i not in direct_ont_set] if read_libraries else []
     assays_opt: list[AssayMetrics | None] = [None] * len(selected)
-    if hifi_indices:
+    seam_assays: dict[str, dict[str, object]] = {}
+    if read_libraries and (hifi_indices or has_seams):
         hifi_assays = run_local_read_assay(
             [selected[i] for i in hifi_indices],
             read_libraries,
@@ -4622,9 +5676,30 @@ def generate_q0_breakpoints_certificate(
             assay_config=acfg,
             minimap2_bin=resolved_mm2 or "minimap2",
             samtools_bin=samtools_bin,
+            seam_panel=seam_panel if has_seams else None,
+            seam_results_out=seam_assays if has_seams else None,
         )
         for orig_idx, hifi_metrics in zip(hifi_indices, hifi_assays):
             assays_opt[orig_idx] = hifi_metrics
+    elif (not read_libraries) and ont_reads and has_seams and not selected:
+        # ONT-only explicit routing for switch-seam targets; never label ONT as HiFi.
+        run_local_read_assay(
+            [],
+            ont_reads,
+            fasta_paths=fa_paths,
+            fai_paths=fai_map,
+            sequences=sequences,
+            library_hashes=library_hashes,
+            preset="map-ont",
+            threads=threads,
+            memory_gb=memory_gb,
+            work_dir=work_dir,
+            assay_config=acfg,
+            minimap2_bin=resolved_mm2 or "minimap2",
+            samtools_bin=samtools_bin,
+            seam_panel=seam_panel,
+            seam_results_out=seam_assays,
+        )
 
     if selected and ont_reads:
         ont_fallback_indices = [
@@ -4720,6 +5795,24 @@ def generate_q0_breakpoints_certificate(
                     )
                 elif ont_metrics.powered:
                     assays_opt[orig_idx] = ont_metrics
+    if not selected:
+        report = {
+            "schema": "cgat.q0_chimera_assay_report.v1",
+            "server_dir": str(server_dir),
+            "dataset_methods": stage12["dataset_methods"],
+            "candidate_count": len(all_assessments),
+            "proposed_count": 0,
+            "short_circuited": False,
+            "skipped_count": len(stage12["skipped"]),
+            "admitted_contigs": {},
+            "skipped": [asdict(s) for s in stage12["skipped"]],
+            "assessments": [],
+            "review_diagnostics": [],
+            "seam_assays": seam_assays,
+        }
+        report["assay_diagnostics"] = compact_assay_diagnostics(report)
+        return None, report
+
     assays = [m for m in assays_opt if m is not None]
     cert = build_breakpoint_certificate(
         selected,
@@ -4765,7 +5858,9 @@ def generate_q0_breakpoints_certificate(
             for a, m in zip(selected, assays)
         ],
         "review_diagnostics": review_diags,
+        "seam_assays": seam_assays,
     }
+    report["assay_diagnostics"] = compact_assay_diagnostics(report)
     return cert, report
 
 

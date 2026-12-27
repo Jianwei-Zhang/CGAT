@@ -41,7 +41,7 @@ except ModuleNotFoundError:
 from .common import (CHR_ASSIGNMENT_FIELDS, DONOR_MEMBER_FIELDS, EVIDENCE_FIELDS, Q_SEGMENT_FIELDS, canonical_json, read_tsv,
                      reverse_complement, sha256_bytes, sha256_file, stable_id, write_tsv)
 from .q0_backbone_prepare import Backbone
-from .q0_breakpoints import CONSTRUCTION, SELECTOR, crosses, review, require, validate_arm_index
+from .q0_breakpoints import HYBRID_CONSTRUCTION, HYBRID_SELECTOR, CONSTRUCTION, SELECTOR, crosses, review, require, validate_arm_index
 from .q0_preparation import artifact_path
 from .q0_sources import Interval, Q0EvidenceError, SourceKey, merged_intervals, split_source, subtract_intervals
 from .source_store import open_sources, LazySequence
@@ -54,11 +54,12 @@ FREEZE = "metadata/grt_q0_freeze.json"
 SELECTION_SCHEMA = "lgz_q0_selection_artifact_v1"
 LEGACY_FREEZE = "lgz_q0_donor_freeze_v2"
 FREEZE_SCHEMA = "lgz_q0_donor_freeze_v3"
-FREEZE_SCHEMAS = {LEGACY_FREEZE, FREEZE_SCHEMA}
+HYBRID_FREEZE = "lgz_q0_donor_freeze_v4"
+FREEZE_SCHEMAS = {LEGACY_FREEZE, FREEZE_SCHEMA, HYBRID_FREEZE}
 
 
 # Frozen protocol ID from the last byte-identical producer. Bump only for semantic changes.
-Q0_PUBLICATION_VERSION = 'q0-publication-72f300e290c1dca333e78e4a'
+Q0_PUBLICATION_VERSION = 'q0-publication-hybrid-span-v4'
 
 
 def publication_identity():
@@ -115,10 +116,39 @@ def source_profile(key, sequence):
     return True, index.sequence_sha256, tuple(part.interval for part in index.segments)
 
 
-def unoccupied(informative, occupied, cuts=None):
+def donor_exclusions(decisions):
+    """The entire unverified remainder, including the buffered suspect, stays quarantined."""
+    masks = {}
+    for trim in decisions.get('placement_trims', ()):
+        parent, kept = (Interval(**trim[k]) for k in ('parent_domain', 'trimmed_domain'))
+        masks[trim['dataset'], trim['contig']] = tuple(subtract_intervals(parent, [kept]))
+    return masks
+
+
+def _check_versions(frozen, decisions):
+    schema = frozen['schema']
+    if schema == LEGACY_FREEZE:
+        require(decisions['schema'] in {'lgz_q0_dataset_backbone_v1','lgz_q0_construction_v1'},
+                'unknown historical construction')
+    else:
+        expected = (HYBRID_CONSTRUCTION, HYBRID_SELECTOR) if schema == HYBRID_FREEZE else (CONSTRUCTION, SELECTOR)
+        require(decisions['schema'] == expected[0], 'freeze/selector schema mismatch')
+        require(decisions['selector_identity'] == expected[1], 'wrong selector identity')
+    if schema != HYBRID_FREEZE:
+        require(not any(k in decisions for k in ('placement_trims', 'hybrid_policy')) and
+                not any('donor_exclusions' in row for row in frozen['sources']), 'unversioned donor exclusions')
+    masks = donor_exclusions(decisions)
+    for row in frozen['sources']:
+        key = row['source']['dataset'], row['source']['contig']
+        require(canonical_json(row.get('donor_exclusions', [])) == canonical_json([asdict(i) for i in masks.get(key, ())]),
+                'freeze donor exclusions changed')
+    return schema != LEGACY_FREEZE
+
+
+def unoccupied(informative, occupied, cuts=None, exclusions=None):
     available = {}
     for key, spans in informative.items():
-        pieces = [i for part in spans for i in subtract_intervals(part, occupied.get(SourceKey(*key), ()))]
+        pieces = [i for part in spans for i in subtract_intervals(part, (*occupied.get(SourceKey(*key), ()), *(exclusions or {}).get(key, ())))]
         for lo,hi in (cuts or {}).get(key, ()):
             pieces = [part for i in pieces for part in (
                 (i,) if not crosses(i.start,i.end,[(lo,hi)]) else
@@ -262,7 +292,9 @@ def freeze_manifest(
 ):
     occupied = source_occupancy(construction)
     cuts = cut_map(construction.decisions)
-    source_rows = [{"forbidden_edges": [list(pair) for pair in cuts.get(key, ())],"source": asdict(SourceKey(*key)), "length": len(sequence),
+    masks = donor_exclusions(construction.decisions)
+    source_rows = [{**({'donor_exclusions': [asdict(i) for i in masks[key]]} if key in masks else {}),
+                    "forbidden_edges": [list(pair) for pair in cuts.get(key, ())],"source": asdict(SourceKey(*key)), "length": len(sequence),
                     "sequence_sha256": digests[key],
                     "occupied": [asdict(i) for i in occupied.get(SourceKey(*key), ())],
                     "available": [asdict(i) for i in available[key]],
@@ -281,7 +313,7 @@ def freeze_manifest(
                        "metadata/grt_donor_sets.tsv", "metadata/grt_donor_members.tsv", "metadata/grt_donor_fragments.tsv",
                        "metadata/grt_contig_quality.tsv", "metadata/grt_telomere_rules.tsv"]
     immutable_paths.extend(row[field] for row in donor_sets for field in ("fasta_relpath", "manifest_relpath"))
-    payload = {"schema": FREEZE_SCHEMA, "package_schema_version": PACKAGE_SCHEMA_VERSION,
+    payload = {"schema": HYBRID_FREEZE if construction.decisions["schema"] == HYBRID_CONSTRUCTION else FREEZE_SCHEMA, "package_schema_version": PACKAGE_SCHEMA_VERSION,
                "scope": "q0_donor_freeze", "publication_identity": publication_identity(),
                "selection": SELECTION, "selection_sha256": _resolve_sha256(workspace_join(stage_root, SELECTION), precomputed_hashes),
                "q0_rows_sha256": row_hash(read_tsv(workspace_join(stage_root, "metadata/grt_q_segments.tsv"), Q_SEGMENT_FIELDS), Q_SEGMENT_FIELDS),
@@ -352,11 +384,10 @@ def _try_fast_validate_published_q0(root: Path, frozen: dict, resolve, load) -> 
         if envelope.get("schema") != SELECTION_SCHEMA:
             return False
         decisions = envelope["construction"]
-        current = frozen["schema"] == FREEZE_SCHEMA
-        if current != (decisions["schema"] == CONSTRUCTION):
-            return False
-        if current and decisions["selector_identity"] != SELECTOR:
-            return False
+        _check_versions(frozen, decisions)
+        if frozen['schema'] == HYBRID_FREEZE:
+            if cp.get('fingerprint_payload', {}).get('hybrid_decision_sha256') != sha256_bytes(canonical_json(decisions).encode()):
+                return False
         raw_evidence = {record.get("artifact") or record.get("catalog") for record in decisions["evidence"].values()}
         raw_evidence.discard(None)
         if set(envelope["artifact_hashes"]) != raw_evidence:
@@ -488,12 +519,7 @@ def validate_prepared_q0(
     if envelope.get("schema") != SELECTION_SCHEMA or frozen["selection"] != SELECTION or sha256_file(resolve(SELECTION)) != frozen["selection_sha256"]:
         raise Q0EvidenceError("invalid q0 selection artifact identity")
     decisions = envelope["construction"]
-    current = frozen['schema']==FREEZE_SCHEMA
-    require(current == (decisions['schema']==CONSTRUCTION), 'freeze/selector schema mismatch')
-    if not current:
-        require(decisions['schema'] in {'lgz_q0_dataset_backbone_v1','lgz_q0_construction_v1'}, 'unknown historical construction')
-    if current:
-        require(decisions['selector_identity']==SELECTOR, 'wrong selector identity')
+    current = _check_versions(frozen, decisions)
     if expected is not None and canonical_json(decisions) != canonical_json(expected.decisions):
         raise Q0EvidenceError("serialized q0 decision differs from the actual selection")
     raw_evidence = {record.get("artifact") or record.get("catalog") for record in decisions["evidence"].values()}
@@ -575,12 +601,14 @@ def validate_prepared_q0(
                     ):
                         raise Q0EvidenceError("invalid or repeated original q0 N interval")
                     actual_occupied[source].append(interval)
+        masks = donor_exclusions(decisions)
         if current:
             published = source_occupancy(Backbone({}, decisions))
             require(published == {k: merged_intervals(v) for k, v in actual_occupied.items()}, "selection occupancy differs from paths")
             for key, intervals in actual_occupied.items():
                 require(not any(crosses(i.start, i.end, cuts.get((key.dataset, key.contig), ())) for i in intervals), "occupied forbidden junction")
-        available = unoccupied(informative, actual_occupied, cuts)
+                require(not any(i.intersection(m) for i in intervals for m in masks.get((key.dataset, key.contig), ())), "occupied excluded donor interval")
+        available = unoccupied(informative, actual_occupied, cuts, masks)
         for source, row in by_source.items():
             if (
                 row["occupied"] != [asdict(i) for i in merged_intervals(actual_occupied[source])]
@@ -655,6 +683,27 @@ def validate_prepared_q0(
         validate_arm_index(decisions,cuts,{k:len(v) for k,v in sources.items()},resolve)
         for key,row in by_source.items():
             require(row['forbidden_edges']==[list(z) for z in cuts.get((key.dataset,key.contig),())], 'freeze fences changed')
+    if frozen['schema'] == HYBRID_FREEZE:
+        from .q0_backbone_prepare import build_backbone
+        roles = read_tsv(resolve('metadata/grt_contig_roles.tsv'))
+        eligible = {(r['dataset_name'], r['contig_name']) for r in roles
+                    if r['q_rejection_reason'] not in {'invalid_sequence', 'failed_reads_qc'}}
+        order = [recipe['primary_dataset'], *json.loads(recipe['support_datasets_json'])]
+        require(order == decisions['dataset_order'], 'changed hybrid dataset order')
+        pafs = {ds: resolve(decisions['evidence'][ds]['artifact']) for ds in order}
+        reference = read_tsv(resolve('metadata/reference.tsv'))[0]
+        refs = open_sources([('ref', resolve(reference['fasta_relpath']), None)])
+        ref_lengths = {name: len(refs[ds, name]) for ds, name in refs}
+        policy = decisions['hybrid_policy']
+        require(policy['fasta_hashes'] == {ds: sha256_file(resolve(path)) for ds, path in expected_fastas.items()},
+                'changed hybrid source identity')
+        rebuilt = build_backbone(source_root, ref_lengths, pafs, sources, eligible, informative,
+                                 cuts=cuts, reviews=reviews, certificate=cert, hybrid=policy, replay=True)
+        # Numbered layouts may change relative spellings, never their verified roles.
+        rebuilt.decisions['evidence'] = decisions['evidence']
+        if 'assay_diagnostics' in decisions:
+            rebuilt.decisions['assay_diagnostics'] = decisions['assay_diagnostics']
+        require(canonical_json(rebuilt.decisions) == canonical_json(decisions), 'hybrid selection replay mismatch')
     assignments = read_tsv(resolve("metadata/chr_assignments.tsv"), CHR_ASSIGNMENT_FIELDS)
     rows = [row for row in read_tsv(resolve("metadata/grt_q_segments.tsv"), Q_SEGMENT_FIELDS) if row["q_version"] == "q0"]
     if rows != q0_rows(decisions, assignments) or row_hash(rows, Q_SEGMENT_FIELDS) != frozen["q0_rows_sha256"]:
@@ -705,12 +754,14 @@ def validate_prepared_q0(
                 actual_occupied[source].append(interval)
     if positions != {chrom: len(seq) for (_, chrom), seq in published_q.items()}:
         raise Q0EvidenceError("q0 cannot be reconstructed from selected original sources")
+    masks = donor_exclusions(decisions)
     if current:
         published = source_occupancy(Backbone({}, decisions))
         require(published=={k:merged_intervals(v) for k,v in actual_occupied.items()}, 'selection occupancy differs from paths')
         for key, intervals in actual_occupied.items():
             require(not any(crosses(i.start,i.end,cuts.get((key.dataset,key.contig),())) for i in intervals), 'occupied forbidden junction')
-    available = unoccupied(informative, actual_occupied, cuts)
+            require(not any(i.intersection(m) for i in intervals for m in masks.get((key.dataset,key.contig),())), 'occupied excluded donor interval')
+    available = unoccupied(informative, actual_occupied, cuts, masks)
     for source, row in by_source.items():
         key = (source.dataset, source.contig)
         if row.get("informative_intervals") != [asdict(i) for i in informative[key]]:
