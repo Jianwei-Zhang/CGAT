@@ -4910,19 +4910,10 @@ def run_local_read_assay(
                 seam_paf = run_dir / f"seam_assay_lib_{idx}.paf"
                 is_ont = lib_preset == "map-ont"
                 if is_ont:
-                    if min_span_len >= 1_000:
-                        # Wide-bracket / production ONT (>=85% identity, >=1 kb span): -k 19 -w 19
-                        # -m 600 -s 600 -N 2 avoids repetitive seed explosion while keeping exact -c
-                        # alignment and primary + top-2 secondary (junc/altL/altR) competition.
-                        min_chain = 600
-                        min_dp = 600
-                        k_opt, w_opt, max_sec = 19, 19, 2
-                        seam_chain, seam_dp = 600, 600
-                    else:
-                        min_chain = max(40, min(200, int(0.2 * min_span_len)))
-                        min_dp = max(40, min(400, int(0.4 * min_span_len)))
-                        k_opt, w_opt, max_sec = None, None, 5
-                        seam_chain, seam_dp = 200, 400
+                    min_chain = max(40, min(200, int(0.2 * min_span_len)))
+                    min_dp = max(40, min(400, int(0.4 * min_span_len)))
+                    k_opt, w_opt, max_sec = None, None, 5
+                    seam_chain, seam_dp = 200, 400
                 elif min_span_len >= 1_000:
                     # Q30 HiFi reads (>=95% identity, >=1 kb span): -k 25 -w 25 -m 800 -s 800 -N 2
                     # gives ~2.7x faster exact -c alignment on repeat-rich genomes (e.g. maize LTRs)

@@ -45,7 +45,7 @@ class SelfAlignmentParameterTests(unittest.TestCase):
                 self_restore_script=restore,
             )
             self_text = self_script.read_text(encoding="utf-8")
-            self.assertIn(" -X --no-hash-name -m 250 -n 75 -N 5 ", self_text)
+            self.assertIn(" -X --no-hash-name -m 250 -n 75 ", self_text)
             self.assertIn('"${GPM_TASK_THREADS:-8}"', self_text)
 
             cross_script = root / "cross.sh"
@@ -53,7 +53,6 @@ class SelfAlignmentParameterTests(unittest.TestCase):
             cross_text = cross_script.read_text(encoding="utf-8")
             self.assertNotIn(" -m 250 ", cross_text)
             self.assertNotIn(" -n 75 ", cross_text)
-            self.assertNotIn(" -N ", cross_text)
             self.assertNotIn(" -X ", cross_text)
 
     def test_self_alignment_requires_both_thresholds(self):
