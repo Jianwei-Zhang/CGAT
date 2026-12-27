@@ -81,15 +81,17 @@ def _check_archived_decisions(root, checkpoint, published):
                 _check_decision(checkpoint, json.loads(line))
 
 
-def validate_step2_receipt(root, checkpoint, published=None):
+def validate_step2_receipt(root, checkpoint, published=None, *, require_current=True):
     _require(checkpoint.get("stage") == "step2" and checkpoint.get("status") == "success", "invalid Step2 checkpoint")
-    _require_current(checkpoint)
+    if require_current:
+        _require_current(checkpoint)
     _check_archived_decisions(root, checkpoint, published)
 
 
-def checked_candidates(root, checkpoint, published=None):
+def checked_candidates(root, checkpoint, published=None, *, require_current=True):
     """Yield verified rows. Exhaust to check for missing winners; later edits may supersede them."""
-    _require_current(checkpoint)
+    if require_current:
+        _require_current(checkpoint)
     try:
         emitters, by_evidence, matched = {}, {}, set()
         with _sealed(root, checkpoint, "events.jsonl").open(encoding="utf-8") as stream:
@@ -144,18 +146,19 @@ def checked_candidates(root, checkpoint, published=None):
         fail("INVALID_REPAIR_AUTHORITY", f"invalid Step1 applied-candidate ledger: {exc}")
 
 
-def validate_step1_ledger(root, checkpoint, published=None, *, required=False):
+def validate_step1_ledger(root, checkpoint, published=None, *, required=False, require_current=True):
     _require(isinstance(checkpoint, dict) and checkpoint.get("stage") == "step1"
              and checkpoint.get("status") == "success", "invalid Step1 checkpoint")
     payload = checkpoint.get("fingerprint_payload", {})
     _require(isinstance(payload, dict), "invalid Step1 fingerprint payload")
-    _require_current(checkpoint)
+    if require_current:
+        _require_current(checkpoint)
     # Older non-repair profiles have no candidate ledger. Never skip an applied
     # edit, a current repair receipt, or a declared assignment/backlink policy.
     if (required or "assignment_policy" in payload or "applied_candidate_backlink_version" in payload
             or any(_emitter(e) for e in published or ())
             or workspace_join(root, "grt/evidence/step1/candidates.tsv").is_file()):
-        for _ in checked_candidates(root, checkpoint, published):
+        for _ in checked_candidates(root, checkpoint, published, require_current=require_current):
             pass
     else:
         _check_archived_decisions(root, checkpoint, published)

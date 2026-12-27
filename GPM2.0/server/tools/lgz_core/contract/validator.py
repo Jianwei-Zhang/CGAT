@@ -1448,7 +1448,8 @@ def _validate_contract(bundle_root, schema_path, publication):
     if current and q0_freeze:
         try:
             validate_repair_policy(
-                bundle_root, stage_rows, q0_freeze, tables, sources, reference_records, events, evidence, q_fasta_cache
+                bundle_root, stage_rows, q0_freeze, tables, sources, reference_records, events, evidence, q_fasta_cache,
+                publication=publication,
             )
         except (OSError, ValueError, KeyError, TypeError, IndexError, SystemExit) as exc:
             fail("INVALID_REPAIR_AUTHORITY", f"invalid repair authority: {exc}")
@@ -1556,7 +1557,7 @@ def validate_reference_locality(root, cps, prepare, lengths, refs, frozen, artif
     return locality
 
 
-def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, evidence, q_records):
+def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, evidence, q_records, *, publication=False):
     """Replay new repair authority only when the producer declared it."""
     from ..donor_assignment_policy import (
         AssignmentPolicy, LocusAssignmentPolicy, LocusEvidence, SNAPSHOT, SCOPE_POLICY, assess_donor, assess_donor_v2,
@@ -1581,13 +1582,13 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
         for s in stages
         if s["stage"] in ("donor_freeze", "step1", "step2", "step3")
     }
-    validate_step2_receipt(root, cps["step2"], events.values())
+    validate_step2_receipt(root, cps["step2"], events.values(), require_current=publication)
     from .fast import validate_refill_storage
     archives = validate_refill_storage(root, cps["step2"], events.values())
     prepare = cps["donor_freeze"].get("fingerprint_payload", {})
     binding = prepare.get("assignment_policy")
     if binding is None and not cps["step1"].get("fingerprint_payload", {}).get("assignment_policy"):
-        validate_step1_ledger(root, cps["step1"], events.values())
+        validate_step1_ledger(root, cps["step1"], events.values(), require_current=publication)
         require(
             not workspace_join(root, SNAPSHOT).exists()
             and not any(e.get("reason") == DOVETAIL for e in events.values()),
