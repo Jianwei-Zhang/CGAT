@@ -182,6 +182,16 @@ def assess_donor_v2(profile, locality, *, target_chr, role, anchor_proof=None):
     return decision
 
 
+def screen_proof_free_addition(decision, locus, candidate, role):
+    """A target assignment or contiguous locality core can span unsupported bases."""
+    from .splice_proof import insert_screen
+
+    if (role == 'addition' and decision.status == 'allowed' and candidate.get('source_start')
+            and candidate.get('source_end') and insert_screen(locus, candidate) is None):
+        return Decision('rejected', 5, 'exclusive_foreign_insert')
+    return decision
+
+
 class AssignmentPolicy:
     name = POLICY
 
@@ -230,6 +240,8 @@ class AssignmentPolicy:
         ):
             proof = self.locus.prove(candidate, role, self.paths)
             decision = assess_donor(profile, target_chr=target, role=role, anchor_proof=proof)
+        if not preliminary and self.locus and not candidate.get('assignment_anchor_proof'):
+            decision = screen_proof_free_addition(decision, self.locus, candidate, role)
         candidate["assignment_decision"] = dict(
             **self.binding,
             role=role,
@@ -270,6 +282,9 @@ class AssignmentPolicy:
         audit = json.loads(workspace_join(root, f"grt/evidence/{stage}/assignment_decisions.json").read_bytes())
         used = set()
         for c in audit:
+            # Proof-free additions now depend on their sealed native rows too.
+            if c['assignment_decision']['role'] == 'addition' and c.get('source_start') and c.get('source_end'):
+                used.add(c['source_dataset'])
             if p := c.get("assignment_anchor_proof"):
                 for flank in p["flanks"]:
                     placements = flank['placements'] if p['schema'].endswith('_v2') else flank
@@ -371,6 +386,8 @@ class LocusAssignmentPolicy(AssignmentPolicy):
         if not preliminary and self.locus and decision.reason in PROOF_REASONS_V2:
             proof = self.locus.prove(candidate, role, self.paths)
             decision = assess_donor_v2(profile, local, target_chr=target, role=role, anchor_proof=proof)
+        if not preliminary and self.locus and not candidate.get('assignment_anchor_proof'):
+            decision = screen_proof_free_addition(decision, self.locus, candidate, role)
         candidate["assignment_decision"] = dict(
             **self.binding,
             role=role,

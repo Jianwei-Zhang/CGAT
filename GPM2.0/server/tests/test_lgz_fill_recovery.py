@@ -85,7 +85,8 @@ class Splices(unittest.TestCase):
                 self.assertEqual(reasons,['empty_or_overlapping_donor_interval'])
 
     def test_known_historical_pins_are_not_current(self):
-        from server.tools.lgz_core.contract.step1_ledger import historical_splice_policy, current_decision_policy
+        from server.tools.lgz_core.contract.step1_ledger import (historical_splice_policy, current_decision_policy,
+                                                                previous_decision_policy)
         from server.tests.test_run_outer_checkpoints import OuterCheckpointTests
         from server.tools.lgz_core.repair_common import LEGACY_PATCH_CUT_POLICY
         old = dict(validation_parameters=dict(cut_policy=LEGACY_PATCH_CUT_POLICY),
@@ -99,10 +100,12 @@ class Splices(unittest.TestCase):
             options = payload[key]
             self.assertTrue(current_decision_policy(stage,payload))
             self.assertFalse(historical_splice_policy(stage,{'fingerprint_payload':payload}))
-            options['source_structural_support'] = dict(options['source_structural_support'],
-                                                        decision_policy='repair_decisions_v18')
-            self.assertTrue(historical_splice_policy(stage,{'fingerprint_payload':payload}))
-            self.assertFalse(current_decision_policy(stage,payload))
+            for version in (18,19):
+                options['source_structural_support'] = dict(options['source_structural_support'],
+                                                            decision_policy=f'repair_decisions_v{version}')
+                self.assertTrue(historical_splice_policy(stage,{'fingerprint_payload':payload}))
+                self.assertFalse(current_decision_policy(stage,payload))
+                self.assertEqual(previous_decision_policy(stage,payload,require_exact_screen=True),version == 19)
 
     def test_local_duplicate_cannot_bypass_unique_q0_stub(self):
         # A single donor hit cannot discriminate two nearby working copies.
@@ -114,22 +117,23 @@ class Splices(unittest.TestCase):
         self.assertFalse(rows)
         self.assertEqual(reasons,['refill_ambiguous_rival_locus'])
 
-    def test_v18_chromosome_alignment_receipt_is_still_reusable(self):
+    def test_previous_chromosome_alignment_receipts_are_still_reusable(self):
         from server.tests.test_run_outer_checkpoints import OuterCheckpointTests, OuterCheckpointManager, REPAIR_POLICY
         fixture = OuterCheckpointTests()
         with tempfile.TemporaryDirectory() as tmp:
             root,tools = fixture.make_server(Path(tmp))
             with patch.dict('os.environ',fixture.path_environment(tools)):
                 unit,cmd = 'chr:Chr1','runs/chr_Chr1/command.sh'
-                with patch.dict(REPAIR_POLICY,decision_policy='repair_decisions_v18'):
-                    old = OuterCheckpointManager(root)
-                    receipt = old.prepare(unit,cmd)
-                    old.commit(receipt)
-                current = OuterCheckpointManager(root)
-                prepared = current.prepare(unit,cmd)
-                self.assertEqual(receipt.input_fingerprint,prepared.input_fingerprint)
-                self.assertTrue(current.fast_validate(unit)[0])
-                self.assertTrue(current.validate(prepared)[0])
+                for version in (18,19):
+                    with patch.dict(REPAIR_POLICY,decision_policy=f'repair_decisions_v{version}'):
+                        old = OuterCheckpointManager(root)
+                        receipt = old.prepare(unit,cmd)
+                        old.commit(receipt)
+                    current = OuterCheckpointManager(root)
+                    prepared = current.prepare(unit,cmd)
+                    self.assertEqual(receipt.input_fingerprint,prepared.input_fingerprint)
+                    self.assertTrue(current.fast_validate(unit)[0])
+                    self.assertTrue(current.validate(prepared)[0])
 
     def test_seam_thresholds_and_invalid_cigar(self):
         q = dna(4000,9)
@@ -262,6 +266,35 @@ class Splices(unittest.TestCase):
                 rows,reasons,_ = self.pairs(left,u+b,donor,hits,reverse=reverse,compact=True)
                 self.assertFalse(rows)
                 self.assertEqual(reasons,['refill_overlap_repetitive'])
+
+    def test_flush_mq0_masked_working_copy_admission_and_replay(self):
+        u,b = dna(9660,554),dna(10000,112)
+        rival = u[:4600]+'N'+u[4601:]
+        hits = [(0,340,10000,0,9660,9660,'9660M',0),(1,0,10000,10000,20000,10000,'10000M',0)]
+        for prefix,reason in ((rival,'refill_ambiguous_rival_locus'),(dna(len(u),555),'')):
+            self._check_pair_replay(prefix+u,b,u+dna(340,3)+b,hits,reason)
+
+    def test_internal_mq1_overlap_needs_oriented_arms_admission_and_replay(self):
+        a,b,u = dna(6000,111),dna(6000,112),dna(11800,554)
+        for donor,start,reason in ((u,0,'refill_overlap_repetitive'),
+                                   (dna(6000,15)+u+b,6000,'refill_overlap_repetitive'),(a+u+b,6000,'')):
+            hits = [(0,0,10000,start+1800,start+11800,10000,'10000M',1),
+                    (1,0,10000,start,start+10000,10000,'10000M',1)]
+            self._check_pair_replay(a+u,u+b,donor,hits,reason)
+
+    def _check_pair_replay(self, left, right, donor, hits, reason):
+        for reverse in (False,True):
+            with self.subTest(reverse=reverse,reason=reason,donor_length=len(donor)):
+                rows,reasons,_ = self.pairs(left,right,donor,hits,compact=True,reverse=reverse)
+                self.assertEqual(reasons,[reason] if reason else [])
+                if reason:
+                    self.assertFalse(rows)
+                    # Construct a hypothetical winner only; replay uses the real gate.
+                    with patch.object(aln,'_refill_pair',return_value=''):
+                        rows,_,_ = self.pairs(left,right,donor,hits,compact=True,reverse=reverse)
+                c, = rows
+                physical = aln.reverse_complement(donor) if reverse else donor
+                self._replay_pair(c,left,right,physical,previous_only=bool(reason))
 
     def test_adjacent_overlap_reservations_and_composed_replay(self):
         from server.tools.lgz_core.contract.validator import _validate_v3_refills
@@ -474,14 +507,18 @@ class Splices(unittest.TestCase):
                 self._sealed_replay(private=True, reverse=reverse)
 
     def _sealed_replay(self, tamper=None, *, private=False, reverse=False):
-        from server.tools.lgz_core.contract.validator import _validate_v3_refills
-        from server.tools.lgz_core.stage_io import q_rows_for_paths
         k = 30000 if private else 2700
         ((c,),_,_),l,r,d = self.overlap(dna(k,554 if private else 12), reverse=reverse)
         if private:
             l = l[:20000]+dna(1450,178)+l[21450:]
         if reverse:
             d = aln.reverse_complement(d)
+        return self._replay_pair(c,l,r,d,tamper)
+
+    def _replay_pair(self, c, l, r, d, tamper=None, *, previous_only=False):
+        from server.tools.lgz_core.contract.validator import _validate_v3_refills
+        from server.tools.lgz_core.stage_io import q_rows_for_paths
+        k = c['overlap_bp']
         sources = {('ds','x'):l,('ds','y'):r,('ds','d'):d}
         paths = {'C':[dict(segment(SourceKey('ds','x'),0,len(l)),source_card_key='x'),gap(),
                       dict(segment(SourceKey('ds','y'),0,len(r)),source_card_key='y')]}
@@ -508,9 +545,21 @@ class Splices(unittest.TestCase):
             record = dict(evidence_type='corrected_gap_flank_refill',donor_set_id='D',
                           raw_artifact_relpath=str(raw),parameters_json=json.dumps(params))
             m = member('ds','d',len(d))
-            def replay():
-                _validate_v3_refills({'refill_parameters':recipe},{'e':event},{'eid':record},{('D','d'):m},
-                                     {'D':{'d':d}},sources,lambda stage,p:Path(p),self.assertTrue)
+            def replay(**kwargs):
+                _validate_v3_refills(payload,{'e':event},{'eid':record},{('D','d'):m},
+                                     {'D':{'d':d}},sources,lambda stage,p:Path(p),self.assertTrue,**kwargs)
+            payload = {'refill_parameters':recipe}
+            if previous_only:
+                from server.tools.lgz_core.structural_support import POLICY
+                with self.assertRaisesRegex(AssertionError,'unsafe refill splice'):
+                    replay()
+                for version in (18,19):
+                    payload['correction_parameters'] = dict(source_structural_support=dict(
+                        POLICY,decision_policy=f'repair_decisions_v{version}'))
+                    replay()
+                    with self.assertRaisesRegex(AssertionError,'unsafe refill splice'):
+                        replay(publication=True)
+                return
             replay()
             if tamper:
                 return tamper(event,replay)
@@ -610,6 +659,76 @@ def locus_fixture(sources, ref, placements):
 
 
 class GappedProofs(unittest.TestCase):
+    def test_collinear_core_hole_foreign_insert_arbitration_and_replay(self):
+        from server.tools.lgz_core import reference_locality as rl
+        from server.tools.lgz_core.contract.validator import _replay_donor_decision
+        from server.tools.lgz_core.donor_assignment_policy import snapshot, LocusAssignmentPolicy, audit_rows
+        p,a,b,x = dna(65000,55),dna(3000,301),dna(3000,302),dna(31000,303)
+        ref,donor = p+a+dna(31000,999)+b,p+a+x+b
+        n = len(donor)
+        paths = {'C':[segment(SourceKey('ds','x'),0,3000),gap(),segment(SourceKey('ds','y'),0,3000)]}
+        hits = [(0,0,3000,65000,68000,3000,'3000M',60),(1,0,3000,99000,n,3000,'3000M',60)]
+        for strand in '+-':
+            reverse = strand == '-'
+            sources = {('ds','d'):aln.reverse_complement(donor) if reverse else donor,('ds','x'):a,('ds','y'):b}
+            (candidate,),_,gaps = Splices().pairs(a,b,donor,hits,compact=True,reverse=reverse)
+            doc = snapshot([dict(dataset_name='ds',seq_name='d',assigned_chr_name='C',seq_length_bp=n,
+                support_bp=71000,source_orientation=strand,orientation_source='ref_alignment')],{('ds','d'):n},['C','X'])
+            def native(lo,hi,target='C'):
+                start,end = (n-hi,n-lo) if reverse else (lo,hi)
+                return paf('d',n,start,end,target,n if target=='C' else hi-lo,lo if target=='C' else 0,
+                           hi if target=='C' else hi-lo,hi-lo,f'{hi-lo}M',strand)
+            lines = [native(0,68000),native(99000,n)]
+            for foreign in (False,True):
+                if foreign:
+                    lines.append(native(68000,99000,'X'))
+                profile = rl.classify_contig('ds','d',n,[rl.parse_paf_row(line.encode())[2] for line in lines])
+                loc = rl.ReferenceLocality(dict(schema=rl.SCHEMA,kernel=rl.KERNEL,axes=['C','X'],contigs=[profile.doc()]))
+                policy = LocusAssignmentPolicy(doc,lambda:loc)
+                policy.locus = locus_fixture(sources,ref,{'d':list(map(paf_fields,lines))})
+                policy.locus.reference['X'] = x
+                policy.paths = paths
+                guard = policy_fixture.frame(paths,sources,['d'])
+                guard.authorization.assignment_policy = policy
+                with patch.object(policy.locus,'prove',side_effect=AssertionError('proof-free locality')):
+                    c, = s2.arbitrate_refills([dict(candidate)],guard,aln.RejectionTable(s2.REJECTION_FIELDS))
+                self.assertEqual(c['assignment_decision']['locality']['reason'],'arm_local_target')
+                self.assertNotIn('assignment_anchor_proof',c)
+                if not foreign:
+                    self.assertEqual(c['outcome'],'accepted')
+                    accepted, = audit_rows([c])
+                    out = stage_replay.apply_round('run','step2','q1','q2',['C'],paths,{'C':a+'N'*100+b},
+                        gaps,[c],{},'0'*64,sources,action='refill')[1]
+                    self.assertEqual(out['C'],a+x+b)
+                else:
+                    self.assertEqual((c['outcome'],c['reason']),('rejected','exclusive_foreign_insert'))
+                def replay(row,historical=False):
+                    local,_,_ = policy.locality_decision(row,'addition','C')
+                    return _replay_donor_decision(row,policy.profiles['ds','d'],local,None,policy.locus,
+                                                  self.assertTrue,historical=historical)
+                replay(audit_rows([c])[0])
+                if foreign:
+                    with self.assertRaisesRegex(AssertionError,'donor policy decision'):
+                        replay(accepted)
+                    replay(accepted,historical=True)
+
+    def test_proof_free_assignment_exclusive_insert_boundaries(self):
+        from server.tools.lgz_core.donor_assignment_policy import AssignmentPolicy, snapshot
+        n = 30000
+        doc = snapshot([dict(dataset_name='ds',seq_name='d',assigned_chr_name='C',seq_length_bp=n,
+            support_bp=n,source_orientation='+',orientation_source='ref_alignment')],{('ds','d'):n},['C','X'])
+        policy = AssignmentPolicy(doc)
+        d = dna(n,77)
+        rows = []
+        policy.locus = locus_fixture({('ds','d'):d},d,{'d':rows})
+        for length,limit in ((24000,5000),(12000,3000)):
+            c = dict(chr='C',source_dataset='ds',source_contig='d',orientation='+',source_start=1001,source_end=1000+length)
+            for size in (limit-1,limit):
+                rows[:] = [paf_fields(paf('d',n,1000,1000+size,'X',size,0,size,size,f'{size}M'))]
+                self.assertEqual(policy.check(c,'addition'),'exclusive_foreign_insert' if size == limit else None)
+            rows.append(paf_fields(paf('d',n,0,n,'C',n,0,n,n,f'{n}M')))
+            self.assertIsNone(policy.check(c,'addition'))
+
     def test_subfloor_foreign_insert_and_novel_control(self):
         self._foreign_insert(True)
 

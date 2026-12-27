@@ -140,7 +140,7 @@ def _reused_working_anchor(hit, gap, query, working):
     return hit['working_rival']
 
 
-def _overlap_rival(ql, qr, donor, start, stop, left, right):
+def _overlap_rival(ql, qr, donor, start, stop, left, right, *, historical=False):
     k = stop-start
     # Coordinates below are relative to the first base of the shared tract.
     # Discount only the expected copies on each side of the join.
@@ -150,14 +150,12 @@ def _overlap_rival(ql, qr, donor, start, stop, left, right):
         if n != k:
             witnesses.append((seq[-n:], k-n) if hit is left else (seq[:n], 0))
     spaces = [(ql, len(ql)-k), (qr, 0)]
-    if min(left['mapq'], right['mapq']) == 0:
-        # MQ0 hits can be wholly inside the shared unit. Also require both
-        # retained outer arms to discriminate copies on Q and the donor.
+    ambiguous = min(left['mapq'], right['mapq']) == 0
+    # An internal hit cannot witness its junction, even at high MAPQ.
+    internal = any(start <= h['tstart'] and h['tend'] <= stop for h in (left, right))
+    if ambiguous or (internal and not historical):
         arms = [(ql[-k-2000:-k], -2000), (qr[k:k+2000], k)]
-        if any(repetitive(arm) for arm, _ in arms):
-            return True
-        witnesses.extend(arms)
-        radius = max(30000, 2*k+10000)
+        radius = max(30000, 2*k+10000) if ambiguous else 2200
         lo = max(0, start-radius)
         window = donor[lo:stop+radius].upper()
         cut = start-lo
@@ -170,20 +168,27 @@ def _overlap_rival(ql, qr, donor, start, stop, left, right):
                 not homologous(arms[0][0][::-1], window[max(0,cut-2200):cut][::-1]) or
                 not homologous(arms[1][0], window[cut+k:cut+k+2200])):
             return True
-        spaces.append((window, cut))
+        if ambiguous:
+            # MQ0 additionally requires both arms to discriminate local copies.
+            if any(repetitive(arm) for arm, _ in arms):
+                return True
+            witnesses.extend(arms)
+            spaces.append((window, cut))
     return any(extra_copy(word, seq, (origin+offset,)) for word, offset in witnesses for seq, origin in spaces)
 
 
-def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working):
+def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working, *, historical=False):
     if left['rival'] or right['rival']:
         return 'refill_ambiguous_rival_locus'
     l, r = left['trim'], right['trim']
-    if not overlap and not (l or r):
-        return ''
     ql, qr = queries[left['query']], queries[right['query']]
     if not overlap:
-        if any(_reused_working_anchor(hit,gap,q,working) for hit,q in ((left,ql),(right,qr))):
+        ambiguous = min(left['mapq'], right['mapq']) == 0
+        if (l or r or (ambiguous and not historical)) and any(
+                _reused_working_anchor(hit,gap,q,working) for hit,q in ((left,ql),(right,qr))):
             return 'refill_ambiguous_rival_locus'
+        if not (l or r):
+            return ''
         if stop-start < l+r:
             return 'refill_unverified_flank_loss'
         fill = donor[start:stop]
@@ -230,7 +235,7 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
         return 'refill_overlap_discordant'
     if (any(repetitive(w) for w in (ql[-k-2000:], qr[:k+2000])) or
             any(repetitive(w) for w in (x,y,z) if k >= 20) or
-            _overlap_rival(ql, qr, donor, start, stop, left, right) or
+            _overlap_rival(ql, qr, donor, start, stop, left, right, historical=historical) or
             (4 <= k < 20 and any(z[p:] == z[:-p] for p in range(1,k//2+1)))):
         return 'refill_overlap_repetitive'
     return ''

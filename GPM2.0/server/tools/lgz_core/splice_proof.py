@@ -226,12 +226,12 @@ def witnesses(locus, c, path, terminal):
     return results
 
 
-def insert_screen(locus, candidate, flanks):
+def insert_screen(locus, candidate, flanks=None):
     """Measure exclusive foreign support on the physical insert, not its hull.
 
-    Use the sealed, unfiltered PAF (including sub-floor arms). Only paired
-    bases between the projected donor flanks can provide target competition;
-    in particular a CIGAR insertion does not count as target support.
+    Use the sealed, unfiltered PAF (including sub-floor arms). Competition
+    requires actual oriented target pairs, never a core or CIGAR insertion.
+    A proof further restricts those pairs to its projected flank boundaries.
     """
     from hashlib import sha256
     from .donor_assignment_policy import snapshot_bytes
@@ -239,9 +239,10 @@ def insert_screen(locus, candidate, flanks):
 
     lo, hi = candidate['source_start']-1, candidate['source_end']
     chrom = candidate['chr']
-    left, right = (f['placements'][0] if isinstance(f, dict) else f[0]['placement'] for f in flanks)
-    lower = left['projected'][1]+1
-    upper = right['projected'][0]
+    if flanks is not None:
+        left, right = (f['placements'][0] if isinstance(f, dict) else f[0]['placement'] for f in flanks)
+        lower = left['projected'][1]+1
+        upper = right['projected'][0]
     rows = [r for r in locus.alignments(candidate['source_dataset'], candidate['source_contig'])
             if r['a'] < hi and lo < r['b'] and not r['window']]
     foreign, target = [], []
@@ -262,12 +263,13 @@ def insert_screen(locus, candidate, flanks):
             continue
         for n, op in row['ops']:
             if op in 'M=X':
-                a, b = (max(0, lower-t), min(n, upper-t)) if local else (0, n)
+                a, b = (max(0, lower-t), min(n, upper-t)) if local and flanks is not None else (0, n)
                 start, stop = (q+a, q+b) if plus else (q-b, q-a)
                 start, stop = max(start, lo), min(stop, hi)
                 if start < stop and not local:
                     foreign.append((start, stop))
                 elif start < stop and op != 'X':
+                    locus._load_reference()
                     original = locus.sources[candidate['source_dataset'], candidate['source_contig']]
                     axis = t + (start-q if plus else q-stop)
                     seq = original[start:stop] if plus else reverse_complement(original[start:stop])
@@ -281,5 +283,7 @@ def insert_screen(locus, candidate, flanks):
     exclusive = union_bp(foreign+target)-union_bp(target)
     if exclusive >= 5000 or 4*exclusive >= hi-lo:
         return None
-    return dict(interval=[lo, hi], target=chrom, exclusive_foreign_bp=exclusive,
-                rows_sha256=sha256(snapshot_bytes(rows)).hexdigest())
+    screen = dict(interval=[lo, hi], target=chrom, exclusive_foreign_bp=exclusive)
+    if flanks is not None:
+        screen['rows_sha256'] = sha256(snapshot_bytes(rows)).hexdigest()
+    return screen

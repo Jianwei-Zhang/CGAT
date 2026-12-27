@@ -1558,7 +1558,7 @@ def validate_reference_locality(root, cps, prepare, lengths, refs, frozen, artif
     return locality
 
 
-def _validate_v3_refills(payload, events, evidence, members, donors, sources, artifact, require):
+def _validate_v3_refills(payload, events, evidence, members, donors, sources, artifact, require, *, publication=False):
     """Replay emitting pairs on the sealed working axis, once per chromosome/round."""
     from ..common import sha256_ascii, reverse_complement
     from ..stage_io import path_sequence, slice_path
@@ -1570,6 +1570,7 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
         return
     require(policy['admission'] == REFILL_ADMISSION and policy['ranking'] == REFILL_RANKING,
             'invalid paired CIGAR v3 recipe')
+    historical = not publication and previous_decision_policy('step2', payload)
     from .fast import emitting_refills, refill_projection_path, check_refill_removal
     from ..source_intervals import retained_context, context_conflict, overlaps
     groups = defaultdict(list)
@@ -1631,7 +1632,8 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
             k = max(0,-span)
             require(span and -50000 <= span <= policy['max_fill_length'] and k == params['overlap_bp'] and
                     not (k and params['flush_required']) and
-                    not _refill_pair(left,right,gap,queries,donor,start,stop,k,work), 'unsafe refill splice')
+                    not _refill_pair(left,right,gap,queries,donor,start,stop,k,work,historical=historical),
+                    'unsafe refill splice')
             member = members[ds,target]
             src = event['source']
             require((src['dataset'],src['contig'],src['orientation']) ==
@@ -1810,10 +1812,25 @@ def _replay_anchor_proof(locus, candidate, role, working, bound, require, *, his
     return proof
 
 
+def _replay_donor_decision(row, profile, local, proof, locus, require, *, historical=False):
+    from ..donor_assignment_policy import assess_donor, assess_donor_v2, screen_proof_free_addition
+
+    recorded = row['assignment_decision']
+    role, chrom = recorded['role'], row['chr']
+    decision = (assess_donor_v2(profile, local, target_chr=chrom, role=role, anchor_proof=proof)
+                if local is not None else assess_donor(profile, target_chr=chrom, role=role, anchor_proof=proof))
+    if not historical and proof is None:
+        decision = screen_proof_free_addition(decision, locus, row, role)
+    require(decision.status == recorded['status'] and decision.tier == recorded['tier']
+            and decision.reason == recorded['reason'], 'invalid recorded donor policy decision')
+    if row['outcome'] == 'accepted':
+        require(decision.status == 'allowed', 'ineligible accepted donor')
+
+
 def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, evidence, q_records, *, publication=False, donors=None):
     """Replay new repair authority only when the producer declared it."""
     from ..donor_assignment_policy import (
-        AssignmentPolicy, LocusAssignmentPolicy, LocusEvidence, SNAPSHOT, SCOPE_POLICY, assess_donor, assess_donor_v2,
+        LocusAssignmentPolicy, LocusEvidence, SNAPSHOT, SCOPE_POLICY,
         locality_snapshot, policy_class, snapshot,
     )
     from ..structural_support import DOVETAIL, verify_dovetail, forward_slice, paf_fields
@@ -1850,7 +1867,8 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
         return p
 
     members = {(m['donor_set_id'],m['fasta_record_name']):m for m in tables['metadata/grt_donor_members.tsv']}
-    _validate_v3_refills(cps['step2']['fingerprint_payload'], events, evidence, members, donors, sources, artifact, require)
+    _validate_v3_refills(cps['step2']['fingerprint_payload'], events, evidence, members, donors, sources, artifact, require,
+                         publication=publication)
     def replay_terminals(policy=None):
         _validate_v4_terminals(cps['step3']['fingerprint_payload'], events, evidence, members, donors,
                                q_records, artifact, require, frozen, policy)
@@ -1978,6 +1996,9 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
             check_step1_lineage(chrom, frozen_paths[chrom], q1_paths[chrom], edits)
     for stage in ("step1", "step2", "step3"):
         historical = not publication and historical_splice_policy(stage, cps[stage])
+        # v19 is read-only but its exact proofs already bind the insert screen.
+        legacy_proof = historical and not previous_decision_policy(
+            stage, cps[stage]['fingerprint_payload'], require_exact_screen=True)
         require(
             cps[stage]["fingerprint_payload"].get("assignment_policy") == policy.binding
             and cps[stage]["fingerprint_payload"].get("assignment_proof_inputs")
@@ -2105,18 +2126,10 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                     if refill:
                         require(numbers == params['paf_lines'], 'relocated splice proof')
                     candidate['anchor_lines'] = raw
-                proof = _replay_anchor_proof(locus, candidate, role, working, bound, require, historical=historical)
-            decision = (assess_donor_v2(profile, local, target_chr=chrom, role=role, anchor_proof=proof)
-                        if local is not None else assess_donor(profile, target_chr=chrom, role=role, anchor_proof=proof))
-            require(
-                decision.status == c["status"]
-                and decision.tier == c["tier"]
-                and decision.reason == c["reason"],
-                "invalid recorded donor policy decision",
-            )
+                proof = _replay_anchor_proof(locus, candidate, role, working, bound, require, historical=legacy_proof)
+            _replay_donor_decision(row, profile, local, proof, locus, require, historical=historical)
             if row["outcome"] != "accepted":
                 continue
-            require(decision.status == "allowed", "ineligible accepted donor")
             ids = [
                 *row.get("evidence_ids", []),
                 *(row.get(k) for k in ("evidence_id", "mummer_evidence_id", "minimap_evidence_id")),

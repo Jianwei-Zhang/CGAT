@@ -18,9 +18,11 @@ def current_decision_policy(stage, payload):
     return _matches_decision_policy(stage, payload, REPAIR_POLICY)
 
 
-def previous_decision_policy(stage, payload):
-    """v18 used the same splice recipes but screened only gapped proofs."""
-    return _matches_decision_policy(stage, payload, dict(REPAIR_POLICY, decision_policy='repair_decisions_v18'))
+def previous_decision_policy(stage, payload, *, require_exact_screen=False):
+    """Read-only recipes: v18 screened gapped proofs, v19 also screened exact proofs."""
+    versions = (19,) if require_exact_screen else (18, 19)
+    return any(_matches_decision_policy(stage, payload, dict(REPAIR_POLICY, decision_policy=f'repair_decisions_v{v}'))
+               for v in versions)
 
 
 def _matches_decision_policy(stage, payload, policy):
