@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from server.tests.test_q0_admission import EvidenceFixture
 from server.tests.test_q0_publication import TOOL, complete_workspace
@@ -23,6 +24,7 @@ from server.tools.lgz_core.q0_chimera_assay import (
     ReadAlignment,
     TargetSpec,
     _project_ref_to_query,
+    analyze_workspace_pafs,
     assess_flank_uniqueness,
     assess_opposing_assemblies,
     choose_minimap2_batch_size,
@@ -35,6 +37,7 @@ from server.tools.lgz_core.q0_chimera_assay import (
     parse_dataset_paf,
     plan_decompressor_and_threads,
     resolve_minimap2,
+    run_local_read_assay,
     score_junction_alignments,
     stream_hash_and_align_library,
 )
@@ -1669,6 +1672,203 @@ class EndToEndMinimap2AndCLITests(unittest.TestCase):
             self.assertFalse(cert_u["junctions"][0]["assay"]["powered"])
             self.assertEqual(rep_u["admitted_contigs"], {})
             self.assertEqual(rep_u["review_diagnostics"][0]["status"], "protected")
+
+
+class OntTuningAndStage12ReuseTests(unittest.TestCase):
+    def test_run_local_read_assay_tunes_map_ont_flags_by_min_span_len(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reads = root / "ont_reads.fq"
+            reads.write_text("@r1\nACGTACGT\n+\nIIIIIIII\n", encoding="utf-8")
+            fake_mm2 = root / "fake_minimap2.sh"
+            argv_log = root / "mm2_argv.txt"
+            fake_mm2.write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {argv_log}\nexit 0\n",
+                encoding="utf-8",
+            )
+            fake_mm2.chmod(0o755)
+
+            spec = TargetSpec(
+                candidate_index=0,
+                junc_id="c0|junc",
+                junc_len=4_000,
+                local_a=2_000,
+                local_b=2_000,
+                alt_left_id=None,
+                alt_left_len=0,
+                local_alt_left=0,
+                alt_left_source=None,
+                alt_right_id=None,
+                alt_right_len=0,
+                local_alt_right=0,
+                alt_right_source=None,
+            )
+            dummy_assessment = object()
+            seam_panel = {"seam1": ("A" * 200, "C" * 200)}
+
+            def _fake_stream(
+                _lib_path,
+                _target_fa,
+                out_paf,
+                *,
+                secondary_out_paf=None,
+                **_kwargs,
+            ) -> str:
+                Path(out_paf).write_text("", encoding="utf-8")
+                if secondary_out_paf is not None:
+                    Path(secondary_out_paf).write_text("", encoding="utf-8")
+                return "a" * 64
+
+            # 1) Production/wide-bracket ONT (min_span_len >= 1_000): tuned -k 19 -w 19 -m 600 -s 600 -N 2
+            with (
+                mock.patch(
+                    "server.tools.lgz_core.q0_chimera_assay.build_local_assay_targets",
+                    return_value=[spec],
+                ),
+                mock.patch(
+                    "server.tools.lgz_core.q0_chimera_assay.stream_hash_and_align_library",
+                    side_effect=_fake_stream,
+                ) as mock_stream,
+            ):
+                run_local_read_assay(
+                    [dummy_assessment],
+                    [reads],
+                    fasta_paths={},
+                    preset="map-ont",
+                    threads=2,
+                    work_dir=root / "w_prod",
+                    assay_config=AssayConfig(min_anchor_bp=1_000, min_span_anchor_bp=500),
+                    minimap2_bin=str(fake_mm2),
+                    seam_panel=seam_panel,
+                )
+                kwargs = mock_stream.call_args.kwargs
+                self.assertEqual(kwargs["preset"], "map-ont")
+                self.assertEqual(kwargs["min_chain_score"], 600)
+                self.assertEqual(kwargs["min_dp_score"], 600)
+                self.assertEqual(kwargs["kmer_size"], 19)
+                self.assertEqual(kwargs["window_size"], 19)
+                self.assertEqual(kwargs["max_secondary"], 2)
+                self.assertEqual(kwargs["secondary_min_chain_score"], 600)
+                self.assertEqual(kwargs["secondary_min_dp_score"], 600)
+
+            # Verify exact minimap2 CLI flags emitted for tuned ONT pass (-c, -k 19, -w 19, -m 600, -s 600, -N 2, -p 0.5)
+            with mock.patch(
+                "server.tools.lgz_core.q0_chimera_assay.build_local_assay_targets",
+                return_value=[spec],
+            ):
+                run_local_read_assay(
+                    [dummy_assessment],
+                    [reads],
+                    fasta_paths={},
+                    preset="map-ont",
+                    threads=2,
+                    work_dir=root / "w_cli",
+                    assay_config=AssayConfig(min_anchor_bp=1_000, min_span_anchor_bp=500),
+                    minimap2_bin=str(fake_mm2),
+                )
+            cli_args = argv_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("-c", cli_args)
+            self.assertIn("--secondary=yes", cli_args)
+            for flag, expected in (
+                ("-x", "map-ont"),
+                ("-k", "19"),
+                ("-w", "19"),
+                ("-m", "600"),
+                ("-s", "600"),
+                ("-N", "2"),
+                ("-p", "0.5"),
+            ):
+                self.assertIn(flag, cli_args)
+                self.assertEqual(cli_args[cli_args.index(flag) + 1], expected)
+
+            # 2) Short synthetic ONT (min_span_len < 1_000): preserve conservative defaults
+            with (
+                mock.patch(
+                    "server.tools.lgz_core.q0_chimera_assay.build_local_assay_targets",
+                    return_value=[spec],
+                ),
+                mock.patch(
+                    "server.tools.lgz_core.q0_chimera_assay.stream_hash_and_align_library",
+                    side_effect=_fake_stream,
+                ) as mock_stream,
+            ):
+                run_local_read_assay(
+                    [dummy_assessment],
+                    [reads],
+                    fasta_paths={},
+                    preset="map-ont",
+                    threads=2,
+                    work_dir=root / "w_short",
+                    assay_config=AssayConfig(min_anchor_bp=300, min_span_anchor_bp=300),
+                    minimap2_bin=str(fake_mm2),
+                    seam_panel=seam_panel,
+                )
+                kwargs = mock_stream.call_args.kwargs
+                self.assertEqual(kwargs["preset"], "map-ont")
+                self.assertEqual(kwargs["min_chain_score"], 120)
+                self.assertEqual(kwargs["min_dp_score"], 240)
+                self.assertIsNone(kwargs["kmer_size"])
+                self.assertIsNone(kwargs["window_size"])
+                self.assertEqual(kwargs["max_secondary"], 5)
+                self.assertEqual(kwargs["secondary_min_chain_score"], 200)
+                self.assertEqual(kwargs["secondary_min_dp_score"], 400)
+
+    def test_generate_q0_breakpoints_certificate_reuses_precomputed_stage12(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "server"
+            ref_fa = root / "data" / "reference" / "ref.fa"
+            ds_fa = root / "data" / "datasets" / "DS1_hifiasm.fa"
+            write_fasta(ref_fa, [("chr1", "ACGT" * 250)])
+            write_fasta(ds_fa, [("ctg1", "ACGT" * 250)])
+            _write_fai(ref_fa)
+            _write_fai(ds_fa)
+            paf_path = root / "runs" / "DS1_hifiasm_vs_ref" / "result.paf"
+            paf_path.parent.mkdir(parents=True, exist_ok=True)
+            paf_path.write_text("", encoding="utf-8")
+            meta = root / "metadata"
+            meta.mkdir(parents=True, exist_ok=True)
+            (meta / "reference.tsv").write_text(
+                "fasta_relpath\tfai_relpath\n"
+                "data/reference/ref.fa\tdata/reference/ref.fa.fai\n",
+                encoding="utf-8",
+            )
+            (meta / "datasets.tsv").write_text(
+                "dataset_name\tfasta_relpath\tfai_relpath\tassembler\n"
+                "DS1_hifiasm\tdata/datasets/DS1_hifiasm.fa\tdata/datasets/DS1_hifiasm.fa.fai\thifiasm\n",
+                encoding="utf-8",
+            )
+
+            precomputed = analyze_workspace_pafs(
+                root,
+                flank_cap=AssayConfig().flank_bp,
+                keep_cigar=True,
+            )
+
+            with mock.patch(
+                "server.tools.lgz_core.q0_chimera_assay.analyze_workspace_pafs",
+                wraps=analyze_workspace_pafs,
+            ) as spy:
+                cert, report = generate_q0_breakpoints_certificate(
+                    root,
+                    [],
+                    short_circuit_no_opposing=True,
+                    precomputed_stage12=precomputed,
+                )
+                self.assertIsNone(cert)
+                self.assertTrue(report["short_circuited"])
+                self.assertEqual(report["dataset_methods"], precomputed["dataset_methods"])
+                spy.assert_not_called()
+
+                # Clean fallback when precomputed_stage12 is None
+                cert2, report2 = generate_q0_breakpoints_certificate(
+                    root,
+                    [],
+                    short_circuit_no_opposing=True,
+                    precomputed_stage12=None,
+                )
+                self.assertIsNone(cert2)
+                self.assertTrue(report2["short_circuited"])
+                spy.assert_called_once()
 
 
 if __name__ == "__main__":
