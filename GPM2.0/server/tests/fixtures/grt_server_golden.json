@@ -6,7 +6,8 @@
   "step2": [
     {"gap_count": 2, "patch_candidate_count": 0, "accepted_patch_count": 0, "strategy": "no_patch_fixer"},
     {"gap_count": 2, "patch_candidate_count": 3, "accepted_patch_count": 0, "strategy": "full_fixer_reuse_patches"},
-    {"gap_count": 2, "patch_candidate_count": 3, "accepted_patch_count": 1, "strategy": "partial_success_no_fixer"},
+    {"gap_count": 2, "patch_candidate_count": 3, "accepted_patch_count": 1, "strategy": "full_fixer_reuse_patches"},
+    {"gap_count": 2, "patch_candidate_count": 3, "accepted_patch_count": 2, "strategy": "partial_success_no_fixer"},
     {"gap_count": 0, "patch_candidate_count": 0, "accepted_patch_count": 0, "strategy": "no_gaps"}
   ],
   "step3": [

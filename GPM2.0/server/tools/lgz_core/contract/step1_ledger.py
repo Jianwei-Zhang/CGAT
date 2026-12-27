@@ -4,13 +4,39 @@ import json
 
 from ..common import sha256_file, stable_id
 from ..stage_io import DOVETAIL_COMPETITION
-from ..structural_support import DOVETAIL
+from ..structural_support import DOVETAIL, POLICY as REPAIR_POLICY
 from .tables import bundle_path, fail, workspace_join
 
 
 def _require(ok, message):
     if not ok:
         fail("INVALID_REPAIR_AUTHORITY", message)
+
+
+def current_decision_policy(stage, payload):
+    """Pin executable decisions independently of the numerical alignment recipe."""
+    from ..repair_common import PATCH_CUT_POLICY, STEP1_CONTROLLER
+    if not isinstance(payload, dict) or stage not in ("step1", "step2"):
+        return False
+    if stage == "step1":
+        options = payload.get("fallback_parameters", {})
+        if not isinstance(options, dict) or not isinstance(payload.get("validation_parameters"), dict):
+            return False
+        if (options.get("controller") != STEP1_CONTROLLER or options.get("composer") != "single_working_axis_v1"
+                or payload.get("validation_parameters", {}).get("cut_policy") != PATCH_CUT_POLICY):
+            return False
+    else:
+        options = payload.get("correction_parameters", {})
+    return isinstance(options, dict) and options.get("source_structural_support") == REPAIR_POLICY
+
+
+def _require_current(checkpoint):
+    payload = checkpoint.get("fingerprint_payload", {})
+    _require(isinstance(payload, dict), "invalid decision fingerprint payload")
+    # Compact non-repair archives have no executable source authority.
+    if "source_authorization" in payload:
+        stage = checkpoint["stage"]
+        _require(current_decision_policy(stage, payload), f"obsolete {stage} decision policy; rerun {stage}")
 
 
 def _emitter(event):
@@ -57,11 +83,13 @@ def _check_archived_decisions(root, checkpoint, published):
 
 def validate_step2_receipt(root, checkpoint, published=None):
     _require(checkpoint.get("stage") == "step2" and checkpoint.get("status") == "success", "invalid Step2 checkpoint")
+    _require_current(checkpoint)
     _check_archived_decisions(root, checkpoint, published)
 
 
 def checked_candidates(root, checkpoint, published=None):
     """Yield verified rows. Exhaust to check for missing winners; later edits may supersede them."""
+    _require_current(checkpoint)
     try:
         emitters, by_evidence, matched = {}, {}, set()
         with _sealed(root, checkpoint, "events.jsonl").open(encoding="utf-8") as stream:
@@ -99,6 +127,13 @@ def checked_candidates(root, checkpoint, published=None):
                 _require((row["outcome"] == "accepted") == winner, "candidate outcome differs from emitting Step1 event")
                 if winner:
                     event_id = event["event_id"]
+                    if not event["source"] and "source_authorization" in checkpoint.get("fingerprint_payload", {}):
+                        edit = event["edit"]
+                        _require(row.get("left_line") and row.get("right_line") and row["left_line"] != row["right_line"]
+                                 and row.get("error_type") == "type5" and row.get("trim_left") == "0"
+                                 and int(row["trim_right"]) == event.get("junction", {}).get("direct_overlap_bp", 0) > 0
+                                 and edit.get("replacement_kind") == "none" and edit.get("replacement_length") == 0,
+                                 "unproven structural Step1 winner")
                     _require(row["event_id"] == event_id and event_id not in matched and
                              emitters[event_id] == (row["chr"], row["object_id"]),
                              "accepted candidate differs from emitting Step1 event; rerun Step1")
@@ -114,6 +149,7 @@ def validate_step1_ledger(root, checkpoint, published=None, *, required=False):
              and checkpoint.get("status") == "success", "invalid Step1 checkpoint")
     payload = checkpoint.get("fingerprint_payload", {})
     _require(isinstance(payload, dict), "invalid Step1 fingerprint payload")
+    _require_current(checkpoint)
     # Older non-repair profiles have no candidate ledger. Never skip an applied
     # edit, a current repair receipt, or a declared assignment/backlink policy.
     if (required or "assignment_policy" in payload or "applied_candidate_backlink_version" in payload

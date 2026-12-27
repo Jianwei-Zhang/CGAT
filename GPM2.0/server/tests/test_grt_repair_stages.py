@@ -644,7 +644,7 @@ Path(prefix + '.delta').write_text(
     def test_step1_controller_selects_all_three_grt_branches(self):
         self.assertEqual(step1_strategy(3, 0, 0), "no_patch_fixer")
         self.assertEqual(step1_strategy(3, 4, 0), "full_fixer_reuse_patches")
-        self.assertEqual(step1_strategy(3, 4, 2), "partial_success_no_fixer")
+        self.assertEqual(step1_strategy(3, 4, 2), "full_fixer_reuse_patches")
 
     def test_step1_structural_fixer_coalesces_overlapping_gap_edits(self):
         gaps = [
@@ -706,7 +706,7 @@ Path(prefix + '.delta').write_text(
             "largest-overlap",
         )
 
-    def test_step1_fallback_reuses_explicit_donor_source(self):
+    def test_step1_fallback_does_not_retry_single_crossing_as_a_patch(self):
         member = {
             "member_id": "m-d1",
             "dataset_name": "d0",
@@ -735,11 +735,7 @@ Path(prefix + '.delta').write_text(
         candidates = build_step1_fallback_candidates(
             [gap], [alignment], {"d1": member}, sources
         )
-        self.assertEqual(len(candidates), 1)
-        self.assertTrue(candidates[0]["fallback"])
-        self.assertEqual(candidates[0]["action"], "patch")
-        self.assertEqual(candidates[0]["fill_sequence"], sources[("d0", "d1")][100:500])
-        self.assertEqual(candidates[0]["fallback_strategy"], "correctrefill_source_retry")
+        self.assertEqual(candidates, [])
 
     def test_step1_fallback_ignores_mixed_donor_decoy_and_uses_type5(self):
         members = {
@@ -802,8 +798,8 @@ Path(prefix + '.delta').write_text(
         type5 = next(row for row in structural if row["error_type"] == "type5")
         self.assertEqual(len(structural), 1)
         self.assertEqual(type5["source_contig"], "contig_62")
-        self.assertTrue(type5["eligible"])
-        self.assertEqual(type5["outcome"], "candidate")
+        self.assertFalse(type5["eligible"])
+        self.assertEqual(type5["reason"], "nonflush_query_anchors")
 
         fallback = build_step1_fallback_candidates(
             [gap], alignments, members, sources={}
@@ -1113,15 +1109,16 @@ Path(prefix + '.delta').write_text(
             left, right = row(2,1,700,200,899), row(3,1501,1800,1100,1399)
             for indexed in (False,True):
                 candidates = build_correction_candidates([gap],[crossing,left,right],{'d':member},use_index=indexed)
-                self.assertEqual(len(candidates), 2 if clipped else 1)
+                self.assertEqual(len(candidates), 2)
+                self.assertEqual(candidates[1]["right_line"], 3)
+                self.assertFalse(any(row["eligible"] for row in candidates))
                 c = candidates[0]
                 if clipped:
                     self.assertEqual((c['eligible'],c['outcome'],c['reason'],c['repair_reason']),
                                      (False,'rejected','crossing_cut_at_window_edge','crossing_cut_at_window_edge'))
                     self.assertIn(c['reason'],c['error_features'])
-                    self.assertTrue(candidates[1]['eligible'])
                 else:
-                    self.assertTrue(c['eligible'])
+                    self.assertEqual(c["reason"], "crossing_alignment_evidence_only")
 
     def test_window_structural_cuts_check_final_interval_not_supporting_anchor(self):
         from server.tools.lgz_core.mummer import decode_mummer_line
@@ -1135,7 +1132,7 @@ Path(prefix + '.delta').write_text(
             anchors = [row(1,1,900,1,900),row(2,900,900+edge-1100,1100,edge)]
             c, = build_correction_candidates([gap],anchors,{'d':member})
             self.assertEqual(c['input_end'],1200)
-            self.assertEqual(c['eligible'],not expected)
+            self.assertFalse(c['eligible'])
             if expected:
                 self.assertEqual((c['reason'],c['repair_reason']),('structural_cut_at_window_edge',)*2)
                 self.assertIn(c['reason'],c['error_features'])
@@ -1292,6 +1289,8 @@ Path(prefix + '.delta').write_text(
         }
         candidate = {
             "candidate_id": "type5-real-shape",
+            "left_line": 1, "right_line": 2,
+            "source_structural_support": dict(dL=0, dR=0, guide_end_overlap=True, applied_margin_bp=0),
             "chr": "Chr05",
             "object_id": gap["object_id"],
             "error_type": "type5",
@@ -1580,8 +1579,8 @@ Path(prefix + '.delta').write_text(
             1,
             20_000,
         )
-        self.assertTrue(safe)
-        self.assertEqual(reason, "")
+        self.assertFalse(safe)
+        self.assertEqual(reason, "no_independent_error_interval")
 
         safe, reason = _step2_edit_scope_decision(
             "type5",
@@ -1626,7 +1625,7 @@ Path(prefix + '.delta').write_text(
                 {},
             )
 
-    def test_apply_corrections_keeps_evidence_on_event_not_gap_segment(self):
+    def test_apply_corrections_rejects_unauthenticated_gap_normalization(self):
         sources = {
             ("primary", "left"): "A" * 1_000,
             ("primary", "right"): "C" * 1_000,
@@ -1647,19 +1646,9 @@ Path(prefix + '.delta').write_text(
             "evidence_ids": ["evidence-1"],
         }
 
-        output_paths, _records, prototypes, _origins = apply_corrections(
-            ["Chr01"],
-            {"Chr01": input_path},
-            {"Chr01": "A" * 1_000 + "N" * 100 + "C" * 1_000},
-            [gap],
-            [candidate],
-            sources,
-        )
-
-        replacement = output_paths["Chr01"][1]
-        self.assertEqual(replacement["segment_kind"], "gap")
-        self.assertEqual(replacement["evidence_ids"], [])
-        self.assertEqual(prototypes[0]["candidate"]["evidence_ids"], ["evidence-1"])
+        with self.assertRaisesRegex(SystemExit, "unproven structural edit"):
+            apply_corrections(["Chr01"], {"Chr01": input_path},
+                              {"Chr01": "A" * 1000 + "N" * 100 + "C" * 1000}, [gap], [candidate], sources)
 
     def make_server(self, root: Path, *, prepare=True) -> Path:
         server = step1_fixture.GrtStep1Tests(
@@ -2022,8 +2011,8 @@ else:
                     show = tools['show_coords']
                     source = show.read_text().replace("if stage == 'step1':", 'if True:')
                     if mode == 'fixer_fence':
-                        # Patch order fails, but this independent type5 pair can
-                        # guide a removal. It too must be resolved before use.
+                        # An unproven overlap is diagnostic only, not a reason
+                        # to re-align the full partition.
                         source = source.replace('10201 20200 |','9995 19994 |')
                     show.write_text(source)
                 original = SourceAuthorization.load
@@ -2050,14 +2039,15 @@ else:
                     active = by_chr['Chr01']
                     self.assertEqual(by_chr['Chr02']['scope_reason'],'no_alignment_required')
                     self.assertEqual(active['effective_scope'],'gap-screen')
-                    self.assertEqual(active['escalated_partitions'], [] if mode=='direct' else [1])
+                    escalates = mode == 'patch_fence' and stage == 'step1'
+                    self.assertEqual(active['escalated_partitions'], [1] if escalates else [])
                     evidence = [e for e in result['evidence_rows'] if e['coordinate_system']=='mummer_1_based_closed']
                     self.assertTrue(evidence)
                     if mode=='fixer_fence' and stage=='step1':
                         self.assertIn('patchrepair_structural_fixer',{e['evidence_type'] for e in evidence})
                     for e in evidence:
                         binding = json.loads(e['parameters_json'])['mummer_window_projection']
-                        self.assertEqual(binding['raw_query_kind'],'gap_windows' if mode=='direct' else 'full')
+                        self.assertEqual(binding['raw_query_kind'],'full' if escalates else 'gap_windows')
                         self.assertEqual(binding['query_relpath'], e['query_artifact_relpath'])
                         self.assertEqual(binding['map_sha256'],mummer.sha256_file(server/binding['map_relpath']))
                         self.assertEqual(e['query_sha256'],mummer.sha256_file(server/binding['query_relpath']))
@@ -2119,19 +2109,14 @@ else:
             changes = structural_stage(project_report_facts(facts2))
             self.assertEqual(sum(len(row["events"]) for row in changes), 1)
             event = next(e for row in changes for e in row["events"])
-            correction, refill = event["history"]
-            self.assertEqual((correction["kind"], correction["bp"]), ("gap", 100))
-            self.assertNotIn("source", correction)
-            self.assertEqual(correction["guide"]["name"], "s_unplaced")
-            self.assertEqual(refill["local_before"], [19200,19300])
-            self.assertEqual(event["before"], [19200,29200])
-            self.assertEqual([a["q"] for a in refill["anchors"]], [[9200,19200],[19300,26400]])
+            refill, = event["history"]
+            self.assertEqual(refill["local_before"], [24200, 24300])
+            self.assertEqual(event["before"], [24200, 24300])
+            self.assertEqual([a["q"] for a in refill["anchors"]], [[14200, 24200], [24300, 34300]])
             self.assertEqual(refill["round"], 1)
             card = repair_card({"step2_scene": changes, "inputs":{"assemblies":[]}}, structural=True)
             self.assertEqual(card.count('<template id="step2-inspect-'), 1)
-            self.assertIn("引导：", card)
-            self.assertIn("Guide: ", card)
-            self.assertIn("中间序列坐标", card)
+            self.assertNotIn("Guide: s_unplaced", card)
             path = server / "grt/evidence/step1/mummer/alignments.tsv"
             with path.open("a") as f:
                 f.write("changed since publication\n")
@@ -2364,7 +2349,7 @@ else:
             strategies = prepare_fixture.read_tsv(server / "metadata/grt_step1_strategies.tsv")
             self.assertEqual(
                 {row["strategy"] for row in strategies},
-                {"partial_success_no_fixer", "no_gaps"},
+                {"full_fixer_reuse_patches", "no_gaps"},
             )
             self.assertTrue(all(row["strategy_applied"] == "patcher_result" for row in strategies))
             classifications = prepare_fixture.read_tsv(
@@ -2414,17 +2399,13 @@ else:
                 for event in events
                 if event["stage"] == "step2" and event["action"] == "refill" and event["status"] == "accepted"
             )
-            superseded_correction = next(
-                event
-                for event in events
-                if event["stage"] == "step2" and event["action"] == "replace" and event["status"] == "superseded"
-            )
+            self.assertFalse(any(e["stage"] == "step2" and e["action"] == "replace" and e.get("edit")
+                                 for e in events))
             self.assertEqual(accepted_patch["source"]["contig"], "s_unplaced")
             self.assertEqual(accepted_refill["source"]["contig"], "s_unplaced")
             self.assertEqual(accepted_refill["object_id"], accepted_refill["origin_q1_object_id"])
             self.assertNotEqual(accepted_refill["corrected_object_id"], accepted_refill["object_id"])
-            self.assertEqual(superseded_correction["superseded_by_event_id"], accepted_refill["event_id"])
-            self.assertIn(superseded_correction["event_id"], accepted_refill["superseded_event_ids"])
+            self.assertFalse(accepted_refill.get("superseded_event_ids"))
 
             refill_evidence = next(
                 row for row in evidence if row["evidence_type"] == "corrected_gap_flank_refill"

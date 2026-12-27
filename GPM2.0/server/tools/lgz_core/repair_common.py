@@ -28,6 +28,16 @@ from .mummer import (
 )
 
 
+def completed_stage_result(server_dir, stage, *, consumed_outputs=None, source_authorization=None):
+    """Step2 also consumes sealed Q1 in profiles without assignment ledgers."""
+    from .stage_cache import completed_stage_result as load_result
+    from .structural_support import POLICY
+    result = load_result(server_dir, stage, consumed_outputs=consumed_outputs, source_authorization=source_authorization)
+    if stage == "step1" and result.get("decision_policy") != POLICY["decision_policy"]:
+        fail("obsolete Step1 decision policy; rerun Step1 first")
+    return result
+
+
 def repair_engine_sha256(core_root: Path | None = None) -> str:
     """Stable wire identity for the v16 repair protocol, independent of install location."""
     return ENGINE_SHA256
@@ -50,6 +60,13 @@ PATCH_SEARCH_RANGE = 500_000
 PATCH_MIN_SCORE = 0.70
 PATCH_MIN_MATCH = 100
 PATCH_MIN_MAPQ = 20
+PATCH_CUT_POLICY = {
+    "version": "oriented_anchor_and_retained_flanks_v1",
+    "max_anchor_displacement_bp": 100,
+    "max_trim_per_flank_bp": 100,
+    "displaced_bases": "exact_insert_ends",
+}
+STEP1_CONTROLLER = "per_gap_patch_then_fixer_v1"
 REFILL_MIN_ALIGNMENT = 1_000
 REFILL_MIN_IDENTITY = 0.40
 REFILL_MAX_LENGTH = 1_000_000
@@ -228,6 +245,60 @@ def reject_candidates_spanning_other_gaps(
             )
 
 
+def is_terminal_component_edit(row):
+    # Separate pre-existing reference-only policy, not ordinary donor Type 5.
+    return (row.get("junction_policy") == DOMINATED_COMPONENT_POLICY
+            and row.get("structural_target") == "reference"
+            and row.get("error_subtype") == "dominated_terminal_component"
+            and row.get("left_line") and row.get("right_line") and row["left_line"] != row["right_line"])
+
+
+def independent_flush_pair(row):
+    audit = row.get("source_structural_support") or {}
+    return bool(
+        row.get("left_line") and row.get("right_line") and row["left_line"] != row["right_line"]
+        and audit.get("dL") == audit.get("dR") == 0 and audit.get("guide_end_overlap")
+        and not any(audit.get(k) for k in ("self_left", "self_right", "self_context_only", "equivalent_sequence_context"))
+    )
+
+
+def proven_structural_edit(row):
+    """Only the verified junction has authority, never the projected hull."""
+    from .structural_support import POLICY
+    proof = row.get("source_overlap_support") or {}
+    audit = row.get("source_structural_support") or {}
+    k = row.get("direct_overlap_bp", 0)
+    return bool(
+        independent_flush_pair(row)
+        and row.get("error_type") == "type5" and row.get("junction_policy") == PRIMARY_OVERLAP_POLICY
+        and row.get("source_consumable") is False and row.get("eligible") and row.get("validation_passed")
+        and proof.get("status") == "supported" and proof.get("policy") == POLICY
+        and proof.get("overlap_bp") == k and 0 < k <= PRIMARY_OVERLAP_MAX_BP
+        and proof.get("overlap_sequence_sha256") and proof.get("guide_sequence_sha256")
+        and proof.get("guide_source") == {"dataset": row.get("source_dataset"), "contig": row.get("source_contig")}
+        and row.get("trim_left") == row.get("fill_length") == audit.get("applied_margin_bp") == 0
+        and row.get("trim_right") == k and row["input_start"] == row["target_start"]
+        and row["input_end"] == row["target_end"] + k
+    )
+
+
+def reject_unproven_structural_edits(candidates):
+    for row in candidates:
+        if (row.get("outcome") == "candidate" and (row.get("structural_target") or row.get("source_consumable") is False)
+                and not is_terminal_component_edit(row) and not proven_structural_edit(row)):
+            row.update(outcome="rejected", reason="unproven_structural_edit", eligible=False, validation_passed=False)
+
+
+def verify_structural_edit(row, gap, sequence):
+    s, e = int(gap["start0"]), int(gap["end0"])
+    k = row.get("direct_overlap_bp", 0)
+    if not (proven_structural_edit(row) and 0 < s - k < s < e < e + k < len(sequence)
+            and (row["target_start"], row["target_end"]) == (s + 1, e)
+            and sequence[s:e] == "N" * (e - s) and sequence[s-k:s] == sequence[e:e+k]
+            and sha256_bytes(sequence[e:e+k].encode("ascii")) == row["source_overlap_support"].get("overlap_sequence_sha256")):
+        fail(f"unproven structural edit: {row['candidate_id']}")
+
+
 def reference_overlap_score(candidate: dict[str, object]) -> int:
     """Return the largest Type5 reference-overlap feature in base pairs."""
     overlaps = []
@@ -249,6 +320,7 @@ def arbitrate(
         for row in candidates:
             role = "guide" if row.get("interval_edit_kind") == "remove" else "addition"
             policy.annotate([row], role)
+    reject_unproven_structural_edits(candidates)
     valid = [row for row in candidates if row.get("outcome") == "candidate"]
 
     def rank(row):

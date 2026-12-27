@@ -16,13 +16,43 @@ from .q0_sources import Interval, SourceKey
 from .source_intervals import source_spans
 from .reference_rows import ReferenceRows
 
+try:
+    from lgz_compat import REPAIR_DECISION_VERSION
+except ModuleNotFoundError:
+    from ..lgz_compat import REPAIR_DECISION_VERSION
+
 POLICY = {
-    "version": "source_structural_support_v1", "flank_bp": 100,
+    "version": "source_structural_support_v2", "flank_bp": 100,
+    "decision_policy": REPAIR_DECISION_VERSION,
+    "crossing": "observation_only_always_search_pairs_v1",
+    "structural_edit": "flush_independent_exact_junction_only_v1",
+    "max_trim_to_n_bp": 0,
+    "outer_flank_min_identity_percent": 95,
     "guide_identity": .95, "kmer_size": 15,
     "minimum_distinct_kmer_fraction": .5, "minimum_base_entropy": 1.2,
     "left_trim": "never_without_independent_variant_evidence",
     "self_guide": "same_source_or_equivalent_sequence_context_is_not_an_edit",
 }
+
+
+def incident_sources(paths, gaps):
+    """Identify live sources at s-1 and e, including N runs within a segment."""
+    from bisect import bisect_right
+    spans, _ = source_spans(paths)
+    starts, by_chr = defaultdict(list), defaultdict(list)
+    for span in spans:
+        starts[span.chromosome].append(span.query.start)
+        by_chr[span.chromosome].append(span)
+
+    def at(chrom, pos):
+        i = bisect_right(starts[chrom], pos) - 1
+        if i >= 0 and pos < by_chr[chrom][i].query.end:
+            key = by_chr[chrom][i].source
+            return key.dataset, key.contig
+        return None
+
+    return {g['object_id']: (at(g['chr'], int(g['start0']) - 1), at(g['chr'], int(g['end0'])))
+            for g in gaps}
 
 
 def self_context_lines(alignments, paths, members, *, identity_only=True):
@@ -208,6 +238,8 @@ class OverlapSupport:
         if not consistent:
             return reject("different_reference_loci")
         guide_key = (str(candidate.get("source_dataset", "")), str(candidate.get("source_contig", "")))
+        if guide_key in expected:
+            return reject("incident_source_cannot_be_independent_guide")
         if guide_key not in self.sources:
             return reject("missing_sequence_guide")
         orientation = str(candidate.get("orientation", "+"))
@@ -414,7 +446,9 @@ def unique_projection(lines, segment, chr_name, outer, edges, sources, reference
         if None in (*points, start, end) or abs(start - end) + 1 != hi - lo:
             continue
         paired, m, cols = flank_columns(row, original, reference, lo, hi)
-        if paired == hi - lo:
+        # MAPQ, unsaturated secondary searches and exact word witnesses do
+        # not establish local concordance. Count actual reference bases.
+        if paired == hi - lo and cols > 0 and 100 * m >= POLICY["outer_flank_min_identity_percent"] * cols:
             candidates.append((j, row, points, m, cols))
     from fractions import Fraction
     for j, row, points, m, cols in sorted(candidates,key=lambda c:Fraction(c[3],c[4]),reverse=True):
@@ -431,7 +465,7 @@ def unique_projection(lines, segment, chr_name, outer, edges, sources, reference
                 continue
             return None
         if secondary_limit and sum(h["secondary"] for h in lines if h["a"]<hi and lo<h["b"]) < secondary_limit:
-            return dict(row=j,projected=points,secondary_limit=secondary_limit)
+            return dict(row=j, projected=points, secondary_limit=secondary_limit, matches=m, columns=cols)
         words = []
         # Check representative disjoint seeds only; insufficient witnesses abstain.
         for offset in range(0, len(flank) - 30, max(31, len(flank) // 8)):
@@ -456,7 +490,7 @@ def unique_projection(lines, segment, chr_name, outer, edges, sources, reference
             if count == 1:
                 words.append([offset, word, min(ends)])
             if len(words) == 2:
-                return dict(row=j, projected=points, unique_words=words)
+                return dict(row=j, projected=points, unique_words=words, matches=m, columns=cols)
     return None
 
 

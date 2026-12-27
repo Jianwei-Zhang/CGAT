@@ -673,6 +673,13 @@ def _validate_contract(bundle_root, schema_path, publication):
             or counts["accepted_fallback_count"] > counts["fallback_candidate_count"]
         ):
             fail("COUNT_MISMATCH", f"Step2 strategy counts are inconsistent for {chromosome}")
+        if row["reason"].startswith("per_gap_patch_then_fixer_v1:"):
+            mixed = counts["accepted_fallback_count"] > 0
+            if (not 0 < counts["accepted_patch_count"] < counts["gap_count"]
+                    or counts["accepted_patch_count"] + counts["accepted_fallback_count"] > counts["gap_count"]
+                    or row["strategy"] != "full_fixer_reuse_patches"
+                    or row["strategy_applied"] != ("fixer_and_reused_patches" if mixed else "patcher_result")):
+                fail("COUNT_MISMATCH", f"mixed strategy differs from applied edits for {chromosome}")
         strategy_chromosomes.add(chromosome)
 
     classification_rows = tables["metadata/grt_step3_classifications.tsv"]
