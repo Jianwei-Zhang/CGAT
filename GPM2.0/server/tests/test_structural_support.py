@@ -26,7 +26,9 @@ def fixture(reverse=False, same_dataset=False):
     paths = {"chr1": [segment(left_key, 0, len(left), orientation), gap(), segment(right_key, 0, len(right), orientation)]}
     origin = {"chr": "chr1", "object_id": "gap", "start0": len(left), "end0": len(left) + 100}
     candidate = {"candidate_id": "type5", "chr": "chr1", "object_id": "gap", "outcome": "candidate",
-                 "error_type": "type5", "source_dataset": "guide", "source_contig": "bridge",
+                 "error_type": "type5", "left_line": 1, "right_line": 2,
+                 "source_structural_support": dict(dL=0, dR=0, guide_end_overlap=True, applied_margin_bp=0),
+                 "source_dataset": "guide", "source_contig": "bridge",
                  "source_start": 1, "source_end": len(guide), "orientation": "+"}
     return sources, paths, origin, candidate, (before, common, after)
 
@@ -197,7 +199,7 @@ class SelfContextTests(unittest.TestCase):
         origins = [{"chr": "chr1", "object_id": "gap", "start0": 1200, "end0": 1337}]
         candidates = build_correction_candidates(origins, rows, members, input_paths=paths)
         self.assertTrue(any(c["source_dataset"] == "assembly" and c["outcome"] == "rejected" for c in candidates))
-        self.assertTrue(any(c["source_dataset"] == "guide" and c["outcome"] == "candidate" for c in candidates))
+        self.assertTrue(any(c["source_dataset"] == "guide" and c["right_line"] == 3 and c["reason"] == "no_independent_error_interval" for c in candidates))
 
     def test_other_repeat_of_same_source_is_not_independent_structural_support(self):
         source = SourceKey("assembly", "ctg")
@@ -224,7 +226,7 @@ class SelfContextTests(unittest.TestCase):
                     input_records={"chr1": original})
                 self.assertEqual(len(candidates), 1)
                 self.assertEqual(candidates[0]["source_structural_support"]["equivalent_sequence_context"], equivalent)
-                self.assertEqual(candidates[0]["outcome"], "rejected" if equivalent else "candidate")
+                self.assertEqual(candidates[0]["outcome"], "rejected")
                 if equivalent:
                     self.assertEqual(candidates[0]["reason"], "guide_confirms_existing_sequence_context")
 
@@ -241,7 +243,7 @@ class SelfContextTests(unittest.TestCase):
         candidates = build_correction_candidates(origins, rows, members, input_paths=paths, sources=sources,
                                                   input_records={"chr1": original})
         self.assertTrue(any(c["source_dataset"] == "clone" and c["reason"] == "guide_confirms_existing_sequence_context" for c in candidates))
-        self.assertTrue(any(c["source_dataset"] == "guide" and c["outcome"] == "candidate" for c in candidates))
+        self.assertTrue(any(c["source_dataset"] == "guide" and c["right_line"] == 3 and c["reason"] == "no_independent_error_interval" for c in candidates))
 
     def test_equal_hulls_with_different_source_offsets_are_not_self_identity(self):
         paths = {"chr1": [segment(SourceKey("assembly", "ctg"), 100, 1300)]}

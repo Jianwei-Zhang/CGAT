@@ -38,9 +38,7 @@ from .repair_runtime import (
     publish_repair_metadata,
 )
 from .repair_structural import (
-    apply_corrections, stage0_dovetails,
-    build_correction_candidates, build_structural_pool, fenced_edge_rows, fence_resolution_partitions,
-    promote_direct_source_overlap_merges,
+    stage0_dovetails, build_structural_pool, fenced_edge_rows, fence_resolution_partitions,
 )
 
 
@@ -332,6 +330,7 @@ def validate_step1_candidates(
     validation_rows: list[dict[str, object]],
     members_by_record: dict[str, dict[str, str]],
     rejections: list[dict[str, object]],
+    *, input_records=None,
 ) -> None:
     by_flank = defaultdict(list)
     for row in validation_rows:
@@ -352,6 +351,19 @@ def validate_step1_candidates(
             reason = "candidate_validation_left_cut_does_not_cover_gap"
         elif int(right["tstart"]) < int(candidate["target_end"]):
             reason = "candidate_validation_right_cut_does_not_cover_gap"
+        else:
+            # Donor ends are already oriented into increasing Q. Compare the
+            # INNER cuts, not the PAF starts, to their nominated Q anchors.
+            la, ra = candidate.get("left_alignment"), candidate.get("right_alignment")
+            lc, rc = int(left["tend"]), int(right["tstart"])
+            s, e = int(candidate["target_start"]) - 1, int(candidate["target_end"])
+            if (not la or not ra or la["orientation"] != ra["orientation"]
+                    or la["orientation"] != candidate["patch_orientation"]
+                    or max(abs(lc - int(la["query_max"])), abs(rc - (int(ra["query_min"]) - 1)))
+                    > PATCH_CUT_POLICY["max_anchor_displacement_bp"]):
+                reason = "candidate_validation_cut_outside_nominated_anchor"
+            elif max(s - lc, rc - e) > PATCH_CUT_POLICY["max_trim_per_flank_bp"]:
+                reason = "candidate_validation_excessive_flank_trim"
         if reason:
             candidate["outcome"] = "rejected"
             candidate["reason"] = reason
@@ -371,9 +383,18 @@ def validate_step1_candidates(
         flank_length = int(candidate["validation_flank_length"])
         insert_start0 = int(left["qend"])
         insert_end0 = len(sequence) - flank_length + int(right["qstart"])
-        if insert_start0 >= insert_end0:
-            insert_start0 = flank_length
-            insert_end0 = len(sequence) - flank_length
+        # The validation queries are oriented into Q. Bind both their cuts
+        # and the corresponding donor endpoints to the original pair.
+        if candidate["patch_orientation"] == "+":
+            expected_left = int(la["ref_max"]) - int(candidate["patch_start"]) + 1
+            expected_right = int(ra["ref_min"]) - int(candidate["patch_start"])
+        else:
+            expected_left = int(candidate["patch_end"]) - int(la["ref_min"]) + 1
+            expected_right = int(candidate["patch_end"]) - int(ra["ref_max"])
+        displacement = max(abs(insert_start0 - expected_left), abs(insert_end0 - expected_right))
+        if displacement > PATCH_CUT_POLICY["max_anchor_displacement_bp"]:
+            candidate.update(outcome="rejected", reason="candidate_validation_donor_cut_outside_nominated_anchor")
+            continue
         if insert_start0 >= insert_end0 or insert_end0 - insert_start0 > REFILL_MAX_LENGTH:
             candidate["outcome"] = "rejected"
             candidate["reason"] = "candidate_validation_invalid_insert_interval"
@@ -393,8 +414,16 @@ def validate_step1_candidates(
             continue
         left_cut = int(left["tend"])
         right_cut = int(right["tstart"])
+        if left_cut != s or right_cut != e:
+            record = (input_records or {}).get(candidate["chr"])
+            if (record is None or len(fill_sequence) <= s - left_cut + right_cut - e
+                    or not fill_sequence.startswith(record[left_cut:s])
+                    or not fill_sequence.endswith(record[e:right_cut])):
+                candidate.update(outcome="rejected", reason="candidate_validation_unverified_flank_loss")
+                continue
         candidate.update(
             {
+                "validated_context": (int(left["tstart"]) + 1, int(right["tend"])),
                 "source_start": source_start,
                 "source_end": source_end,
                 "trim_left": int(candidate["target_start"]) - 1 - left_cut,
@@ -429,11 +458,11 @@ def arbitrate_structural_candidates(
 ) -> list[dict[str, object]]:
     """Choose deterministic fixer edits in chromosome/gap order.
 
-    Upstream merges overlapping repair regions.  Server mode represents that
-    safely as one accepted edit whose normalized gap carries every absorbed
-    origin object.  No donor sequence is consumed by these boundary edits.
+    Keep complete coverage accounting for the original gap inventory. Ordinary
+    guides may authorize only proven junctions, never a donated sequence.
     """
     by_object: dict[str, list[dict[str, object]]] = defaultdict(list)
+    reject_unproven_structural_edits(candidates)
     for candidate in candidates:
         by_object[str(candidate["object_id"])].append(candidate)
     accepted_by_chr: dict[str, list[dict[str, object]]] = defaultdict(list)
@@ -683,22 +712,64 @@ def step1_strategy(gap_count: int, patch_candidate_count: int, accepted_patch_co
         return "no_gaps"
     if patch_candidate_count == 0:
         return "no_patch_fixer"
-    if accepted_patch_count == 0:
+    if accepted_patch_count < gap_count:
         return "full_fixer_reuse_patches"
     return "partial_success_no_fixer"
 
 
 
-def step1_strategy_applied(strategy: str) -> str:
+def step1_strategy_applied(strategy: str, *, patches=0, fixes=0) -> str:
     """Map the controller branch to the contract's execution vocabulary."""
+    if patches:
+        return "fixer_and_reused_patches" if fixes else "patcher_result"
     if strategy in {"no_gaps", "partial_success_no_fixer"}:
         return "patcher_result"
-    # The upstream PatchRepair fallback runs the whole-chromosome structural
-    # fixer.  Its accepted candidates are boundary edits rather than source
-    # patches, so this is accurately represented as fixer_only even when the
-    # fixer applies one or more edits.
     return "fixer_only"
 
+
+def step1_strategies(chromosomes, gaps, patches, structural):
+    """v2: retain reserved patches, distinguish actual mixed execution from attempts."""
+    result = []
+    for chrom in chromosomes:
+        n = sum(g["chr"] == chrom for g in gaps)
+        proposed = [r for r in patches if r["chr"] == chrom]
+        fallback = [r for r in structural if r["chr"] == chrom]
+        accepted = sum(r["outcome"] == "accepted" for r in proposed)
+        fixed = sum(r["outcome"] == "accepted" for r in fallback)
+        validated = sum(bool(r.get("validation_passed")) for r in proposed)
+        if not accepted <= validated <= len(proposed) or accepted + fixed > n:
+            fail(f"inconsistent Step1 arbitration counts: {chrom}")
+        strategy = step1_strategy(n, len(proposed), accepted)
+        applied = step1_strategy_applied(strategy, patches=accepted, fixes=fixed)
+        if 0 < accepted < n:
+            reason = STEP1_CONTROLLER + (":mixed" if fixed else ":no_safe_residual_edit")
+        elif not n:
+            reason = "chromosome_has_no_gap_objects"
+        elif accepted:
+            reason = "at_least_one_validated_patch_accepted"
+        else:
+            reason = "patchrepair_structural_fixer_accepted" if fixed else "no_safe_structural_fixer_edit"
+        result.append(dict(chr=chrom, strategy=strategy, strategy_applied=applied, gap_count=n,
+                           patch_candidate_count=len(proposed), validated_patch_count=validated,
+                           accepted_patch_count=accepted, fallback_candidate_count=len(fallback),
+                           accepted_fallback_count=fixed, reason=reason))
+    return result
+
+
+def verify_step1_publication(gaps, frozen_records, events, attempts, sources, output_records, frozen_paths, output_paths):
+    from .contract.validator import check_step1_lineage
+    expected = sorted(g["object_id"] for g in gaps)
+    if any(sorted(r["object_id"] for r in rows) != expected for rows in (events, attempts)):
+        fail("Step1 must account for each original gap exactly once")
+    by_chrom = defaultdict(list)
+    for event in events:
+        by_chrom[event["chr"]].append(event)
+    for chrom, sequence in frozen_records.items():
+        replayed = replay_round_records({chrom: sequence}, by_chrom[chrom], sources)
+        if replayed[chrom] != output_records[chrom]:
+            fail(f'Step1 edits do not replay from frozen Q0 on {chrom}')
+        edits = [e for e in by_chrom[chrom] if e.get("edit") and e["status"] in ("accepted", "superseded")]
+        check_step1_lineage(chrom, frozen_paths[chrom], output_paths[chrom], edits)
 
 
 def run_step1(
@@ -769,11 +840,13 @@ def run_step1(
             "min_match": PATCH_MIN_MATCH,
             "min_mapq": PATCH_MIN_MAPQ,
             "search_range": PATCH_SEARCH_RANGE,
+            "cut_policy": PATCH_CUT_POLICY,
         },
         "fallback_parameters": {
             "repair_mode": repair_mode,
             "source_structural_support": SOURCE_SUPPORT_POLICY,
-            "controller": "server_native_correctrefill_source_retry",
+            "controller": STEP1_CONTROLLER,
+            "composer": "single_working_axis_v1",
             "strategies": [
                 "no_patch_fixer",
                 "full_fixer_reuse_patches",
@@ -819,7 +892,7 @@ def run_step1(
             if authorization.assignment_policy.locality_active:
                 (temporary / LOCALITY_NAME).write_bytes(authorization.assignment_policy.locality().payload)
 
-        frozen_records = input_records
+        frozen_records, frozen_paths = input_records, input_paths
         original_gaps = [g for chrom in chromosome_order for g in gap_objects(chrom, "q0", input_records[chrom])]
         early_events, early_evidence = [], []
         if precedence == STAGE0_BEFORE_MUMMER:
@@ -827,6 +900,8 @@ def run_step1(
                 server_dir, temporary, run_id, input_paths, original_gaps, sources, minimap, authorization,
                 threads=execution_threads(threads),
             )
+        if authorization.assignment_policy:
+            authorization.assignment_policy.paths = input_paths
         working_axis = "after_stage0_dovetail" if early_events else "q0"
         cuts = Stage0Cuts(early_events)
         if early_events:
@@ -848,8 +923,7 @@ def run_step1(
             structural = build_structural_pool(gaps, rows, members_by_record, repair_mode,
                 input_paths=input_paths, sources=sources, input_records=input_records,
                 use_index=execution_profile == 'optimized', overlap_support=overlap_support(), assignment_policy=authorization.assignment_policy)
-            # The Step1 fixer can absorb complete neighbouring gaps. Do not
-            # apply the Step2 single-gap gate to provisional removal guides.
+            annotate_candidate_fragments(structural, donor_members, fragment_rows)
             cuts.protect_seams(structural)
             needed = fence_resolution_partitions(structural, clipped)
             # Use validated addition coordinates, not the untrimmed extraction interval.
@@ -868,7 +942,7 @@ def run_step1(
                         donor_fragment_index_sha256=donor_fragment_index_sha256,
                     )
                     paf = parse_validation_paf(cached/'result.paf', mapping, chromosome, len(input_records[chromosome]))
-                validate_step1_candidates(patches, paf, members_by_record, rejected)
+                validate_step1_candidates(patches, paf, members_by_record, rejected, input_records=input_records)
                 reject_candidates_spanning_other_gaps(patches, gaps, rejected)
                 annotate_candidate_fragments(patches, donor_members, fragment_rows)
                 cuts.protect_seams(patches)
@@ -950,137 +1024,28 @@ def run_step1(
                 "raw_relpath": f"{artifact_relpath}/validation/by_chr/{chromosome_key}/result.paf",
                 "raw_sha256": cached_or_sha256(destination / "result.paf", cache_hashes, "result.paf"),
             }
-        validate_step1_candidates(candidates, validation_rows, members_by_record, rejections)
+        validate_step1_candidates(candidates, validation_rows, members_by_record, rejections, input_records=input_records)
         cuts.protect_seams(candidates)
         reject_candidates_spanning_other_gaps(candidates, gaps, rejections)
         annotate_candidate_fragments(candidates, donor_members, fragment_rows)
         if authorization.assignment_policy:
             authorization.assignment_policy.annotate(candidates, "addition")
-        patch_candidate_counts = {chrom:sum(row['chr']==chrom and row.get('assignment_decision',{}).get('status')!='rejected' for row in candidates) for chrom in chromosome_order}
-        arbitration_pool = {id(row) for row in candidates if row.get("outcome") == "candidate"}
-        patch_candidates = arbitrate(
-            candidates, consumed,
-            source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], working_axis),
-        )
-        validated_patch_counts = {
-            chromosome: sum(
-                1 for row in patch_candidates
-                if str(row["chr"]) == chromosome and row.get("validation_passed")
-            )
-            for chromosome in chromosome_order
-        }
-        strategy_rows: list[dict[str, object]] = []
-        fallback_candidates: list[dict[str, object]] = []
-        fallback_chromosomes: set[str] = set()
-        final_overlap_support = overlap_support()
-        for chromosome in chromosome_order:
-            chromosome_gaps = sorted(
-                (gap for gap in gaps if str(gap["chr"]) == chromosome),
-                key=lambda gap: int(gap["start0"]),
-            )
-            gap_count = len(chromosome_gaps)
-            patch_count = patch_candidate_counts[chromosome]
-            first_object_id = (
-                str(chromosome_gaps[0]["object_id"]) if chromosome_gaps else ""
-            )
-            accepted_first_count = sum(
-                1
-                for row in patch_candidates
-                if str(row["chr"]) == chromosome
-                and str(row["object_id"]) == first_object_id
-                and row.get("outcome") == "accepted"
-            )
-            strategy = step1_strategy(
-                gap_count, patch_count, accepted_first_count
-            )
-            if strategy in {"no_patch_fixer", "full_fixer_reuse_patches"}:
-                fallback_chromosomes.add(chromosome)
-                for row in patch_candidates:
-                    if (
-                        str(row["chr"]) == chromosome
-                        and row.get("outcome") == "accepted"
-                    ):
-                        row["outcome"] = "rejected"
-                        row["reason"] = "chromosome_fallback_to_structural_fixer"
-                chromosome_alignments = [row for row in alignments if str(row["chr"]) == chromosome]
-                fallback_candidates.extend(
-                    build_step1_structural_fallback_candidates(
-                        chromosome_gaps,
-                        chromosome_alignments,
-                        members_by_record,
-                        repair_mode=repair_mode, cuts=cuts,
-                        use_index=execution_profile == "optimized",
-                        input_paths=input_paths,
-                        sources=sources,
-                        input_records=input_records,
-                        overlap_support=final_overlap_support,
-                        assignment_policy=authorization.assignment_policy,
-                        source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], working_axis)
-                        if authorization.assignment_policy
-                        else None,
-                    )
-                )
-            accepted_count = sum(
-                1
-                for row in patch_candidates
-                if str(row["chr"]) == chromosome
-                and row.get("outcome") == "accepted"
-            )
-            strategy_rows.append(
-                {
-                    "chr": chromosome,
-                    "strategy": strategy,
-                    "strategy_applied": "pending",
-                    "gap_count": gap_count,
-                    "patch_candidate_count": patch_count,
-                    "validated_patch_count": validated_patch_counts[chromosome],
-                    "accepted_patch_count": accepted_count,
-                    "fallback_candidate_count": 0,
-                    "accepted_fallback_count": 0,
-                    "reason": "",
-                }
-            )
+        # One global reservation frame survives both priority phases. Losing
+        # patches cannot re-enter competition when a removal releases DNA.
+        frame = authorization.frame(input_paths, donor_set["donor_set_id"], working_axis)
+        patch_candidates = arbitrate(candidates, consumed, source_guard=frame)
+        frozen = [row for row in patch_candidates if row["outcome"] == "accepted"]
+        reserved = {row["object_id"] for row in frozen}
+        fallback_gaps = [g for g in gaps if g["object_id"] not in reserved]
+        fallback_candidates = build_step1_structural_fallback_candidates(
+            fallback_gaps, alignments, members_by_record, repair_mode, cuts=cuts,
+            use_index=execution_profile == "optimized", input_paths=input_paths, sources=sources,
+            input_records=input_records, overlap_support=overlap_support(),
+            assignment_policy=authorization.assignment_policy, source_guard=frame,
+            inventory=gaps, frozen_patches=frozen, donor_members=donor_members, fragment_rows=fragment_rows,
+        ) if fallback_gaps else []
         candidates = [*patch_candidates, *fallback_candidates]
-        # A chromosome-wide fallback can discard previously accepted patches.
-        # Rebuild reservations from only edits that can actually be applied.
-        for row in candidates:
-            row.pop("source_interval_authorization", None)
-        for row in patch_candidates:
-            if id(row) in arbitration_pool and str(row["chr"]) not in fallback_chromosomes:
-                row["outcome"] = "candidate"
-        for row in fallback_candidates:
-            row["interval_edit_kind"] = "remove"
-            if row.get("outcome") == "accepted":
-                row["outcome"] = "candidate"
-        candidates = arbitrate(
-            candidates, [],
-            source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], working_axis),
-        )
-        for strategy_row in strategy_rows:
-            strategy_row["accepted_patch_count"] = sum(
-                row.get("outcome") == "accepted" and row["chr"] == strategy_row["chr"]
-                for row in patch_candidates
-            )
-        fallback_by_chr: dict[str, list[dict[str, object]]] = defaultdict(list)
-        for row in fallback_candidates:
-            fallback_by_chr[str(row["chr"])].append(row)
-        for strategy_row in strategy_rows:
-            rows = fallback_by_chr.get(strategy_row["chr"], [])
-            strategy_row["fallback_candidate_count"] = len(rows)
-            strategy_row["accepted_fallback_count"] = sum(
-                1 for row in rows if row.get("outcome") == "accepted"
-            )
-            strategy_row["strategy_applied"] = step1_strategy_applied(
-                str(strategy_row["strategy"])
-            )
-            if strategy_row["strategy"] == "no_gaps":
-                strategy_row["reason"] = "chromosome_has_no_gap_objects"
-            elif strategy_row["strategy"] == "partial_success_no_fixer":
-                strategy_row["reason"] = "at_least_one_validated_patch_accepted"
-            elif strategy_row["accepted_fallback_count"]:
-                strategy_row["reason"] = "patchrepair_structural_fixer_accepted"
-            else:
-                strategy_row["reason"] = "no_safe_structural_fixer_edit"
+        strategy_rows = step1_strategies(chromosome_order, gaps, patch_candidates, fallback_candidates)
         evidence_rows: list[dict[str, object]] = []
         for candidate in candidates:
             mummer_evidence_id = stable_id("ev-step1-mummer", candidate["candidate_id"], 22)
@@ -1179,50 +1144,10 @@ def run_step1(
                         coordinate_system="paf_0_based_half_open",
                     )
                 )
-        direct_gaps = [
-            gap for gap in gaps if str(gap["chr"]) not in fallback_chromosomes
-        ]
-        direct_candidates = [
-            row
-            for row in patch_candidates
-            if str(row["chr"]) not in fallback_chromosomes
-        ]
-        (
-            patch_paths,
-            patch_records,
-            patch_events,
-            usage_rows,
-            patch_attempts,
-        ) = apply_round(
-            run_id,
-            stage,
-            "q0",
-            "q1",
-            chromosome_order,
-            input_paths,
-            input_records,
-            direct_gaps,
-            direct_candidates,
-            assignments,
-            q_input_sha256,
-            sources,
-            action="patch",
-        )
-        fallback_gaps = [
-            gap for gap in gaps if str(gap["chr"]) in fallback_chromosomes
-        ]
-        (
-            output_paths,
-            output_records,
-            structural_prototypes,
-            structural_gap_origins,
-        ) = apply_corrections(
-            chromosome_order,
-            patch_paths,
-            patch_records,
-            fallback_gaps,
-            fallback_candidates,
-            sources,
+        plan = Step1StructuralPlan(fallback_candidates)
+        output_paths, output_records, patch_events, usage_rows, patch_attempts = apply_round(
+            run_id, stage, "q0", "q1", chromosome_order, input_paths, input_records,
+            gaps, patch_candidates, assignments, q_input_sha256, sources, action="patch", structural_plan=plan,
         )
         authorization.validate_paths(output_paths)
         q_output_sha256 = write_fasta_and_sha256(
@@ -1240,11 +1165,16 @@ def run_step1(
             q_output_sha256,
             fallback_gaps,
             fallback_candidates,
-            structural_prototypes,
-            structural_gap_origins,
+            plan.prototypes,
+            plan.origins,
         )
         events = [*patch_events, *structural_events]
         attempts = [*patch_attempts, *structural_attempts]
+        counts = defaultdict(int)
+        for row in candidates:
+            counts[row["object_id"]] += 1
+        for attempt in attempts:
+            attempt["candidate_count"] = counts[attempt["object_id"]]
         if early_events:
             # All other edits were decided on the private path. Publish Q0 positions
             # (and keep the raw working-axis evidence reproducible from the cuts).
@@ -1258,36 +1188,11 @@ def run_step1(
                                      chr=e['chr'], object_id=e['object_id'], stage=stage, status='accepted',
                                      reason=e['reason'], candidate_count=1, accepted_event_id=e['event_id']))
             evidence_rows.extend(early_evidence)
-            by_chrom = defaultdict(list)
-            for event in events:
-                by_chrom[event['chr']].append(event)
-            for chrom, sequence in frozen_records.items():
-                replayed = replay_round_records({chrom: sequence}, by_chrom[chrom], sources)
-                if replayed[chrom] != output_records[chrom]:
-                    fail(f'Step1 edits do not replay from frozen Q0 on {chrom}')
-        candidate_by_event = {
-            str(candidate.get("event_id")): candidate
-            for candidate in direct_candidates
-            if candidate.get("event_id")
-        }
+        verify_step1_publication(original_gaps, frozen_records, events, attempts, sources, output_records,
+                                 frozen_paths, output_paths)
+        strategies = {r["chr"]: r["strategy"] for r in strategy_rows}
         for event in events:
-            candidate = candidate_by_event.get(str(event["event_id"]))
-            if candidate is None:
-                continue
-            event["strategy"] = next(
-                (
-                    row["strategy"]
-                    for row in strategy_rows
-                    if row["chr"] == event["chr"]
-                ),
-                "partial_success_no_fixer",
-            )
-        for event in structural_events:
-            event["strategy"] = next(
-                row["strategy"]
-                for row in strategy_rows
-                if row["chr"] == event["chr"]
-            )
+            event["strategy"] = strategies[event["chr"]]
         for row in usage_rows:
             row["donor_set_id"] = donor_set["donor_set_id"]
         q_rows = q_rows_for_paths("q1", chromosome_order, output_paths)
@@ -1333,6 +1238,7 @@ def run_step1(
             "engine_sha256": ENGINE_SHA256,
             "stage": stage,
             "input_fingerprint": fingerprint,
+            "decision_policy": SOURCE_SUPPORT_POLICY["decision_policy"],
             "q_input_version": "q0",
             "q_input_sha256": q_input_sha256,
             "q_output_version": "q1",
@@ -1398,76 +1304,10 @@ def build_step1_fallback_candidates(
     sources: dict[tuple[str, str], str],
     repair_mode: str = DEFAULT_REPAIR_MODE,
 ) -> list[dict[str, object]]:
-    """Turn CorrectRefill structural evidence into an auditable Step1 retry.
-
-    The original LGZ controller runs a fixer and then re-runs the patcher.  In
-    Server mode only an executable Type1 replacement may reuse its explicit
-    donor interval as that retry.  Type4/Type5 overlap evidence belongs to the
-    Step2 structural-correction path, while conflicting Type2/Type3/Type6
-    anchor pairs remain diagnostic-only evidence.
-    """
-    structural = build_correction_candidates(
-        gaps, alignments, members_by_record, repair_mode=repair_mode
-    )
-    fallback: list[dict[str, object]] = []
-    for correction in structural:
-        if not correction.get("eligible", True):
-            continue
-        if (
-            correction.get("validation_passed") is not True
-            or correction.get("error_type") != "type1"
-            or correction.get("action") != "replace"
-        ):
-            continue
-        source_key = (str(correction["source_dataset"]), str(correction["source_contig"]))
-        source_sequence = sources.get(source_key, "")
-        source_start = int(correction["source_start"])
-        source_end = int(correction["source_end"])
-        if source_start < 1 or source_end < source_start or source_end > len(source_sequence):
-            continue
-        fill_sequence = source_sequence[source_start - 1 : source_end]
-        if correction["orientation"] == "-":
-            fill_sequence = reverse_complement(fill_sequence)
-        if not fill_sequence or len(fill_sequence) > REFILL_MAX_LENGTH or re.search(r"N{100,}", fill_sequence):
-            continue
-        payload = {
-            "stage": "step1",
-            "fallback": True,
-            "parent_candidate_id": correction["candidate_id"],
-            "object_id": correction["object_id"],
-            "source_dataset": correction["source_dataset"],
-            "source_contig": correction["source_contig"],
-            "source_start": source_start,
-            "source_end": source_end,
-            "input_start": correction["input_start"],
-            "input_end": correction["input_end"],
-            "error_type": correction.get("error_type", "unknown"),
-            "error_subtype": correction.get("error_subtype", "unspecified"),
-        }
-        candidate = dict(correction)
-        candidate.update(
-            {
-                "candidate_id": stable_id("step1-fallback", payload, 24),
-                "stage": "step1",
-                "action": "patch",
-                "fill_sequence": fill_sequence,
-                "fill_length": len(fill_sequence),
-                "trim_left": int(correction["target_start"]) - int(correction["input_start"]),
-                "trim_right": int(correction["input_end"]) - int(correction["target_end"]),
-                "validation_passed": True,
-                "outcome": "candidate",
-                "reason": "fallback_source_interval_candidate",
-                "fallback": True,
-                "fallback_parent_candidate_id": correction["candidate_id"],
-                "fallback_strategy": "correctrefill_source_retry",
-                "repair_reason": correction.get("repair_reason", ""),
-                "event_id": "",
-                "final_path_segment_id": "",
-            }
-        )
-        fallback.append(candidate)
-    return fallback
-
+    """Legacy entry point: a structural guide never supplies patch sequence."""
+    if repair_mode not in REPAIR_MODES:
+        fail(f"unsupported Step1 repair mode: {repair_mode}")
+    return []
 
 
 def build_step1_structural_fallback_candidates(
@@ -1476,6 +1316,7 @@ def build_step1_structural_fallback_candidates(
     members_by_record: dict[str, dict[str, str]],
     repair_mode: str = DEFAULT_REPAIR_MODE,
     *, cuts=None, use_index: bool = False, input_paths=None, sources=None, input_records=None, overlap_support=None, assignment_policy=None, source_guard=None,
+    inventory=None, frozen_patches=(), donor_members=None, fragment_rows=None,
 ) -> list[dict[str, object]]:
     """Build the upstream PatchRepair fixer branch without inserting D0 bases."""
     candidates = build_structural_pool(gaps, alignments, members_by_record, repair_mode, use_index=use_index,
@@ -1485,6 +1326,7 @@ def build_step1_structural_fallback_candidates(
             {
                 "stage": "step1",
                 "structural_fallback": True,
+                "interval_edit_kind": "remove",
                 "fallback": True,
                 "fallback_parent_candidate_id": candidate["candidate_id"],
                 "fallback_strategy": "patchrepair_structural_fixer",
@@ -1495,7 +1337,30 @@ def build_step1_structural_fallback_candidates(
         )
     if cuts:
         cuts.protect_seams(candidates)
-    return arbitrate_structural_candidates(candidates, gaps, source_guard=source_guard)
+    if donor_members is not None:
+        annotate_candidate_fragments(candidates, donor_members, fragment_rows)
+    protect_patch_reservations(candidates, frozen_patches)
+    return arbitrate_structural_candidates(candidates, inventory if inventory is not None else gaps,
+                                           source_guard=source_guard)
+
+
+def protect_patch_reservations(candidates, patches):
+    for row in candidates:
+        if row["outcome"] != "candidate":
+            continue
+        for patch in patches:
+            if row["chr"] != patch["chr"]:
+                continue
+            a, b = row["input_start"], row["input_end"]
+            p, q = patch["input_start"], patch["input_end"]
+            # Protect the validated PAF flanks as well as the cuts. Conversely
+            # a patch must not replace the retained copy or proof flanks.
+            lo, hi = patch.get("validated_context", (p, q))
+            flank = SOURCE_SUPPORT_POLICY["flank_bp"]
+            if (intervals_overlap(a, b, min(p, lo), max(q, hi)) or
+                    intervals_overlap(a - row.get("direct_overlap_bp", 0) - flank, b + flank, p, q)):
+                row.update(outcome="rejected", eligible=False, reason="structural_edit_conflicts_with_frozen_patch")
+                break
 
 
 

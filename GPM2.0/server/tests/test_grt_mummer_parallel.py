@@ -1021,11 +1021,20 @@ else:
         self.assertEqual(len(self.calls()), len(before)+6)
 
     def test_fence_resolution_replaces_one_partition_in_both_profiles_and_stages(self):
-        from server.tools.lgz_core.repair_structural import (build_correction_candidates,
+        from server.tools.lgz_core.repair_structural import (build_structural_pool,
             fence_resolution_partitions, fenced_edge_rows)
         from server.tools.lgz_core.source_intervals import SourceAuthorization, SourceKey
 
-        self.query = 'C'*30000 + 'N'*100 + 'C'*30000
+        from server.tests.test_q0_admission import dna
+        from server.tests.test_source_intervals import segment, gap
+        before, overlap, after = dna(18000, 411), dna(12000, 412), dna(18000, 413)
+        self.query = before + overlap + 'N'*100 + overlap + after
+        guide = 'A'*10000 + before + overlap + after
+        self.records[1] = ('donor-2', guide.ljust(1000000, 'A'))
+        self.update_target()
+        sources = {('q', 'L'): before + overlap, ('q', 'R'): overlap + after,
+                   ('support', 'donor-2'): self.records[1][1]}
+        paths = {'Chr01': [segment(SourceKey('q', 'L'), 0, 30000), gap(), segment(SourceKey('q', 'R'), 0, 30000)]}
         for member in self.members.values():
             member.update(source_start='1', source_end='1000000', orientation='+')
         # Part 1 has no bytes, 2 has two clipped collinear anchors, 3 has a
@@ -1043,8 +1052,8 @@ print('NUCMER')
 print()
 window = q.startswith('screen_')
 offset = 10000 if window else 0
-pairs = [(20001 if window else 10001, 39990, 10001 if window else 1, 29990),
-         (40101, 60100, 30101, 50100)] if r == 'donor-2' else [(10001,20000,25000,15001)]
+pairs = [(20001 if window else 10001, 40000, 10001 if window else 1, 30000),
+         (28001, 48000, 30101, 50100)] if r == 'donor-2' else [(10001,20000,25000,15001)]
 for a,b,c,d in pairs:
     print(f'{a} {b} | {c-offset} {d-offset} | {b-a+1} {abs(c-d)+1} | 99.00 | {lr} {lq} | {r} {q}')
 """)
@@ -1061,9 +1070,13 @@ for a,b,c,d in pairs:
                     ('outside-local',15000,[2],'donor_crosses_forbidden_junction'),
                     ('outside-full',80000,[2],None)]:
                 fences = {key:[(cut,cut)]} if cut else {SourceKey('different','donor-2'):[(15000,15000)]}
+                def verified_pool(rows):
+                    pool = build_structural_pool(gaps, rows, self.members, 'conservative', use_index=True,
+                        input_paths=paths, sources=sources, input_records={'Chr01': self.query}, overlap_support=None)
+                    self.assertEqual(pool[0]['direct_overlap_bp'], 12000)
+                    return pool
                 def resolve(chr_, rows):
-                    return fence_resolution_partitions(build_correction_candidates(gaps, rows, self.members),
-                                                       fenced_edge_rows(rows, fences))
+                    return fence_resolution_partitions(verified_pool(rows), fenced_edge_rows(rows, fences))
                 for profile in ('baseline','optimized'):
                     dest = self.server/f'{stage}-{name}-{profile}'
                     dest.mkdir()
@@ -1108,7 +1121,7 @@ for a,b,c,d in pairs:
                         self.assertEqual((wrapper/'full_query.fa').read_bytes(),engine.fasta_bytes([('Chr01',self.query)]))
                         self.assertTrue((root/'raw_mummer_screen/v1'/parts[1]['trigger_key']).is_dir())
                         self.assertEqual(parts[1]['escalation_reason'],'source_fence_clipped_anchor')
-                    c, = build_correction_candidates(gaps,rows,self.members)
+                    c, = verified_pool(rows)
                     c['interval_edit_kind'] = 'remove'
                     auth = SourceAuthorization({}, {}, {}, fingerprint='fixture', fences=fences)
                     frame = auth.frame({'Chr01':[dict(segment_kind='gap',length=len(self.query),evidence_ids=[])]},'D0','q1')

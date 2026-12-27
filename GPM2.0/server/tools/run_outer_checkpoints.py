@@ -29,7 +29,9 @@ try:
     from alignment_tasks import load_task_plan
     from delivery_archive import validate_delivery_staging
     from lgz_contract import ContractError, validate_contract
-    from lgz_core.contract.step1_ledger import validate_step1_ledger, validate_step2_receipt
+    from lgz_core.contract.step1_ledger import (
+        validate_step1_ledger, validate_step2_receipt, current_decision_policy, REPAIR_POLICY,
+    )
     from lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
     from lgz_core.donor_assignment_policy import LOCUS_POLICY, SCOPE_POLICY, locality_snapshot
@@ -52,7 +54,9 @@ except ModuleNotFoundError:  # Imported as server.tools.run_outer_checkpoints.
     from .alignment_tasks import load_task_plan
     from .delivery_archive import validate_delivery_staging
     from .lgz_contract import ContractError, validate_contract
-    from .lgz_core.contract.step1_ledger import validate_step1_ledger, validate_step2_receipt
+    from .lgz_core.contract.step1_ledger import (
+        validate_step1_ledger, validate_step2_receipt, current_decision_policy, REPAIR_POLICY,
+    )
     from .lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from .lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
     from .lgz_core.donor_assignment_policy import LOCUS_POLICY, SCOPE_POLICY, locality_snapshot
@@ -258,13 +262,31 @@ class OuterCheckpointManager:
                                                if payload.get("assignment_policy") else "not_applicable")
             if stage in ('step1', 'step2'):
                 payload = cp.get("fingerprint_payload", {})
+                decision[stage + '_decision_policy'] = (REPAIR_POLICY['decision_policy']
+                                                        if current_decision_policy(stage, payload) else None)
                 decision[stage + '_competition'] = (payload.get('dovetail_competition') if payload.get("assignment_policy") else "not_applicable")
             if stage in ("step1", "step2", "step3"):
                 rl_info = cp.get("fingerprint_payload", {}).get("reference_locality")
                 decision[stage + "_donor_scope"] = rl_info.get("donor_scope") if isinstance(rl_info, dict) else "not_applicable"
             paths.extend(self._server_artifact(rel) for rel in cp["output_hashes"])
+        # Downstream-only units inherit the actual producer policy, not the
+        # currently installed code's identity. Never upgrade an old receipt.
+        for prior in self._repair_dependencies(unit_id):
+            if prior in LGZ_STAGE_MAP[unit_id]:
+                continue
+            path = workspace_join(self.server_dir, f"grt/checkpoints/{prior}.json")
+            payload = json.loads(path.read_bytes()).get("fingerprint_payload", {}) if path.is_file() else {}
+            decision[prior + '_decision_policy'] = (REPAIR_POLICY['decision_policy']
+                                                     if current_decision_policy(prior, payload) else None)
         atomic_write_json(self.checkpoint_path(unit_id), dict(workflow=WORKFLOW, kind="lgz", status="success",
                           unit_id=unit_id, outputs=self._identities(paths), **decision))
+
+    @staticmethod
+    def _repair_dependencies(unit_id):
+        stages = LGZ_STAGE_MAP.get(unit_id, ())
+        if "step3" in stages or "step2" in stages:
+            return ("step1", "step2")
+        return ("step1",) if "step1" in stages else ()
 
     def checkpoint_path(self, unit_id):
         slug = "".join(c if c.isalnum() else "-" for c in unit_id)
@@ -283,6 +305,9 @@ class OuterCheckpointManager:
                     return False, "Step1 applied-candidate ledger differs or is not recorded"
                 if cp.get("stage0_dovetail") not in ("not_applicable", stage0_mode()):
                     return False, "Step1 dovetail precedence differs or is not recorded"
+            for stage in self._repair_dependencies(unit_id):
+                if cp.get(stage + '_decision_policy') != REPAIR_POLICY['decision_policy']:
+                    return False, f"{stage} repair decision policy differs or is not recorded"
             for stage in LGZ_STAGE_MAP.get(unit_id, ()):
                 if (stage == 'step2' or stage == 'step1' and cp.get('stage0_dovetail') not in ('disabled', 'not_applicable')):
                     if stage + '_competition' not in cp or cp[stage + '_competition'] not in (DOVETAIL_COMPETITION, 'not_applicable'):
@@ -515,6 +540,8 @@ class OuterCheckpointManager:
                 if row.get("checkpoint_sha256") != sha256_file(checkpoint_path, reuse=not repair_receipt):
                     return False, f"LGZ stage checkpoint hash changed: {stage}"
             try:
+                if repair_receipt and not current_decision_policy(stage, checkpoint.get("fingerprint_payload", {})):
+                    return False, f"{stage} repair decision policy differs or is not recorded"
                 if stage == "step1":
                     validate_step1_ledger(self.server_dir, checkpoint)
                 if stage == "step2":

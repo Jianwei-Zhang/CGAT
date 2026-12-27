@@ -10,7 +10,7 @@ from threading import Lock
 from weakref import finalize
 
 from .repair_common import *
-from .structural_support import OverlapSupport, self_context_lines, equivalent_sequence_context
+from .structural_support import OverlapSupport, self_context_lines, equivalent_sequence_context, incident_sources
 
 
 def _step2_alignment_features(
@@ -27,9 +27,9 @@ def _step2_alignment_features(
     if right is None:
         return {
             "crossing_alignment": True,
-            "query_overlap": True,
-            "query_overlap_length": int(left["query_max"]) - int(left["query_min"]) + 1,
-            "query_overlap_region": (int(left["query_min"]), int(left["query_max"])),
+            "query_overlap": False,
+            "query_overlap_length": 0,
+            "query_overlap_region": (0, 0),
             "ref_overlap": False,
             "ref_overlap_length": 0,
             "ref_overlap_region": (0, 0),
@@ -90,7 +90,7 @@ def _step2_alignment_features(
 def _step2_classify_features(features: dict[str, object]) -> tuple[str, str, list[str], float]:
     """Classify one anchor pair using LGZ Type1--Type6 precedence."""
     if features.get("crossing_alignment"):
-        return "type1", "crossing_alignment", ["crossing_alignment"], 0.90
+        return "type1", "crossing_alignment", ["crossing_alignment"], 0.0
 
     if features["ref_overlap"]:
         overlap = int(features["ref_overlap_length"])
@@ -160,17 +160,22 @@ def _step2_edit_scope_decision(
     start: int,
     end: int,
 ) -> tuple[bool, str]:
-    """Reject overlap-driven automatic edits that greatly exceed their evidence."""
+    """A projected hull cannot localize erroneous DNA at any size.
+
+    Retain the older ratio veto as a specific diagnostic, never permission.
+    Exact source junctions have separate geometry and proof.
+    """
+    if features.get("crossing_alignment"):
+        return False, "crossing_alignment_evidence_only"
     edit_length = max(1, end - start + 1)
-    if error_type not in {"type4", "type5"} or edit_length <= CORRECTION_LARGE_EDIT_BP:
-        return True, ""
     overlap_length = max(
         int(features.get("query_overlap_length", 0)),
         int(features.get("ref_overlap_length", 0)),
     )
-    if overlap_length > 0 and edit_length > overlap_length * CORRECTION_MAX_OVERLAP_EDIT_RATIO:
+    if (error_type in {"type4", "type5"} and edit_length > CORRECTION_LARGE_EDIT_BP
+            and overlap_length > 0 and edit_length > overlap_length * CORRECTION_MAX_OVERLAP_EDIT_RATIO):
         return False, "automatic_edit_exceeds_overlap_evidence"
-    return True, ""
+    return False, "no_independent_error_interval"
 
 
 
@@ -294,15 +299,18 @@ def promote_direct_source_overlap_merges(
                                                             min(max_left_trim, max(0, int(left["length"]) - 1)))
                 geometry[key] = (left, right, lengths)
         if geometry[key] is None:
+            candidate["source_overlap_support"] = {"status": "rejected", "reason": "missing_source_triplet"}
             continue
         left, right, lengths = geometry[key]
         overlap = lengths[0]
         if overlap < min_overlap:
-            if not any(length >= min_overlap for length in lengths[1:]):
-                continue
-            proof = {"status": "rejected", "reason": "nonflush_overlap_would_discard_left_tail"}
+            reason = ("nonflush_overlap_would_discard_left_tail" if any(length >= min_overlap for length in lengths[1:])
+                      else "missing_exact_terminal_overlap")
+            proof = {"status": "rejected", "reason": reason}
         elif overlap >= int(left["length"]) or overlap >= int(right["length"]):
             proof = {"status": "rejected", "reason": "overlap_consumes_a_source_component"}
+        elif not independent_flush_pair(candidate):
+            proof = {"status": "rejected", "reason": "missing_flush_anchor_pair"}
         else:
             proof = support.prove(left, right, overlap, candidate)
         candidate["source_overlap_support"] = proof
@@ -315,6 +323,9 @@ def promote_direct_source_overlap_merges(
         candidate.update(
             input_start=int(gap["start0"]) + 1, input_end=int(gap["end0"]) + overlap,
             trim_left=0, trim_right=overlap, fill_length=0,
+            target_start=int(gap["start0"]) + 1, target_end=int(gap["end0"]),
+            eligible=True, validation_passed=True, source_consumable=False, gap_in_error_region=True,
+            repair_reason="direct_source_overlap_keep_left_trim_right",
             reason="direct_source_overlap_keep_left_trim_right", classification_reason="direct_source_overlap_keep_left_trim_right",
             error_features=features, error_features_json=canonical_json(features), direct_source_overlap=True,
             direct_overlap_bp=overlap, junction_policy=PRIMARY_OVERLAP_POLICY,
@@ -323,7 +334,7 @@ def promote_direct_source_overlap_merges(
             primary_left_dataset=left["dataset_name"], primary_left_contig=left["contig_name"], primary_left_orientation=left["orientation"],
             primary_right_dataset=right["dataset_name"], primary_right_contig=right["contig_name"], primary_right_orientation=right["orientation"],
         )
-    reject_window_cuts(candidates)
+    _finalize_structural(candidates)
 
 
 def promote_direct_primary_overlap_merges(gaps, candidates, input_paths, sources, primary_dataset, **kwargs):
@@ -355,7 +366,7 @@ def _step2_replace_region(
     error_type: str,
 ) -> tuple[int, int, str]:
     if right is None:
-        return int(left["query_min"]), int(left["query_max"]), "crossing_alignment_error_region"
+        fail("crossing observation has no replacement region")
     if error_type in {"type1", "type6"}:
         return int(left["query_max"]) + 1, int(right["query_min"]) - 1, (
             "complex_conflict" if error_type == "type6" else "simple_gap"
@@ -392,7 +403,7 @@ def _step2_repair_decision(
     if repair_mode not in REPAIR_MODES:
         fail(f"unsupported Step2 repair mode: {repair_mode}")
     if right is None:
-        return True, "crossing alignment is an error-region anchor"
+        return False, "crossing_alignment_evidence_only"
     anchor_distance = int(right["query_min"]) - int(left["query_max"])
     large_distance = anchor_distance > CORRECTION_SEARCH_RANGE
     if not large_distance and confidence_score >= 0.40:
@@ -477,6 +488,17 @@ def reject_window_cuts(candidates):
                              error_features=features, error_features_json=canonical_json(features))
 
 
+def _finalize_structural(candidates):
+    reject_window_cuts(candidates)
+    for row in candidates:
+        if row.get("outcome") == "candidate" and not proven_structural_edit(row):
+            detail = row.get("source_overlap_support", {}).get("reason", "missing_exact_junction_proof")
+            reason = "source_overlap_not_proven:" + detail
+            row.update(outcome="rejected", reason=reason, repair_reason=reason)
+        if row.get("outcome") != "candidate":
+            row.update(eligible=False, validation_passed=False, gap_in_error_region=False)
+
+
 def build_correction_candidates(
     gaps: list[dict[str, object]],
     alignments: list[dict[str, object]],
@@ -498,6 +520,7 @@ def build_correction_candidates(
     if repair_mode not in REPAIR_MODES:
         fail(f"unsupported Step2 repair mode: {repair_mode}")
     self_lines = self_context_lines(alignments, input_paths, members_by_record, identity_only=False) if input_paths is not None else set()
+    incident = incident_sources(input_paths, gaps) if input_paths is not None else {}
     context_cache = {}
     by_chr: dict[str, list[dict[str, object]]] = defaultdict(list)
     for alignment in alignments:
@@ -542,29 +565,11 @@ def build_correction_candidates(
         if crossing:
             prototypes.extend((row, None) for row in sorted(
                 crossing, key=lambda row: (-float(row["identity"]), -int(row["query_aligned"]), int(row["line_number"]))))
-        def context_only(row):
-            if (chromosome, int(row["line_number"])) in self_lines:
-                return True
-            if sources is None or input_records is None:
-                return False
-            member = members_by_record[str(row["ref_record"])]
-            source_start, source_end = member_source_interval(member, int(row["ref_min"]), int(row["ref_max"]))
-            return equivalent_sequence_context(row, None, member, source_start, source_end,
-                                               input_records, sources, context_cache)
-
-        if not crossing or all(
-            id(row) in forbidden or clipped_window_anchor(row) or context_only(row) for row in crossing
-        ):
-            # Neither an ineligible guide nor self-context may hide an eligible bridge.
-            prototypes.extend(
-                _step2_anchor_pairs(gap_pos, legal_by_chr.get(chromosome, []), legal_indexes.get(chromosome))
-            )
-            if forbidden:
-                prototypes.extend(
-                    (l, r)
-                    for l, r in _step2_anchor_pairs(gap_pos, chromosome_alignments, coordinate_index)
-                    if id(l) in forbidden or id(r) in forbidden
-                )
+        # Observations never take precedence over independent paired guides.
+        prototypes.extend(_step2_anchor_pairs(gap_pos, legal_by_chr.get(chromosome, []), legal_indexes.get(chromosome)))
+        if forbidden:
+            prototypes.extend((l, r) for l, r in _step2_anchor_pairs(gap_pos, chromosome_alignments, coordinate_index)
+                              if id(l) in forbidden or id(r) in forbidden)
         if row_tiers and crossing:
             # A lower-tier crossing cannot hide higher-tier paired flanks.
             crossing_tier = min((row_tiers[id(row)] for row in crossing if id(row) in row_tiers), default=0)
@@ -581,35 +586,50 @@ def build_correction_candidates(
         for left, right in prototypes:
             features = _step2_alignment_features(gap_pos, left, right)
             error_type, subtype, feature_names, confidence_score = _step2_classify_features(features)
-            start, end, reason = _step2_replace_region(
-                gap_pos, int(gap["end0"]), left, right, error_type
-            )
-            # Upstream reasons from the gap midpoint and normalizes the
-            # surviving N run afterward. GPM records an equivalent replayable
-            # edit that explicitly covers the complete origin gap.
-            start = min(start, int(gap["start0"]) + 1)
-            end = max(end, int(gap["end0"]))
+            s, e = int(gap["start0"]), int(gap["end0"])
             query_length = int(left["query_length"])
-            start = max(1, min(start, query_length))
-            end = max(start, min(end, query_length))
+            guide_lines = [int(left["line_number"])]
+            audit = {"alignment_lines": guide_lines, "applied_margin_bp": 0,
+                     "query_hull": [int(left["query_min"]), int(left["query_max"])],
+                     "guide_hull": [int(left["ref_min"]), int(left["ref_max"])]}
+            if right is None:
+                start, end, reason = s + 1, e, "crossing_alignment_evidence_only"
+            else:
+                guide_lines.append(int(right["line_number"]))
+                start, end, reason = _step2_replace_region(gap_pos, e, left, right, error_type)
+                # Projection is historical diagnostic geometry, NOT a cut.
+                audit.update(projected_query_span=[start, end],
+                             query_hull=[int(left["query_min"]), int(right["query_max"])],
+                             guide_hull=[min(int(left["ref_min"]), int(right["ref_min"])),
+                                         max(int(left["ref_max"]), int(right["ref_max"]))])
+                start, end = max(1, min(start, s + 1)), min(query_length, max(end, e))
+                a, b = int(left["ref_min"]), int(left["ref_max"])
+                c, d = int(right["ref_min"]), int(right["ref_max"])
+                if left["orientation"] == "-":
+                    a, b, c, d = -b, -a, -d, -c
+                audit.update(dL=s - int(left["query_max"]), dR=int(right["query_min"]) - (e + 1),
+                             guide_end_overlap=bool(features["ref_contig_match"] and features["direction_match"]
+                                                    and a < c <= b < d),
+                             oriented_guide_intervals=[[a, b], [c, d]])
             eligible, repair_reason = _step2_repair_decision(
                 error_type, confidence_score, left, right, start, end, repair_mode
             )
-            anchor_pair_executable = right is None or (
-                bool(features["ref_contig_match"])
-                and bool(features["direction_match"])
-            )
-            edit_scope_safe, edit_scope_reason = _step2_edit_scope_decision(
-                error_type, features, start, end
-            )
-            if not edit_scope_safe:
-                eligible = False
-                repair_reason = edit_scope_reason
-            if not anchor_pair_executable:
-                eligible = False
-                repair_reason = "anchor_pair_source_or_orientation_conflict"
-            guide_lines = [int(left["line_number"])] + ([] if right is None else [int(right["line_number"])])
-            self_only = all((chromosome, line) in self_lines for line in guide_lines)
+            _, audit["projection_rejection"] = _step2_edit_scope_decision(error_type, features, start, end)
+            if right is not None:
+                if not features["ref_contig_match"] or not features["direction_match"]:
+                    eligible, repair_reason = False, "anchor_pair_source_or_orientation_conflict"
+                elif error_type != "type5":
+                    eligible, repair_reason = False, audit["projection_rejection"]
+                elif audit["dL"] or audit["dR"]:
+                    eligible, repair_reason = False, "nonflush_query_anchors"
+                elif not audit["guide_end_overlap"]:
+                    eligible, repair_reason = False, "not_guide_suffix_prefix_overlap"
+            member = members_by_record[str(left["ref_record"])]
+            guide = (member["dataset_name"], member["contig_name"])
+            left_source, right_source = incident.get(gap["object_id"], (None, None))
+            audit.update(self_left=guide == left_source, self_right=guide == right_source)
+            self_only = (audit["self_left"] or audit["self_right"] or
+                         any((chromosome, line) in self_lines for line in guide_lines))
             if self_only:
                 eligible = False
                 repair_reason = "self_context_is_not_independent_structural_evidence"
@@ -619,21 +639,23 @@ def build_correction_candidates(
             if right is not None and str(left["ref_record"]) == str(right["ref_record"]):
                 ref_start = min(ref_start, int(right["ref_min"]))
                 ref_end = max(ref_end, int(right["ref_max"]))
-            member = members_by_record[str(left["ref_record"])]
             source_start, source_end = member_source_interval(member, ref_start, ref_end)
             equivalent = None
-            if eligible and not self_only and sources is not None and input_records is not None:
+            if not self_only and sources is not None and input_records is not None:
                 equivalent = equivalent_sequence_context(left, right, member, source_start, source_end,
                                                           input_records, sources, context_cache)
                 if equivalent:
                     eligible = False
                     repair_reason = "guide_confirms_existing_sequence_context"
                     feature_names = [*feature_names, "equivalent_sequence_context"]
+            if id(left) in forbidden or id(right) in forbidden:
+                eligible, repair_reason = False, "forbidden_structural_guide"
             if right is None and clipped_window_anchor(left):
                 eligible, repair_reason = False, 'crossing_cut_at_window_edge'
                 feature_names = [*feature_names, repair_reason]
             payload = {
                 "stage": "step2",
+                "alignment_lines": guide_lines,
                 "object_id": gap["object_id"],
                 "action": "replace" if error_type in {"type1", "type3"} else (
                     "delete" if error_type in {"type4", "type5"} else "correct_boundary"
@@ -669,7 +691,7 @@ def build_correction_candidates(
                     "input_end": end,
                     "trim_left": int(gap["start0"]) - (start - 1),
                     "trim_right": end - int(gap["end0"]),
-                    "fill_length": NORMALIZED_GAP_LENGTH,
+                    "fill_length": 0,
                     "identity": (
                         float(left["identity"])
                         if right is None
@@ -680,7 +702,7 @@ def build_correction_candidates(
                     "mapq": 0,
                     "left_line": left["line_number"],
                     "right_line": "" if right is None else right["line_number"],
-                    "validation_passed": anchor_pair_executable,
+                    "validation_passed": False,
                     "outcome": "candidate" if eligible else "rejected",
                     "reason": reason if eligible else repair_reason,
                     "classification_reason": reason,
@@ -690,15 +712,15 @@ def build_correction_candidates(
                     "error_features_json": canonical_json(feature_names),
                     "confidence": "high" if confidence_score >= 0.70 else "medium" if confidence_score >= 0.40 else "low",
                     "confidence_score": confidence_score,
-                    "gap_in_error_region": True,
+                    "gap_in_error_region": False,
                     "repair_mode": repair_mode,
                     "repair_reason": repair_reason,
-                    "eligible": eligible,
+                    # A pending pair may enter proof, never arbitration as-is.
+                    "eligible": False,
                     "structural_target": structural_target,
-                    "source_structural_support": {"self_context_only": self_only,
-                        "equivalent_sequence_context": equivalent, "alignment_lines": guide_lines},
-                    # Structural correction uses the alignment only as
-                    # evidence; it inserts a normalized gap, not donor bases.
+                    "source_structural_support": {**audit, "self_context_only": self_only,
+                        "equivalent_sequence_context": equivalent},
+                    # The guide is never a donor.
                     "source_consumable": False,
                     "event_id": "",
                     "final_path_segment_id": "",
@@ -711,7 +733,7 @@ def build_correction_candidates(
                         candidates[-1]['_gap_window'] = (row['window_start'], row['window_end'], query_length)
                         break
     if not defer_window_cuts:
-        reject_window_cuts(candidates)
+        _finalize_structural(candidates)
     unique = {}
     for candidate in candidates:
         unique.setdefault(candidate["candidate_id"], candidate)
@@ -740,6 +762,7 @@ def build_structural_pool(gaps, rows, members, repair_mode, *, use_index, input_
         promote_direct_source_overlap_merges(gaps, pool, input_paths, sources, support=overlap_support)
     if assignment_policy:
         assignment_policy.annotate(pool, "guide")
+    _finalize_structural(pool)
     return pool
 
 
@@ -1121,6 +1144,8 @@ def apply_corrections(
                 fail(f"Step2 correction references an unknown q1 gap: {candidate['candidate_id']}")
             if start > int(associated_gap["start0"]) + 1 or end < int(associated_gap["end0"]):
                 fail(f"Step2 correction edit does not cover associated q1 gap: {candidate['candidate_id']}")
+            if not is_terminal_component_edit(candidate):
+                verify_structural_edit(candidate, associated_gap, sequence)
             actual = []
             for gap in chromosome_gaps:
                 if not intervals_overlap(start, end, int(gap["start0"]) + 1, int(gap["end0"])):
@@ -1279,7 +1304,7 @@ def fence_resolution_partitions(candidates, clipped, needed=None):
     from .q0_breakpoints import crosses
     needed = {} if needed is None else needed
     for c in candidates:
-        if c['outcome'] != 'candidate':
+        if c['outcome'] != 'candidate' or (c.get('structural_target') and not proven_structural_edit(c)):
             continue
         witness = clipped.get(c['left_line']) or clipped.get(c['right_line'])
         if witness is None:
