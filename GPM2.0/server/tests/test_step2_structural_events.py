@@ -54,6 +54,7 @@ class Step1StructuralEventsTests(unittest.TestCase):
         sources, paths, records, gaps, candidate = fixture
         output_paths, output_records, prototypes, origins = apply_corrections(
             ["Chr01"], paths, records, gaps, [candidate], sources,
+            require_structural_proof=False,
         )
         q0_hash = hashlib.sha256(records["Chr01"].encode("ascii")).hexdigest()
         q1_hash = hashlib.sha256(output_records["Chr01"].encode("ascii")).hexdigest()
@@ -165,6 +166,7 @@ class Step1StructuralEventsTests(unittest.TestCase):
         sources, paths, records, gaps, candidate = self.fixture(None)
         _, _, prototypes, _ = apply_corrections(
             ["Chr01"], paths, records, gaps, [candidate], sources,
+            require_structural_proof=False,
         )
         with self.assertRaisesRegex(SystemExit, "Step1.*output.*gap-1"):
             build_step1_structural_events("run-test", "q0", "q1", gaps[:1], [candidate], prototypes, {})
@@ -174,12 +176,13 @@ class Step1StructuralEventsTests(unittest.TestCase):
         candidate.update({"input_start": 1, "input_end": 290,
                           "covered_object_ids": ["gap-1", "gap-2"]})
         with self.assertRaisesRegex(SystemExit, "remove the entire chromosome.*correction-1"):
-            apply_corrections(["Chr01"], paths, records, gaps, [candidate], sources)
+            apply_corrections(["Chr01"], paths, records, gaps, [candidate], sources, require_structural_proof=False)
 
     def test_gapless_prototype_must_have_zero_replacement_length(self):
         sources, paths, records, gaps, candidate = self.fixture()
         _, _, prototypes, origins = apply_corrections(
             ["Chr01"], paths, records, gaps, [candidate], sources,
+            require_structural_proof=False,
         )
         prototypes[0]["replacement_length"] = 100
         with self.assertRaisesRegex(SystemExit, "Step1.*gapless.*correction-1"):

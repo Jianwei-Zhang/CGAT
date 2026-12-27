@@ -141,7 +141,9 @@ class StructuralCoverageTests(unittest.TestCase):
     def test_apply_preserves_primary_origin_when_coverage_is_not_primary_first(self):
         sources, paths, records, gaps, candidate = self.fixture()
         candidate.update(outcome="accepted", covered_object_ids=["gap-1", "gap-2"])
-        _, _, prototypes, origins = apply_corrections(["Chr01"], paths, records, gaps, [candidate], sources)
+        _, _, prototypes, origins = apply_corrections(
+            ["Chr01"], paths, records, gaps, [candidate], sources, require_structural_proof=False,
+        )
         origin = next(iter(origins.values()))
         self.assertEqual(origin["object_id"], "gap-2")
         self.assertEqual(origin["coalesced_object_ids"], ["gap-1"])

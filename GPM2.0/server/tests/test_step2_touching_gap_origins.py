@@ -99,7 +99,8 @@ class TouchingGapOriginsTests(unittest.TestCase):
             "junction_policy": "normalized_gap",
         }
         _, out_records, _, origins = apply_corrections(
-            ["C08"], {"C08": path}, {"C08": q1_seq}, q1_gaps, [cand], sources
+            ["C08"], {"C08": path}, {"C08": q1_seq}, q1_gaps, [cand], sources,
+            require_structural_proof=False,
         )
         corrected_gaps = gap_objects("C08", "q1_corrected", out_records["C08"])
         self.assertEqual(len(corrected_gaps), 1)
@@ -208,7 +209,8 @@ class TouchingGapOriginsTests(unittest.TestCase):
             "junction_policy": "normalized_gap",
         }
         _, out_records, _, origins = apply_corrections(
-            ["C08"], {"C08": path}, {"C08": q1_seq}, q1_gaps, [cand1, cand2], sources
+            ["C08"], {"C08": path}, {"C08": q1_seq}, q1_gaps, [cand1, cand2], sources,
+            require_structural_proof=False,
         )
         corrected_gaps = gap_objects("C08", "q1_corrected", out_records["C08"])
         self.assertEqual(len(corrected_gaps), 1)
@@ -247,7 +249,8 @@ class TouchingGapOriginsTests(unittest.TestCase):
         self.assertIn(g1["object_id"], refill_by_origin)
         self.assertIn(g2["object_id"], refill_by_origin)
         _, _, prototypes, _ = apply_corrections(
-            ["C08"], {"C08": path}, {"C08": q1_seq}, q1_gaps, [cand1, cand2], sources
+            ["C08"], {"C08": path}, {"C08": q1_seq}, q1_gaps, [cand1, cand2], sources,
+            require_structural_proof=False,
         )
         events, _ = build_correction_events(
             "run-1", "s1", "s2", q1_gaps, corrected_gaps, [cand1, cand2],

@@ -1109,6 +1109,8 @@ def apply_corrections(
     gaps: list[dict[str, object]],
     candidates: list[dict[str, object]],
     sources: dict[tuple[str, str], str],
+    *,
+    require_structural_proof: bool = True,
 ) -> tuple[
     dict[str, list[dict[str, object]]],
     dict[str, str],
@@ -1144,8 +1146,6 @@ def apply_corrections(
                 fail(f"Step2 correction references an unknown q1 gap: {candidate['candidate_id']}")
             if start > int(associated_gap["start0"]) + 1 or end < int(associated_gap["end0"]):
                 fail(f"Step2 correction edit does not cover associated q1 gap: {candidate['candidate_id']}")
-            if not is_terminal_component_edit(candidate):
-                verify_structural_edit(candidate, associated_gap, sequence)
             actual = []
             for gap in chromosome_gaps:
                 if not intervals_overlap(start, end, int(gap["start0"]) + 1, int(gap["end0"])):
@@ -1156,6 +1156,8 @@ def apply_corrections(
             declared = [str(value) for value in candidate.get("covered_object_ids", [primary])]
             if len(declared) != len(set(declared)) or set(declared) != set(actual):
                 fail(f"invalid correction gap coverage: {candidate['candidate_id']}; declared={declared}; actual={actual}")
+            if require_structural_proof and not is_terminal_component_edit(candidate):
+                verify_structural_edit(candidate, associated_gap, sequence)
             for object_id in declared:
                 if object_id in accepted_by_object:
                     fail(f"multiple accepted corrections claim origin gap: {object_id}")

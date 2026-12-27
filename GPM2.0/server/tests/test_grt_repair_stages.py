@@ -1660,7 +1660,14 @@ Path(prefix + '.delta').write_text(
             support_path,
             [
                 ("s_assigned", dna(50_000, 806)),
-                ("s_unplaced", dna(50_000, 807)),
+                (
+                    "s_unplaced",
+                    dna(20_000, 807)
+                    + dna(12_000, 803)[-10_000:]
+                    + dna(200, 808)
+                    + dna(12_000, 804)[:10_000]
+                    + dna(9_800, 809),
+                ),
                 ("s_tel_short", "TTTAGGG" * 80),
             ],
         )
