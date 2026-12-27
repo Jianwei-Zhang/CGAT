@@ -15,10 +15,21 @@ from typing import Iterable
 from .common import *
 from .stage_schema import *
 from .stage_io import *
-from .flank_pairs import DonorGaps, RejectionTable, RightEvidence
+from .flank_pairs import DonorGaps, RejectionTable, RightEvidence, PairIndex
 
 REFILL_ADMISSION = dict(policy="paired_cigar_v2", min_identity=0.90, seam_bp=100,
                         max_trim_bp=100, max_trim_fraction=0.01, intact_flush=True)
+
+
+def probe_edit(frame, row):
+    from copy import copy
+    # Test equal rivals against the same live occupancy, without committing
+    # either one. Only the four append-only ledgers of EditFrame are mutable.
+    probe = copy(frame)
+    for name in ("edits", "targets", "removals", "additions"):
+        ledger = getattr(frame, name)
+        setattr(probe, name, defaultdict(list, {k: list(v) for k, v in ledger.items()}))
+    return probe.try_accept(dict(row))
 
 
 def paired_cigar(line):
@@ -104,14 +115,18 @@ def build_flanks(
     query_map: dict[str, tuple[dict[str, object], str]] = {}
     for chromosome in chromosome_order:
         sequence = records[chromosome]
-        for gap in gap_objects(chromosome, q_version, sequence):
-            gap = dict(gap)
-            left = sequence[max(0, int(gap["start0"]) - FLANK_LENGTH) : int(gap["start0"])]
-            right = sequence[int(gap["end0"]) : min(len(sequence), int(gap["end0"]) + FLANK_LENGTH)]
+        runs = gap_objects(chromosome, q_version, sequence)
+        for i, gap in enumerate(runs):
+            start, end = gap["start0"], gap["end0"]
+            lower = runs[i - 1]["end0"] if i else 0
+            upper = runs[i + 1]["start0"] if i + 1 < len(runs) else len(sequence)
+            left = sequence[max(lower, start - FLANK_LENGTH):start]
+            right = sequence[end:min(upper, end + FLANK_LENGTH)]
             invalid_reason = ""
             if not left or not right:
                 invalid_reason = "missing_terminal_flank"
-            elif re.search(r"N{100,}", left) or re.search(r"N{100,}", right):
+            elif (i and start - lower < MIN_ALIGNMENT_LENGTH) or (
+                    i + 1 < len(runs) and upper - end < MIN_ALIGNMENT_LENGTH):
                 invalid_reason = "neighbor_gap_in_flank"
             gap["invalid_flank_reason"] = invalid_reason
             gaps.append(gap)
@@ -200,6 +215,7 @@ def build_candidates(
     rejection_table: RejectionTable | None = None,
     defer_fills: bool = False,
     refill_queries: dict[str, str] | None = None,
+    candidate_sink=None, paf_bindings=None,
     corrected_gap_ids: frozenset[str] = frozenset(),
 ) -> tuple[list[dict[str, object]], RejectionTable]:
     """Keep legacy encounter order without allocating a dictionary per rejected pair.
@@ -210,7 +226,7 @@ def build_candidates(
     table = rejection_table if rejection_table is not None else RejectionTable(REJECTION_FIELDS)
     candidates = []
     with table.open("ab") as out:
-        groups = defaultdict(list)
+        groups = defaultdict(list) if candidate_sink is None else candidate_sink
         for row in paf_rows:
             if int(row["block_length"]) < MIN_ALIGNMENT_LENGTH:
                 reason = "alignment_length_lt_1000"
@@ -224,26 +240,36 @@ def build_candidates(
             else:
                 reason = ""
             if not reason:
-                groups[str(row["object_id"]), str(row["side"])].append(row)
+                if candidate_sink is None:
+                    groups[str(row["object_id"]), str(row["side"])].append(row)
+                else:
+                    candidate_sink.add_hit(row)
                 continue
             left = row["line_number"] if row["side"] == "L" else ""
             right = row["line_number"] if row["side"] == "R" else ""
             prefix = table.prefix(stage, row["chr"], row["object_id"])
-            out.write(prefix + f"{left}\t{right}\t{reason}\n".encode("ascii"))
+            table.literal(out, prefix + f"{left}\t{right}\t{reason}\n".encode("ascii"))
             table.count += 1
         donor_gaps = DonorGaps(donor_records)
         for object_id, gap in {str(g["object_id"]): g for g in gaps}.items():
             rights = groups.get((object_id, "R"), [])
             if not rights:
                 continue
+            lefts = groups.get((object_id, "L"), [])
+            if not lefts:
+                continue
             by_target = defaultdict(list)
-            for i, right in enumerate(rights):
-                by_target[right["target"]].append((i, right))
-            evidence = RightEvidence(rights)
             prefix = table.prefix(stage, gap["chr"], object_id)
-            for left in groups.get((object_id, "L"), []):
+            if table.compact:
+                index = PairIndex(rights, max_fill_length)
+                index.start(out, prefix, lefts, paf_bindings[gap["chr"]])
+            else:
+                for i, right in enumerate(rights):
+                    by_target[right["target"]].append((i, right))
+                evidence = RightEvidence(rights)
+            for left in lefts:
                 overrides = []
-                for i, right in by_target.get(left["target"], ()):
+                for i, right in (index.possible(left) if table.compact else by_target.get(left["target"], ())):
                     target = str(left["target"])
                     lower, upper = (left, right) if left["strand"] == "+" else (right, left)
                     local_start, local_end = int(lower["tend"]) + 1, int(upper["tstart"])
@@ -269,7 +295,7 @@ def build_candidates(
                         else:
                             reason = ""
                     if reason:
-                        overrides.append((i, evidence.suffix(right, reason)))
+                        overrides.append((i, reason if table.compact else evidence.suffix(right, reason)))
                         continue
                     overrides.append((i, None))
                     member = members_by_record[target]
@@ -289,40 +315,44 @@ def build_candidates(
                         "right_line": right["line_number"],
                         "fragment_id": "" if fragment is None else fragment["fragment_id"],
                     }
-                    candidates.append(
-                        {
-                            "candidate_id": stable_id("candidate", payload, 24),
-                            "stage": stage,
-                            "chr": gap["chr"],
-                            "object_id": object_id,
-                            "target_start": int(gap["start0"]) + 1,
-                            "target_end": int(gap["end0"]),
-                            "member_id": member["member_id"],
-                            "source_dataset": member["dataset_name"],
-                            "source_contig": member["contig_name"],
-                            "anchor_source_interval": member_source_interval(member,
-                                min(int(left["tstart"]),int(right["tstart"]))+1,
-                                max(int(left["tend"]),int(right["tend"]))),
-                            "source_start": source_start,
-                            "source_end": source_end,
-                            "orientation": orientation,
-                            "trim_left": trim_left,
-                            "trim_right": trim_right,
-                            "fill_length": local_end - local_start + 1,
-                            "identity": identity,
-                            "aligned_length": int(left["block_length"]) + int(right["block_length"]),
-                            "mapq": min(int(left["mapq"]), int(right["mapq"])),
-                            "left_paf_line": left["line_number"],
-                            "right_paf_line": right["line_number"],
-                            "fragment_id": "" if fragment is None else fragment["fragment_id"],
-                            "donor_reuse": False,
-                            "donor_reuse_of": "",
-                        }
-                    )
-                    candidate = candidates[-1]
+                    candidate = {
+                        "candidate_id": stable_id("candidate", payload, 24),
+                        "stage": stage,
+                        "chr": gap["chr"],
+                        "object_id": object_id,
+                        "target_start": int(gap["start0"]) + 1,
+                        "target_end": int(gap["end0"]),
+                        "member_id": member["member_id"],
+                        "source_dataset": member["dataset_name"],
+                        "source_contig": member["contig_name"],
+                        "anchor_source_interval": member_source_interval(member,
+                            min(int(left["tstart"]),int(right["tstart"]))+1,
+                            max(int(left["tend"]),int(right["tend"]))),
+                        "source_start": source_start,
+                        "source_end": source_end,
+                        "orientation": orientation,
+                        "trim_left": trim_left,
+                        "trim_right": trim_right,
+                        "fill_length": local_end - local_start + 1,
+                        "identity": identity,
+                        "aligned_length": int(left["block_length"]) + int(right["block_length"]),
+                        "mapq": min(int(left["mapq"]), int(right["mapq"])),
+                        "left_paf_line": left["line_number"],
+                        "right_paf_line": right["line_number"],
+                        "fragment_id": "" if fragment is None else fragment["fragment_id"],
+                        "donor_reuse": False,
+                        "donor_reuse_of": "",
+                    }
                     candidate["_fill_slice"] = (target, local_start - 1, local_end, left["strand"])
                     if not defer_fills:
                         materialize_fill(candidate, donor_records)
+                    if candidate_sink is None:
+                        candidates.append(candidate)
+                    else:
+                        candidate_sink.add(candidate)
+                if table.compact:
+                    table.count += index.write_left(out, left, overrides)
+                    continue
                 table.count += evidence.write(out, prefix + f"{left['line_number']}\t".encode("ascii"), overrides)
     return candidates, table
 

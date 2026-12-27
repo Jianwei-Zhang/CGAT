@@ -97,7 +97,7 @@ def checkpoint_result(
             elif not verify_sealed_file(path, expected_hash, stamp=stamp, check_header=True, hasher=sha256_file):
                 return None
         result_path = workspace_join(server_dir, str(checkpoint["result_relpath"]))
-        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result = load_result_manifest(server_dir, result_path, checkpoint)
         if result.get("stage") != stage or result.get("input_fingerprint") != fingerprint:
             return None
         return result
@@ -151,7 +151,7 @@ def completed_stage_result(server_dir: Path, stage: str, *, consumed_outputs=Non
                         fail(f"{stage} checkpoint output is missing or changed: {relpath}")
             elif not verify_sealed_file(path, expected_hash, stamp=stamp, check_header=True, hasher=sha256_file):
                 fail(f"{stage} checkpoint output is missing or changed: {relpath}")
-        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result = load_result_manifest(server_dir, result_path, checkpoint)
         if not isinstance(result, dict):
             fail(f"{stage} result must be an object")
         if (
@@ -288,7 +288,7 @@ def plan_chromosome_alignment(server_dir, stage, chromosome, q_input_sha256, q_c
         "q_source_sha256": q_input_sha256,
         "q_chromosome_sha256": q_chromosome_sha256,
         "q_segments_sha256": json_hash(q_segment_rows),
-        "flank_query_sha256": sha256_bytes(fasta_bytes(flank_records)),
+        "flank_query_sha256": wrapped_fasta_sha256(flank_records),
         "donor_set_id": donor_set["donor_set_id"],
         "donor_target_sha256": donor_set["fasta_sha256"],
         "tool": minimap,
@@ -307,7 +307,8 @@ def plan_chromosome_alignment(server_dir, stage, chromosome, q_input_sha256, q_c
             if (
                 checkpoint.get("input_fingerprint") == fingerprint
                 and checkpoint.get("status") == "success"
-                and output_hashes
+                and output_hashes.get("flanks.fa") == fingerprint_payload["flank_query_sha256"]
+                and output_hashes.get("result.paf")
                 and all(
                     verify_sealed_file(
                         cache_dir / name,
@@ -367,7 +368,7 @@ def materialize_chromosome_alignment(plan, server_dir, flank_records, query_map,
     temporary = Path(tempfile.mkdtemp(prefix=f".{fingerprint}.", dir=cache_parent))
     try:
         flank_path = temporary / "flanks.fa"
-        flank_path.write_bytes(fasta_bytes(flank_records))
+        write_fasta(flank_path, flank_records)
         paf_path = temporary / "result.paf"
         if flank_records and donor_has_records and alignment_runner is not None:
             alignment_runner(flank_path, paf_path, temporary)
@@ -425,3 +426,60 @@ def materialize_chromosome_alignment(plan, server_dir, flank_records, query_map,
             os.replace(temporary, failed_dir)
             print(f"[lgz] Failed alignment evidence retained: {failed_dir}", file=sys.stderr)
         raise
+
+
+_RESULT_TABLES = {'usage_rows': ('usage.tsv', USAGE_FIELDS), 'evidence_rows': ('evidence.tsv', EVIDENCE_FIELDS)}
+
+
+class ResultRows:
+    """Re-iterable sealed stage output, plus post-reconciliation retained usage."""
+    def __init__(self, path, fields, count):
+        self.path, self.fields, self.count = path, fields, count
+        self.extra = []
+
+    def append(self, row):
+        self.extra.append(row)
+
+    def __len__(self):
+        return self.count + len(self.extra)
+
+    def __iter__(self):
+        count = 0
+        for row in iter_tsv(self.path, self.fields):
+            count += 1
+            yield row
+        if count != self.count:
+            raise ValueError('stage result sidecar count mismatch')
+        yield from self.extra
+
+
+def write_result_manifest(directory, result):
+    """Small results retain the inline v2 API. Large tables already have exact TSVs."""
+    payload = dict(result)
+    if any((directory / name).stat().st_size >= 1 << 20 for name, _ in _RESULT_TABLES.values()):
+        payload['result_storage'] = 'lgz_result_tables_v1'
+        payload['tables'] = {
+            field: dict(count=len(payload.pop(field)), sha256=sha256_file(directory/name))
+            for field, (name, _) in _RESULT_TABLES.items()
+        }
+    atomic_write_json(directory/'result.json', payload)
+
+
+def load_result_manifest(root, path, checkpoint):
+    result = json.loads(path.read_bytes())
+    if not isinstance(result, dict) or 'result_storage' not in result:
+        return result
+    if (result.pop('result_storage') != 'lgz_result_tables_v1' or set(result['tables']) != set(_RESULT_TABLES)
+            or result['stage'] not in ('step2', 'step3')):
+        raise ValueError('invalid stage result table manifest')
+    hashes = checkpoint['output_hashes']
+    tables = result.pop('tables')
+    for field, (name, fields) in _RESULT_TABLES.items():
+        table = path.with_name(name)
+        entry = tables[field]
+        logical = f"grt/evidence/{result['stage']}/{name}"
+        if (entry['sha256'] != sha256_file(table) or not isinstance(entry['count'], int) or entry['count'] < 0
+                or hashes.get(logical, hashes.get(table.relative_to(root).as_posix())) != entry['sha256']):
+            raise ValueError('stage result table is not sealed')
+        result[field] = ResultRows(table, fields, entry['count'])
+    return result

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import csv
 import io
+import json
+from collections import Counter, defaultdict
 from bisect import bisect_left
 from contextlib import contextmanager
 from itertools import islice
@@ -42,7 +44,8 @@ def tsv(values):
 
 class RejectionTable:
     """Append-only in legacy order. Named tables are the final stage artifact."""
-    def __init__(self, fields, path: Path | None = None):
+    def __init__(self, fields, path: Path | None = None, *, compact=False):
+        self.compact = compact
         self.fields = fields
         self.normalized = "candidate_id" in fields
         self.path = path
@@ -51,7 +54,9 @@ class RejectionTable:
         if self._scratch is not None:
             finalize(self, self._scratch.close)
         with self.open("wb") as out:
-            out.write(tsv(fields))
+            if compact:
+                out.write(PAIR_SCHEMA)
+            self.literal(out, tsv(fields))
 
     @contextmanager
     def open(self, mode):
@@ -68,7 +73,7 @@ class RejectionTable:
 
     def __iter__(self):
         with self.open("rb") as f:
-            for row in csv.DictReader((line.decode("utf-8") for line in f), delimiter="\t"):
+            for row in csv.DictReader((line.decode("utf-8") for line in iter_legacy_rejections(f)), delimiter="\t"):
                 for k in ("left_paf_line", "right_paf_line", "left_line", "right_line"):
                     if row.get(k):
                         row[k] = int(row[k])
@@ -81,11 +86,17 @@ class RejectionTable:
             raise IndexError(i)
         return next(islice(self, i, None))
 
+    def literal(self, out, line):
+        if self.compact:
+            _write_record(out, 'literal', line.decode())
+        else:
+            out.write(line)
+
     @contextmanager
     def append_late(self):
         with self.open("ab") as f:
             def emit(row):
-                f.write(tsv([row[k] for k in self.fields]))
+                self.literal(f, tsv([row[k] for k in self.fields]))
                 self.count += 1
             yield emit
 
@@ -118,3 +129,117 @@ class RightEvidence:
                 out.write(prefix.join(block))
                 count += len(block)
         return count
+
+
+PAIR_SCHEMA = b'lgz_refill_pairs_v1\tpayload_json\n'
+
+
+def _write_record(out, kind, value):
+    # Keep generic TSV/report readers below their per-field byte limit even
+    # when a split index maps a flank tens of thousands of times.
+    payload = json.dumps(value, separators=(',', ':'))
+    size = 32 << 10
+    for i in range(0, len(payload), size):
+        out.write(tsv([kind if i + size >= len(payload) else 'more', payload[i:i + size]]))
+
+
+def _read_records(stream):
+    chunks = []
+    for kind, text in csv.reader((line.decode() for line in stream), delimiter='\t'):
+        chunks.append(text)
+        if kind != 'more':
+            yield kind, json.loads(''.join(chunks))
+            chunks.clear()
+    if chunks:
+        raise ValueError('truncated rejection record')
+
+
+def _axis(row, left):
+    # A positive length is right_edge - left_edge in oriented coordinates.
+    plus = row['strand'] == '+'
+    endpoint = row['tend' if left == plus else 'tstart']
+    return [row['line_number'], row['target'], row['strand'], int(endpoint) * (1 if plus else -1)]
+
+
+class PairIndex:
+    """Index only geometrically possible pairs. Replay defaults from the two axes."""
+    def __init__(self, rights, limit):
+        self.rights = rights
+        self.limit = limit
+        self.index = defaultdict(list)
+        self.axes = [_axis(r, False) for r in rights]
+        for i, (_, target, strand, edge) in enumerate(self.axes):
+            self.index[target, strand].append((edge, i))
+        for group in self.index.values():
+            group.sort()
+
+    def possible(self, left):
+        _, target, strand, edge = _axis(left, True)
+        group = self.index.get((target, strand), ())
+        a = bisect_left(group, (edge + 1,))
+        b = bisect_left(group, (edge + self.limit + 1,))
+        for i in sorted(i for _, i in group[a:b]):
+            yield i, self.rights[i]
+
+    def start(self, out, prefix, lefts, binding):
+        totals = Counter(r['target'] for r in self.rights)
+        cross = sum(len(self.rights) - totals[l['target']] for l in lefts)
+        data = [prefix.decode(), binding, self.limit, self.axes, len(lefts), cross]
+        _write_record(out, 'gap', data)
+
+    def write_left(self, out, left, overrides):
+        # In range, omission means candidate. No stored Cartesian complement.
+        exceptions = {i: reason for i, reason in overrides if reason}
+        count = len(self.axes) - len(overrides) + len(exceptions)
+        data = [_axis(left, True), exceptions, count]
+        _write_record(out, 'left', data)
+        return count
+
+
+def iter_legacy_rejections(stream, *, verify_binding=None):
+    """Yield byte-identical legacy TSV (including header), or pass through v2."""
+    first = stream.readline()
+    if first != PAIR_SCHEMA:
+        yield first
+        yield from stream
+        return
+    remaining = cross = 0
+    for kind, data in _read_records(stream):
+        if kind == 'gap':
+            if remaining or cross:
+                raise ValueError('incomplete flank axis')
+            prefix, binding, limit, rights, remaining, cross = data
+            if verify_binding:
+                verify_binding(binding)
+        elif kind == 'left' and remaining:
+            (ln, target, strand, edge), exceptions, count = data
+            remaining -= 1
+            for i, (rn, rtarget, rstrand, redge) in enumerate(rights):
+                if target != rtarget:
+                    reason = 'anchors_on_different_donor_members'
+                    cross -= 1
+                elif strand != rstrand:
+                    reason = 'anchor_strands_disagree'
+                elif edge >= redge:
+                    reason = 'empty_or_overlapping_donor_interval'
+                elif redge - edge > limit:
+                    reason = f'fill_length_gt_{limit}'
+                elif str(i) in exceptions:
+                    reason = exceptions[str(i)]
+                else:
+                    continue
+                yield f'{prefix}{ln}\t{rn}\t{reason}\n'.encode()
+                count -= 1
+            if count:
+                raise ValueError('flank rejection count mismatch')
+        elif kind == 'literal' and not remaining:
+            yield data.encode()
+        else:
+            raise ValueError('unexpected rejection record')
+    if remaining or cross:
+        raise ValueError('incomplete flank axis')
+
+
+def expand_rejections(path, output, *, verify_binding=None):
+    with Path(path).open('rb') as stream:
+        output.writelines(iter_legacy_rejections(stream, verify_binding=verify_binding))

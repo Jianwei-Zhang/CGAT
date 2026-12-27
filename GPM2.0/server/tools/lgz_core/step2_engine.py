@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from copy import copy
 from heapq import heappop, heappush
 from itertools import chain, groupby
 
@@ -21,7 +20,7 @@ from .repair_common import *
 from .source_store import IndexedSourceCatalog, LazyDonorRecords
 from .source_intervals import SourceAuthorization, attach_authorizations
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
-from .refill_batch import RefillBatchAlignment
+from .refill_batch import RefillBatchAlignment, rebind_runner
 from .stage_cache import materialize_chromosome_alignment, plan_chromosome_alignment
 from .donor_assignment_policy import LOCALITY_NAME
 from .stage_io import (
@@ -262,12 +261,7 @@ def prune_isolated_micro_fragments(
     if not prototypes:
         return output_paths, output_records, []
 
-    q_output_bytes = bytearray()
-    for chromosome in chromosome_order:
-        q_output_bytes.extend(f">{chromosome}\n".encode("utf-8"))
-        for start in range(0, len(output_records[chromosome]), 80):
-            q_output_bytes.extend((output_records[chromosome][start : start + 80] + "\n").encode("utf-8"))
-    q_output_sha256 = sha256_bytes(bytes(q_output_bytes))
+    q_output_sha256 = wrapped_fasta_sha256((c, output_records[c]) for c in chromosome_order)
     events: list[dict[str, object]] = []
     for prototype in prototypes:
         chromosome = str(prototype["chr"])
@@ -434,7 +428,7 @@ def write_refill_projection(
         "schema_version": "grt_refill_flank_projection_v1",
         "chr": chromosome,
         "query_sha256": query_sha256 or sha256_file(destination / "flanks.fa"),
-        "q_chromosome_sha256": chromosome_sha256 or sha256_bytes(sequence.encode("ascii")),
+        "q_chromosome_sha256": chromosome_sha256 or sha256_ascii(sequence),
         "q_length": len(sequence),
         "queries": queries,
         "working_q_rows": q_rows,
@@ -465,6 +459,7 @@ def run_refill_alignment(
     round_name: str = "round1",
     max_fill_length: int = REFILL_MAX_LENGTH,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
+    raw_round1=None, candidate_sink=None,
     chromosome_sha256_cache: dict[tuple[str, int, int], str] | None = None,
 ) -> tuple[
     list[dict[str, object]],
@@ -517,7 +512,7 @@ def run_refill_alignment(
         "q_source": working_q_version,
     }
     artifact_identities: dict[str, dict[str, str]] = {}
-    paf_rows: list[dict[str, object]] = []
+    paf_inputs = []
     flanks_by_chr = defaultdict(list)
     rows_by_chr = defaultdict(list)
     for name, sequence in flank_records:
@@ -540,7 +535,7 @@ def run_refill_alignment(
         ):
             q_chromosome_sha256 = chromosome_sha256_cache[cache_key]
         else:
-            q_chromosome_sha256 = sha256_bytes(seq.encode("ascii"))
+            q_chromosome_sha256 = sha256_ascii(seq) if len(seq) > 4 << 20 else sha256_bytes(seq.encode("ascii"))
             if chromosome_sha256_cache is not None:
                 chromosome_sha256_cache[cache_key] = q_chromosome_sha256
         plan = plan_chromosome_alignment(
@@ -548,8 +543,21 @@ def run_refill_alignment(
             rows_by_chr[chromosome], flanks, query_subset, donor_set, target_lengths, minimap, parameters, "step12",
         )
         plans[chromosome] = (plan, query_subset)
-    missing = [chrom for chrom, (plan, _) in plans.items() if not plan.hit]
-    print(f"LGZ step2 refill {round_name}: {len(plans) - len(missing)}/{len(plans)} active chromosomes cached", flush=True)
+    # Only mapping inputs are reusable. Origin, policy and occupancy are deliberately
+    # absent: all three are evaluated anew on the rebound PAF below.
+    raw_recipe = json_hash([donor_set["fasta_sha256"], donor_set["donor_set_id"], minimap,
+                            {k: parameters[k] for k in ("preset", "threads", "cigar", "keep_all_chains")}])
+    rebound = {}
+    if round_name == "round2" and raw_round1:
+        for chrom, (plan, _) in plans.items():
+            if not plan.hit and (chrom, raw_recipe) in raw_round1:
+                runner = rebind_runner(raw_round1[chrom, raw_recipe], flanks_by_chr[chrom])
+                if runner:
+                    rebound[chrom] = runner
+    missing = [chrom for chrom, (plan, _) in plans.items() if not plan.hit and chrom not in rebound]
+    hits = len(plans) - len(missing) - len(rebound)
+    print(f"LGZ step2 refill {round_name}: {hits}/{len(plans)} active chromosomes cached, "
+          f"{len(rebound)} rebound", flush=True)
     with tempfile.TemporaryDirectory(dir=round_dir, prefix=".split-") as split, (round_dir / "result.paf").open("wb") as merged:
         batch = None
         if missing and execution_profile == "optimized":
@@ -560,9 +568,10 @@ def run_refill_alignment(
             flanks = flanks_by_chr[chromosome]
             cache_dir, cache_hit, chromosome_key = materialize_chromosome_alignment(
                 plan, server_dir, flanks, query_subset, donor_set, True, target_lengths, minimap, threads,
-                alignment_runner=batch.runner_for(chromosome) if batch is not None and not plan.hit else None,
+                alignment_runner=rebound.get(chromosome) or (batch.runner_for(chromosome) if not plan.hit and batch else None),
             )
-            print(f"LGZ step2 refill {round_name} {chromosome}: {'cache hit' if cache_hit else 'computed'}")
+            status = "cache hit" if cache_hit else "rebound round1" if chromosome in rebound else "computed"
+            print(f"LGZ step2 refill {round_name} {chromosome}: {status}")
             destination = round_dir / "by_chr" / chromosome_key
             copytree_hardlink(cache_dir, destination)
             cache_hashes = read_cache_output_hashes(cache_dir)
@@ -574,7 +583,7 @@ def run_refill_alignment(
             paf = destination / "result.paf"
             with paf.open("rb") as raw:
                 shutil.copyfileobj(raw, merged)
-            paf_rows.extend(iter_paf(paf, query_subset, target_lengths))
+            paf_inputs.append((paf, query_subset))
             prefix = f"{artifact_relpath}/refill/{round_name}/by_chr/{chromosome_key}"
             artifact_identities[chromosome] = {
                 "query_relpath": f"{prefix}/flanks.fa",
@@ -584,33 +593,43 @@ def run_refill_alignment(
                 "flank_projection_relpath": f"{prefix}/flank_projection.json",
                 "flank_projection_sha256": sha256_file(projection),
             }
+            if round_name == "round1" and raw_round1 is not None:
+                raw_round1[chromosome, raw_recipe] = paf, artifact_identities[chromosome]["raw_sha256"], flanks
     write_fasta(round_dir / "flanks.fa", flank_records)
+    paf_rows = chain.from_iterable(iter_paf(path, subset, target_lengths) for path, subset in paf_inputs)
+    if candidate_sink is not None:
+        candidate_sink.prepare(gaps, corrected_gap_ids, round_name, assignment_policy, rejection_table)
     candidates, rejections = build_candidates(
         "step2", paf_rows, gaps, members_by_record, donor_records,
         max_fill_length=max_fill_length, rejection_table=rejection_table, defer_fills=True,
         refill_queries=dict(flank_records), corrected_gap_ids=frozenset(corrected_gap_ids),
+        candidate_sink=candidate_sink, paf_bindings=artifact_identities,
     )
     for candidate in candidates:
-        candidate.update(
-            {
-                "action": "refill",
-                "refill_round": round_name,
-                "input_start": int(candidate["target_start"]) - int(candidate["trim_left"]),
-                "input_end": int(candidate["target_end"]) + int(candidate["trim_right"]),
-                "left_line": candidate["left_paf_line"],
-                "right_line": candidate["right_paf_line"],
-                # Pair evidence alone does not resolve competition or occupancy.
-                "validation_passed": False,
-                "flush_required": candidate["object_id"] not in corrected_gap_ids,
-                "outcome": "candidate",
-                "reason": "",
-                "event_id": "",
-                "final_path_segment_id": "",
-            }
-        )
+        _initialize_refill(candidate, round_name, corrected_gap_ids)
     if assignment_policy:
         assignment_policy.annotate(candidates,"addition",preliminary=True)
     return gaps, candidates, artifact_identities, rejections
+
+
+def _initialize_refill(candidate, round_name, corrected_gap_ids):
+    candidate.update(
+        {
+            "action": "refill",
+            "refill_round": round_name,
+            "input_start": int(candidate["target_start"]) - int(candidate["trim_left"]),
+            "input_end": int(candidate["target_end"]) + int(candidate["trim_right"]),
+            "left_line": candidate["left_paf_line"],
+            "right_line": candidate["right_paf_line"],
+            # Pair evidence alone does not resolve competition or occupancy.
+            "validation_passed": False,
+            "flush_required": candidate["object_id"] not in corrected_gap_ids,
+            "outcome": "candidate",
+            "reason": "",
+            "event_id": "",
+            "final_path_segment_id": "",
+        }
+    )
 
 
 def refill_rank_key(row):
@@ -624,16 +643,6 @@ def refill_rank_key(row):
         int(row["trim_left"]) + int(row["trim_right"]),
         -identity, -int(row["aligned_length"]), -(mapq if mapq < 255 else 0),
     )
-
-
-def _probe_refill(frame, row):
-    # Test equal rivals against the same live occupancy, without committing
-    # either one. Only the four append-only ledgers of EditFrame are mutable.
-    probe = copy(frame)
-    for name in ("edits", "targets", "removals", "additions"):
-        ledger = getattr(frame, name)
-        setattr(probe, name, defaultdict(list, {k: list(v) for k, v in ledger.items()}))
-    return probe.try_accept(dict(row))
 
 
 def arbitrate_refills(candidates, source_guard, rejection_table):
@@ -663,12 +672,11 @@ def arbitrate_refills(candidates, source_guard, rejection_table):
             _, key, rivals, queue = heappop(heads)
             if len(rivals) > 1:
                 for row in rivals:
-                    reason = _probe_refill(source_guard, row)
+                    reason = probe_edit(source_guard, row)
                     if reason:
                         row.update(outcome="conflicted", reason=reason)
             legal = [r for r in rivals if r["outcome"] == "candidate"]
-            loci = {(r["source_dataset"], r["source_contig"], r["source_start"], r["source_end"],
-                     r["orientation"], r["trim_left"], r["trim_right"]) for r in legal}
+            loci = {_refill_locus(r) for r in legal}
             if len(loci) > 1:
                 for row in groups[key]:
                     if row["outcome"] == "candidate":
@@ -1299,6 +1307,8 @@ def run_step2(
                 "support_sequence_inserted": False,
             },
         },
+        "refill_storage": "indexed_alternatives_v1",
+        "flank_policy": "clip_adjacent_n100_v1",
         "refill_parameters": {
             "preset": MINIMAP_PRESET,
             "keep_all_chains": True,
@@ -1478,12 +1488,15 @@ def run_step2(
         )
         internal_q_rows = q_rows_for_paths("q1_corrected", chromosome_order, corrected_paths)
         # Write directly to the disk-backed, unpublished stage directory, never TMPDIR.
-        rejection_table = RejectionTable(REJECTION_FIELDS, temporary / "refill_rejections.tsv")
-        chromosome_sha256_cache: dict[tuple[str, int, int], str] = {}
+        rejection_table = RejectionTable(REJECTION_FIELDS, temporary / "refill_rejections.tsv", compact=True)
+        chromosome_sha256_cache = {}
+        raw_round1 = {}
         corrected_origins = frozenset(
             origin["object_id"] for origin in gap_origins.values()
             if origin.get("correction_candidate_id") and not origin.get("coalesced_object_ids")
         )
+        first_spool = RefillSpool(temporary, donor_members, fragment_rows)
+        guard = authorization.frame(corrected_paths, donor_set["donor_set_id"], "q1_corrected")
         corrected_gaps, refill_candidates, refill_artifacts, _ = run_refill_alignment(
             server_dir,
             temporary,
@@ -1496,61 +1509,19 @@ def run_step2(
             donor_members,
             minimap,
             threads,
-            round_name="round1", assignment_policy=authorization.assignment_policy,
+            candidate_sink=first_spool, round_name="round1", assignment_policy=authorization.assignment_policy,
             resolve_origins=lambda rows: attach_gap_origins(rows, gap_origins), corrected_origins=corrected_origins,
             loaded_donor_records=donor_records,
             rejection_table=rejection_table,
             max_fill_length=refill_max_length,
             execution_profile=execution_profile,
-            chromosome_sha256_cache=chromosome_sha256_cache,
+            chromosome_sha256_cache=chromosome_sha256_cache, raw_round1=raw_round1,
         )
         annotate_gap_path_origins(corrected_paths, corrected_gaps)
-        with rejection_table.append_late() as emit:
-            reject_candidates_spanning_other_gaps(refill_candidates, corrected_gaps, emit=emit)
-        annotate_candidate_fragments(
-            refill_candidates, donor_members, fragment_rows
+        refill_candidates, refill_evidence = _compact_round(
+            first_spool, corrected_gaps, guard, rejection_table, temporary, "round1", run_id,
+            donor_records, refill_artifacts, fingerprint_payload["refill_parameters"], donor_set, minimap, q_input_sha256,
         )
-        refill_candidates = arbitrate_refills(
-            refill_candidates, rejection_table=rejection_table,
-            source_guard=authorization.frame(corrected_paths, donor_set["donor_set_id"], "q1_corrected"),
-        )
-        for candidate in refill_candidates:
-            if candidate["outcome"] == "accepted":
-                materialize_fill(candidate, donor_records)
-        refill_evidence = stage_evidence_rows(
-            "step2",
-            "q1",
-            q_input_sha256,
-            donor_set,
-            minimap,
-            refill_artifacts,
-            refill_candidates,
-        )
-        for candidate, row in zip(refill_candidates, refill_evidence):
-            origin = next(
-                gap["origin"]
-                for gap in corrected_gaps
-                if gap["object_id"] == candidate["object_id"]
-            )
-            evidence_id = stable_id("ev-step2-refill", candidate["candidate_id"], 22)
-            candidate["evidence_id"] = evidence_id
-            candidate["evidence_ids"] = [evidence_id]
-            row["evidence_id"] = evidence_id
-            row["evidence_type"] = "corrected_gap_flank_refill"
-            row["target_start"] = origin["q1_start"]
-            row["target_end"] = origin["q1_end"]
-            row["parameters_json"] = canonical_json(
-                {
-                    **fingerprint_payload["refill_parameters"],
-                    "anchor_source_interval": candidate["anchor_source_interval"],
-                    "flush_required": candidate["flush_required"],
-                    "paf_lines": [candidate["left_line"], candidate["right_line"]],
-                    "working_query_space": "q1_after_mummer_corrections",
-                    "target_projection": "origin_q1_gap",
-                    "flank_projection_relpath": refill_artifacts[str(candidate["chr"])]["flank_projection_relpath"],
-                    "flank_projection_sha256": refill_artifacts[str(candidate["chr"])]["flank_projection_sha256"],
-                }
-            )
         round1_paths, round1_records, refill_events, refill_usage, refill_attempts = apply_round(
             run_id,
             "step2",
@@ -1639,6 +1610,8 @@ def run_step2(
                 chromosome_sha256_cache[(chromosome, id(new_seq), len(new_seq))] = (
                     chromosome_sha256_cache[old_key]
                 )
+        second_spool = RefillSpool(temporary, donor_members, fragment_rows)
+        guard = authorization.frame(pre_round2_paths, donor_set["donor_set_id"], "q1_corrected_filtered")
         (
             round2_gaps,
             round2_candidates,
@@ -1656,60 +1629,19 @@ def run_step2(
             donor_members,
             minimap,
             threads,
-            round_name="round2", assignment_policy=authorization.assignment_policy,
+            candidate_sink=second_spool, round_name="round2", assignment_policy=authorization.assignment_policy,
             resolve_origins=lambda rows: attach_gap_origins_from_paths(pre_round2_paths, rows, gaps),
             corrected_origins=corrected_origins,
             loaded_donor_records=donor_records,
             rejection_table=rejection_table,
             max_fill_length=refill_max_length,
             execution_profile=execution_profile,
-            chromosome_sha256_cache=chromosome_sha256_cache,
+            chromosome_sha256_cache=chromosome_sha256_cache, raw_round1=raw_round1,
         )
-        with rejection_table.append_late() as emit:
-            reject_candidates_spanning_other_gaps(round2_candidates, round2_gaps, emit=emit)
-        annotate_candidate_fragments(
-            round2_candidates, donor_members, fragment_rows
+        round2_candidates, round2_evidence = _compact_round(
+            second_spool, round2_gaps, guard, rejection_table, temporary, "round2", run_id,
+            donor_records, round2_artifacts, fingerprint_payload["refill_parameters"], donor_set, minimap, q_input_sha256,
         )
-        round2_candidates = arbitrate_refills(
-            round2_candidates, rejection_table=rejection_table,
-            source_guard=authorization.frame(pre_round2_paths, donor_set["donor_set_id"], "q1_corrected_filtered"),
-        )
-        for candidate in round2_candidates:
-            if candidate["outcome"] == "accepted":
-                materialize_fill(candidate, donor_records)
-        round2_evidence = stage_evidence_rows(
-            "step2",
-            "q1",
-            q_input_sha256,
-            donor_set,
-            minimap,
-            round2_artifacts,
-            round2_candidates,
-        )
-        round2_gap_by_object = {
-            str(gap["object_id"]): gap for gap in round2_gaps
-        }
-        for candidate, row in zip(round2_candidates, round2_evidence):
-            origin = round2_gap_by_object[str(candidate["object_id"])]["origin"]
-            evidence_id = stable_id("ev-step2-refill-round2", candidate["candidate_id"], 22)
-            candidate["evidence_id"] = evidence_id
-            candidate["evidence_ids"] = [evidence_id]
-            row["evidence_id"] = evidence_id
-            row["evidence_type"] = "post_filter_gap_flank_refill"
-            row["target_start"] = origin["q1_start"]
-            row["target_end"] = origin["q1_end"]
-            row["parameters_json"] = canonical_json(
-                {
-                    **fingerprint_payload["refill_parameters"],
-                    "anchor_source_interval": candidate["anchor_source_interval"],
-                    "flush_required": candidate["flush_required"],
-                    "paf_lines": [candidate["left_line"], candidate["right_line"]],
-                    "working_query_space": "q1_after_correction_round1_filter",
-                    "target_projection": "origin_q1_gap",
-                    "flank_projection_relpath": round2_artifacts[str(candidate["chr"])]["flank_projection_relpath"],
-                    "flank_projection_sha256": round2_artifacts[str(candidate["chr"])]["flank_projection_sha256"],
-                }
-            )
         (
             output_paths,
             output_records,
@@ -1816,12 +1748,14 @@ def run_step2(
             for gap in corrected_gaps
         }
         for attempt in refill_attempts:
+            attempt["candidate_count"] = first_spool.counts[attempt["object_id"]]
             attempt["object_id"] = refill_object_by_corrected[str(attempt["object_id"])]
         round2_object_by_filtered = {
             str(gap["object_id"]): str(gap["origin"]["object_id"])
             for gap in round2_gaps
         }
         for attempt in round2_attempts:
+            attempt["candidate_count"] = second_spool.counts[attempt["object_id"]]
             attempt["object_id"] = round2_object_by_filtered[str(attempt["object_id"])]
         correction_events, correction_attempts = build_correction_events(
             run_id,
@@ -2032,11 +1966,8 @@ def run_step2(
         }
         if mummer_scope == "gap-screen":
             result["mummer_scope_receipts"] = [{k: t[k] for k in ("chr", *SCOPE_FIELDS, "cache_key")} for t in mummer_tasks]
-        (temporary / "result.json").write_text(
-            json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-            newline="",
-        )
+        result["refill_storage"] = "indexed_alternatives_v1"
+        write_result_manifest(temporary, result)
         commit_stage_directory(temporary, artifact_dir)
         os.replace(q_output_temporary, workspace_join(server_dir, "grt/q/q2.fa"))
         output_relpaths = [
@@ -2592,3 +2523,299 @@ def execute_step2(args: argparse.Namespace) -> dict[str, object]:
         f"q2_sha256={step2['q_output_sha256']}"
     )
     return step2
+
+
+class RefillSpool:
+    """Stage-local, disposable B-trees. Only one hit group and one head/gap live in RAM."""
+    def __init__(self, directory, members, fragments):
+        import sqlite3
+        self.path = directory / '.refill.sqlite'
+        self.db = sqlite3.connect(self.path)
+        self.db.executescript('''
+            PRAGMA temp_store=MEMORY;
+            PRAGMA journal_mode=OFF;
+            PRAGMA synchronous=OFF;
+            CREATE TABLE hits(obj,side,data);
+            CREATE INDEX hits_by_gap ON hits(obj,side);
+            CREATE TABLE pairs(obj, cid, eligible, tier, band, trim, identity_score, span, mq, data);
+            CREATE UNIQUE INDEX encounter ON pairs(obj,cid);
+            CREATE INDEX ranked ON pairs(obj,eligible,tier,band,trim,identity_score,span,mq,cid);
+            CREATE TABLE decisions(cid PRIMARY KEY,data);
+        ''')
+        self.members = {m['member_id']: m for m in members}
+        self.fragments = defaultdict(list)
+        for f in fragments:
+            m = self.members[f['member_id']]
+            a, b = member_source_interval(m, int(f['fragment_start']), int(f['fragment_end']))
+            self.fragments[f['member_id']].append((a, b, f['fragment_id']))
+        for rows in self.fragments.values():
+            rows.sort()
+        self.counts = defaultdict(int)
+        self.ambiguous = set()
+
+    def prepare(self, gaps, corrected, name, policy, table):
+        self.corrected, self.name, self.policy, self.table = corrected, name, policy, table
+        self.neighbors = {}
+        for i, gap in enumerate(gaps):
+            self.neighbors[gap['object_id']] = [gaps[j] for j in (i-1, i+1)
+                                                if 0 <= j < len(gaps) and gaps[j]['chr'] == gap['chr']]
+
+    def add_hit(self, row):
+        self.db.execute('INSERT INTO hits VALUES(?,?,?)', (row['object_id'], row['side'], canonical_json(row)))
+
+    def get(self, key, default):
+        return [json.loads(data) for data, in self.db.execute('SELECT data FROM hits WHERE obj=? AND side=? ORDER BY rowid', key)]
+
+    def add(self, row):
+        from bisect import bisect_left
+        _initialize_refill(row, self.name, self.corrected)
+        if self.policy:
+            self.policy.annotate([row], 'addition', preliminary=True)
+        obj = row['object_id']
+        reject_candidates_spanning_other_gaps([row], self.neighbors[obj])
+        rows = self.fragments[row['member_id']]
+        i = bisect_left(rows, (row['source_start'] + 1,)) - 1
+        if i >= 0 and rows[i][1] >= row['source_end']:
+            row['fragment_id'] = rows[i][2]
+        elif row['outcome'] == 'candidate':
+            row.update(outcome='rejected', reason='donor_interval_not_within_fragment')
+        if self.policy:
+            self.policy.annotate([row], 'addition')
+        self.counts[obj] += 1
+        self.db.execute('INSERT INTO pairs VALUES(?,?,?,?,?,?,?,?,?,?)',
+                        (obj, row['candidate_id'], row['outcome'] == 'candidate', *refill_rank_key(row), canonical_json(row)))
+
+    def _ranked(self, obj):
+        for data, in self.db.execute('''SELECT data FROM pairs WHERE obj=? AND eligible=1
+                ORDER BY tier,band,trim,identity_score,span,mq,cid''', (obj,)):
+            yield json.loads(data)
+
+    def _decide(self, row):
+        self.db.execute('INSERT INTO decisions VALUES(?,?)', (row['candidate_id'], canonical_json(row)))
+
+    def rows(self, obj):
+        for data, in self.db.execute('''SELECT coalesce(d.data,p.data) FROM pairs p
+                LEFT JOIN decisions d ON d.cid=p.cid WHERE p.obj=? ORDER BY p.cid''', (obj,)):
+            row = json.loads(data)
+            if row['outcome'] == 'candidate':
+                row.update(outcome='rejected', reason=('refill_ambiguous_rival_locus' if obj in self.ambiguous
+                                                       else 'lower_ranked_candidate_for_object'))
+            yield row
+
+    def arbitrate(self, guard, table):
+        heads = []
+
+        def advance(obj, queue):
+            item = next(queue, None)
+            if item:
+                rank, rivals = item
+                heappush(heads, (rank[3:], obj, rivals, queue))
+
+        with table.append_late() as emit:
+            for data, in self.db.execute('SELECT data FROM pairs WHERE NOT eligible ORDER BY rowid'):
+                row = json.loads(data)
+                if row['reason'].startswith('target_interval_spans_other_gap:'):
+                    emit(row)
+            for obj in self.counts:
+                advance(obj, groupby(self._ranked(obj), refill_rank_key))
+            while heads:
+                _, obj, rivals, queue = heappop(heads)
+                first = next(rivals)
+                second = next(rivals, None)
+                legal = first if second is None else None
+                if second is not None:
+                    for row in chain((first, second), rivals):
+                        reason = probe_edit(guard, row)
+                        if reason:
+                            row.update(outcome='conflicted', reason=reason)
+                            self._decide(row)
+                        elif legal is None:
+                            legal = row
+                        elif _refill_locus(legal) != _refill_locus(row):
+                            self.ambiguous.add(obj)
+                if obj in self.ambiguous:
+                    # Legacy late rejects followed score/candidate order, not PAF order.
+                    for data, in self.db.execute('''SELECT p.data FROM pairs p
+                            LEFT JOIN decisions d ON d.cid=p.cid WHERE p.obj=? AND p.eligible=1 AND d.cid IS NULL
+                            ORDER BY tier,band,trim,identity_score,span,mq,p.cid''', (obj,)):
+                        emit(dict(json.loads(data), reason='refill_ambiguous_rival_locus'))
+                    continue
+                if legal:
+                    reason = guard.try_accept(legal)
+                    if not reason:
+                        legal.update(outcome='accepted', validation_passed=True,
+                                     reason='accepted_by_global_interval_arbitration')
+                    else:
+                        legal.update(outcome='conflicted', reason=reason)
+                    self._decide(legal)
+                    if not reason:
+                        continue
+                advance(obj, queue)
+
+    def close(self):
+        self.db.close()
+        self.path.unlink()
+
+
+def _refill_locus(row):
+    return tuple(row[k] for k in ('source_dataset', 'source_contig', 'source_start', 'source_end',
+                                 'orientation', 'trim_left', 'trim_right'))
+
+
+def _refill_evidence(candidate, gap, artifacts, parameters, donor, minimap, q_sha):
+    second = candidate['refill_round'] == 'round2'
+    row, = stage_evidence_rows('step2', 'q1', q_sha, donor, minimap, artifacts, [candidate])
+    eid = stable_id('ev-step2-refill-round2' if second else 'ev-step2-refill', candidate['candidate_id'], 22)
+    candidate.update(evidence_id=eid, evidence_ids=[eid])
+    artifact = artifacts[candidate['chr']]
+    row.update(evidence_id=eid, evidence_type=('post_filter_gap_flank_refill' if second else 'corrected_gap_flank_refill'),
+               target_start=gap['origin']['q1_start'], target_end=gap['origin']['q1_end'],
+               parameters_json=canonical_json({
+                   **parameters, 'anchor_source_interval': candidate['anchor_source_interval'],
+                   'flush_required': candidate['flush_required'], 'paf_lines': [candidate['left_line'], candidate['right_line']],
+                   'working_query_space': 'q1_after_correction_round1_filter' if second else 'q1_after_mummer_corrections',
+                   'target_projection': 'origin_q1_gap', 'flank_projection_relpath': artifact['flank_projection_relpath'],
+                   'flank_projection_sha256': artifact['flank_projection_sha256'],
+               }))
+    return row
+
+
+def _compact_round(spool, gaps, guard, table, directory, name, run_id, donor_records, *context):
+    from .stage_io import AlternativeWriter
+    spool.arbitrate(guard, table)
+    kept, evidence = [], []
+    with AlternativeWriter(directory / 'refill' / name) as writer:
+        for gap in sorted(gaps, key=lambda g: (g['chr'], g['start0'])):
+            obj = gap['object_id']
+            if not spool.counts[obj]:
+                continue
+            # Retain a representative conflict/rejection for unresolved event semantics.
+            priority = {'accepted': 0, 'conflicted': 1, 'rejected': 2}
+            representative = min(spool.rows(obj), key=lambda r: priority[r['outcome']])
+            event_id = stable_id('event', [run_id, 'step2', obj], 24)
+            writer.begin(obj, event_id, spool.counts[obj], representative['candidate_id'])
+            for candidate in spool.rows(obj):
+                row = _refill_evidence(candidate, gap, *context)
+                if candidate['candidate_id'] == representative['candidate_id']:
+                    if candidate['outcome'] == 'accepted':
+                        materialize_fill(candidate, donor_records)
+                    kept.append(candidate)
+                    evidence.append(row)
+                else:
+                    attach_authorizations([row], [candidate])
+                    writer.add(candidate, row)
+            writer.end()
+    spool.close()
+    return kept, evidence
+
+
+def expand_refill_audit(root, destination):
+    """Export full legacy TSV/JSONL views to a NEW directory; never mutate a receipt.
+
+    Public rows retain their original positions. A representative may sort anywhere
+    within its gap; usage is grouped by event, not by evidence-table order.
+    """
+    from .flank_pairs import expand_rejections
+    from .stage_io import RefillArchive, read_events
+    stage = workspace_join(root, 'grt/evidence/step2')
+    metadata = workspace_join(root, 'metadata')
+    destination.mkdir(parents=True, exist_ok=False)
+    checkpoint = json.loads(workspace_join(root, 'grt/checkpoints/step2.json').read_bytes())
+    hashes = checkpoint['output_hashes']
+
+    def check(path):
+        logical = 'grt/evidence/step2/' + path.relative_to(stage).as_posix()
+        if sha256_file(path) != hashes.get(logical, hashes.get(path.relative_to(root).as_posix())):
+            raise ValueError('unsealed refill artifact: ' + logical)
+
+    def binding(b):
+        path = workspace_join(root, b['raw_relpath'])
+        check(path)
+        if sha256_file(path) != b['raw_sha256']:
+            raise ValueError('raw flank PAF differs from rejection binding')
+
+    compact = checkpoint.get('fingerprint_payload', {}).get('refill_storage')
+    if compact and compact != 'indexed_alternatives_v1':
+        raise ValueError('unknown refill storage schema')
+    by_event, by_evidence, by_object = {}, {}, {}
+    if compact:
+        check(stage/'refill_rejections.tsv')
+        for name in ('round1', 'round2'):
+            directory = stage/'refill'/name
+            for leaf in ('alternatives.json', 'alternatives.bin'):
+                check(directory/leaf)
+            archive = RefillArchive(directory)
+            for obj, entry in archive.gaps.items():
+                eid = stable_id('ev-step2-refill' if name == 'round1' else 'ev-step2-refill-round2', entry['public'], 22)
+                by_event[entry['event_id']] = by_evidence[eid] = by_object[obj] = archive, obj
+    with (destination/'refill_rejections.tsv').open('wb') as out:
+        expand_rejections(stage/'refill_rejections.tsv', out, verify_binding=binding)
+
+    def merged(key, public):
+        if key is not None:
+            archive, obj = key
+            public_id = archive.gaps[obj]['public']
+            for c, e, u in archive.read(obj):
+                if public and c['candidate_id'] > public_id:
+                    yield public
+                    public = None
+                yield c, e, u
+        if public:
+            yield public
+
+    def candidates(path):
+        for row in iter_tsv(path, CANDIDATE_FIELDS):
+            for c, _, _ in merged(by_object.get(row['object_id']), (row, None, None)):
+                yield c if c is row else next(candidate_table_rows([c]))
+
+    for name in ('refill_candidates.tsv', 'refill_round1_candidates.tsv', 'refill_round2_candidates.tsv'):
+        if (stage/name).is_file():
+            if compact:
+                check(stage/name)
+            write_tsv(destination/name, CANDIDATE_FIELDS, candidates(stage/name))
+
+    events = read_events(metadata/'grt_events.jsonl')
+    filtered = {e['event_id'] for e in events if e.get('reason') == 'accepted_then_removed_by_step2_filter'}
+
+    def registry():
+        for row in iter_tsv(metadata/'grt_evidence_registry.tsv', EVIDENCE_FIELDS):
+            key = by_evidence.get(row['evidence_id'])
+            for _, e, _ in merged(key, (None, row, None)):
+                if key and key[0].gaps[key[1]]['event_id'] in filtered:
+                    e['status'] = 'superseded'
+                yield e
+
+    def usages():
+        rows = iter_tsv(metadata/'grt_donor_usage.tsv', USAGE_FIELDS)
+        for row in rows:
+            key = by_event.get(row['event_id'])
+            if not key:
+                yield row
+                continue
+            second = next(rows)
+            if second['event_id'] != row['event_id']:
+                raise ValueError('incomplete representative donor usage')
+            for _, _, pair in merged(key, (None, None, [row, second])):
+                for u in pair:
+                    if u['event_id'] in filtered:
+                        u['reason'] = 'accepted_then_removed_by_step2_filter'
+                    yield u
+
+    def linked_events():
+        for event in events:
+            key = by_event.get(event['event_id'])
+            if key:
+                ids = set(event['evidence_ids'])
+                links = []
+                for _, e, pair in merged(key, (None, None, None)):
+                    if e is None:
+                        links.extend(event['usage_ids'])
+                    else:
+                        ids.add(e['evidence_id'])
+                        links.extend(u['usage_id'] for u in pair)
+                event.update(evidence_ids=sorted(ids), usage_ids=links)
+            yield event
+
+    write_tsv(destination/'grt_evidence_registry.tsv', EVIDENCE_FIELDS, registry())
+    write_tsv(destination/'grt_donor_usage.tsv', USAGE_FIELDS, usages())
+    write_jsonl(destination/'grt_events.jsonl', linked_events())

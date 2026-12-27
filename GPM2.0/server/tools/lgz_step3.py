@@ -29,7 +29,7 @@ except ModuleNotFoundError:
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import nullcontext, contextmanager
 import json
 import os
 
@@ -59,7 +59,8 @@ import shutil
 import tempfile
 from hashlib import sha256
 from collections import defaultdict
-from itertools import groupby
+from itertools import groupby, chain
+from copy import deepcopy
 from pathlib import Path
 
 try:
@@ -107,7 +108,7 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
 
 
 ENGINE_VERSION = 1
-STEP3_PROTOCOL_SHA256 = sha256(b"step3/v2:outer-tip:collinear-cigar:retain-q2:locality-hull").hexdigest()
+STEP3_PROTOCOL_SHA256 = sha256(b"step3/v3:distinct-splices:two-tip-preflight:sealed-q2:locality-hull").hexdigest()
 END_SEARCH_WINDOW = 2_000
 PROFILE_WINDOW = 5_000
 PROFILE_BIN_BP = 200
@@ -953,6 +954,26 @@ def cached_terminal_mummer(
         raise
 
 
+class _TerminalWindow:
+    """Keep only coordinates between screening, batched mapping and splice trials."""
+    def __init__(self, record, start, end, orientation):
+        self.record, self.start, self.end, self.orientation = record, start, end, orientation
+
+    def __len__(self):
+        return self.end - self.start
+
+    def __getitem__(self, key):
+        a, b, step = key.indices(len(self))
+        if step != 1:
+            raise ValueError("invalid terminal slice")
+        if self.orientation == "+":
+            return self.record[self.start+a:self.start+b]
+        return reverse_complement(self.record[self.end-b:self.end-a])
+
+    def __str__(self):
+        return self[:]
+
+
 def extract_terminal_candidates(
     chromosome: str,
     terminal: str,
@@ -961,6 +982,7 @@ def extract_terminal_candidates(
     members_by_record: dict[str, dict[str, str]],
     donor_records: dict[str, str],
     rules: list[dict[str, object]],
+    *, lazy=False,
 ) -> list[dict[str, object]]:
     grouped: dict[str, list[dict[str, object]]] = defaultdict(list)
     for alignment in alignments:
@@ -983,96 +1005,86 @@ def extract_terminal_candidates(
                 oriented_start = record_length - int(row["ref_max"]) + 1
                 oriented_end = record_length - int(row["ref_min"]) + 1
             oriented_rows.append((row, oriented_start, oriented_end))
-        if terminal == "5prime":
-            selected, aligned_start, aligned_end = min(
-                oriented_rows,
-                key=lambda value: (
-                    value[1],
-                    -float(value[0]["identity"]),
-                    -int(value[0]["ref_aligned"]),
-                    int(value[0]["line_number"]),
-                ),
+        seen = set()
+        for selected, aligned_start, aligned_end in sorted(oriented_rows, key=lambda item: (
+                item[1] if terminal == "5prime" else -item[2], -float(item[0]["identity"]),
+                -int(item[0]["ref_aligned"]), int(item[0]["line_number"]))):
+            geometry = (selected["orientation"], aligned_start, aligned_end,
+                        selected["query_min"], selected["query_max"])
+            if geometry in seen:
+                continue
+            seen.add(geometry)
+            if terminal == "5prime":
+                extract_start = max(1, aligned_start - MAX_EXTRACT_LENGTH)
+                extract_end = min(aligned_end, aligned_start + OVERLAP_ANCHOR_MAX_BP - 1)
+            else:
+                extract_start = max(aligned_start, aligned_end - OVERLAP_ANCHOR_MAX_BP + 1)
+                extract_end = min(record_length, aligned_end + MAX_EXTRACT_LENGTH)
+            orientation = str(selected["orientation"])
+            lo, hi = oriented_interval_to_record(record_length, orientation, extract_start, extract_end)
+            window = _TerminalWindow(record_sequence, lo - 1, hi, orientation)
+            extract_sequence = str(window)
+            telomere = candidate_terminal_signal(extract_sequence, terminal, rules)
+            reaches_tip = extract_start == 1 if terminal == "5prime" else extract_end == record_length
+            if not reaches_tip:
+                telomere["present"] = False  # a capped internal window is not a physical tip
+            member = members_by_record[ref_record]
+            source_start, source_end, source_orientation = source_interval_for_oriented_record(
+                member,
+                record_length,
+                orientation,
+                extract_start,
+                extract_end,
             )
-            extract_start = max(1, aligned_start - MAX_EXTRACT_LENGTH)
-            extract_end = min(aligned_end, aligned_start + OVERLAP_ANCHOR_MAX_BP - 1)
-        else:
-            selected, aligned_start, aligned_end = max(
-                oriented_rows,
-                key=lambda value: (
-                    value[2],
-                    float(value[0]["identity"]),
-                    int(value[0]["ref_aligned"]),
-                    -int(value[0]["line_number"]),
-                ),
+            candidate_id = stable_id(
+                "tel-candidate",
+                {
+                    "chr": chromosome,
+                    "terminal": terminal,
+                    "member_id": member["member_id"],
+                    "source_start": source_start,
+                    "source_end": source_end,
+                    "orientation": source_orientation,
+                    "mummer_line": selected["line_number"],
+                },
+                24,
             )
-            extract_start = max(aligned_start, aligned_end - OVERLAP_ANCHOR_MAX_BP + 1)
-            extract_end = min(record_length, aligned_end + MAX_EXTRACT_LENGTH)
-        orientation = str(selected["orientation"])
-        lo, hi = oriented_interval_to_record(record_length, orientation, extract_start, extract_end)
-        extract_sequence = record_sequence[lo - 1:hi]
-        if orientation == "-":
-            extract_sequence = reverse_complement(extract_sequence)
-        telomere = candidate_terminal_signal(extract_sequence, terminal, rules)
-        reaches_tip = extract_start == 1 if terminal == "5prime" else extract_end == record_length
-        if not reaches_tip:
-            telomere["present"] = False  # a capped internal window is not a physical tip
-        member = members_by_record[ref_record]
-        source_start, source_end, source_orientation = source_interval_for_oriented_record(
-            member,
-            record_length,
-            orientation,
-            extract_start,
-            extract_end,
-        )
-        candidate_id = stable_id(
-            "tel-candidate",
-            {
-                "chr": chromosome,
-                "terminal": terminal,
-                "member_id": member["member_id"],
-                "source_start": source_start,
-                "source_end": source_end,
-                "orientation": source_orientation,
-                "mummer_line": selected["line_number"],
-            },
-            24,
-        )
-        candidates.append(
-            {
-                "candidate_id": candidate_id,
-                "chr": chromosome,
-                "terminal": terminal,
-                "object_id": object_id,
-                "member_id": member["member_id"],
-                "ref_record": ref_record,
-                "source_dataset": member["dataset_name"],
-                "source_contig": member["contig_name"],
-                "anchor_source_interval": member_source_interval(member,
-                    min(lo,int(selected['ref_min'])), max(hi,int(selected['ref_max']))),
-                "extract_source_start": source_start,
-                "extract_source_end": source_end,
-                "extract_record_start": extract_start,
-                "extract_record_end": extract_end,
-                "screen_record_start": aligned_start,
-                "screen_record_end": aligned_end,
-                "orientation": source_orientation,
-                "record_alignment_orientation": orientation,
-                "extract_sequence": extract_sequence,
-                "mummer_identity": float(selected["identity"]),
-                "mummer_aligned_length": min(
-                    int(selected["ref_aligned"]), int(selected["query_aligned"])
-                ),
-                "mummer_line": int(selected["line_number"]),
-                "mummer_query_start": int(selected["query_min"]),
-                "mummer_query_end": int(selected["query_max"]),
-                "report_outer_intervals": telomere["report_outer_intervals"],
-                "telomere_bp": int(telomere["max_telomere_bp"]),
-                "telomere_repeat_count": int(telomere["max_repeat_count"]),
-                "matched_rule_ids": telomere["matched_rule_ids"],
-                "outcome": "candidate" if telomere["present"] else "rejected",
-                "reason": "mummer_anchor_and_terminal_repeat" if telomere["present"] else "telomere_repeat_not_at_external_end",
-            }
-        )
+            candidates.append(
+                {
+                    "candidate_id": candidate_id,
+                    "chr": chromosome,
+                    "terminal": terminal,
+                    "object_id": object_id,
+                    "member_id": member["member_id"],
+                    "ref_record": ref_record,
+                    "source_dataset": member["dataset_name"],
+                    "source_contig": member["contig_name"],
+                    "anchor_source_interval": member_source_interval(member,
+                        min(lo,int(selected['ref_min'])), max(hi,int(selected['ref_max']))),
+                    "extract_source_start": source_start,
+                    "extract_source_end": source_end,
+                    "extract_record_start": extract_start,
+                    "extract_record_end": extract_end,
+                    "screen_record_start": aligned_start,
+                    "screen_record_end": aligned_end,
+                    "orientation": source_orientation,
+                    "record_alignment_orientation": orientation,
+                    "extract_sequence": window if lazy else extract_sequence,
+                    "mummer_identity": float(selected["identity"]),
+                    "mummer_aligned_length": min(
+                        int(selected["ref_aligned"]), int(selected["query_aligned"])
+                    ),
+                    "mummer_line": int(selected["line_number"]),
+                    "mummer_query_start": int(selected["query_min"]),
+                    "mummer_query_end": int(selected["query_max"]),
+                    "report_outer_intervals": telomere["report_outer_intervals"],
+                    "telomere_bp": int(telomere["max_telomere_bp"]),
+                    "telomere_repeat_count": int(telomere["max_repeat_count"]),
+                    "matched_rule_ids": telomere["matched_rule_ids"],
+                    "outcome": "candidate" if telomere["present"] else "rejected",
+                    "reason": "mummer_anchor_and_terminal_repeat" if telomere["present"] else "telomere_repeat_not_at_external_end",
+                }
+            )
     return candidates
 
 
@@ -1086,7 +1098,7 @@ def parse_candidate_paf(
 ) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     query_name = str(candidate["candidate_id"])
-    query_length = len(str(candidate["extract_sequence"]))
+    query_length = len(candidate["extract_sequence"])
     with path.open(encoding="utf-8") as handle:
         for line_number, raw in enumerate(handle, start=1):
             line = raw.rstrip("\n")
@@ -1161,7 +1173,7 @@ def candidate_minimap_recipe(candidate, target_sha, target_offset0, q2_sha256, m
         "stage": "step3",
         "candidate_id": candidate["candidate_id"],
         "q2_sha256": q2_sha256,
-        "query_sha256": sha256_bytes(fasta_bytes([(candidate["candidate_id"], candidate["extract_sequence"])])),
+        "query_sha256": wrapped_fasta_sha256([(candidate["candidate_id"], candidate["extract_sequence"])]),
         "target_sha256": target_sha,
         "target_offset0": target_offset0,
         "tool": command_identity(minimap),
@@ -1212,9 +1224,9 @@ def map_missing_end_candidates(server_dir, plans, target, target_payload, minima
                 name = candidate["candidate_id"]
                 leaf = scratch / directory.parent.name
                 leaf.mkdir()
-                payload = fasta_bytes([(name, candidate["extract_sequence"])])
-                (leaf / "query.fa").write_bytes(payload)
-                queries.write(payload)
+                write_fasta(leaf / "query.fa", [(name, candidate["extract_sequence"])])
+                with (leaf / "query.fa").open("rb") as query:
+                    shutil.copyfileobj(query, queries)
                 shards[name] = leaf / "result.paf"
                 shards[name].touch()
         (scratch / "target.fa").write_bytes(target_payload)
@@ -1347,7 +1359,7 @@ def _terminal_splice(candidate, row, chromosome_length, target, rules):
     displaced = start if left else chromosome_length - end
     if not 0 <= displaced <= MAX_TERMINAL_DISPLACEMENT:
         return "terminal_overlap_too_internal"
-    query = candidate["extract_sequence"]
+    query = str(candidate["extract_sequence"])
     try:
         h = paired_cigar(row.get("raw_line", ""))
     except ValueError:
@@ -1416,14 +1428,28 @@ def validate_candidate_alignment(
     valid.sort(key=lambda r: (r["target_start"] if left else -r["target_end"], -r["identity"],
                               -r["overlap"], -r["mapq"], r["line_number"]))
     reason = "no_high_stringency_terminal_overlap"
+    feasible = []
+    seen = set()
     for best in valid:
-        splice = _terminal_splice(candidate, best, chromosome_length, target, rules)
-        if not isinstance(splice, str):
-            break
-        reason = splice
-    else:
+        trial = dict(candidate)
+        splice = _terminal_splice(trial, best, chromosome_length, target, rules)
+        if isinstance(splice, str):
+            reason = splice
+            continue
+        _set_splice(trial, best, splice, member, record_length, left)
+        geometry = (trial["q2_cut_after"], trial["used_source_start"], trial["used_source_end"])
+        if geometry not in seen:
+            seen.add(geometry)
+            feasible.append(trial)
+    if not feasible:
         candidate.update(outcome="rejected", reason=reason)
-        return
+    else:
+        candidate.update(feasible[0])
+        if len(feasible) > 1:
+            candidate["_other_splices"] = feasible[1:]
+
+
+def _set_splice(candidate, best, splice, member, record_length, left):
     cut, displaced, used_sequence = splice
     extension_length = len(used_sequence) - displaced
     used_oriented_start = int(candidate["extract_record_start"]) + (0 if left else int(best["query_end0"]))
@@ -1480,11 +1506,58 @@ def _terminal_cut(candidate):
     return int(candidate.get("q2_cut_after", candidate["target_end"]))
 
 
+def protected_q2_spans(q2_rows, events):
+    """Cuts inside an exact inherited placement would require retained-fragment lineage."""
+    inherited = defaultdict(list)
+    for event in events:
+        if event["status"] == "accepted" and event_is_path_producing(event):
+            for eid in event["evidence_ids"]:
+                inherited[eid].append(event)
+    spans = defaultdict(list)
+    for row in q2_rows:
+        if row["segment_kind"] != "source":
+            continue
+        segment = dict(row, evidence_ids=json.loads(row["evidence_ids_json"]))
+        if any(e["chr"] == row["chr"] and segment_matches_event(segment, e)
+               for eid in segment["evidence_ids"] for e in inherited[eid]):
+            spans[row["chr"]].append((int(row["q_start"]), int(row["q_end"])))
+    return spans
+
+
+def terminal_preflight(candidate, other, spans, q2, rules):
+    cut = _terminal_cut(candidate)
+    if any(a <= cut < b for a, b in spans):
+        return "terminal_partial_accepted_source"
+    left, right = (candidate, other) if candidate["terminal"] == "5prime" else (other, candidate)
+    a, b = (_terminal_cut(left) if left else 0), (_terminal_cut(right) if right else len(q2))
+    if not 0 <= a <= b <= len(q2):
+        return "terminal_cut_out_of_bounds"
+    # Only the outer windows are observed. Avoid copying a whole chromosome per hit.
+    def contribution(row, end):
+        if row is None:
+            return ""
+        start = row["used_record_start"] - row["extract_record_start"]
+        stop = row["used_record_end"] - row["extract_record_start"] + 1
+        if end == "5prime":
+            stop = min(stop, start + END_SEARCH_WINDOW)
+        else:
+            start = max(start, stop - END_SEARCH_WINDOW)
+        return row["extract_sequence"][start:stop]
+    for end, edited in (("5prime", left), ("3prime", right)):
+        retained = q2[a:min(b, a+END_SEARCH_WINDOW)] if end == "5prime" else q2[max(a, b-END_SEARCH_WINDOW):b]
+        window = contribution(left, end) + retained + contribution(right, end)
+        before = terminal_signal(q2, end, rules)["present"]
+        after = terminal_signal(window, end, rules)["present"]
+        if (edited and (before or not after)) or (not edited and before != after):
+            return "terminal_signal_preflight_failed"
+    return None
+
+
 def arbitrate_terminal_candidates(
     chromosome_order: list[str],
     candidates: list[dict[str, object]],
     *,
-    source_guard=None,
+    source_guard=None, q2_records=None, protected=None, rules=None,
 ) -> list[dict[str, object]]:
     grouped: dict[tuple[str, str], list[dict[str, object]]] = defaultdict(list)
     for candidate in candidates:
@@ -1531,17 +1604,39 @@ def arbitrate_terminal_candidates(
                         candidate["outcome"] = "conflicted"
                         candidate["reason"] = f"terminal_edits_overlap:{other['candidate_id']}"
                         continue
+                if q2_records is not None:
+                    rejection = terminal_preflight(candidate, other, (protected or {}).get(chromosome, ()), q2_records[chromosome], rules)
+                    if rejection:
+                        candidate.update(outcome="rejected", reason=rejection)
+                        continue
                 if source_guard is not None:
-                    # EditFrame reads target_end as a half-open cut on both
-                    # ends. Keep the real alignment span for audit and proof.
+                    reason = probe_edit(source_guard, dict(candidate, target_end=_terminal_cut(candidate)))
+                    if reason:
+                        candidate.update(outcome="conflicted", reason=reason)
+            # Compare only live, feasible edits. Lexical donor IDs cannot resolve
+            # a tie between equally supported but different physical splices.
+            feasible = [row for row in rows if row["outcome"] == "candidate"]
+            if feasible:
+                def support(row):
+                    return row.get("assignment_decision", {}).get("tier", 0), candidate_rank_key(row)[:-4]
+
+                best = support(feasible[0])
+                loci = {(r["source_dataset"], r["source_contig"], r["orientation"], r["used_source_start"],
+                         r["used_source_end"], _terminal_cut(r)) for r in feasible if support(r) == best}
+                if len(loci) > 1:
+                    for candidate in feasible:
+                        candidate.update(outcome="rejected", reason="terminal_ambiguous_rival_locus")
+                    continue
+            for candidate in feasible:
+                if source_guard is not None:
+                    # Commit only after simulating both terminal windows and live occupancy.
                     guard_row = dict(candidate, target_end=_terminal_cut(candidate))
                     rejection = source_guard.try_accept(guard_row)
                     for field in ("source_interval_authorization", "assignment_decision", "assignment_anchor_proof"):
                         if field in guard_row:
                             candidate[field] = guard_row[field]
                     if rejection:
-                        candidate["outcome"] = "conflicted"
-                        candidate["reason"] = rejection
+                        candidate.update(outcome="conflicted", reason=rejection)
                         continue
                 candidate["outcome"] = "accepted"
                 candidate["reason"] = "accepted_by_terminal_rank_and_global_interval_arbitration"
@@ -1960,6 +2055,8 @@ def run_step3(
     source_authorization,
     q2_sha256: str,
 ) -> tuple[dict[str, object], bool]:
+    baseline, baseline_sha = reconciled_baseline(server_dir)
+    protected = protected_q2_spans(q2_rows, read_events(baseline / "grt_events.jsonl"))
     authorization = source_authorization
     if authorization.assignment_policy:
         authorization.assignment_policy.paths = input_paths
@@ -1976,6 +2073,7 @@ def run_step3(
         **({"assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
         **({"reference_locality": locality} if (locality := locality_identity(authorization.assignment_policy)) else {}),
         "engine_sha256": STEP3_PROTOCOL_SHA256,
+        "baseline_sha256": baseline_sha,
         "q_version": "q2",
         **({'suppression_sha256':authorization.mask_sha256} if authorization.assignment_policy else {}),
         "q2_sha256": q2_sha256,
@@ -2020,6 +2118,7 @@ def run_step3(
         if authorization.assignment_policy:
             authorization.assignment_policy.verify_cached_evidence("step3")
         print(f"LGZ step3 cache hit: {fingerprint}")
+        _prepare_backbone_publication(server_dir, baseline)
         return cached, True
     invalidate_step3(server_dir)
     artifact_relpath = "grt/evidence/step3"
@@ -2137,7 +2236,7 @@ def run_step3(
                 donor_lengths,
             )
             terminal_candidates = extract_terminal_candidates(
-                chromosome, terminal, object_id, alignments, members_by_record, donor_records, rules,
+                chromosome, terminal, object_id, alignments, members_by_record, donor_records, rules, lazy=True,
             )
             row["candidate_count"] = len(terminal_candidates)
             row["mummer_query_relpath"] = query_relpath
@@ -2214,12 +2313,22 @@ def run_step3(
                 q2_sequence=input_records[str(candidate["chr"])], rules=rules,
             )
 
+        # Keep the original raw query/evidence identity. Competing cuts of the
+        # same query are distinct trials, not independently consumed donors.
+        by_query = [[c, *c.pop("_other_splices", [])] for c in candidates]
+        trials = list(chain.from_iterable(by_query))
         if authorization.assignment_policy:
-            authorization.assignment_policy.annotate(candidates, "terminal_addition")
+            authorization.assignment_policy.annotate(trials, "terminal_addition")
         arbitrate_terminal_candidates(
-            chromosome_order, candidates,
+            chromosome_order, trials, q2_records=input_records, protected=protected, rules=rules,
             source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], "q2"),
         )
+        candidates = []
+        for group in by_query:
+            chosen = min(group, key=lambda c: (c["outcome"] != "accepted", c["rank"]))
+            chosen["splice_trials"] = [{k: t.get(k) for k in ("minimap_line", "q2_cut_after", "used_source_start",
+                                         "used_source_end", "outcome", "reason")} for t in group]
+            candidates.append(chosen)
         output_paths, output_records, placements = apply_telomere_candidates(
             chromosome_order,
             input_paths,
@@ -2378,6 +2487,7 @@ def run_step3(
                         "max_terminal_displacement": MAX_TERMINAL_DISPLACEMENT,
                         "q2_cut_after": candidate.get("q2_cut_after"),
                         "q2_displaced_bp": candidate.get("q2_displaced_bp"),
+                        "splice_trials": candidate["splice_trials"],
                     },
                     raw_relpath=str(candidate["minimap_paf_relpath"]),
                     raw_sha256=str(candidate["minimap_paf_sha256"]),
@@ -2472,11 +2582,8 @@ def run_step3(
             "report_selected_paf_lines": {c["candidate_id"]: c["minimap_line"] for c in candidates if c.get("minimap_line")},
             "report_donor_signals": {c["candidate_id"]: c["report_outer_intervals"] for c in candidates},
         }
-        (temporary / "result.json").write_text(
-            json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-            newline="",
-        )
+        result["baseline_sha256"] = baseline_sha
+        write_result_manifest(temporary, result)
         commit_stage_directory(temporary, artifact_dir)
         os.replace(q3_temporary, workspace_join(server_dir, "grt/q/q3.fa"))
         output_relpaths = [
@@ -2498,6 +2605,7 @@ def run_step3(
             f"recovered={sum(row['outcome'] == 'accepted' for row in candidates)}, "
             f"unresolved={sum(row['final_status'] == 'unresolved' for row in terminal_rows)}"
         )
+        _prepare_backbone_publication(server_dir, baseline)
         return result, False
     except BaseException:
         q3_temporary.unlink(missing_ok=True)
@@ -2649,7 +2757,7 @@ def build_final_path(
             {
                 "chr": chromosome,
                 "q4_length": len(q3_records[chromosome]),
-                "q4_sha256": sha256_bytes(q3_records[chromosome].encode("ascii")),
+                "q4_sha256": sha256_ascii(q3_records[chromosome]),
                 "segments": final_segments,
             }
         )
@@ -2705,7 +2813,7 @@ def verify_final_path(
             rebuilt.append(sequence)
         rebuilt_sequence = "".join(rebuilt)
         expected_sequence = q3_records[name]
-        expected_sha = sha256_bytes(expected_sequence.encode("ascii"))
+        expected_sha = sha256_ascii(expected_sequence)
         if (
             rebuilt_sequence != expected_sequence
             or int(chromosome.get("q4_length", -1)) != len(expected_sequence)
@@ -2716,6 +2824,16 @@ def verify_final_path(
         fail("Final Path chromosome set differs from q3")
 
 
+def apply_terminal_deltas(rows, superseded, *, usage=False):
+    for row in rows:
+        if usage:
+            if row["event_id"] in superseded and row["status"] in ("accepted", "consumed"):
+                row.update(status="superseded", final_path_segment_id="", reason="superseded_by_terminal_extension")
+        elif row["evidence_id"] in superseded and row["status"] == "accepted":
+            row["status"] = "superseded"
+        yield row
+
+
 def reconcile_terminal_supersession(
     q2_records: dict[str, str],
     q2_rows: list[dict[str, object]],
@@ -2723,7 +2841,8 @@ def reconcile_terminal_supersession(
     events: list[dict[str, object]],
     evidence_rows: list[dict[str, object]],
     usage_rows: list[dict[str, object]],
-) -> None:
+) -> tuple[set, set]:
+    removed_events, removed_evidence = set(), set()
     tel_events = {
         str(event["event_id"]): event
         for event in events
@@ -2801,23 +2920,85 @@ def reconcile_terminal_supersession(
         event["superseded_by_event_id"] = replacement["event_id"]
         event["final_path_segment_id"] = ""
         replacement.setdefault("superseded_event_ids", []).append(event["event_id"])
-        for row in evidence_rows:
-            if row["evidence_id"] in event["evidence_ids"] and row["status"] == "accepted":
-                row["status"] = "superseded"
-        for row in usage_rows:
-            if row["event_id"] == event["event_id"] and row["status"] in {
-                "accepted",
-                "consumed",
-            }:
-                row["status"] = "superseded"
-                row["final_path_segment_id"] = ""
-                row["reason"] = "superseded_by_terminal_extension"
+        removed_events.add(event["event_id"])
+        removed_evidence.update(event["evidence_ids"])
+    # Direct callers may still supply mutable lists (including legacy Mode B).
+    for _ in apply_terminal_deltas(evidence_rows, removed_evidence):
+        pass
+    for _ in apply_terminal_deltas(usage_rows, removed_events, usage=True):
+        pass
     flatten_event_supersession(events)
     for tel_event in tel_events.values():
         if "superseded_event_ids" in tel_event:
             tel_event["superseded_event_ids"] = sorted(
                 set(tel_event["superseded_event_ids"])
             )
+    return removed_events, removed_evidence
+
+
+def _linked_rows(rows, events, *, usage=False):
+    field = "usage_id" if usage else "evidence_id"
+    wanted = {v for e in events for v in e[field + "s"]}
+    owners = {v: e["event_id"] for e in events for v in e["usage_ids"]} if usage else {}
+    seen = set()
+    for row in rows:
+        key = row[field]
+        if key in seen or (usage and owners.get(key) != row["event_id"]):
+            fail(f"duplicate or mislinked {field}: {key}")
+        seen.add(key)
+        wanted.discard(key)
+        yield row
+    if wanted:
+        fail(f"missing {field}: {min(wanted)}")
+
+
+@contextmanager
+def _promote_files(root, staged, metadata):
+    # Invalidate the old commit marker first. Restore it last on any exception.
+    checkpoint = workspace_join(root, "grt/checkpoints/finalize.json")
+    destinations = [checkpoint, checkpoint.with_name("finalize.stamps.json"), metadata / "grt_stage_status.tsv"]
+    files = sorted(staged.iterdir())
+    destinations.extend(metadata / p.name for p in files)
+    replaced = []
+    try:
+        for i, dst in enumerate(destinations):
+            old = staged / f"old-{i}" if dst.exists() else None
+            if old:
+                try:
+                    os.link(dst, old)
+                except OSError:
+                    shutil.copyfile(dst, old)
+            replaced.append((old, dst))
+        checkpoint.unlink(missing_ok=True)
+        for path in files:
+            os.replace(path, metadata / path.name)
+        yield
+    except BaseException:
+        for old, dst in reversed(replaced):
+            if old:
+                os.replace(old, dst)
+            else:
+                dst.unlink(missing_ok=True)
+        raise
+
+
+def _prepare_backbone_publication(root, baseline):
+    """The schema-6 caller has its own publisher which consumes public input tables.
+
+    Reset its inputs only after successful computation, including on a cache hit.
+    Ordinary Step3 instead reads the sealed files directly during publication.
+    """
+    metadata = workspace_join(root, "metadata")
+    if read_single(metadata / "package.tsv")["schema_version"] != "6":
+        return
+    with tempfile.TemporaryDirectory(dir=metadata, prefix=".reconcile-") as scratch:
+        staged = Path(scratch)
+        for name in BASELINE_FILES:
+            shutil.copyfile(baseline / name, staged / name)
+        with _promote_files(root, staged, metadata):
+            rows = iter_tsv(metadata / "grt_stage_status.tsv", STAGE_FIELDS)
+            atomic_write_tsv(metadata / "grt_stage_status.tsv", STAGE_FIELDS,
+                             (r for r in rows if r["stage"] not in ("step3", "finalize")))
 
 
 def write_finalize_checkpoint(
@@ -2826,8 +3007,12 @@ def write_finalize_checkpoint(
     final_path_sha256: str,
     events: list[dict[str, object]],
     q_rows: list[dict[str, object]],
+    *, baseline_sha=None, registry_hashes=None,
 ) -> Path:
     fingerprint_payload = {
+        "finalize_protocol": "sealed_reconciliation_v1",
+        "baseline_sha256": baseline_sha,
+        "registry_hashes": registry_hashes,
         "workflow": WORKFLOW,
         "engine_version": ENGINE_VERSION,
         "stage": "finalize",
@@ -2873,25 +3058,13 @@ def publish_metadata_and_finalize(
         if row["q_version"] != "q3"
     ]
     q_rows.extend(result["q_rows"])
-    evidence_rows: list[dict[str, object]] = [
-        row
-        for row in read_tsv(metadata / "grt_evidence_registry.tsv", EVIDENCE_FIELDS)
-        if row["stage"] != "step3"
-    ]
-    evidence_rows.extend(result["evidence_rows"])
-    usage_rows: list[dict[str, object]] = [
-        row
-        for row in read_tsv(metadata / "grt_donor_usage.tsv", USAGE_FIELDS)
-        if row["stage"] != "step3"
-    ]
-    usage_rows.extend(result["usage_rows"])
-    events: list[dict[str, object]] = [
-        json.loads(line)
-        for line in (metadata / "grt_events.jsonl").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    events = [row for row in events if row["stage"] != "step3"]
-    events.extend(result["events"])
+    baseline, baseline_sha = reconciled_baseline(server_dir)
+    if result.get("baseline_sha256") != baseline_sha:
+        fail("Step3 and post-reconciliation baseline differ")
+    events = read_events(baseline / "grt_events.jsonl")
+    events.extend(deepcopy(result["events"]))
+    if len({e["event_id"] for e in events}) != len(events):
+        fail("duplicate event in terminal publication")
     attempts: list[dict[str, object]] = [
         row
         for row in read_tsv(metadata / "grt_gap_attempts.tsv", ATTEMPT_FIELDS)
@@ -2949,14 +3122,13 @@ def publish_metadata_and_finalize(
         server_dir, "q3", q3_rows, sources
     )
     q2_rows = [row for row in q_rows if row["q_version"] == "q2"]
-    reconcile_terminal_supersession(
-        q2_records,
-        q2_rows,
-        q3_paths,
-        events,
-        evidence_rows,
-        usage_rows,
+    removed_events, removed_evidence = reconcile_terminal_supersession(
+        q2_records, q2_rows, q3_paths, events, (), (),
     )
+    evidence_rows = chain(apply_terminal_deltas(
+        iter_tsv(baseline / "grt_evidence_registry.tsv", EVIDENCE_FIELDS), removed_evidence), result["evidence_rows"])
+    usage_rows = chain(apply_terminal_deltas(
+        iter_tsv(baseline / "grt_donor_usage.tsv", USAGE_FIELDS), removed_events, usage=True), result["usage_rows"])
     q0_lineage = None
     if read_single(workspace_join(server_dir, "metadata/package.tsv"))["schema_version"] in Q0_PACKAGE_SCHEMA_VERSIONS:
         try:
@@ -2966,40 +3138,45 @@ def publish_metadata_and_finalize(
         q0_lineage = Q0Lineage(q_rows)
     final_path = build_final_path(chromosome_order, q3_paths, q3_records, events, q0_lineage)
 
-    atomic_write_tsv(metadata / "grt_q_segments.tsv", Q_SEGMENT_FIELDS, q_rows)
-    atomic_write_tsv(metadata / "grt_evidence_registry.tsv", EVIDENCE_FIELDS, evidence_rows)
-    atomic_write_tsv(metadata / "grt_donor_usage.tsv", USAGE_FIELDS, usage_rows)
-    atomic_write_jsonl(metadata / "grt_events.jsonl", events)
-    atomic_write_tsv(metadata / "grt_gap_attempts.tsv", ATTEMPT_FIELDS, attempts)
-    atomic_write_tsv(metadata / "grt_tool_versions.tsv", TOOL_FIELDS, tool_rows)
-    atomic_write_json(metadata / "grt_final_path.json", final_path, pretty=True)
-    q3_sha256 = result["q_output_sha256"]
-    if strict_verify():
-        verify_final_path(json.loads((metadata / "grt_final_path.json").read_bytes()), q3_records, sources)
-        if sha256_file(workspace_join(server_dir, "grt/q/q3.fa")) != q3_sha256:
-            fail("published Q3 FASTA differs from the completed Step3 result")
-    finalize_checkpoint = write_finalize_checkpoint(
-        server_dir,
-        q3_sha256,
-        sha256_file(metadata / "grt_final_path.json"),
-        events,
-        q3_rows,
-    )
-    stage_rows.append(stage_status_row(server_dir, result))
-    stage_rows.append(
-        {
-            "stage": "finalize",
-            "q_input_version": "q3",
-            "q_input_sha256": q3_sha256,
-            "q_output_version": "q3",
-            "q_output_sha256": q3_sha256,
-            "donor_set_id": "",
-            "status": "success",
-            "checkpoint_relpath": "grt/checkpoints/finalize.json",
-            "checkpoint_sha256": sha256_file(finalize_checkpoint),
-        }
-    )
-    atomic_write_tsv(metadata / "grt_stage_status.tsv", STAGE_FIELDS, stage_rows)
+    with tempfile.TemporaryDirectory(dir=metadata, prefix=".finalize-") as scratch:
+        staged = Path(scratch)
+        atomic_write_tsv(staged / "grt_q_segments.tsv", Q_SEGMENT_FIELDS, q_rows)
+        atomic_write_tsv(staged / "grt_evidence_registry.tsv", EVIDENCE_FIELDS, _linked_rows(evidence_rows, events))
+        atomic_write_tsv(staged / "grt_donor_usage.tsv", USAGE_FIELDS, _linked_rows(usage_rows, events, usage=True))
+        atomic_write_jsonl(staged / "grt_events.jsonl", events)
+        atomic_write_tsv(staged / "grt_gap_attempts.tsv", ATTEMPT_FIELDS, attempts)
+        atomic_write_tsv(staged / "grt_tool_versions.tsv", TOOL_FIELDS, tool_rows)
+        atomic_write_json(staged / "grt_final_path.json", final_path, pretty=True)
+        q3_sha256 = result["q_output_sha256"]
+        hashes = {name: sha256_file(staged / name) for name in BASELINE_FILES}
+        with _promote_files(server_dir, staged, metadata):
+            final = metadata / "grt_final_path.json"
+            verify_final_path(json.loads(final.read_bytes()), q3_records, sources)
+            if sha256_file(workspace_join(server_dir, "grt/q/q3.fa")) != q3_sha256:
+                fail("published Q3 FASTA differs from the completed Step3 result")
+            final_sha = sha256_file(final)
+            finalize_checkpoint = write_finalize_checkpoint(
+                server_dir,
+                q3_sha256,
+                final_sha,
+                events,
+                q3_rows, baseline_sha=baseline_sha, registry_hashes=hashes,
+            )
+            stage_rows.append(stage_status_row(server_dir, result))
+            stage_rows.append(
+                {
+                    "stage": "finalize",
+                    "q_input_version": "q3",
+                    "q_input_sha256": q3_sha256,
+                    "q_output_version": "q3",
+                    "q_output_sha256": q3_sha256,
+                    "donor_set_id": "",
+                    "status": "success",
+                    "checkpoint_relpath": "grt/checkpoints/finalize.json",
+                    "checkpoint_sha256": sha256_file(finalize_checkpoint),
+                }
+            )
+            atomic_write_tsv(metadata / "grt_stage_status.tsv", STAGE_FIELDS, stage_rows)
     return final_path
 
 
@@ -3016,6 +3193,8 @@ def published_q2_input(server_dir, donor_set_id, authorization, q2_rows):
         != authorization.assignment_policy.binding
     ):
         fail("Step2 assignment authority differs from prepare")
+    if checkpoint["fingerprint_payload"].get("refill_storage") != "indexed_alternatives_v1":
+        fail("obsolete Step2 decision policy; rerun Step2")
     hashes = checkpoint["output_hashes"]
     stamps = checkpoint.get("output_stamps") or read_stage_stamps(
         server_dir, "step2", checkpoint_sha256=row["checkpoint_sha256"], hasher=sha256_file

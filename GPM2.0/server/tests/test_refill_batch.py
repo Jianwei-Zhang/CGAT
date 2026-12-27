@@ -105,14 +105,33 @@ Path(args[args.index('-o')+1]).write_text('\n'.join(rows)+'\n')
                 self.assertIsNone(batch.cache_dir)
         self.assertEqual(len(self.calls()), 1)
 
-    def run_round(self, label, records, *, round_name="round1", members=None, reuse_sources=True):
+    def run_round(self, label, records, *, round_name="round1", members=None, reuse_sources=True, raw_round1=None):
         from server.tools.lgz_core.step2_engine import run_refill_alignment
         return run_refill_alignment(
             self.root, self.root / label, label, "same-q1", list(records), records, [], self.donor,
             [{"fasta_record_name": "donor"}] if members is None else members,
-            self.minimap, 2, round_name=round_name,
+            self.minimap, 2, round_name=round_name, raw_round1=raw_round1,
             loaded_donor_records={"donor": "A" * 1000} if reuse_sources else None,
         )
+
+    def test_round2_rebinds_only_identical_ordered_flanks(self):
+        seq = 'A'*100 + 'N'*100 + 'C'*100
+        raw = {}
+        first = {'same': seq, 'changed': seq}
+        second = {'same': seq, 'changed': seq[:-1] + 'G'}
+        with patch.dict(os.environ, {'FAKE_SPLIT_INDEX': '1'}):
+            _, _, before, _ = self.run_round('first', first, raw_round1=raw)
+            _, _, after, _ = self.run_round('second', second, round_name='round2', raw_round1=raw)
+        mapped = self.root/'second/refill/round2/batch/flanks.fa'
+        self.assertEqual(mapped.read_bytes(), (self.root/after['changed']['query_relpath']).read_bytes())
+        a = self.root/before['same']['raw_relpath']
+        b = self.root/after['same']['raw_relpath']
+        provenance = json.loads((b.parent/'batch_provenance.json').read_bytes())
+        self.assertEqual(provenance['source_sha256'], sha256_file(a))
+        self.assertNotEqual(a.read_bytes(), b.read_bytes())
+        expected = [provenance['query_names'][name] + '\t' + rest
+                    for name, rest in (line.split('\t', 1) for line in a.read_text().splitlines())]
+        self.assertEqual(b.read_text().splitlines(), expected)
 
     def test_step2_partial_resume_maps_only_missing_queries_and_uses_new_budget(self):
         seq = "A" * 100 + "N" * 100 + "C" * 100

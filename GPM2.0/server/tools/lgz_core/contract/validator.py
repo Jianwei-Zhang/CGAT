@@ -1582,6 +1582,8 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
         if s["stage"] in ("donor_freeze", "step1", "step2", "step3")
     }
     validate_step2_receipt(root, cps["step2"], events.values())
+    from .fast import validate_refill_storage
+    archives = validate_refill_storage(root, cps["step2"], events.values())
     prepare = cps["donor_freeze"].get("fingerprint_payload", {})
     binding = prepare.get("assignment_policy")
     if binding is None and not cps["step1"].get("fingerprint_payload", {}).get("assignment_policy"):
@@ -1716,8 +1718,21 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
             require("reference_locality" not in cps[stage]["fingerprint_payload"],
                     "undeclared reference locality authority")
         audit = json.loads(artifact(stage, f"grt/evidence/{stage}/assignment_decisions.json").read_bytes())
+        def decisions():
+            for item in audit:
+                yield item, None
+            if stage == "step2":
+                from ..donor_assignment_policy import audit_rows
+                for archive in archives:
+                    for obj in archive.gaps:
+                        for candidate, record, _ in archive.read(obj):
+                            require(candidate["evidence_id"] not in evidence, "duplicate refill alternative")
+                            if candidate["chr"] in policy.axes:
+                                require("assignment_decision" in candidate, "missing refill alternative authority")
+                                yield audit_rows([candidate])[0], record
+
         accepted = {}
-        for row in audit:
+        for row, alternative in decisions():
             c = row["assignment_decision"]
             role = c["role"]
             key = (row["source_dataset"], row["source_contig"])
@@ -1752,7 +1767,8 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                 )
                 version = {"step1": "q0", "step2": "q1", "step3": "q2"}[stage]
                 rows = tables["metadata/grt_q_segments.tsv"]
-                erows = [evidence[eid] for eid in row.get("evidence_ids", []) if eid in evidence]
+                erows = ([alternative] if alternative is not None else
+                         [evidence[eid] for eid in row.get("evidence_ids", []) if eid in evidence])
                 if stage == "step2" and role == "addition":
                     projections = [json.loads(e["parameters_json"]) for e in erows]
                     params = next((p for p in projections if "flank_projection_relpath" in p), None)
