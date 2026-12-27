@@ -5,12 +5,12 @@ from pathlib import Path
 import re
 import stat
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from statistics import median
 
-from .common import Q_GAP_LENGTH, reverse_complement, stable_id, merged_intervals
+from .common import canonical_json, sha256_bytes, Q_GAP_LENGTH, reverse_complement, stable_id, merged_intervals
 from .q0_dataset_backbone import PathScore, guarded_select, select
-from .q0_breakpoints import arms, clip_hit, CONSTRUCTION, SELECTOR, require
+from .q0_breakpoints import HYBRID_CONSTRUCTION, HYBRID_SELECTOR, arms, clip_hit, CONSTRUCTION, SELECTOR, require
 from .q0_sources import merged_intervals as merge_source_intervals
 from .q0_sources import Interval, Q0EvidenceError, SourceKey, split_source
 
@@ -331,9 +331,9 @@ def host_intervals(host, candidate, strand, sequence):
             a, b = b, a
         if a >= b:
             continue
-        gaps = [(m.start(), m.end()) for m in SOURCE_GAP.finditer(sequence, a, b)
-                if (not m.start() or sequence[m.start()-1] != 'N')
-                and (m.end() == len(sequence) or sequence[m.end()] != 'N')]
+        gaps = [(a+m.start(), a+m.end()) for m in SOURCE_GAP.finditer(sequence[a:b])
+                if (not a+m.start() or sequence[a+m.start()-1] != 'N')
+                and (a+m.end() == len(sequence) or sequence[a+m.end()] != 'N')]
         windows.append(dict(reference=[lo, hi], source=[a, b], source_gaps=gaps))
     return windows
 
@@ -354,6 +354,7 @@ def dataset_paths(
     reviews=(),
     spill_details=None,
     slot_catalog=None,
+    runways=None,
 ):
     queries = defaultdict(list)
     indexed = defaultdict(list)
@@ -367,6 +368,12 @@ def dataset_paths(
             pos = offset
             offset += len(raw_line)
             q, ql, qs, qe, st, t, tl, ts, te, nm, al, mq = (v.decode() for v in raw_line.split(None, 12)[:12])
+            if runways is not None and (ds, q) in eligible:
+                # Include even secondary, low-MAPQ and excluded-axis rows: none
+                # of the selector's spill exemptions confer switch authority.
+                rows = runways[ds, q]
+                if len(rows) < 65:
+                    rows.append(_Runway.parse(raw_line, pos))
             if t not in refs or (ds, q) not in eligible:
                 continue
             length = len(sequences[ds, q])
@@ -1000,19 +1007,23 @@ def build_backbone(
     reviews=(),
     certificate=None,
     assembler_by_ds=None,
+    hybrid=None,
+    seam_panel=None,
+    replay=False,
 ):
     cuts = cuts or {}
     if informative is None:
         informative = {
             k: tuple(s.interval for s in split_source(SourceKey(*k), sequences[k]).segments) for k in eligible
         }
-    eligible = {k for k in eligible if informative[k] and sequences[k].strip("N")}
+    eligible = {k for k in eligible if informative[k] and (replay or sequences[k].strip("N"))}
     excluded = secondary_refs(root, refs)
     primary = {t: n for t, n in refs.items() if t not in excluded}
     internal = []
     indices = {ds: {} for ds in pafs}
     spill_details = {ds: {} for ds in pafs}
     slot_catalog = {ds: {} for ds in pafs}
+    runways = defaultdict(list) if hybrid is not None else None
     pools = [
         dataset_paths(
             ds,
@@ -1027,6 +1038,7 @@ def build_backbone(
             reviews,
             spill_details=spill_details[ds],
             slot_catalog=slot_catalog[ds],
+            runways=runways,
         )
         for ds, paf in pafs.items()
     ]
@@ -1096,6 +1108,7 @@ def build_backbone(
             )
             previous = span
 
+    baselines = {}
     for t, length in primary.items():
         raw_candidates = [pool[t] for pool in pools]
         best_raw_oriented = max((cand.oriented for cand in raw_candidates), default=0)
@@ -1158,28 +1171,47 @@ def build_backbone(
             winner_hybrid_slots = []
             final_score = p
 
-        slices, joins, pieces = [], [], []
-        for comp_ds, q, st in final_components:
-            append_component(t, comp_ds, q, st, slices, joins)
-            seq = sequences[comp_ds, q[0]][q[1] : q[2]]
-            pieces.append(seq if st == "+" else reverse_complement(seq))
+        # Preserve the exact reservation order of guarded_select + slots.
+        baselines[t] = final_components
+        for ds, (q, a, b), _ in final_components:
+            occupancy[ds, q].append(Interval(a, b))
         search_entry = dict(
             dataset=p.ds,
             selection=diagnostics,
             raw_ref_bp=final_score.footprint,
             oriented_ref_bp=final_score.oriented,
-            path=dict(slices=slices, joins=joins) if slices else None,
+            path=None,
         )
         if winner_hybrid_slots:
             search_entry["hybrid_slots"] = winner_hybrid_slots
         searches[t] = search_entry
+    if hybrid is not None:
+        decisions.update(schema=HYBRID_CONSTRUCTION, selector_identity=HYBRID_SELECTOR,
+                         placement_trims=[], hybrid_policy=hybrid,
+                         dataset_order=dataset_order, reference_lengths=list(refs.items()))
+        for t, baseline in baselines.items():
+            if len(baseline) < 3 or searches[t].get("hybrid_slots"):
+                continue
+            baselines[t] = hybrid_span_replacement(
+                t, baseline, decisions, runways, slot_catalog, sequences, occupancy,
+                resolved_assemblers, seam_panel)
+    occupancy.clear()
+    for t, components in baselines.items():
+        slices, joins, pieces = [], [], []
+        for comp_ds, q, st in components:
+            append_component(t, comp_ds, q, st, slices, joins)
+            if not replay and seam_panel is None:
+                seq = sequences[comp_ds, q[0]][q[1] : q[2]]
+                pieces.append(seq if st == "+" else reverse_complement(seq))
+        if slices:
+            searches[t]["path"] = dict(slices=slices, joins=joins)
         if pieces:
             records[t] = ("N" * Q_GAP_LENGTH).join(pieces)
-    if not records:
+    if not any(baselines.values()):
         first = next(iter(pafs))
         fallback = []
         for ds, q in sequences:
-            if ds == first and (ds, q) not in cuts and (ds, q) in eligible and sequences[ds, q].strip("N"):
+            if ds == first and (ds, q) not in cuts and (ds, q) in eligible and (replay or sequences[ds, q].strip("N")):
                 name = stable_id("q0-primary", [ds, q])
                 slices, joins = [], []
                 append_component(name, ds, (q, 0, len(sequences[ds, q])), "+", slices, joins)
@@ -1207,3 +1239,296 @@ def build_backbone(
             )
         )
     return Backbone(records, decisions)
+
+
+# Pilot deliberately accepts only a subset of collinear paths: uninterrupted
+# paired CIGARs and exact sequence equivalence on all displaced bases. This is
+# stronger than preserving a hull, an aggregate identity or a telomere score.
+RUNWAY = 10_000
+GUARD = 35_000
+MAX_RUNS = 256
+MAX_PLANS = 64
+MAX_SEAMS = 128
+
+
+@dataclass(frozen=True)
+class _Runway:
+    lo: int
+    hi: int
+    strand: str
+    chrom: str
+    start: int
+    end: int
+    offset: int
+    clean: bool
+
+    @classmethod
+    def parse(cls, raw, offset):
+        f = raw.split()
+        lo, hi, start, end = map(int, (f[2], f[3], f[7], f[8]))
+        cg = [v[5:] for v in f[12:] if v.startswith(b'cg:Z:')]
+        clean = (30 <= int(f[11]) < 255 and b'tp:A:S' not in f and len(cg) == 1
+                 and re.fullmatch(rb'(?:[1-9]\d*[M=X])+', cg[0]) is not None
+                 and sum(map(int, re.findall(rb'\d+', cg[0]))) == hi-lo == end-start
+                 and 0 <= lo < hi <= int(f[1]) and 0 <= start < end <= int(f[6])
+                 and f[4] in (b'+', b'-'))
+        return cls(lo, hi, f[4].decode(), f[5].decode(), start, end, offset, clean)
+
+    def project(self, a, b):
+        if self.strand == '+':
+            return self.lo+a-self.start, self.lo+b-self.start
+        return self.hi-b+self.start, self.hi-a+self.start
+
+    def dna(self, sequence, a, b):
+        lo, hi = self.project(a, b)
+        piece = sequence[lo:hi]
+        return piece if self.strand == '+' else reverse_complement(piece)
+
+
+def _digest(value):
+    return sha256_bytes(canonical_json(value).encode())
+
+
+def _placement(chrom, component):
+    ds, (q, lo, hi), st = component
+    return [chrom, ds, q, lo, hi, st]
+
+
+def _runs(n):
+    # Longest terminal runs first, then longest interiors. No quadratic list.
+    for size in range(n-1, 1, -1):
+        yield 0, size
+        yield n-size, n
+    for size in range(n-2, 1, -1):
+        for i in range(1, n-size):
+            yield i, i+size
+
+
+def _buffered_collapse(rows, junctions, incoming, domain, neighbor, planning):
+    if len(rows) != 2 or len(junctions) != 1 or neighbor is None:
+        return False
+    left, right = sorted(rows, key=lambda r: r.lo)
+    if not all(r.clean and (r.chrom, r.strand) == (incoming.chrom, incoming.strand) for r in rows):
+        return False
+    event = junctions[0]
+    if (event.get('kind') != 'internal_collapse_deletion' or
+            sorted(event[k]['edge'] for k in ('left', 'right')) != [left.hi, right.lo] or
+            not 0 <= right.lo-left.hi <= 75_000):
+        return False
+    if not planning:
+        assay = event['assay']
+        # Never trim past a shared SV junction or an anomaly with spanning reads
+        # contradicting the baseline allele (including true biological deletions
+        # or unreviewed spans). Unpowered/saturated or weak-alt protected
+        # collapses with zero spanning reads may be safely left untouched on the
+        # baseline neighbor outside the GUARD buffer.
+        if event.get('shared_junction') or assay['credible_spans'] > 0:
+            return False
+    first, second = (left, right) if incoming.strand == '+' else (right, left)
+    # Both breakends and their buffers must remain on ONE untouched block.
+    return (second.start - first.end >= 1_000_000
+            and neighbor.start <= first.end-GUARD and second.start+GUARD <= neighbor.end
+            and (domain.end <= left.hi-GUARD or domain.start >= right.lo+GUARD))
+
+
+def _unique_runway(dna):
+    if len(dna) != 2*RUNWAY or set(dna) - set('ACGT'):
+        return False
+    # Never promote a low complexity or mirrored shoulder on MAPQ alone.
+    kmers = [{dna[i:i+15] for i in range(a, a+RUNWAY-14)} for a in (0, RUNWAY)]
+    return min(map(len, kmers)) >= 9000 and len(kmers[0] & kmers[1]) < 100
+
+
+def _seam(chrom, site, dna, parents, units, sequences, methods, occupancy, blocked, digests):
+    from .q0_chimera_assay import infer_assembler_method
+    parent_ds = {p[1] for p in parents}
+    def method(ds):
+        return infer_assembler_method(ds, methods.get(ds, '')) if methods.get(ds) else None
+    parent_methods = {method(ds) for ds in parent_ds}
+    if None in parent_methods or not _unique_runway(dna):
+        return None
+    witnesses, rivals = [], set()
+    for key, row in units:
+        if not row.start <= site-RUNWAY or not site+RUNWAY <= row.end:
+            continue
+        seq = row.dna(sequences[key], site-RUNWAY, site+RUNWAY)
+        if seq != dna:
+            # Do not break a phase/allele tie by dataset order.
+            if seq[:RUNWAY] == dna[:RUNWAY] or seq[RUNWAY:] == dna[RUNWAY:]:
+                return None
+            rivals.add(seq)
+            if len(rivals) > 4:
+                return None
+            continue
+        ds, q = key
+        if (key in blocked or occupancy.get(key) or ds in parent_ds or not method(ds)
+                or method(ds) in parent_methods or (digests and any(digests[ds] == digests[p] for p in parent_ds))):
+            continue
+        # An unused, continuous D0 context with room for two anchors and
+        # a positive central insert (a flank refill, not a zero-length fill).
+        lo, hi = row.project(site-RUNWAY, site+RUNWAY)
+        witnesses.append(dict(dataset=ds, contig=q, strand=row.strand, start=lo, end=hi, offset=row.offset))
+    if not witnesses:
+        return None
+    window = dict(chromosome=chrom, site=site, placements=parents, witness=witnesses[0],
+                  target_sha256=sha256_bytes(dna.encode()),
+                  rivals=sorted(sha256_bytes(seq.encode()) for seq in rivals))
+    return window, (dna, *sorted(rivals))
+
+
+def hybrid_span_replacement(chrom, baseline, decisions, runways, catalog, sequences, occupancy,
+                            methods, seam_panel=None):
+    """One atomic improvement. Planning collects windows only; it grants no authority."""
+    from .q0_chimera_assay import seam_support
+    policy = decisions['hybrid_policy']
+    reads = policy['reads_present']
+    planning = seam_panel is not None
+    search = decisions['searches'][chrom]
+    diagnostics = search['replacement_review'] = dict(examined=0, rejected={}, capped=False)
+    def reject(reason):
+        counts = diagnostics['rejected']
+        counts[reason] = counts.get(reason, 0)+1
+    blocked = {tuple(k) for k in policy.get('blocked', ())}
+    protected = {(r['dataset'], r['contig']): r['junctions'] for r in decisions['breakpoint_reviews']
+                 if r['status'] == 'protected'}
+    units, alternatives, by_component = [], [], {}
+    for ds in decisions['dataset_order']:
+        for _, _, (q, lo, hi), st, *_ in catalog[ds][chrom]['placed']:
+            key = ds, q
+            rows = runways[key]
+            if key in blocked or len(rows) >= 65:
+                continue
+            overlapping = [r for r in rows if lo < r.hi and r.lo < hi]
+            for row in overlapping:
+                if not row.clean or (row.chrom, row.strand) != (chrom, st):
+                    continue
+                if (row.lo, row.hi) == (lo, hi) and len(overlapping) == 1 and key not in protected:
+                    units.append((key, row))
+                    by_component[ds, (q, lo, hi), st] = row
+                elif not (reads and key in protected and lo == 0 and hi == len(sequences[key])):
+                    continue
+                if not occupancy.get(key) and ds != search['dataset']:
+                    alternatives.append((key, lo, hi, row))
+    chain = [by_component.get(c) for c in baseline]
+    if any(r is None for r in chain) or any(a.end > b.start for a, b in zip(chain, chain[1:])):
+        reject('uncertain_baseline')
+        return baseline
+    ids = [_placement(chrom, c) for c in baseline]
+    proposals = []
+    planned = set()
+    for n, (i, j) in enumerate(_runs(len(chain))):
+        if n >= MAX_RUNS or diagnostics['examined'] >= MAX_PLANS:
+            diagnostics['capped'] = True
+            break
+        start, end = chain[i].start, chain[j-1].end
+        if (i > 0 and chain[i-1].end != chain[i].start) or (j < len(chain) and chain[j-1].end != chain[j].start):
+            reject('unpaired_boundary')
+            continue
+        displaced_bp = sum(chain[k].end - chain[k].start for k in range(i, j))
+        paired_gain_bp = (end - start) - displaced_bp
+        if paired_gain_bp < 0:
+            reject('paired_loss')
+            continue
+        for key, lo, hi, row in alternatives:
+            if not row.start <= start < end <= row.end:
+                continue
+            if diagnostics['examined'] >= MAX_PLANS:
+                diagnostics['capped'] = True
+                break
+            diagnostics['examined'] += 1
+            ds, q = key
+            domain = Interval(*row.project(start, end))
+            trimmed = (domain.start, domain.end) != (lo, hi)
+            neighbor = chain[j] if not i else chain[i-1]
+            if trimmed and not (reads and (i == 0 or j == len(chain)) and
+                    (domain.start == lo or domain.end == hi) and
+                    _buffered_collapse(runways[key], protected.get(key, ()), row, domain, neighbor, planning)):
+                reject('unproved_trim')
+                continue
+            if not trimmed and key in protected:
+                reject('protected')
+                continue
+            # Equality checked in bounded chunks across every displaced piece,
+            # plus N-free verification across any assembly gap filled between them.
+            def identical(k):
+                r = chain[k]
+                source = sequences[tuple(ids[k][1:3])]
+                for a in range(r.start, r.end, 65536):
+                    b = min(a+65536, r.end)
+                    seq = r.dna(source, a, b)
+                    if set(seq)-set('ACGT') or row.dna(sequences[key], a, b) != seq:
+                        return False
+                return True
+            def gap_clean(a0, b0):
+                for a in range(a0, b0, 65536):
+                    b = min(a+65536, b0)
+                    if set(row.dna(sequences[key], a, b)) - set('ACGT'):
+                        return False
+                return True
+            if not all(identical(k) for k in range(i, j)) or not all(
+                    gap_clean(chain[k-1].end, chain[k].start)
+                    for k in range(i+1, j) if chain[k-1].end < chain[k].start):
+                reject('displaced_sequence_conflict')
+                continue
+            component = ds, (q, domain.start, domain.end), row.strand
+            incoming = _placement(chrom, component)
+            switches = []
+            if i:
+                switches.append((start, ids[i-1], incoming, chain[i-1], row))
+            if j < len(chain):
+                switches.append((end, incoming, ids[j], row, chain[j]))
+            proofs = []
+            for site, left, right, lr, rr in switches:
+                if min(site-lr.start, rr.end-site, left[4]-left[3], right[4]-right[3]) < RUNWAY:
+                    break
+                dna = (lr.dna(sequences[tuple(left[1:3])], site-RUNWAY, site)
+                       + rr.dna(sequences[tuple(right[1:3])], site, site+RUNWAY))
+                if trimmed and (not (row.start <= site-RUNWAY and site+RUNWAY <= row.end)
+                                or row.dna(sequences[key], site-RUNWAY, site+RUNWAY) != dna):
+                    break
+                result = _seam(chrom, site, dna, [left, right], units, sequences, methods,
+                               occupancy, blocked, policy.get('fasta_hashes'))
+                if not result:
+                    break
+                window, targets = result
+                identity = _digest(window)
+                if planning:
+                    if len(planned) < 8 and len(seam_panel) < MAX_SEAMS:
+                        seam_panel.setdefault(identity, targets)
+                        planned.add(identity)
+                    else:
+                        diagnostics['capped'] = True
+                    continue
+                evidence = policy.get('seams', {}).get(identity) if reads else None
+                support = seam_support(identity, targets, evidence) if reads else 0
+                if reads and support < 3:
+                    break
+                proofs.append(dict(window=window, seam_id=identity, support=support,
+                                   assay_sha256=_digest(evidence) if evidence else None))
+            if planning:
+                continue
+            if len(proofs) != len(switches):
+                reject('missing_or_conflicting_seam')
+                continue
+            rank = (-(j-i-1), len(proofs), int(trimmed), -min(p['support'] for p in proofs), -paired_gain_bp,
+                    decisions['dataset_order'].index(ds), q, domain.start, domain.end, row.strand)
+            proposals.append((rank, i, j, component, row, proofs, paired_gain_bp))
+    if not proposals:
+        return baseline
+    rank, i, j, component, row, proofs, paired_gain_bp = min(proposals, key=lambda p: p[0])
+    ds, (q, lo, hi), st = component
+    occupancy[ds, q].append(Interval(lo, hi))
+    for proof in proofs:
+        witness = proof['window']['witness']
+        occupancy[witness['dataset'], witness['contig']].append(Interval(witness['start'], witness['end']))
+    search['hybrid_span_replacement'] = dict(
+        baseline=ids, replaced=ids[i:j], incoming=_placement(chrom, component), seams=proofs,
+        joins_removed=j-i-1, paired_gain_bp=paired_gain_bp, paired_loss_bp=0, paf_offsets=[row.offset])
+    if rank[2]:
+        decisions['placement_trims'].append(dict(
+            chromosome=chrom, dataset=ds, contig=q, strand=st,
+            parent_domain=dict(start=0, end=len(sequences[ds, q])), trimmed_domain=dict(start=lo, end=hi),
+            reason='protected_anomaly_outside_placement', seam_proof_sha256=_digest(proofs)))
+        decisions['reference_row_index'][ds][q] = {'arms': [dict(
+            lo=lo, hi=hi, target=chrom, strand=st, rows=[(row.lo, row.hi, row.offset)])]}
+    return [*baseline[:i], component, *baseline[j:]]

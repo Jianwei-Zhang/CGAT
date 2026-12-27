@@ -594,7 +594,7 @@ def _validate_contract(bundle_root, schema_path, publication):
             if extension is not None:
                 primary = q0_freeze.get("primary_fallback_dataset")
                 evidence_type = extension["q0_primary_evidence_type"] if primary else extension["q0_evidence_type"]
-                if (primary and (source_key[0] != primary or (q0_freeze["schema"] != "lgz_q0_donor_freeze_v3" and (source_start != 1 or source_end != len(sources[source_key])))
+                if (primary and (source_key[0] != primary or (q0_freeze["schema"] not in {"lgz_q0_donor_freeze_v3", "lgz_q0_donor_freeze_v4"} and (source_start != 1 or source_end != len(sources[source_key])))
                                  or source_orientation != "+" or row["preset"] != "unlocalized_primary_scaffold")):
                     fail("BROKEN_REFERENCE", f"q0 primary scaffold {segment_id} is not a complete original source")
                 if (row["stage"] != "q0_construction" or row["evidence_type"] != evidence_type
@@ -1885,6 +1885,19 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                         ),
                         "addition uses a discarded overlap",
                     )
+                for row_src in frozen.get("sources", ()):
+                    if (
+                        row_src.get("donor_exclusions")
+                        and (row_src["source"]["dataset"], row_src["source"]["contig"])
+                        == (src["dataset"], src["contig"])
+                    ):
+                        require(
+                            not any(
+                                ex["start"] < src["end"] and src["start"] - 1 < ex["end"]
+                                for ex in row_src["donor_exclusions"]
+                            ),
+                            "addition uses an excluded donor interval",
+                        )
         if stage == 'step3' or (stage == 'step1' and not has_stage0):
             continue
         mp = artifact(stage, f"grt/evidence/{stage}/suppressed_overlap_intervals.json")

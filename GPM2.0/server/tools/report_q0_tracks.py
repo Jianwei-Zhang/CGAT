@@ -259,9 +259,12 @@ def _indexed_row(stream, entry, name):
     return qs, qe, st_s, t, tl, ts, te, mq, raw_line
 
 
+BACKBONE_SCHEMAS = {"lgz_q0_dataset_backbone_v1", "lgz_q0_dataset_backbone_v2", "lgz_q0_dataset_backbone_v3"}
+
+
 def project_backbone(layout, envelope, refs, sizes=None):
     construction = envelope["construction"]
-    if construction["schema"] not in {"lgz_q0_dataset_backbone_v1", "lgz_q0_dataset_backbone_v2"}:
+    if construction["schema"] not in BACKBONE_SCHEMAS:
         raise ValueError("unknown q0 backbone construction")
     if construction.get("primary_fallback"):
         return None
@@ -270,6 +273,11 @@ def project_backbone(layout, envelope, refs, sizes=None):
     row_index = construction.get("reference_row_index")
     if not isinstance(searches, dict) or not isinstance(evidence, dict) or not isinstance(row_index, dict):
         return None
+    trim_by_key = {
+        (t["chromosome"], t["dataset"], t["contig"], t["strand"]): t
+        for t in (construction.get("placement_trims") or ())
+        if isinstance(t, dict)
+    }
     used_datasets = {
         piece["source"]["dataset"]
         for search in searches.values()
@@ -293,6 +301,13 @@ def project_backbone(layout, envelope, refs, sizes=None):
             else:
                 status = None
             track = {"chr": chrom, "ref": ref, "status": status, "length_bp": None, "parts": [], "bands": []}
+            if isinstance(search, dict) and search.get("hybrid_span_replacement"):
+                rep = search["hybrid_span_replacement"]
+                track["replacement"] = {
+                    "joins_removed": int(rep.get("joins_removed", 0)),
+                    "seam_count": len(rep.get("seams") or ()),
+                    "trimmed": any(k[0] == chrom for k in trim_by_key),
+                }
             result.append(track)
             if path is None:
                 if sizes and chrom in sizes:
@@ -308,8 +323,13 @@ def project_backbone(layout, envelope, refs, sizes=None):
                 if strand not in ("+", "-"):
                     raise ValueError("invalid q0 slice orientation")
                 dataset, name = (label(piece["source"][k]) for k in ("dataset", "contig"))
-                track["parts"].append({"start": cursor, "end": cursor + hi - lo, "kind": "source", "dataset": dataset,
-                                       "name": name, "source_start": lo, "source_end": hi, "strand": strand})
+                part_entry = {"start": cursor, "end": cursor + hi - lo, "kind": "source", "dataset": dataset,
+                              "name": name, "source_start": lo, "source_end": hi, "strand": strand}
+                trim_meta = trim_by_key.get((chrom, dataset, name, strand))
+                if trim_meta is not None:
+                    part_entry["trimmed"] = True
+                    part_entry["trim_reason"] = trim_meta.get("reason")
+                track["parts"].append(part_entry)
                 ds_rows = row_index.get(dataset)
                 rows = ds_rows.get(name) if isinstance(ds_rows, dict) else None
                 sliced = isinstance(rows, dict)
@@ -328,6 +348,8 @@ def project_backbone(layout, envelope, refs, sizes=None):
                             except ModuleNotFoundError:
                                 from .lgz_core.q0_breakpoints import clip_hit
                             cigar = next((v[5:] for v in raw_line.split() if v.startswith(b'cg:Z:')), None)
+                            if cigar is None and construction["schema"] == "lgz_q0_dataset_backbone_v3":
+                                continue
                             hit = clip_hit((qs,qe,strand,chrom,ts,te,mq,False),lo,hi,cigar)
                             if hit is None:
                                 continue
@@ -381,27 +403,42 @@ def _selection(layout, expected, *, allow_user_backbone=False):
     return envelope
 
 
-def _final_paf_hits(stream, rows, name, chrom, ref_length, lo, hi):
+def _final_paf_hits(stream, rows, name, chrom, ref_length, lo, hi, *, require_cigar=False):
     if isinstance(rows, dict):
-        # A final slice may straddle several arms, or run against the selected strand.
-        rows = dict.fromkeys(tuple(row) for arm in rows["arms"]
-                             if arm["target"] == chrom and arm["lo"] < hi and lo < arm["hi"]
-                             for row in arm["rows"])
-    for entry in rows:
+        # Clip every indexed arm/trimmed placement strictly to its proved domain.
+        windows = []
+        seen = set()
+        for arm in rows["arms"]:
+            if arm["target"] != chrom or not (arm["lo"] < hi and lo < arm["hi"]):
+                continue
+            w_lo, w_hi = max(lo, arm["lo"]), min(hi, arm["hi"])
+            for row in arm["rows"]:
+                key = (tuple(row), w_lo, w_hi)
+                if key not in seen:
+                    seen.add(key)
+                    windows.append((row, w_lo, w_hi))
+    else:
+        windows = [(row, lo, hi) for row in rows]
+    for entry, w_lo, w_hi in windows:
         qs, qe, st, target, tl, ts, te, mq, raw = _indexed_row(stream, entry, name)
-        if target != chrom or tl != ref_length or qs >= hi or qe <= lo:
+        if target != chrom or tl != ref_length or qs >= w_hi or qe <= w_lo:
             continue
-        if qs < lo or qe > hi:
+        if qs < w_lo or qe > w_hi:
             cigar = next((v[5:] for v in raw.split() if v.startswith(b'cg:Z:')), None)
+            if cigar is None and require_cigar:
+                continue
             # Older PAFs lack cg; only those use proportional clipping. Never
             # replace an insertion-only slice or a malformed CIGAR with a guess.
             if cigar is not None:
-                from lgz_core.q0_breakpoints import clip_hit
-                hit = clip_hit((qs, qe, st, chrom, ts, te, mq, False), lo, hi, cigar)
+                try:
+                    from lgz_core.q0_breakpoints import clip_hit
+                except ModuleNotFoundError:
+                    from .lgz_core.q0_breakpoints import clip_hit
+                hit = clip_hit((qs, qe, st, chrom, ts, te, mq, False), w_lo, w_hi, cigar)
                 if hit is None:
                     continue
                 qs, qe, _, _, ts, te, _, _ = hit
-        clipped = _clip_paf_interval(qs, qe, ts, te, lo, hi, st)
+        clipped = _clip_paf_interval(qs, qe, ts, te, w_lo, w_hi, st)
         if clipped:
             yield st, clipped
 
@@ -436,7 +473,7 @@ def project_final_bands(layout, tracks, refs, *, q0_selection_sha=None):
             key = (p["chromosome"], p["source"]["dataset"], p["source"]["contig"])
             placements.setdefault(key, []).append(p)
         files = contextlib.nullcontext()
-    elif schema in {"lgz_q0_dataset_backbone_v1", "lgz_q0_dataset_backbone_v2"}:
+    elif schema in BACKBONE_SCHEMAS:
         evidence = construction.get("evidence")
         index = construction.get("reference_row_index")
         if construction.get("primary_fallback") or not isinstance(evidence, dict) or not isinstance(index, dict):
@@ -468,7 +505,16 @@ def project_final_bands(layout, tracks, refs, *, q0_selection_sha=None):
                     if ds not in streams or not isinstance(index[ds], dict):
                         continue
                     rows = index[ds].get(name) or ()
-                    hits = _final_paf_hits(streams[ds], rows, name, chrom, ref["length_bp"], lo, hi)
+                    hits = _final_paf_hits(
+                        streams[ds],
+                        rows,
+                        name,
+                        chrom,
+                        ref["length_bp"],
+                        lo,
+                        hi,
+                        require_cigar=(schema == "lgz_q0_dataset_backbone_v3" and isinstance(rows, dict)),
+                    )
                 for st, (left, right, start, end) in hits:
                     q = part["start"] + (left - lo if strand == "+" else hi - right)
                     unique.add((start, q, end - start, right - left, st != strand))
@@ -490,7 +536,7 @@ def bound_tracks(layout, q0, refs, q0_stats):
     if envelope is None:
         return None
     sizes = ({r["sequence"]: r["length_bp"] for r in q0_stats["sequences"]} if "sequences" in q0_stats else None)
-    if envelope["construction"]["schema"] in {"lgz_q0_dataset_backbone_v1", "lgz_q0_dataset_backbone_v2"}:
+    if envelope["construction"]["schema"] in BACKBONE_SCHEMAS:
         tracks = project_backbone(layout, envelope, refs, sizes)
     else:
         tracks = project(envelope["construction"], refs, sizes)

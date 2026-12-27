@@ -19,12 +19,12 @@ import json
 from pathlib import Path
 
 from .common import canonical_json, read_tsv, sha256_file, stable_id
-from .q0_publication import FREEZE, FREEZE_SCHEMA, FREEZE_SCHEMAS, source_profile, validate_prepared_q0
+from .q0_publication import FREEZE, LEGACY_FREEZE, FREEZE_SCHEMAS, source_profile, validate_prepared_q0
 from .q0_breakpoints import crosses
 from .reference_rows import ReferenceRows
 from .q0_sources import Interval, Q0EvidenceError, SourceKey, merged_intervals, subtract_intervals
 
-POLICY_VERSION = "live_source_intervals_v1"
+POLICY_VERSION = "live_source_intervals_v2"
 
 
 def overlaps(a, b):
@@ -79,10 +79,11 @@ def source_spans(paths):
 
 
 class SourceAuthorization:
-    def __init__(self, source_lengths, members, informative, *, fingerprint, chromosomes=None, reference_placements=(), q0_intervals=None, fences=None):
+    def __init__(self, source_lengths, members, informative, *, fingerprint, chromosomes=None, reference_placements=(), q0_intervals=None, fences=None, exclusions=None):
         self.assignment_policy = None
         self.suppressed_overlap_intervals = {}
         self.fences = fences or {}
+        self.exclusions = exclusions or {}
         self.q0_intervals = q0_intervals or {}
         self.reference_placements = reference_placements
         self.source_lengths = source_lengths
@@ -99,6 +100,7 @@ class SourceAuthorization:
         member_map = {}
         reference_placements = ()
         fences = {}
+        exclusions = {}
         q0_intervals = {}
         for row in members:
             key = (row["donor_set_id"], row["member_id"])
@@ -112,7 +114,9 @@ class SourceAuthorization:
                 frozen = validate_prepared_q0(root)
             if frozen.get("schema") not in FREEZE_SCHEMAS:
                 raise Q0EvidenceError("unsupported donor freeze; rerun prepare_lgz_inputs.sh")
-            if frozen['schema'] == FREEZE_SCHEMA:
+            if frozen['schema'] != LEGACY_FREEZE:
+                exclusions = {SourceKey(**r['source']): tuple(Interval(**i) for i in r['donor_exclusions'])
+                              for r in frozen['sources'] if r.get('donor_exclusions')}
                 fences = {SourceKey(**r['source']): r['forbidden_edges'] for r in frozen['sources'] if r['forbidden_edges']}
             informative = {SourceKey(**row["source"]): tuple(Interval(**i) for i in row["informative_intervals"])
                            for row in frozen["sources"]}
@@ -141,7 +145,7 @@ class SourceAuthorization:
         else:
             raise Q0EvidenceError("unsupported source interval authorization package")
         authority = cls(source_lengths, member_map, informative, fingerprint=fingerprint, chromosomes=chromosomes,
-                   reference_placements=reference_placements, q0_intervals=q0_intervals, fences=fences)
+                   reference_placements=reference_placements, q0_intervals=q0_intervals, fences=fences, exclusions=exclusions)
 
         if stage and frozen:
             from .stage_io import load_assignment_policy
@@ -167,9 +171,11 @@ class SourceAuthorization:
         if self.chromosomes is not None and set(lengths) != self.chromosomes:
             raise Q0EvidenceError("source authorization requires all live chromosome paths")
         for path in paths.values():
-            if self.fences and self.rejoins(path):
+            if (self.fences or self.exclusions) and self.rejoins(path):
                 raise Q0EvidenceError('live path rejoins a forbidden junction')
         for span in spans:
+            if any(span.interval.intersection(i) for i in self.exclusions.get(span.source, ())):
+                raise Q0EvidenceError("live path crosses donor exclusion")
             if crosses(span.interval.start,span.interval.end,self.fences.get(span.source, ())):
                 raise Q0EvidenceError('live path crosses a forbidden junction')
             if span.source not in self.source_lengths or span.interval.end > self.source_lengths[span.source]:
@@ -183,7 +189,7 @@ class SourceAuthorization:
             key = SourceKey(left['dataset_name'],left['contig_name'])
             if (key.dataset,key.contig) != (right['dataset_name'],right['contig_name']):
                 continue
-            for a,b in self.fences.get(key, ()):
+            for a,b in (*self.fences.get(key, ()), *((m.start, m.end) for m in self.exclusions.get(key, ()))):
                 if ((int(left['source_end']) <= a and int(right['source_start']) > b)
                         or (int(right['source_end']) <= a and int(left['source_start']) > b)):
                     return True
@@ -265,6 +271,18 @@ class EditFrame:
             if reason:
                 return reject(reason)
         edges = self.authorization.fences.get(source, ())
+        masks = self.authorization.exclusions.get(source, ())
+        if masks:
+            context_spans = [
+                candidate.get('anchor_source_interval'),
+                (candidate.get('extract_source_start'), candidate.get('extract_source_end')),
+            ]
+            if removing_only:
+                context_spans.append((candidate.get('source_start'), candidate.get('source_end')))
+            for context in context_spans:
+                if context and None not in context and any(int(context[0])-1 < m.end and m.start < int(context[1])
+                                                           for m in masks):
+                    return reject('donor_context_excluded')
         if edges:
             context = candidate.get('anchor_source_interval') or (
                 candidate.get('extract_source_start',candidate.get('source_start')),
@@ -285,6 +303,8 @@ class EditFrame:
                 for i in self.authorization.suppressed_overlap_intervals.get(source, ())
             ):
                 return reject("donor_reintroduces_trimmed_overlap")
+            if any(addition.intersection(m) for m in masks):
+                return reject("donor_interval_excluded")
             if crosses(addition.start,addition.end,edges):
                 return reject('donor_crosses_forbidden_junction')
             if not member[1].contains(addition) or subtract_intervals(addition, self.authorization.informative[source]):
@@ -307,7 +327,7 @@ class EditFrame:
         if addition is not None:
             if any(addition.intersection(i) for i in (*remaining[source], *self.additions[source])):
                 return reject("donor_interval_still_present_in_live_path")
-        if self.authorization.fences:
+        if self.authorization.fences or self.authorization.exclusions:
             # Check the composed edit before publication, including adjacency
             # introduced by a deletion or by two edits touching at a boundary.
             from .stage_io import slice_path

@@ -1628,7 +1628,8 @@ def q0_card(lgz, *, backbone_entry=None, entry_overview=None):
         for seg in track["parts"]:
             a, b, kind = seg["start"], seg["end"], seg["kind"]
             if kind == "source":
-                tip = f"{seg['dataset']} / {seg['name']}:{seg['source_start']+1:,}–{seg['source_end']:,} ({seg['strand']}) · q0 {a+1:,}–{b:,}"
+                trim_tag = " · trimmed" if seg.get("trimmed") else ""
+                tip = f"{seg['dataset']} / {seg['name']}:{seg['source_start']+1:,}–{seg['source_end']:,} ({seg['strand']}){trim_tag} · q0 {a+1:,}–{b:,}"
                 parts.append(mark(a, b, "ctg", tip, colors[seg["dataset"]], shift=q_offset))
             else:
                 chr_gaps += 1
@@ -1653,6 +1654,14 @@ def q0_card(lgz, *, backbone_entry=None, entry_overview=None):
                 notes.append(bi("参考长度未记录", "Reference length not recorded"))
             elif ref["gaps"] is None:
                 notes.append(bi("参考 Gap 位置未记录", "Reference gap positions not recorded"))
+            if track.get("replacement"):
+                rep = track["replacement"]
+                notes.append(
+                    bi(
+                        f"混合替换：-{rep.get('joins_removed', 0)} 断点，{rep.get('seam_count', 0)} 接缝",
+                        f"hybrid replacement: -{rep.get('joins_removed', 0)} join(s), {rep.get('seam_count', 0)} seam(s)",
+                    )
+                )
             note_html = f'<small class="q0-warn">{" · ".join(notes)}</small>' if notes else ""
             gap_pill = ""
             if isinstance(track.get("length_bp"), int):
