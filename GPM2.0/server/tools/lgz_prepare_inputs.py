@@ -1256,37 +1256,8 @@ def _prepare(args: argparse.Namespace, workers) -> None:
                     flank_cap=AssayConfig().flank_bp,
                     keep_cigar=True,
                 )
-                plan_reviews = [
-                    {
-                        "dataset": a.candidate.dataset,
-                        "contig": a.candidate.contig,
-                        "status": "protected",
-                        "junctions": [
-                            {
-                                "kind": a.candidate.kind,
-                                "left": {"edge": int(a.candidate.left_edge)},
-                                "right": {"edge": int(a.candidate.right_edge)},
-                            }
-                        ],
-                    }
-                    for a in stage12_plan["assessments"]
-                    if a.candidate.is_internal_collapse
-                ]
-                valid_plan = {k for k, v in sequences.items() if v and v.strip("N")}
-                build_backbone(
-                    server_dir,
-                    reference_lengths,
-                    paf_paths,
-                    sequences,
-                    valid_plan,
-                    cuts={},
-                    reviews=plan_reviews,
-                    hybrid=dict(reads_present=True, fasta_hashes=dataset_fasta_hashes, seams={}),
-                    seam_panel=planned_seams,
-                )
             except (Q0EvidenceError, OSError, ValueError) as exc:
-                print(f"LGZ prepare phase: hybrid seam pre-enumeration skipped: {exc}", flush=True)
-                planned_seams.clear()
+                print(f"LGZ prepare phase: stage12 PAF pre-analysis skipped: {exc}", flush=True)
                 stage12_plan = None
             auto_work_dir = Path(tempfile.mkdtemp(prefix=".lgz_chimera_assay.", dir=server_dir.parent))
             try:
