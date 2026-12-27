@@ -1,5 +1,6 @@
 """Step 2: distinguish guiding alignments, admitted sequence and intermediate coordinates."""
 import json
+import re
 from collections import defaultdict
 from math import isfinite
 from pathlib import PurePosixPath
@@ -9,12 +10,16 @@ from lgz_core.stage_alignment import member_source_interval
 from report_inventory import obj, physical
 from report_q0_tracks import label
 from report_repair_story import (
+    MAX_SAFE_BP,
     _parse_features_json,
+    candidate_geometry,
     evidence_rows_by_id,
+    guide_context,
     parse_mummer_alignment_row,
     repair_stage,
     sealed_rows,
     validate_decision,
+    verified_geometry,
 )
 from run_orchestration import file_signature, sha256_file
 from workspace_layout import WorkspaceLayout
@@ -347,6 +352,7 @@ def capture_step2_evidence(root, result):
                 "guide": {"dataset": label(m["dataset_name"]), "name": label(m["contig_name"])},
                 "anchors": anchors,
                 "decision": decision,
+                **candidate_geometry(row, events[eid]),
             }
     return out
 
@@ -381,6 +387,40 @@ def _project_step2_anchor(a):
     return out
 
 
+def _filter_detail(reason, edit):
+    """Both filters retain components; neither operation nor status identifies the policy."""
+    def positive_bp(value):
+        return type(value) is int and 0 < value <= MAX_SAFE_BP
+
+    policy = edit.get("policy")
+    if policy not in (None, "", "isolated_micro_fragment_prune_v1"):
+        return {}
+    micro_bp = edit.get("min_isolated_micro_fragment_bp")
+    short_bp = edit.get("min_component_length")
+    micro = (
+        policy == "isolated_micro_fragment_prune_v1"
+        or reason == "pruned_isolated_micro_fragment"
+        or positive_bp(micro_bp)
+    )
+    explicit_100k = reason == "no_component_lt_100000" or bool(
+        re.fullmatch(r"removed_[1-9][0-9]*_isolated_components_lt_100000", reason))
+    short = (
+        explicit_100k or positive_bp(short_bp)
+        or reason in ("filter_would_remove_entire_chromosome", "q0_supported_short_components_retained")
+    )
+    if micro == short:  # Unknown or contradictory evidence.
+        return {}
+    out = {"filter_policy": "micro_fragment" if micro else "short_component"}
+    threshold = micro_bp if micro else short_bp
+    if explicit_100k and "min_component_length" not in edit:
+        threshold = 100000
+    if positive_bp(threshold) and (not explicit_100k or threshold == 100000):
+        out["filter_threshold_bp"] = threshold
+    if micro and positive_bp(edit.get("connector_length")):
+        out["filter_connector_bp"] = edit["connector_length"]
+    return out
+
+
 def _detail(e, witnesses):
     edit = e.get("edit") or {}
     junction = e.get("junction") or {}
@@ -398,6 +438,7 @@ def _detail(e, witnesses):
             removed=[_range(r) for r in edit.get("removed_intervals", [])],
             protected=[_range(r) for r in (edit.get("q0_protection") or {}).get("retained_components", [])],
             applied=e["status"] == "accepted",
+            **_filter_detail(info["reason"], edit),
         )
     elif junction.get("direct_overlap_bp") and junction.get("support_sequence_inserted") is False:
         n = junction["direct_overlap_bp"]
@@ -422,6 +463,7 @@ def _detail(e, witnesses):
         info.update(kind="other")
     w = witnesses.get(e["event_id"]) or {}
     info["anchors"] = []
+    info.update(guide_context(e))
     cls = e.get("classification") if isinstance(e.get("classification"), dict) else {}
     if cls.get("error_type"):
         info["error_type"] = label(cls["error_type"])
@@ -462,6 +504,8 @@ def _detail(e, witnesses):
             info["working_space"] = label(w["working_space"])
     elif w.get("guide") and info["kind"] != "refill":
         info["guide"] = {k: label(w["guide"][k]) for k in ("dataset", "name")}
+        if info["kind"] != "filter":
+            info.update(verified_geometry(w, info["before"]))
     decision = validate_decision(w.get("decision"))
     if decision:
         info["decision"] = decision
