@@ -269,6 +269,196 @@ def _adjacent_source_segments(
 
 
 
+def _unique_outer_arms(arms, guide_arms, donor):
+    """Two spaced shared 31-mers per arm, unique on the entire physical
+    target in either orientation. Stream lazy donors without materializing them.
+    """
+    words = []
+    for q, g in zip(arms, guide_arms):
+        for start in (0, 1100):
+            for offset in range(start, start + 850, 31):
+                w = q[offset:offset+31]
+                if len(set(w)) == 4 and g.count(w) == 1 and abs(g.index(w)-offset) <= 200:
+                    words.append(w)
+                    break
+            else:
+                return False
+    words += [reverse_complement(w) for w in words]
+    if len(set(words)) != 8:
+        return False
+    counts = [0]*8
+    chunk = 1 << 20
+    for a in range(0, len(donor), chunk):
+        block = donor[a:a+chunk+30].upper()
+        for i, w in enumerate(words):
+            first = block.find(w)
+            if first >= 0:
+                if block.find(w, first+1) >= 0:
+                    return False
+                counts[i] += 1
+        if any(counts[i]+counts[i+4] > 1 for i in range(4)):
+            return False
+    return all(counts[i]+counts[i+4] == 1 for i in range(4))
+
+
+def _guide_witness(ql, qr, donor, start, stop, strand):
+    from .splice import extra_copy, homologous, overlap_spans, repetitive
+    if start < 2000 or len(donor)-stop < 2000:
+        return None
+    z = donor[start:stop].upper()
+    before, after = donor[max(0,start-2200):start].upper(), donor[stop:stop+2200].upper()
+    if strand == '-':
+        z = reverse_complement(z)
+        before, after = reverse_complement(after), reverse_complement(before)
+    if ql[-10:] != z[-10:] or qr[:10] != z[:10] or repetitive(z):
+        return None
+    spans = overlap_spans(ql, qr, z)
+    if not spans:
+        return None
+    l, r = spans
+    if len(ql)-l < 2000 or len(qr)-r < 2000:
+        return None
+    x, y = ql[-l:], qr[:r]
+    arms = ql[-l-2000:-l], qr[r:r+2000]
+    if (any(repetitive(w) for w in (*arms, before[-2000:], after[:2000], x, y, arms[0]+x, y+arms[1]))
+            or not homologous(arms[0][::-1], before[::-1]) or not homologous(arms[1], after)
+            or not _unique_outer_arms(arms, (before[-2000:], after[:2000]), donor)):
+        return None
+    # Check local near-copies too; single-copy exact words alone cannot
+    # distinguish a diverged tandem duplication. Discount only the two Q
+    # copies and the one oriented guide interval.
+    lo = max(0, start-2*len(z)-50000)
+    window = donor[lo:stop+2*len(z)+50000].upper()
+    origin = start-lo
+    if strand == '-':
+        origin = len(window)-(stop-lo)
+        window = reverse_complement(window)
+    for seq, pos, n in ((ql, len(ql)-l, l), (qr, 0, r), (window, origin, len(z))):
+        for word, expected in ((arms[0], pos-2000), (arms[1], pos+n), (z, pos)):
+            if extra_copy(word, seq, (expected,)):
+                return None
+    return spans, z, x, y
+
+
+def _sparse_guide_variants(z, copy):
+    """Only isolated SNPs or short indels with an exact resynchronizing
+    suffix. This is an extra allele gate *after* the three gapped alignments.
+    The coordinate of each difference is on the candidate guide.
+    """
+    edits = []
+    if z == copy:
+        return edits
+    i = j = 0
+    while i < len(z) and j < len(copy):
+        if z[i] == copy[j]:
+            i += 1
+            j += 1
+            continue
+        if min(i, j, len(z)-i, len(copy)-j) < 21 or len(edits) >= min(32, len(z)//1000):
+            return None
+        if z[i+1:i+21] == copy[j+1:j+21]:
+            edits.append((i, 1, copy[j-20:j+21]))
+            i, j = i+1, j+1
+            continue
+        # Refuse uncertain or clustered edits; never align through an SV.
+        shifts = [(a,b) for n in range(1,11) for a,b in ((0,n),(n,0))
+                  if len(z)-i-a >= 20 and z[i+a:i+a+20] == copy[j+b:j+b+20]]
+        if len(shifts) != 1:
+            return None
+        a,b = shifts[0]
+        edits.append((i,a,None))
+        i, j = i+a, j+b
+    return edits if i == len(z) and j == len(copy) else None
+
+
+def guided_overlap_proofs(gap, path, working, lefts, rights, donors, members, diagnostics, assignment=None):
+    """Re-nominate signed guide intersections on the live axis, independent
+    of Correction's type1/type5 classification. Never use a historical hull
+    as a cut. Both endpoints must have actual flush paired CIGARs here.
+    """
+    from .stage_alignment import REANCHOR_POLICY, refill_anchor_interval, guide_anchor
+    from .flank_pairs import PairIndex
+    adjacent = _adjacent_source_segments(path, gap)
+    if not adjacent:
+        return {}
+    incident = {s['dataset_name'] for s in adjacent}
+    live = {(s['dataset_name'], s['contig_name']) for s in path if s['segment_kind'] == 'source'}
+
+    def strong(h):
+        return guide_anchor(h) and members[h['target']]['dataset_name'] not in incident
+
+    index = PairIndex([h for h in rights if strong(h)], 0)
+    witnesses = {}
+    seq = working[gap['chr']]
+    a, b = gap['start0'], gap['end0']
+    for left in lefts:
+        if not strong(left):
+            continue
+        for _, right in index.possible(left, overlap=REANCHOR_POLICY['guide_max_bp']):
+            target, strand = left['target'], left['strand']
+            m = members[target]
+            if (m['dataset_name'], m['contig_name']) in live:
+                continue
+            lower, upper = (left, right) if strand == '+' else (right, left)
+            start, stop = upper['tstart'], lower['tend']
+            k = stop-start
+            if k < REANCHOR_POLICY['guide_min_bp']:
+                continue
+            key = target, strand, start, stop
+            if key not in witnesses:
+                if len(witnesses) >= 32:
+                    diagnostics['guide_saturated'] = True
+                    return {}
+                if assignment:
+                    probe = dict(chr=gap['chr'], source_dataset=m['dataset_name'], source_contig=m['contig_name'],
+                                 anchor_source_interval=refill_anchor_interval(m, left, right, True))
+                    if assignment.check(probe, 'guide', preliminary=True):
+                        continue
+                radius = 2*k+50000
+                ql = seq[max(a-int(adjacent[0]['length']), a-radius):a].upper()
+                qr = seq[b:b+min(int(adjacent[1]['length']), radius)].upper()
+                witnesses[key] = _guide_witness(ql, qr, donors[target], start, stop, strand)
+    diagnostics['guide_intersections'] = len(witnesses)
+    valid = {key: w for key, w in witnesses.items() if w}
+    diagnostics['guide_continuous_unique'] = len(valid)
+    if not valid or len({w[0] for w in valid.values()}) != 1:
+        return {}
+    spans, _, x, y = next(iter(valid.values()))
+    # No private guide allele: at each discrepancy a local word must be
+    # carried by the other Q copy. SNP votes are by dataset, not PAF line.
+    result = {}
+    for key, (_, z, _, _) in valid.items():
+        changes = [_sparse_guide_variants(z, q) for q in (x, y)]
+        if None in changes:
+            continue
+        edits = [(i, n, opposite, other) for group, other in zip(changes, (y, x))
+                 for i, n, opposite in group]
+        votes = []
+        for i, n, opposite, other in edits:
+            allele = z[i-20:i+n+20]
+            if other.count(allele) != 1:
+                break
+            if opposite is None:
+                continue
+            support, dissent = set(), set()
+            for (t, *_), (_, witness, _, _) in valid.items():
+                ds = members[t]['dataset_name']
+                if witness.count(allele) == 1:
+                    support.add(ds)
+                if opposite in witness:
+                    dissent.add(ds)
+            if len(support) < 2 or dissent:
+                break
+            votes.append([i, z[i], sorted(support)])
+        else:
+            retained = 'left' if z == x else 'right' if z == y else 'guide'
+            result[key] = dict(schema='guide_three_way_v1', copy_spans=list(spans),
+                               retained_copy=retained, snp_votes=votes,
+                               guide_sha256=sha256_ascii(z))
+    diagnostics['guide_allele_supported'] = len(result)
+    return result
+
+
 def promote_direct_source_overlap_merges(
     gaps, candidates, input_paths, sources, *, support=None,
     min_overlap=PRIMARY_OVERLAP_MIN_BP, max_overlap=PRIMARY_OVERLAP_MAX_BP,

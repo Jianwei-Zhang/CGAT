@@ -1565,13 +1565,17 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
     from ..stage_io import path_sequence, slice_path
     from ..stage_alignment import (REFILL_ADMISSION, REFILL_RANKING, build_flanks, iter_paf,
                                    refill_flank_rejection, _competition, _refill_pair, refill_consistency,
-                                   member_source_interval, compose_orientation)
+                                   member_source_interval, compose_orientation, FLANK_LENGTH,
+                                   REANCHOR_POLICY, refill_support, guide_for_pair, wide_anchor_ok,
+                                   refill_anchor_interval, dense_array)
     policy = payload.get('refill_parameters', {})
     if policy.get('admission', {}).get('policy') != 'paired_cigar_v3':
         return
     require(policy['admission'] == REFILL_ADMISSION and policy['ranking'] == REFILL_RANKING,
             'invalid paired CIGAR v3 recipe')
     legacy = not publication and previous_decision_policy('step2', payload)
+    enhanced = 'reanchor' in policy
+    require(not enhanced or (not legacy and policy['reanchor'] == REANCHOR_POLICY), 'invalid reanchor recipe')
     historical = legacy and payload['correction_parameters']['source_structural_support']['decision_policy'] != 'repair_decisions_v22'
     from .fast import emitting_refills, refill_projection_path, check_refill_removal
     from ..source_intervals import retained_context, context_conflict, overlaps
@@ -1600,7 +1604,10 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
         work = {chrom: path_sequence(path, sources)}
         require(cursor == len(work[chrom]) and
                 sha256_ascii(work[chrom]) == doc['q_chromosome_sha256'], 'changed refill working sequence')
-        flanks, gaps, mapping = build_flanks('q1_corrected_'+name, [chrom], work)
+        width = recipe.get('flank_width', FLANK_LENGTH)
+        require(width == FLANK_LENGTH or (enhanced and width in REANCHOR_POLICY['flank_bp'] and
+                f'/wide_{width}/' in raw), 'invalid refill width')
+        flanks, gaps, mapping = build_flanks('q1_corrected_'+name, [chrom], work, width=width, paths={chrom: path})
         queries = dict(flanks)
         for gap in gaps:
             gap['refill_admission'] = True
@@ -1616,6 +1623,7 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
             require(record['donor_set_id'] == ds and event['chr'] == chrom and
                     record['evidence_type'] == rec['evidence_type'] and
                     params['flank_projection_sha256'] == recipe['flank_projection_sha256'] and
+                    params.get('flank_width', FLANK_LENGTH) == width and
                     params['working_query_space'] == ('q1_after_correction_round1_filter' if second else
                                                       'q1_after_mummer_corrections'), 'wrong refill frame')
             left, right = [hits[n] for n in params['paf_lines']]
@@ -1623,28 +1631,56 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
             donor = donors[ds][target]
             gap = mapping[left['query']][0]
             dataset_by_target = {t: m["dataset_name"] for (d, t), m in members.items() if d == ds}
+            axes = []
             for hit, side in zip((left,right),'LR'):
                 require(hit['target'] == target and hit['strand'] == left['strand'] and hit['side'] == side
                         and hit['object_id'] == event['corrected_object_id'] and
                         not refill_flank_rejection(hit, queries[hit['query']], donor, strict=params['flush_required']),
                         'invalid refill cut transcript')
-                _competition([hit], observations[hit['query']], dataset_by_target, legacy=legacy)
+                axes.append(_competition([hit], observations[hit['query']], dataset_by_target, legacy=legacy))
             lower, upper = (left,right) if left['strand'] == '+' else (right,left)
             span = upper['tstart'] - lower['tend']
             start, stop = sorted([lower['tend'], upper['tstart']])
             k = max(0,-span)
             spans = [k, k]
             reference = not legacy and assignment is not None and chrom in assignment.axes
-            require(span and -50000 <= span <= policy['max_fill_length'] and k == params['overlap_bp'] and
-                    not (k and params['flush_required']) and
-                    not _refill_pair(left,right,gap,queries,donor,start,stop,k,work,historical=historical, legacy=legacy,
-                                     reference=reference, spans=spans),
-                    'unsafe refill splice')
+            consensus, guides, trim_proof = {}, {}, {}
+            stats = dict(dense_array=enhanced and dense_array(*axes))
+            if enhanced and not params['flush_required']:
+                # Rebuild all voters from this same sealed PAF, including
+                # competitors which did not themselves make the final cut.
+                arms = []
+                for chosen in (left, right):
+                    observed = observations[chosen['query']]
+                    valid = [dict(h) for h in observed]
+                    valid = [h for h in valid if not refill_flank_rejection(
+                        h, queries[h['query']], donors[ds][h['target']])]
+                    _competition(valid, observed, dataset_by_target)
+                    arms.append(valid)
+                consensus, guides = refill_support(gap, *arms, queries,
+                    {t: members[ds,t] for t in dataset_by_target}, donors[ds], work, path, stats, assignment)
+            guide = guide_for_pair(guides, left, right, start, stop) if k else None
+            require(wide_anchor_ok(left, right, width) and not stats.get('dense_array') and span and span <= policy['max_fill_length'] and
+                    k == params['overlap_bp'] and not (k and params['flush_required']) and
+                    not (k and stats.get('guide_continuous_unique') and not guide) and
+                    guide == params.get('guide_overlap'), 'unsafe refill splice')
             member = members[ds,target]
-            if not legacy:
-                require(refill_consistency(left, right, gap, member, start, stop, spans,
-                                           assignment if reference else None, path, policy['max_fill_length']) is not None,
-                        'ambiguous refill reference locus')
+            if enhanced:
+                require(tuple(params.get('anchor_source_interval', ())) == refill_anchor_interval(member, left, right, guide),
+                        'wrong refill support interval')
+            if guide:
+                spans = guide['copy_spans']
+            else:
+                require(k <= REFILL_ADMISSION['max_overlap_bp'] and
+                        not _refill_pair(left,right,gap,queries,donor,start,stop,k,work,historical=historical,
+                                         legacy=legacy, reference=reference, spans=spans, consensus=consensus,
+                                         flank_trim_overrides=payload.get('reads_flank_trims') if enhanced else None,
+                                         trim_proof=trim_proof), 'unsafe refill splice')
+                if not legacy:
+                    require(refill_consistency(left, right, gap, member, start, stop, spans,
+                                               assignment if reference else None, path, policy['max_fill_length'],
+                                               near_cut=enhanced) is not None, 'ambiguous refill reference locus')
+            require(trim_proof == params.get('trim_proof', {}), 'unverified refill trim authority')
             src = event['source']
             require((src['dataset'],src['contig'],src['orientation']) ==
                     (member['dataset_name'],member['contig_name'],compose_orientation(member['orientation'],left['strand']))

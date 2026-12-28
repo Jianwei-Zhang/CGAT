@@ -460,6 +460,7 @@ def run_refill_alignment(
     max_fill_length: int = REFILL_MAX_LENGTH,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
     raw_round1=None, candidate_sink=None, unchanged_round=False,
+    working_paths=None, reads_assay: dict | None = None,
     chromosome_sha256_cache: dict[tuple[str, int, int], str] | None = None,
 ) -> tuple[
     list[dict[str, object]],
@@ -504,6 +505,62 @@ def run_refill_alignment(
                      dict(read_fasta_allow_empty(workspace_join(server_dir, donor_set["fasta_relpath"]))))
     members_by_record = {row["fasta_record_name"]: row for row in donor_members}
     target_lengths = {name: len(sequence) for name, sequence in donor_records.items()}
+    if candidate_sink is not None:
+        candidate_sink.prepare(gaps, flush_only, round_name, assignment_policy, rejection_table)
+    objects = {g['object_id']: g for g in gaps}
+    pending = set(objects)
+    attempts, candidates, artifact_identities = {}, [], {}
+    for width in (PATCH_FLANK, *REANCHOR_POLICY['flank_bp']):
+        suffix = '' if width == PATCH_FLANK else f'/wide_{width}'
+        if suffix:
+            if not working_paths or not pending:
+                break
+            flank_records, _, query_map = build_flanks(working_q_version, chromosome_order, records,
+                                                        width=width, paths=working_paths, selected=pending)
+            if not flank_records:
+                break
+            # Preserve the base round's origins, flush policy and object IDs.
+            query_map = {n: (objects[g['object_id']], side) for n, (g, side) in query_map.items()}
+            if candidate_sink is not None:
+                candidate_sink.clear_hits()
+        active = {g['object_id']: g for g, _ in query_map.values()}
+        paf_rows, bindings = _map_refill_pass(
+            server_dir, temporary / 'refill' / (round_name+suffix), artifact_relpath, round_name,
+            suffix, width, working_q_version, q_source_sha256, chromosome_order, records, internal_q_rows,
+            donor_set, minimap, threads, flank_records, query_map, target_lengths, max_fill_length,
+            execution_profile, chromosome_sha256_cache, None if suffix else raw_round1)
+        stats = attempts[width] = {}
+        rows, _ = build_candidates(
+            'step2', paf_rows, list(active.values()), members_by_record, donor_records,
+            max_fill_length=max_fill_length, rejection_table=rejection_table, defer_fills=True,
+            refill_queries=dict(flank_records), corrected_gap_ids=frozenset(corrected_gap_ids),
+            candidate_sink=candidate_sink, paf_bindings=bindings, working_records=records,
+            assignment_policy=assignment_policy, working_paths=working_paths, reads_assay=reads_assay,
+            flank_width=width, diagnostics=stats)
+        candidates.extend(rows)
+        if not suffix:
+            artifact_identities.update(bindings)
+        else:
+            for chrom, binding in bindings.items():
+                artifact_identities[chrom, width] = binding
+        eligible = (candidate_sink.eligible_objects() if candidate_sink is not None else
+                    {c['object_id'] for c in rows})
+        pending = {obj for obj in active if obj not in eligible and not stats[obj].get('dense_array')}
+        for obj, info in stats.items():
+            info['status'] = ('eligible' if obj in eligible else 'rejected' if info['candidates'] else 'no_span')
+    atomic_write_json(round_dir / 'anchor_attempts.json', {str(k): v for k,v in attempts.items()})
+    for candidate in candidates:
+        _initialize_refill(candidate, round_name, flush_only)
+    if assignment_policy:
+        assignment_policy.annotate(candidates,"addition",preliminary=True)
+    return gaps, candidates, artifact_identities, rejection_table
+
+
+def _map_refill_pass(server_dir, round_dir, artifact_relpath, round_name, suffix, width, working_q_version,
+                     q_source_sha256, chromosome_order, records, internal_q_rows, donor_set, minimap, threads,
+                     flank_records, query_map, target_lengths, max_fill_length, execution_profile,
+                     chromosome_sha256_cache, raw_round1):
+    round_dir.mkdir(parents=True, exist_ok=True)
     parameters = {
         "preset": MINIMAP_PRESET,
         "cigar": True,
@@ -511,7 +568,7 @@ def run_refill_alignment(
         # Source authorization, not primary/secondary designation, decides reuse.
         "keep_all_chains": True,
         "threads": threads,
-        "flank_length": PATCH_FLANK,
+        "flank_length": width,
         "min_gap_length": NORMALIZED_GAP_LENGTH,
         "min_alignment_length": REFILL_MIN_ALIGNMENT,
         "min_identity": REFILL_MIN_IDENTITY,
@@ -591,7 +648,7 @@ def run_refill_alignment(
             with paf.open("rb") as raw:
                 shutil.copyfileobj(raw, merged)
             paf_inputs.append((paf, query_subset))
-            prefix = f"{artifact_relpath}/refill/{round_name}/by_chr/{chromosome_key}"
+            prefix = f"{artifact_relpath}/refill/{round_name}{suffix}/by_chr/{chromosome_key}"
             artifact_identities[chromosome] = {
                 "query_relpath": f"{prefix}/flanks.fa",
                 "query_sha256": plan.payload["flank_query_sha256"],
@@ -604,20 +661,7 @@ def run_refill_alignment(
                 raw_round1[chromosome, raw_recipe] = paf, artifact_identities[chromosome]["raw_sha256"], flanks
     write_fasta(round_dir / "flanks.fa", flank_records)
     paf_rows = chain.from_iterable(iter_paf(path, subset, target_lengths) for path, subset in paf_inputs)
-    if candidate_sink is not None:
-        candidate_sink.prepare(gaps, flush_only, round_name, assignment_policy, rejection_table)
-    candidates, rejections = build_candidates(
-        "step2", paf_rows, gaps, members_by_record, donor_records,
-        max_fill_length=max_fill_length, rejection_table=rejection_table, defer_fills=True,
-        refill_queries=dict(flank_records), corrected_gap_ids=frozenset(corrected_gap_ids),
-        candidate_sink=candidate_sink, paf_bindings=artifact_identities, working_records=records,
-        assignment_policy=assignment_policy,
-    )
-    for candidate in candidates:
-        _initialize_refill(candidate, round_name, flush_only)
-    if assignment_policy:
-        assignment_policy.annotate(candidates,"addition",preliminary=True)
-    return gaps, candidates, artifact_identities, rejections
+    return paf_rows, artifact_identities
 
 
 def _initialize_refill(candidate, round_name, flush_only):
@@ -645,7 +689,9 @@ def refill_rank_key(row):
     identity = float(row["identity"])
     mapq = int(row["mapq"])
     return (
-        bool(row.get("overlap_bp")),
+        # A proven signed overlap beats a competing positive repeat unit
+        # locally. Globally all overlaps still wait for ordinary fills.
+        -1 if row.get('guide_overlap') else bool(row.get("overlap_bp")),
         row.get("assignment_decision", {}).get("tier", 0),
         row.get('reference_distance', UNKNOWN_REF_DISTANCE),
         row["trim_left"] + row["trim_right"] - sum(row.get('copy_spans', (0, 0))),
@@ -670,7 +716,7 @@ def arbitrate_refills(candidates, source_guard, rejection_table):
             score, rivals = item
             # Assignment tier is local; overlaps and clips wait globally.
             row = groups[key][0]
-            heappush(heads, ((score[0], *score[2:], row['chr'], row['target_start']), key, list(rivals), queue))
+            heappush(heads, ((bool(score[0]), *score[2:], row['chr'], row['target_start']), key, list(rivals), queue))
 
     for key, rows in groups.items():
         rows.sort(key=lambda r: (refill_rank_key(r), r["candidate_id"]))
@@ -1232,6 +1278,7 @@ def run_step2(
     mummer_scope: str = DEFAULT_MUMMER_SCOPE,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
     source_authorization=None,
+    reads_assay: dict | None = None,
 ) -> tuple[dict[str, object], bool]:
     stage = "step2"
     authorization = source_authorization or SourceAuthorization.load(server_dir, sources, stage="step2")
@@ -1309,6 +1356,7 @@ def run_step2(
             },
         },
         "refill_storage": "indexed_alternatives_v1",
+        "reads_flank_trims": assay_trims(reads_assay),
         "flank_policy": "clip_adjacent_n100_v1",
         "refill_parameters": {
             "preset": MINIMAP_PRESET,
@@ -1316,6 +1364,7 @@ def run_step2(
             "min_alignment": REFILL_MIN_ALIGNMENT,
             "min_identity": REFILL_MIN_IDENTITY,
             "admission": REFILL_ADMISSION,
+            "reanchor": REANCHOR_POLICY,
             "ranking": REFILL_RANKING,
             "locality": "anchor_hull_and_insert_screen_v3",
             "max_fill_length": refill_max_length,
@@ -1510,6 +1559,7 @@ def run_step2(
             donor_members,
             minimap,
             threads,
+            working_paths=corrected_paths, reads_assay=reads_assay,
             candidate_sink=first_spool, round_name="round1", assignment_policy=authorization.assignment_policy,
             resolve_origins=lambda rows: attach_gap_origins(rows, gap_origins), corrected_origins=corrected_origins,
             loaded_donor_records=donor_records,
@@ -1631,6 +1681,7 @@ def run_step2(
             minimap,
             threads,
             unchanged_round=not modified_between_rounds,
+            working_paths=pre_round2_paths, reads_assay=reads_assay,
             candidate_sink=second_spool, round_name="round2", assignment_policy=authorization.assignment_policy,
             resolve_origins=lambda rows: attach_gap_origins_from_paths(pre_round2_paths, rows, gaps),
             corrected_origins=corrected_origins,
@@ -2566,6 +2617,12 @@ class RefillSpool:
             self.neighbors[gap['object_id']] = [gaps[j] for j in (i-1, i+1)
                                                 if 0 <= j < len(gaps) and gaps[j]['chr'] == gap['chr']]
 
+    def clear_hits(self):
+        self.db.execute('DELETE FROM hits')
+
+    def eligible_objects(self):
+        return {obj for obj, in self.db.execute('SELECT DISTINCT obj FROM pairs WHERE eligible=1')}
+
     def add_hit(self, row):
         self.db.execute('INSERT INTO hits VALUES(?,?,?)', (row['object_id'], row['side'], canonical_json(row)))
 
@@ -2617,7 +2674,7 @@ class RefillSpool:
             item = next(queue, None)
             if item:
                 rank, rivals = item
-                heappush(heads, ((rank[0], *rank[2:], *self.locations[obj]), obj, rivals, queue))
+                heappush(heads, ((bool(rank[0]), *rank[2:], *self.locations[obj]), obj, rivals, queue))
 
         with table.append_late() as emit:
             for data, in self.db.execute('SELECT data FROM pairs WHERE NOT eligible ORDER BY rowid'):
@@ -2673,7 +2730,9 @@ def _select_refill(rivals, guard, record_conflict=None):
         ds, name = row['source_dataset'], row['source_contig']
         start, end = row['source_start']-1, row['source_end']
         identity = ds, name, start, end, row['orientation']
-        if policy and policy.locus and row.get('assignment_decision', {}).get('tier', 2) < 2:
+        if row.get('guide_overlap'):
+            identity = row['guide_overlap']['guide_sha256']
+        elif policy and policy.locus and row.get('assignment_decision', {}).get('tier', 2) < 2:
             seq = policy.locus.sources[ds, name][start:end]
             identity = sha256_ascii(seq if row['orientation'] == '+' else reverse_complement(seq))
         edit = identity, row['trim_left'], row['trim_right']
@@ -2700,6 +2759,9 @@ def _select_refill(rivals, guard, record_conflict=None):
 
 def _refill_evidence(candidate, gap, artifacts, parameters, donor, minimap, q_sha):
     second = candidate['refill_round'] == 'round2'
+    if candidate.get('flank_width'):
+        chrom = candidate['chr']
+        artifacts = {chrom: artifacts[chrom, candidate['flank_width']]}
     row, = stage_evidence_rows('step2', 'q1', q_sha, donor, minimap, artifacts, [candidate])
     eid = stable_id('ev-step2-refill-round2' if second else 'ev-step2-refill', candidate['candidate_id'], 22)
     candidate.update(evidence_id=eid, evidence_ids=[eid])
@@ -2707,6 +2769,7 @@ def _refill_evidence(candidate, gap, artifacts, parameters, donor, minimap, q_sh
     row.update(evidence_id=eid, evidence_type=('post_filter_gap_flank_refill' if second else 'corrected_gap_flank_refill'),
                target_start=gap['origin']['q1_start'], target_end=gap['origin']['q1_end'],
                parameters_json=canonical_json({
+                   **{k: candidate[k] for k in ('flank_width', 'guide_overlap', 'trim_proof') if k in candidate},
                    **parameters, 'anchor_source_interval': candidate['anchor_source_interval'],
                    'overlap_bp': candidate.get('overlap_bp', 0), 'flush_required': candidate['flush_required'],
                    'paf_lines': [candidate['left_line'], candidate['right_line']],
