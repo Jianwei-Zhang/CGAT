@@ -489,3 +489,56 @@ class HighCopy(unittest.TestCase):
         self.assertEqual(self.resolve(self.seq, doc, 'lgz_only')[1][0]['outcome'], hc.ACCEPTED)
         row['trim_left'] = 101
         self.assertEqual(self.resolve(self.seq, doc, 'lgz_only')[1][0]['outcome'], hc.CHANGED)
+
+    def test_overlap_blocks_distant_paralog_and_negative_ref_delta(self):
+        self.prepare_bridge(538, overlap=True)
+        # Sample-specific insertion (ref_delta == 0) with collinear donor still passes.
+        self.refs['r'] = [projection(len(self.right), 700 - 8691)]
+        self.assertEqual(self.collect(dense=False)['candidates'][0]['ref_delta'], 0)
+        # Negative ref_delta (inverted/out-of-order Q2 flanks) is blocked.
+        self.refs['r'] = [projection(len(self.right), 600 - 8691)]
+        self.assertFalse(self.bridges())
+        # Distant segmental duplication (>50 kb paralog where rival=False) is blocked.
+        self.prepare_bridge(538, overlap=True)
+        self.refs['d'] = [projection(len(self.expected), 158000)]
+        self.assertFalse(self.bridges())
+        # Reversed/contained overlap coordinates without CIGAR are blocked.
+        self.refs['d'] = []
+        self.hits[0][0].pop('cg')
+        self.hits[1][0]['tstart'] = 0
+        self.hits[1][0]['tend'] = 5000
+        self.assertFalse(self.bridges())
+
+    def test_flush_only_gap_cannot_emit_unique_overlap_fallback(self):
+        self.prepare_bridge(0, overlap=True)
+        flanks, gaps, queries = aln.build_flanks('q1', ['C'], {'C': self.seq})
+        gaps[0]['crossing_alignment'] = True
+        size = len(self.donors['t'])
+        lines = [
+            f'{flanks[0][0]}\t{len(flanks[0][1])}\t0\t{len(flanks[0][1])}\t+\tt\t{size}\t0\t{len(flanks[0][1])}\t{len(flanks[0][1])}\t{len(flanks[0][1])}\t60\tcg:Z:{len(flanks[0][1])}M',
+            f'{flanks[1][0]}\t{len(flanks[1][1])}\t0\t{len(flanks[1][1])}\t+\tt\t{size}\t{size-len(flanks[1][1])}\t{size}\t{len(flanks[1][1])}\t{len(flanks[1][1])}\t60\tcg:Z:{len(flanks[1][1])}M',
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            paf = Path(tmp)/'flush.paf'
+            paf.write_text('\n'.join(lines)+'\n')
+            axes = {}
+            aln.build_candidates('step2', aln.iter_paf(paf, queries, {'t': size}), gaps,
+                                 self.members, self.donors, refill_queries=dict(flanks),
+                                 working_records={'C': self.seq}, highcopy_axes=axes)
+            self.assertEqual(axes, {})
+
+    def test_deleted_sealed_sidecar_raises_while_historical_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = initialize_workspace(Path(tmp)/'ws')
+            self.assertIsNone(hc.load_sidecar(layout))
+            q3 = layout.path('grt/q/q3.fa')
+            write_fasta(q3, [('C', self.seq)])
+            atomic_write_json(layout.path('grt/checkpoints/step2.json'), dict(status='success', output_hashes={
+                'grt/q/q2.fa': '0'*64}))
+            atomic_write_json(layout.path('grt/checkpoints/step3.json'), dict(status='success',
+                fingerprint_payload={'q2_sha256': '0'*64}, output_hashes={'grt/q/q3.fa': sha256_file(q3)}))
+            self.assertIsNone(hc.load_sidecar(layout))
+            atomic_write_json(layout.path('grt/checkpoints/step2.json'), dict(status='success', output_hashes={
+                layout.relative('grt/evidence/step2/'+hc.SIDECAR): 'a'*64, 'grt/q/q2.fa': '0'*64}))
+            with self.assertRaisesRegex(ValueError, 'unsealed'):
+                hc.load_sidecar(layout)

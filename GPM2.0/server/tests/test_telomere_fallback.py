@@ -240,3 +240,157 @@ class FallbackTests(unittest.TestCase):
             self.assertEqual(fb.telomere_fallback_summary(layout, None)[fb.ACCEPTED], 1)
             lgz_evidence_package.execute(args)
             self.assertEqual(validate_contract(root, publication=True)['q4_sha256'], q3)
+
+    def test_multi_hit_donor_with_closer_non_fallback_failure_yields_deeper_fallback(self):
+        self.seq = dna(22000, 12)
+        self.used = TRACT + 'C'*5500
+        status = dict(chr='C', terminal='5prime', internal_telomere=None)
+        proposals = []
+        for i, (n, ds) in enumerate(zip((1811, 1815), ('A', 'B'))):
+            overlap = self.seq[n:n+15000]
+            c, member, _, donor = safety.TerminalTests().fixture('5prime', overlap, self.used, tail=n)
+            c.update(source_dataset=ds, mummer_target_start=n+1, mummer_target_end=n+15000)
+            self.sources[ds, '5prime'] = donor
+            a = len(self.used)
+            # Hit 1 at displaced=0 aligns inside the retained anchor (not overlapping `used`),
+            # failing terminal_boundary_mismatch (not in REASONS);
+            # Hit 2 at displaced=n fails terminal_displaced_tip_not_conserved (in REASONS).
+            raw1 = f'{c["candidate_id"]}\t{len(donor)}\t{a+500}\t{a+15000}\t+\tT\t{len(self.seq)}\t0\t14500\t14500\t14500\t60\tcg:Z:14500M'
+            raw2 = f'{c["candidate_id"]}\t{len(donor)}\t{a}\t{a+15000}\t+\tT\t{len(self.seq)}\t{n}\t{n+15000}\t15000\t15000\t60\tcg:Z:15000M'
+            hits = [
+                dict(raw_line=raw1, query_start0=a+500, query_end0=a+15000, target_start=1, target_end=14500,
+                     strand='+', mapq=60, identity=0.99, overlap=14500, line_number=1),
+                dict(raw_line=raw2, query_start0=a, query_end0=a+15000, target_start=n+1, target_end=n+15000,
+                     strand='+', mapq=60, identity=0.99+i/1000, overlap=15000, line_number=2),
+            ]
+            tel.validate_candidate_alignment(c, hits, member, len(donor), len(self.seq),
+                                             q2_sequence=self.seq, rules=RULES)
+            self.assertEqual(c['outcome'], 'rejected')
+            self.assertNotIn(c['reason'], fb.REASONS)
+            proposals.extend(tel._fallback_trials(c, hits, member, len(donor), self.seq, RULES,
+                                                  status, self.policy, ()))
+        doc = fb.collect_telomere_fallbacks({'5prime': status}, {'5prime': proposals}, {'C': self.seq},
+                                            {'C': self.seq}, RULES, '0'*64, self.guard)
+        self.assertEqual(len(doc['candidates']), 1)
+        self.assertEqual(doc['candidates'][0]['supporting_datasets'], ['A', 'B'])
+
+    def test_both_ends_lazy_splice_and_missing_chr_safety(self):
+        from lgz_core.source_store import IndexedSourceCatalog
+        from lgz_core.common import write_fasta_and_sha256
+
+        seq = dna(22000, 31) + TRACT + 'G'*6011
+        used_l = TRACT + 'C'*5500
+        used_r = 'G'*11000 + TRACT
+        doc = dict(schema=fb.SCHEMA, q3_sha256='0'*64, rules=RULES, candidates=[
+            dict(chr='C', terminal='5prime', object_id='L', tier=fb.TIER, fallback_tier=fb.CONSENSUS,
+                 supporting_datasets=['A', 'B'], q3_cut_after=1815, displaced_bp=1815,
+                 source_dataset='A', source_contig='left', source_start=1, source_end=len(used_l),
+                 orientation='+', used_length=len(used_l), used_sha256=sha256_ascii(used_l),
+                 telomere_bp=len(TRACT), inner_anchor_len=500, inner_anchor=seq[1815:2315],
+                 inner_anchor_sha256=sha256_ascii(seq[1815:2315]), displaced_sha256=sha256_ascii(seq[:1815])),
+            dict(chr='C', terminal='3prime', object_id='R', tier=fb.TIER, fallback_tier=fb.INTERNAL,
+                 supporting_datasets=['B'], q3_cut_after=len(seq)-6011, displaced_bp=6011,
+                 source_dataset='B', source_contig='right', source_start=1, source_end=len(used_r),
+                 orientation='+', used_length=len(used_r), used_sha256=sha256_ascii(used_r),
+                 telomere_bp=len(TRACT), inner_anchor_len=500, inner_anchor=seq[len(seq)-6511:len(seq)-6011],
+                 inner_anchor_sha256=sha256_ascii(seq[len(seq)-6511:len(seq)-6011]),
+                 displaced_sha256=sha256_ascii(seq[len(seq)-6011:])),
+            dict(chr='MISSING', terminal='5prime', object_id='M', tier=fb.TIER, fallback_tier=fb.CONSENSUS,
+                 supporting_datasets=['A', 'B'], q3_cut_after=1815, displaced_bp=1815,
+                 source_dataset='A', source_contig='left', source_start=1, source_end=len(used_l),
+                 orientation='+', used_length=len(used_l), used_sha256=sha256_ascii(used_l),
+                 telomere_bp=len(TRACT), inner_anchor_len=500, inner_anchor='A'*500,
+                 inner_anchor_sha256=sha256_ascii('A'*500), displaced_sha256=sha256_ascii('A'*1815)),
+        ])
+        sources = {('A', 'left'): used_l, ('B', 'right'): used_r}
+        with tempfile.TemporaryDirectory() as tmp:
+            fa = Path(tmp)/'q3.fa'
+            out = Path(tmp)/'out.fa'
+            write_fasta(fa, [('C', seq)])
+            with IndexedSourceCatalog([('q3', fa, None)]) as genome:
+                records, ledger = fb.resolve_telomere_fallbacks(
+                    {c: genome[ds, c] for ds, c in genome}, doc, sources, mode='lgz_only')
+                self.assertEqual([e['outcome'] for e in ledger], [fb.ACCEPTED, fb.ACCEPTED, fb.CHANGED])
+                self.assertIsInstance(records['C'], fb._Splice)
+                write_fasta_and_sha256(out, records.items())
+            self.assertEqual(read_fasta(out), [('C', used_l + seq[1815:-6011] + used_r)])
+
+    def test_combined_step2_and_step3_sealed_fallbacks_pass_publication_and_overview(self):
+        from lgz_core import highcopy_fallback as hc
+        from server.tests.test_q0_publication import complete_workspace, run_prepare
+        from server.tools.lgz_core import step1_engine as s1, step2_engine as s2
+        from server.tools.lgz_core.contract.validator import validate_contract
+        from server.tools import lgz_evidence_package, report_overview_data
+
+        # Tiny 39 kb chromosome with:
+        # - 1 unresolved gap (local divergence trim=250 -> Step 2 B2a fallback)
+        # - 1 unresolved 3' internal-telomere outer tail (9988 bp -> Step 3 B4 fallback)
+        left_arm = dna(7000, 301)
+        mid_fill = dna(2000, 302)
+        right_arm = dna(18000 - len(TRACT), 303) + TRACT
+        tail = 'C'*4994 + 'A'*4994
+        ref = left_arm + mid_fill + right_arm + tail
+        q2_left = left_arm + 'T'*250
+        q2_right = right_arm + tail
+        q2 = q2_left + 'N'*100 + q2_right
+        tel_used = dna(11000, 304) + TRACT
+        fixture = EvidenceFixture({'chr1': len(ref)})
+        fixture.reference_sequences = {'chr1': ref}
+        bb1 = fixture.source('bb1', q2_left, dataset='backbone')
+        bb2 = fixture.source('bb2', q2_right, dataset='backbone')
+        fixture.ref(bb1, (0, len(left_arm)), (0, len(left_arm)))
+        fixture.ref(bb2, (0, len(q2_right)), (len(left_arm) + len(mid_fill), len(ref)))
+        gap_donor = fixture.source('gap_d', left_arm + mid_fill + right_arm[:7000], dataset='gap_ds')
+        fixture.ref(gap_donor, (0, len(left_arm) + len(mid_fill) + 7000), (0, len(left_arm) + len(mid_fill) + 7000))
+        tel_donor = fixture.source('tel_d', right_arm[-15000:] + tel_used, dataset='tel_ds')
+        fixture.ref(tel_donor, (0, 15000), (len(left_arm) + len(mid_fill) + len(right_arm) - 15000,
+                                           len(left_arm) + len(mid_fill) + len(right_arm)))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = complete_workspace(fixture, Path(tmp)/'ws')
+            opts = root / 'metadata/prepare_options.tsv'
+            opts.write_text(opts.read_text(encoding='utf-8') + 'donor_policy\tdonor_locus_policy_v2\n', encoding='utf-8')
+            prepared = run_prepare(root)
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+            args = SimpleNamespace(server_dir=root, threads=1, repair_mode='aggressive',
+                step1_mummer_scope='full', step2_mummer_scope='full', refill_max_length=200000,
+                execution_profile='optimized', minimap2=shutil.which('minimap2'),
+                nucmer='/bin/true', delta_filter='/bin/true', show_coords='/bin/true')
+            with patch.object(s1, 'collect_mummer', return_value=([], {}, [])):
+                s1.execute_step1(args)
+            with patch.object(s2, 'collect_mummer', return_value=([], {}, [])):
+                s2.execute_step2(args)
+            tel.execute(args)
+            layout = WorkspaceLayout.detect(root)
+            hc_doc, _, q3 = hc.load_sidecar(layout)
+            tel_doc, _, q3_tel = fb.load_telomere_sidecar(layout)
+            self.assertEqual(q3, q3_tel)
+            self.assertEqual(len(hc_doc['candidates']), 1)
+            self.assertEqual(hc_doc['candidates'][0]['fallback_tier'], hc.LOCAL)
+            self.assertEqual(len(tel_doc['candidates']), 1)
+            self.assertEqual(tel_doc['candidates'][0]['fallback_tier'], fb.INTERNAL)
+            # Strict Q3 remains 100% immutable (gap open, 3' telomere unextended).
+            self.assertEqual(read_fasta(layout.path('grt/q/q3.fa')), [('chr1', q2)])
+            lgz_evidence_package.execute(args)
+            self.assertEqual(validate_contract(root, publication=True)['q4_sha256'], q3)
+            # Overview view model handles both fallback summaries cleanly in lgz_only and refinement modes.
+            vm = report_overview_data.build_overview_view_model(root)
+            self.assertEqual(vm['highcopy_fallback_summary']['available'], 1)
+            self.assertEqual(vm['telomere_fallback_summary']['available'], 1)
+            self.assertEqual(vm['telomere_fallback_summary'][fb.ACCEPTED], 1)
+            # Batch with published highcopy_fallback + telomere_fallback also renders cleanly.
+            bid = 'c'*32
+            atomic_write_json(layout.path(f'06_report/03_comparison/{bid}/comparison.json'), dict(
+                schema='cgat.refinement-comparison', schema_version=1, batch_id=bid,
+                batch_status='published', baseline_valid=False, original_gap_count=None, tools=[]))
+            batch = dict(batch_id=bid, status='published', exit_code=0, tools={},
+                         highcopy_fallback=hc.publish_fallbacks(layout, dict(batch_id=bid, tools={}), {}))
+            vm_ref = report_overview_data.build_overview_view_model(root, batch=batch)
+            self.assertEqual(vm_ref['highcopy_fallback_summary'][hc.ACCEPTED], 1)
+            self.assertEqual(vm_ref['telomere_fallback_summary'][fb.ACCEPTED], 1)
+            # Full overview fixture lacking both sidecars (historical) has diagnostics=[] and zero counts.
+            from server.tests.report_scenarios_fixture import workspace as report_workspace
+            hist_root = Path(tmp)/'hist_overview'
+            vm_hist = report_workspace(hist_root, 'success')
+            self.assertEqual(vm_hist['lgz_summary']['diagnostics'], [])
+            self.assertEqual(vm_hist['highcopy_fallback_summary']['available'], 0)
+            self.assertEqual(vm_hist['telomere_fallback_summary']['available'], 0)

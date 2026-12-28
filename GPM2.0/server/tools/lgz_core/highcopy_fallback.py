@@ -160,6 +160,8 @@ def _unique_pair(left, right, width, limit, seq, a, b, donor, local, dirty):
     mq = min(h.get('mapq', 0) if h.get('mapq') != 255 else 0 for h in (left, right))
     extra = dict(flank_width=width, min_mapq=mq)
     if length < 0:
+        if upper['tstart'] < lower['tstart'] or upper['tend'] < lower['tend']:
+            return
         extra.update(overlap_bp=-length, raw_trim_left=lt, raw_trim_right=rt)
         lt = _overlap_cut(left, -length, plus)
         rt = _overlap_cut(right, -length, not plus)
@@ -199,6 +201,7 @@ def _valid_span(row):
         return False
     if tier == LOCAL and row.get('overlap_bp'):
         return (length == row['overlap_bp'] <= 50000
+                and (delta is None or delta >= 0)
                 and all(0 <= row['raw_trim_'+side] <= 1000 and row['raw_trim_'+side] < row['trim_'+side]
                         for side in ('left', 'right')))
     if tier == LOCAL and not 100 < trim <= 5000:
@@ -319,11 +322,10 @@ def _best_bridge(attempts, chrom, path, seq, a, b, policy, members, donors, limi
                             continue
                         tier, lo, hi, lt, rt, extra = pair
                         delta = span(lt, rt)
-                        if not extra.get('overlap_bp'):
-                            points = expected(True, lt), expected(False, rt)
-                            bases = (lo, hi+1) if plus else (hi+1, lo)
-                            if not _consistent_projection(points, bases, donor_point, delta, tier):
-                                continue
+                        points = expected(True, lt), expected(False, rt)
+                        bases = (lo, hi+1) if plus else (hi+1, lo)
+                        if not _consistent_projection(points, bases, donor_point, delta, tier):
+                            continue
                         offer(tier, left, right, lo, hi, lt, rt, delta, **extra)
 
             # The repeat index sees only the original <=100 bp axes. Never
@@ -424,7 +426,7 @@ def collect_highcopy_fallbacks(observations, paths, records, members, donors, po
                 continue
             x, y = a-row['trim_left'], b+row['trim_right']
             left, right = seq[max(0, x-ANCHOR):x], seq[y:y+ANCHOR]
-            if min(len(left), len(right)) < ANCHOR or 'N' in left or 'N' in right:
+            if min(len(left), len(right)) < ANCHOR or 'N' in seq[x-ANCHOR:a] or 'N' in seq[b:y+ANCHOR]:
                 continue
             row.update(object_id=obj, chr=chrom, q2_start0=a, q2_end0=b, tier=TIER,
                        left_anchor_len=len(left), right_anchor_len=len(right),
@@ -532,18 +534,24 @@ def load_sidecar(layout):
     """Require the Step 2 output seal and continuity into this workspace's Q3."""
     logical = 'grt/evidence/step2/' + SIDECAR
     path = layout.path(logical)
-    if not path.exists():
+    step2_path = layout.path('grt/checkpoints/step2.json')
+    if not path.exists() and not path.is_symlink() and not step2_path.exists():
         return None
     step2, step3 = (json.loads(layout.path(f'grt/checkpoints/{stage}.json').read_bytes())
                     for stage in ('step2', 'step3'))
     hashes = step2['output_hashes']
+    expected = hashes.get(logical, hashes.get(layout.relative(logical)))
+    if not expected and not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('unsealed or stale high-copy fallback sidecar')
     data = path.read_bytes()
     digest = sha256(data).hexdigest()
     doc = json.loads(data)
     q2 = hashes.get('grt/q/q2.fa', hashes.get(layout.relative('grt/q/q2.fa')))
     q3 = step3['output_hashes'].get('grt/q/q3.fa', step3['output_hashes'].get(layout.relative('grt/q/q3.fa')))
-    if (path.is_symlink() or step2['status'] != 'success' or step3['status'] != 'success'
-            or hashes.get(logical, hashes.get(layout.relative(logical))) != digest
+    if (step2['status'] != 'success' or step3['status'] != 'success'
+            or expected != digest
             or doc['schema'] != SCHEMA or q2 != doc['q2_sha256'] or not q3
             or step3['fingerprint_payload']['q2_sha256'] != doc['q2_sha256']):
         raise ValueError('unsealed or stale high-copy fallback sidecar')

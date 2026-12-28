@@ -171,10 +171,12 @@ def resolve_telomere_fallbacks(genome_records, fallback_doc, source_catalog, *, 
     for row in fallback_doc['candidates']:
         chrom, end, n = row['chr'], row['terminal'], row['displaced_bp']
         left = end == '5prime'
-        seq = records[chrom]
+        seq = records.get(chrom)
         entry = dict(chr=chrom, terminal=end, tier=TIER, fallback_tier=row['fallback_tier'],
                      object_id=row['object_id'], outcome=CHANGED)
         ledger.append(entry)
+        if seq is None:
+            continue
         if _present(seq, end, rules) or chrom + ('.L' if left else '.R') in additions:
             if mode == 'post_telomere_refinement':
                 entry['outcome'] = SUPERSEDED
@@ -275,8 +277,17 @@ def telomere_fallback_summary(layout, batch):
         counts['available'] = len(doc['candidates'])
         result = (batch or {}).get('telomere_fallback')
         if not result:
-            ptr = json.loads(layout.path(CURRENT).read_bytes())
-            data = layout.path('05_final/telomere_fallback/' + ptr['batch_id'] + '/resolution.json').read_bytes()
+            ptr_path = layout.path(CURRENT)
+            if ptr_path.is_symlink():
+                return counts
+            ptr = json.loads(ptr_path.read_bytes())
+            bid = ptr['batch_id']
+            if not isinstance(bid, str) or not re.fullmatch(r'[\w.-]+', bid) or bid in ('.', '..'):
+                return counts
+            res_path = layout.path('05_final/telomere_fallback/' + bid + '/resolution.json')
+            if res_path.is_symlink():
+                return counts
+            data = res_path.read_bytes()
             if sha256(data).hexdigest() != ptr['sha256']:
                 return counts
             result = json.loads(data)

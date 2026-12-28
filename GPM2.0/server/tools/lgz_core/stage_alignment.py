@@ -796,13 +796,13 @@ def _refill_competition(hits, observed, members):
 _AXIS_FIELDS = ('target', 'strand', 'tstart', 'tend', 'block_length', 'qlen', 'qstart', 'qend', 'side')
 
 
-def highcopy_refill_axes(lefts, rights, stats):
+def highcopy_refill_axes(lefts, rights, stats, *, allow_unique=True):
     """Export only the linear axes, never the Cartesian rejection matrix."""
     def export(hits):
         keys = _AXIS_FIELDS + ('trim', 'identity', 'rival')
         for h in hits:
             repeat = stats.get('refill_ambiguous_rival_locus') and h['trim'] <= 100
-            unique = (not stats.get('dense_array') and not h['rival']
+            unique = (allow_unique and not stats.get('dense_array') and not h['rival']
                       and h['paired'] >= 3000 and h['identity'] >= .95)
             if not (repeat or unique):
                 continue
@@ -906,7 +906,7 @@ def build_candidates(
                              local_rivals=[sum(h['rival'] for h in hits) for hits in (lefts, rights)])
             if not rights or not lefts:
                 if retrims is not None and refill_queries is not None:
-                    axes = highcopy_refill_axes(*observed, stats)
+                    axes = highcopy_refill_axes(*observed, stats, allow_unique=object_id not in blocked)
                     if axes and all(axes):
                         highcopy_axes[object_id] = axes
                 continue
@@ -1100,7 +1100,7 @@ def build_candidates(
             if pair_ranges is not None:
                 pair_ranges[object_id] = (pair_start, out.tell(), table.count-count_before, single_stats)
             if highcopy_axes is not None and refill_queries is not None:
-                axes = highcopy_refill_axes(*observed, stats)
+                axes = highcopy_refill_axes(*observed, stats, allow_unique=object_id not in blocked)
                 if axes and all(axes):
                     highcopy_axes[object_id] = axes
     return candidates, table

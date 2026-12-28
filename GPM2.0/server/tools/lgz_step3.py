@@ -1737,10 +1737,10 @@ def _set_splice(candidate, best, splice, member, record_length, left):
 
 def _fallback_trials(candidate, rows, member, record_length, q2, rules, status, policy, protected):
     """Replay only failed cuts. Long displacements failed *before* the strict safety gates."""
-    if not policy or candidate["outcome"] != "rejected" or candidate["reason"] not in fallback.REASONS:
+    if not policy or candidate["outcome"] != "rejected":
         return
     left = candidate["terminal"] == "5prime"
-    failures = {f["minimap_line"]: f for f in candidate["alignment_failures"]}
+    failures = {f["minimap_line"]: f for f in candidate.get("alignment_failures") or ()}
     target = q2[:ALIGNMENT_QUERY_WINDOW] if left else q2[-ALIGNMENT_QUERY_WINDOW:]
     for hit in rows:
         failure = failures.get(hit["line_number"])
@@ -2576,9 +2576,10 @@ def run_step3(
     fingerprint = json_hash(fingerprint_payload)
 
     def publish_lgz_only():
-        # With no telomere enrollment the plan has no telomere unit at all.
+        # With no telomere enrollment or committed refinement, publish LGZ-only provisional tips.
         layout = WorkspaceLayout.detect(server_dir)
-        if not layout.path(".runtime/telomere/config.json").exists():
+        if (not layout.path(".runtime/telomere/config.json").exists()
+                and not layout.path(".runtime/telomere/current.json").exists()):
             fallback.publish_telomere_fallbacks(layout, dict(batch_id=fingerprint[:32], tools={}), {})
 
     cached = checkpoint_result(server_dir, "step3", fingerprint)
