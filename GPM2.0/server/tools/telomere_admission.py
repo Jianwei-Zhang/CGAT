@@ -9,7 +9,7 @@ MIN_ANCHOR_MAPQ = 20
 MAX_PROXIMAL_CLIP_BP = MAX_FLANK_REPLACEMENT_BP
 
 
-def conserved_tip(parent, chrom, n, side, t, ext):
+def conserved_tip(parent, chrom, n, side, t, ext, cert=None):
     if t <= RAW_TIP_BP:
         return True
     # Compare from the intact chromosome outwards. The published patch is
@@ -18,8 +18,16 @@ def conserved_tip(parent, chrom, n, side, t, ext):
         tip, donor = parent.seq(chrom, 0, t)[::-1], ext[-t:][::-1]
     else:
         tip, donor = parent.seq(chrom, n - t, n), ext[:t]
-    return tip.upper() == donor.upper() or (
+    if tip.upper() == donor.upper() or (
         t <= MAX_FLANK_REPLACEMENT_BP and homologous(tip.decode(), donor.decode())
+    ):
+        return True
+    return (
+        isinstance(cert, dict)
+        and t <= MAX_FLANK_REPLACEMENT_BP
+        and cert.get("tip_trim_bp") == t
+        and cert.get("support_tier") == "multi_molecule"
+        and molecule_count(cert.get("bindings") or ()) >= 2
     )
 
 
@@ -27,7 +35,7 @@ def strong_anchor(cert):
     identity = cert.get("anchor_identity")
     aligned = cert.get("anchor_aligned_bp", cert.get("aligned_bp"))
     clip = cert.get("proximal_clip_bp")
-    return (type(identity) in (int, float) and 0.97 <= identity <= 1
+    return (type(identity) in (int, float) and 0.95 <= identity <= 1
             and type(aligned) is int and aligned >= 3000
             and type(clip) is int and 0 <= clip <= MAX_PROXIMAL_CLIP_BP
             and all(row.get("original_id") and row.get("input_sha256") for row in cert["bindings"]))
@@ -111,7 +119,7 @@ def admit(parent, native, evidence, targets, rules):
             hits = after["report_signal_intervals"]
             after = absolute_signal(after, n + g, side)
             row["proposal_signal"] = after
-            if not conserved_tip(parent, chrom, n, side, t, ext):
+            if not conserved_tip(parent, chrom, n, side, t, ext, c):
                 row["reason"] = "rejected_terminal_replacement"
             elif k not in targets or before["present"]:
                 row["reason"] = "protected_end"

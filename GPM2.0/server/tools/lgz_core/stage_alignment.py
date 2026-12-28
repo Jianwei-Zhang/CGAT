@@ -34,7 +34,20 @@ UNKNOWN_REF_DISTANCE = MAX_REF_CONSISTENCY_BP + 1
 # An additive Step2 fingerprint pin, not a change to legacy paired_cigar_v3.
 REANCHOR_POLICY = dict(schema='guided_reanchor_v1', near_cut_bp=200,
                        flank_bp=[25000, 50000], guide_min_bp=10000, guide_max_bp=300000,
-                       guide_arm_bp=2000, clip_slop_bp=20, guide_ranking='local_first_global_after_positive')
+                       guide_arm_bp=2000, clip_slop_bp=20, guide_ranking='local_first_global_after_positive',
+                       max_copy_disambig_rivals=1000)
+
+
+def _copy_disambig_allowed(left, right, overlap, reference, legacy):
+    """Allow strict reference copy-number disambiguation for flush low/medium-copy local rivals."""
+    if legacy or not reference or overlap:
+        return False
+    if left.get('trim') or right.get('trim'):
+        return False
+    if len(left.get('ds_targets', set()) & right.get('ds_targets', set())) >= 16:
+        return False
+    rivals = len(left.get('offsets', ())) * len(right.get('offsets', ())) - 1
+    return 0 < rivals <= REANCHOR_POLICY['max_copy_disambig_rivals']
 
 
 def assay_trims(reads_assay):
@@ -190,7 +203,7 @@ def _competition(rows, observations, dataset_by_target=None, *, legacy=False):
     return dataset_targets
 
 
-def refill_consistency(left, right, gap, member, start, stop, spans, policy, path, limit, *, cache=None, near_cut=True, diagnostics=None):
+def refill_consistency(left, right, gap, member, start, stop, spans, policy, path, limit, *, cache=None, near_cut=True, diagnostics=None, local_copy_disambig=False):
     """Rank by both retained edges on the frozen reference, never raw Q offsets.
 
     A distant single hit is harmless. A second feasible pair on this same
@@ -207,7 +220,7 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
         -REFILL_ADMISSION['max_overlap_bp'] <= (b[2]-a[2]) * (1 if a[1] == '+' else -1) <= limit
         for a in left['offsets'] for b in right['offsets'])
     chrom = gap['chr']
-    require_locus = alternative
+    require_locus = alternative or local_copy_disambig
     if spans[0] and (left['other_target'] or right['other_target']):
         # An unplaced source is not a chromosome witness just because the
         # workspace has an assignment policy. It needs both projected cuts.
@@ -301,9 +314,34 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
         if expected is not None and actual is not None:
             distances.append(abs(actual-expected))
     span_err = None
+    ref_delta = None
     if (len(expected_pts) == 2 and expected_pts[0] is not None
             and expected_pts[1] is not None and expected_pts[1] >= expected_pts[0]):
-        span_err = abs((stop - start) - (expected_pts[1] - expected_pts[0] - 1))
+        ref_delta = expected_pts[1] - expected_pts[0] - 1
+        span_err = abs((stop - start) - ref_delta)
+    if local_copy_disambig:
+        if ref_delta is None or ref_delta <= 0 or span_err is None:
+            return None
+        tol = max(2000, int(0.02 * ref_delta))
+        if span_err > tol:
+            return None
+        # Conflicting donor reference projections are a hard reject; never fall back to span-only.
+        if distances and max(distances) > tol:
+            return None
+        targets = policy.profiles.get((member['dataset_name'], member['contig_name']), {}).get('targets', ())
+        if chrom not in targets:
+            return None
+        # Always require strict span separation from every alternative feasible copy
+        # on this target (blocks equal-length shifted tandem phases).
+        sep = max(500, int(0.01 * ref_delta))
+        for a in left['offsets']:
+            for b in right['offsets']:
+                if a[1] != b[1] or (a, b) == chosen:
+                    continue
+                alt_span = (b[2] - a[2]) * (1 if a[1] == '+' else -1)
+                if 0 < alt_span <= limit and abs(alt_span - ref_delta) < span_err + sep:
+                    return None
+        return max(max(distances), span_err) if len(distances) == 2 else span_err
     if require_locus:
         if len(distances) == 2:
             combined = max(max(distances), span_err) if span_err is not None else max(distances)
@@ -401,13 +439,16 @@ def _overlap_rival(ql, qr, donor, start, stop, left, right, spans, *, historical
 def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working, *,
                  historical=False, legacy=False, reference=False, spans=None, anchor_cache=None,
                  flank_trim_overrides=None, consensus=None, trim_proof=None):
-    if left['rival'] or right['rival']:
-        return 'refill_ambiguous_rival_locus'
     # Block high-copy repeat arrays (e.g. 45S rDNA / centromeric satellites)
     # where BOTH flanks co-occur on >=16 targets in the same dataset, without
     # false-rejecting a unique pair where one flank hits a dispersed TE/LINE-1.
     if not legacy and len(left.get('ds_targets', set()) & right.get('ds_targets', set())) >= 16:
         return 'refill_ambiguous_rival_locus'
+    local_copy_disambig = False
+    if left['rival'] or right['rival']:
+        if not _copy_disambig_allowed(left, right, overlap, reference, legacy):
+            return 'refill_ambiguous_rival_locus'
+        local_copy_disambig = True
     l, r = left['trim'], right['trim']
     ql, qr = queries[left['query']], queries[right['query']]
     if max(l, r) > REFILL_ADMISSION['max_trim_bp']:
@@ -878,7 +919,8 @@ def build_candidates(
                                     left, right, gap, members_by_record[target], local_start-1, local_end, spans,
                                     assignment_policy if reference else None,
                                     (assignment_policy.paths or {}).get(gap['chr']) if reference else None,
-                                    max_fill_length, cache=ref_cache, diagnostics=stats)
+                                    max_fill_length, cache=ref_cache, diagnostics=stats,
+                                    local_copy_disambig=bool((left['rival'] or right['rival']) and not overlap))
                                 if distance is None:
                                     reason = 'refill_ambiguous_rival_locus'
                         else:

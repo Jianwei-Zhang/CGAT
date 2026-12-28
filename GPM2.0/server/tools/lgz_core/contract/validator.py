@@ -1559,7 +1559,7 @@ def validate_reference_locality(root, cps, prepare, lengths, refs, frozen, artif
 
 
 def _validate_v3_refills(payload, events, evidence, members, donors, sources, artifact, require, *,
-                         publication=False, assignment=None):
+                         publication=False, assignment=None, step2_reads_assay=None):
     """Replay emitting pairs on the sealed working axis, once per chromosome/round."""
     from ..common import sha256_ascii, reverse_complement
     from ..stage_io import path_sequence, slice_path
@@ -1671,15 +1671,18 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
             if guide:
                 spans = guide['copy_spans']
             else:
+                flank_trims = payload.get('reads_flank_trims') or (step2_reads_assay or {}).get('reads_flank_trims')
                 require(k <= REFILL_ADMISSION['max_overlap_bp'] and
                         not _refill_pair(left,right,gap,queries,donor,start,stop,k,work,historical=historical,
                                          legacy=legacy, reference=reference, spans=spans, consensus=consensus,
-                                         flank_trim_overrides=payload.get('reads_flank_trims') if enhanced else None,
+                                         flank_trim_overrides=flank_trims if enhanced else None,
                                          trim_proof=trim_proof), 'unsafe refill splice')
                 if not legacy:
                     require(refill_consistency(left, right, gap, member, start, stop, spans,
                                                assignment if reference else None, path, policy['max_fill_length'],
-                                               near_cut=enhanced) is not None, 'ambiguous refill reference locus')
+                                               near_cut=enhanced,
+                                               local_copy_disambig=bool((left['rival'] or right['rival']) and not k)) is not None,
+                            'ambiguous refill reference locus')
             require(trim_proof == params.get('trim_proof', {}), 'unverified refill trim authority')
             src = event['source']
             require((src['dataset'],src['contig'],src['orientation']) ==
@@ -1717,7 +1720,7 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
 
 
 def _validate_v4_terminals(payload, events, evidence, members, donors, records, artifact, require,
-                           frozen, policy=None):
+                           frozen, policy=None, step3_reads_assay=None):
     """Replay the selected raw screen and splice even for proof-free local donors."""
     try:
         import lgz_step3 as tel
@@ -1792,9 +1795,11 @@ def _validate_v4_terminals(payload, events, evidence, members, donors, records, 
         trial = trials[0]
         rows = tel.parse_candidate_paf(artifact('step3', mapping['raw_artifact_relpath']), c, name+'__q2',
                                        len(target), offset, len(original))
+        if isinstance(params.get('terminal_read_proof'), dict) and params['terminal_read_proof'].get('probe_id'):
+            c['probe_id'] = params['terminal_read_proof']['probe_id']
         tel.validate_candidate_alignment(c, [r for r in rows if r['line_number'] == trial['minimap_line']],
                                          member_map[hit['ref_record']], lengths[hit['ref_record']], len(original),
-                                         q2_sequence=original, rules=rules)
+                                         q2_sequence=original, rules=rules, reads_assay=step3_reads_assay)
         require(c['outcome'] == 'candidate', 'unsafe terminal splice: '+c['reason'])
         for record, prefix, axis in ((screen, 'extract_', 'mummer_'), (mapping, 'used_', '')):
             require(all(record[k] == c[k] for k in ('source_dataset', 'source_contig', 'orientation')) and
@@ -1879,7 +1884,7 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
     """Replay new repair authority only when the producer declared it."""
     from ..donor_assignment_policy import (
         LocusAssignmentPolicy, LocusEvidence, SNAPSHOT, SCOPE_POLICY,
-        locality_snapshot, policy_class, snapshot,
+        locality_snapshot, policy_class, reads_splice_proof, snapshot,
     )
     from ..structural_support import DOVETAIL, verify_dovetail, forward_slice, paf_fields
     from ..stage_io import load_q_paths, slice_path, slice_segment, q_rows_for_paths, json_hash
@@ -1914,13 +1919,24 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
         )
         return p
 
+    def optional_assay(stage):
+        rel = f"grt/evidence/{stage}/reads_assay.json"
+        hashes = cps[stage].get("output_hashes", {})
+        if rel not in hashes and not any(k.endswith(f"/evidence/{stage}/reads_assay.json") for k in hashes):
+            return None
+        return json.loads(artifact(stage, rel).read_bytes())
+
+    step2_reads_assay = optional_assay("step2")
+    step3_reads_assay = optional_assay("step3")
+
     members = {(m['donor_set_id'],m['fasta_record_name']):m for m in tables['metadata/grt_donor_members.tsv']}
     def replay_refills(assignment=None):
         _validate_v3_refills(cps['step2']['fingerprint_payload'], events, evidence, members, donors, sources,
-                             artifact, require, publication=publication, assignment=assignment)
+                             artifact, require, publication=publication, assignment=assignment,
+                             step2_reads_assay=step2_reads_assay)
     def replay_terminals(policy=None):
         _validate_v4_terminals(cps['step3']['fingerprint_payload'], events, evidence, members, donors,
-                               q_records, artifact, require, frozen, policy)
+                               q_records, artifact, require, frozen, policy, step3_reads_assay=step3_reads_assay)
 
     prepare = cps["donor_freeze"].get("fingerprint_payload", {})
     binding = prepare.get("assignment_policy")
@@ -2179,6 +2195,10 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                         require(numbers == params['paf_lines'], 'relocated splice proof')
                     candidate['anchor_lines'] = raw
                 proof = _replay_anchor_proof(locus, candidate, role, working, bound, require, historical=legacy_proof)
+            elif stage == "step2" and c.get("reason") == "reads_splice_proof":
+                require(step2_reads_assay is not None, "missing sealed Step2 reads splice assay")
+                proof = reads_splice_proof(step2_reads_assay, probe_id=row["candidate_id"], target_chr=chrom)
+                require(proof is not None, "invalid or unsupported reads splice proof")
             _replay_donor_decision(row, profile, local, proof, locus, require, historical=historical)
             if row["outcome"] != "accepted":
                 continue

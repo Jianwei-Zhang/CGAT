@@ -372,6 +372,7 @@ class LocusAssignmentPolicy(AssignmentPolicy):
         super().__init__(doc)
         self.binding = {"policy": LOCUS_POLICY, "snapshot_sha256": self.digest, "locality_kernel": KERNEL}
         self.locality_loader = locality_loader
+        self.reads_assay = None
 
     def locality_decision(self, candidate, role, target):
         from .reference_locality import relied_intervals
@@ -413,6 +414,8 @@ class LocusAssignmentPolicy(AssignmentPolicy):
             local = self.locality().authorize_donor_interval(ds, q, interval[0], interval[1], target, role)
         if isinstance(proof, ReadsSpliceProof) and proof.probe_id != candidate.get('candidate_id'):
             proof = None
+        if proof is None and not preliminary and role == 'addition' and self.reads_assay:
+            proof = reads_splice_proof(self.reads_assay, probe_id=candidate.get('candidate_id'), target_chr=target)
         decision = assess_donor_v2(profile, local, target_chr=target, role=role, anchor_proof=proof)
         if not preliminary and self.locus and decision.reason in PROOF_REASONS_V2:
             proof = self.locus.prove(candidate, role, self.paths)

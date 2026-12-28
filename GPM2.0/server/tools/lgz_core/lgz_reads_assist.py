@@ -38,22 +38,43 @@ MAX_TRIM = 5000
 
 
 def discover_workspace_reads(server_dir: Path) -> list[dict]:
-    """Only use configured libraries; deduplicate aliases including hard links."""
+    """Only use configured libraries (or 01_inputs/03_reads); deduplicate aliases including hard links."""
     result, seen = [], set()
+    def _add(path: Path, preset: str):
+        try:
+            stat = path.stat()
+            key = stat.st_dev, stat.st_ino
+            if key not in seen and stat.st_size and path.is_file():
+                seen.add(key)
+                result.append(dict(path=path, preset=preset))
+        except (OSError, ValueError):
+            pass
+
     for preset, discover in (('map-hifi', q0.discover_hifi_reads), ('map-ont', q0.discover_ont_reads)):
         try:
             paths = discover(Path(server_dir))
         except (OSError, ValueError, RuntimeError, TypeError):
             continue
         for path in paths:
-            try:
-                stat = path.stat()
-                key = stat.st_dev, stat.st_ino
-                if key not in seen and stat.st_size and path.is_file():
-                    seen.add(key)
-                    result.append(dict(path=path, preset=preset))
-            except (OSError, ValueError):
+            _add(path, preset)
+
+    reads_dir = Path(server_dir) / '01_inputs' / '03_reads'
+    if reads_dir.is_dir():
+        for path in sorted(reads_dir.iterdir()):
+            if not path.is_file():
                 continue
+            low = path.name.lower()
+            if not any(low.endswith(ext) for ext in ('.fastq', '.fq', '.fastq.gz', '.fq.gz', '.fa', '.fasta', '.fa.gz', '.fasta.gz', '.bam', '.cram')):
+                continue
+            if 'hifi' in low or 'ccs' in low:
+                preset = 'map-hifi'
+            elif 'ont' in low or 'nanopore' in low or 'ul' in low:
+                preset = 'map-ont'
+            elif 'clr' in low or 'pacbio' in low or 'pb' in low:
+                preset = 'map-pb'
+            else:
+                continue
+            _add(path, preset)
     return result
 
 
@@ -341,7 +362,7 @@ def _trim(t, terminal, other):
                                                        spanning_reads=spanning)
 
 
-def _align(library, fasta, targets, threads, minimap2_bin, vote):
+def _align(library, fasta, targets, threads, minimap2_bin, vote, *, collect_lines=False):
     path = library['path']
     command = [minimap2_bin, '-x', library['preset'], '--secondary=no', '-c', '-K', '100M',
                '-t', str(threads)]
@@ -353,15 +374,20 @@ def _align(library, fasta, targets, threads, minimap2_bin, vote):
         decoder = ['samtools', 'fasta', str(path)]
     elif path.suffix.lower() in ('.gz', '.bgz', '.bgzf'):
         pigz = shutil.which('pigz')
-        decoder = ([pigz, '-p', str(min(threads, 4))] if pigz else ['gzip']) + ['-dc', str(path)]
+        decoder = ([pigz, '-p', str(min(threads, 8))] if pigz else ['gzip']) + ['-dc', str(path)]
     # Pipe directly, no Python FASTQ copy and no intermediate reads/PAF.
     source = subprocess.Popen(decoder, stdout=subprocess.PIPE) if decoder else None
+    collected = [] if collect_lines else None
     try:
         with (source.stdout if source else path.open('rb')) as reads:
             with subprocess.Popen(command, stdin=reads, stdout=subprocess.PIPE, text=True) as mapper:
                 reads.close()  # let the decoder see EPIPE if the mapper exits early
                 try:
-                    _consume(mapper.stdout, targets)
+                    if collect_lines:
+                        for line in mapper.stdout:
+                            collected.append(line)
+                    else:
+                        _consume(mapper.stdout, targets)
                 except BaseException:
                     mapper.kill()
                     raise
@@ -373,6 +399,46 @@ def _align(library, fasta, targets, threads, minimap2_bin, vote):
         if source and source.poll() is None:
             source.kill()
             source.wait()
+    return collected
+
+
+def _needs_more_reads(active, groups, gap_flanks, splice_probes, terminal_probes):
+    """Return True if any non-blocked target still lacks resolution after HiFi."""
+    for row in splice_probes:
+        sites = groups['splice', row['probe_id']]
+        if any(t.reason for t in sites.values()):
+            continue
+        if min(len(sites['L'].spans['L']), len(sites['R'].spans['R'])) < MIN_SPANS:
+            return True
+    for row in terminal_probes:
+        t = groups['terminal', row['probe_id']]['T']
+        if not t.reason and len(t.spans['T']) < MIN_SPANS:
+            return True
+    for row in gap_flanks:
+        oid = row['object_id']
+        for side in ('L', 'R'):
+            t = active.get(f'flank:{oid}:{side}')
+            if t is not None and not t.reason and not t.clips and not t.extents:
+                return True
+    return False
+
+
+def _run_library_batch(batch, fasta, active, threads, minimap2_bin, vote):
+    if len(batch) <= 1 or threads < 8:
+        for library in batch:
+            _align(library, fasta, active, max(1, threads), minimap2_bin, vote)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    workers = min(len(batch), max(1, threads // 8))
+    per_worker_threads = max(1, threads // workers)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(_align, library, fasta, active, per_worker_threads, minimap2_bin, vote, collect_lines=True)
+            for library in batch
+        ]
+        # Consume in deterministic library order so results are 100% reproducible.
+        for fut in futures:
+            _consume(fut.result(), active)
 
 
 def run_lgz_reads_assay(server_dir: Path, *, gap_flanks: list[dict] = (), splice_probes: list[dict] = (),
@@ -395,8 +461,14 @@ def run_lgz_reads_assay(server_dir: Path, *, gap_flanks: list[dict] = (), splice
                 for name, t in active.items():
                     handle.write(f'>{name}\n{t.seq}\n')
             vote = any('C' in t.sites for t in active.values())
-            for library in libraries:
-                _align(library, fasta, active, max(1, threads), minimap2_bin, vote)
+            hifi_libs = [lib for lib in libraries if lib['preset'] == 'map-hifi']
+            other_libs = [lib for lib in libraries if lib['preset'] != 'map-hifi']
+            if hifi_libs:
+                _run_library_batch(hifi_libs, fasta, active, max(1, threads), minimap2_bin, vote)
+                if other_libs and _needs_more_reads(active, groups, gap_flanks, splice_probes, terminal_probes):
+                    _run_library_batch(other_libs, fasta, active, max(1, threads), minimap2_bin, vote)
+            elif other_libs:
+                _run_library_batch(other_libs, fasta, active, max(1, threads), minimap2_bin, vote)
     elif not present:
         for t in active.values():
             t.reason = 'no_reads'

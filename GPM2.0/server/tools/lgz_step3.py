@@ -79,6 +79,12 @@ try:
     from lgz_core.structural_support import project_edge
     from lgz_core.splice import clean_window, consumed, homologous, inward_ops
     from lgz_core.stage_alignment import MAX_REF_CONSISTENCY_BP, UNKNOWN_REF_DISTANCE
+    from lgz_core.lgz_reads_assist import (
+        WINDOW as READS_ASSAY_WINDOW,
+        discover_workspace_reads,
+        has_raw_reads,
+        run_lgz_reads_assay,
+    )
     from lgz_core.contract.step1_ledger import current_decision_policy
     from lgz_core.mummer import (
         command_identity,
@@ -103,6 +109,12 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
     from .lgz_core.structural_support import project_edge
     from .lgz_core.splice import clean_window, consumed, homologous, inward_ops
     from .lgz_core.stage_alignment import MAX_REF_CONSISTENCY_BP, UNKNOWN_REF_DISTANCE
+    from .lgz_core.lgz_reads_assist import (
+        WINDOW as READS_ASSAY_WINDOW,
+        discover_workspace_reads,
+        has_raw_reads,
+        run_lgz_reads_assay,
+    )
     from .lgz_core.contract.step1_ledger import current_decision_policy
     from .lgz_core.mummer import (
         command_identity,
@@ -2289,6 +2301,104 @@ def common_evidence_row(
     }
 
 
+def _step3_reads_sources(server_dir: Path) -> list[dict[str, object]]:
+    rows = []
+    for lib in discover_workspace_reads(server_dir):
+        p = lib["path"]
+        try:
+            st = p.stat()
+            rows.append({"name": p.name, "preset": lib["preset"], "size": st.st_size, "mtime_ns": st.st_mtime_ns})
+        except OSError:
+            continue
+    return rows
+
+
+def _auto_step3_reads_assay(
+    server_dir: Path,
+    temporary: Path,
+    terminal_rows: list[dict[str, object]],
+    aligned_items: list[tuple],
+    input_records: dict[str, str],
+    minimap: str,
+    threads: int,
+) -> dict | None:
+    if not has_raw_reads(server_dir):
+        return None
+    gap_flanks = []
+    seen_flanks = set()
+    for row in terminal_rows:
+        if row.get("initial_telomere_present"):
+            continue
+        oid = str(row["object_id"])
+        if oid in seen_flanks:
+            continue
+        seen_flanks.add(oid)
+        seq = input_records[str(row["chr"])]
+        side = "R" if row["terminal"] == "5prime" else "L"
+        chunk = seq[:READS_ASSAY_WINDOW] if side == "R" else seq[-READS_ASSAY_WINDOW:]
+        gap_flanks.append({"object_id": oid, "terminal": True, side: chunk})
+    terminal_probes = []
+    seen_probes = set()
+    for candidate, _cache_dir, _cache_hit, paf_rows, _candidate_key in aligned_items:
+        left = candidate["terminal"] == "5prime"
+        chrom = str(candidate["chr"])
+        q2_seq = input_records[chrom]
+        chrom_len = len(q2_seq)
+        query = str(candidate["extract_sequence"])
+        valid = [r for r in paf_rows if _eligible_terminal_hit(r)]
+        for row in valid:
+            start, end = int(row["target_start"]) - 1, int(row["target_end"])
+            displaced = start if left else chrom_len - end
+            if not (100 < displaced <= MAX_TERMINAL_DISPLACEMENT):
+                continue
+            probe_id = f'{candidate["candidate_id"]}:{row["line_number"]}' if len(valid) > 1 else str(candidate["candidate_id"])
+            if probe_id in seen_probes:
+                continue
+            seen_probes.add(probe_id)
+            qa, qb = int(row["query_start0"]), int(row["query_end0"])
+            if left:
+                ext_part = query[max(0, qa - READS_ASSAY_WINDOW):qa]
+                ret_part = q2_seq[start:min(chrom_len, start + READS_ASSAY_WINDOW)]
+                spliced = ext_part + ret_part
+                seam = len(ext_part)
+            else:
+                ret_part = q2_seq[max(0, end - READS_ASSAY_WINDOW):end]
+                ext_part = query[qb:min(len(query), qb + READS_ASSAY_WINDOW)]
+                spliced = ret_part + ext_part
+                seam = len(ret_part)
+            if seam < 1500 or len(spliced) - seam < 1500:
+                continue
+            terminal_probes.append({
+                "probe_id": probe_id,
+                "sequence": spliced,
+                "seam": seam,
+                "object_id": str(candidate["object_id"]),
+                "side": "R" if left else "L",
+            })
+    if not gap_flanks and not terminal_probes:
+        return None
+    if len(terminal_probes) > 150:
+        terminal_probes = terminal_probes[:150]
+    try:
+        assay = run_lgz_reads_assay(
+            server_dir,
+            gap_flanks=gap_flanks,
+            terminal_probes=terminal_probes,
+            threads=max(1, execution_threads(threads)),
+            work_dir=temporary / "reads_assist",
+            minimap2_bin=minimap,
+        )
+    except Exception as exc:
+        print(f"LGZ step3 reads_assist assay skipped ({exc})", flush=True)
+        return None
+    supported = sum(1 for v in assay.get("terminal_support", {}).values() if v.get("supported"))
+    print(
+        f"LGZ step3 reads_assist assay: tips={len(gap_flanks)}, probes={len(terminal_probes)}, supported={supported}",
+        flush=True,
+    )
+    return assay
+
+
 def run_step3(
     server_dir: Path,
     run_id: str,
@@ -2332,6 +2442,7 @@ def run_step3(
         **({'suppression_sha256':authorization.mask_sha256} if authorization.assignment_policy else {}),
         "q2_sha256": q2_sha256,
         "reads_assay_sha256": json_hash(reads_assay) if reads_assay is not None else None,
+        **({"reads_sources": _step3_reads_sources(server_dir)} if reads_assay is None and has_raw_reads(server_dir) else {}),
         "q_segments_sha256": json_hash(q2_rows),
         "tel_donor_set_id": donor_set["donor_set_id"],
         "tel_donor_sha256": donor_set["fasta_sha256"],
@@ -2534,9 +2645,32 @@ def run_step3(
                 authorization.assignment_policy.annotate(terminal_candidates, "terminal_addition", preliminary=True)
             candidates.extend(terminal_candidates)
 
-        for candidate, cache_dir, cache_hit, paf_rows, candidate_key in terminal_candidate_alignments(
-            server_dir, candidates, input_records, q2_sha256, minimap, threads,
-        ):
+        aligned_items = list(
+            terminal_candidate_alignments(
+                server_dir, candidates, input_records, q2_sha256, minimap, threads,
+            )
+        )
+        active_reads_assay = reads_assay
+        if active_reads_assay is None and has_raw_reads(server_dir):
+            active_reads_assay = _auto_step3_reads_assay(
+                server_dir, temporary, terminal_rows, aligned_items, input_records, minimap, threads
+            )
+            if active_reads_assay is not None:
+                (temporary / "reads_assay.json").write_text(
+                    canonical_json(active_reads_assay) + "\n", encoding="utf-8", newline=""
+                )
+                for row in terminal_rows:
+                    if not row["initial_telomere_present"]:
+                        row["internal_telomere"] = internal_telomere_tail(
+                            input_records[str(row["chr"])], str(row["terminal"]), rules, str(row["object_id"]),
+                            protected=protected.get(str(row["chr"]), ()), reads_assay=active_reads_assay,
+                        )
+        elif active_reads_assay is not None:
+            (temporary / "reads_assay.json").write_text(
+                canonical_json(active_reads_assay) + "\n", encoding="utf-8", newline=""
+            )
+
+        for candidate, cache_dir, cache_hit, paf_rows, candidate_key in aligned_items:
             print(
                 f"LGZ Step3 minimap2 {candidate['candidate_id']}: "
                 f"{'cache hit' if cache_hit else 'computed'}"
@@ -2576,7 +2710,7 @@ def run_step3(
                 donor_lengths[str(candidate["ref_record"])],
                 len(input_records[str(candidate["chr"])]),
                 q2_sequence=input_records[str(candidate["chr"])], rules=rules,
-                reads_assay=reads_assay,
+                reads_assay=active_reads_assay,
             )
 
         # Keep the original raw query/evidence identity. Competing cuts of the

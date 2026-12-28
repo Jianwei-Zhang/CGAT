@@ -220,6 +220,35 @@ def degap_proposal(row: dict, baseline: Genome, candidate: Genome, gaps: list[Ga
                 native_job, evidence), "accepted"
 
 
+def _verified_overhang_trim(row: dict, side: str, cut: int) -> bool:
+    """Allow a bounded non-homologous soft-clip overhang trim only with explicit read/consensus proof."""
+    if not (RAW_TIP_BP < cut <= MAX_FLANK_REPLACEMENT_BP):
+        return False
+    proof = (row.get("flank_trim_proof") or {}).get(side)
+    if (isinstance(proof, dict) and proof.get("trim") == cut
+            and proof.get("authority") in ("reads", "independent_clips")):
+        return True
+    bridge = row.get("bridge")
+    if not isinstance(bridge, dict):
+        return False
+    assessment = bridge.get("assessment")
+    if not isinstance(assessment, dict):
+        return False
+    locus = assessment.get("locus_proof")
+    return (
+        bridge.get("bridge_method") == "spanning_read_consensus"
+        and bridge.get("confidence_tier") == "multi_molecule"
+        and type(bridge.get("support_reads")) is int
+        and bridge["support_reads"] >= 2
+        and bridge.get("polish_method") in POLISHED
+        and assessment.get("decision") == "pass"
+        and assessment.get("severe_dispersion") is False
+        and isinstance(locus, dict)
+        and isinstance(locus.get("molecules"), list)
+        and len(locus["molecules"]) >= 2
+    )
+
+
 def degap_family_proposal(row, baseline, integration, full_candidate, gaps, *, source_dataset, native_job,
                           artifact_sha256, junction_policy, max_flank_replacement_bp=MAX_FLANK_REPLACEMENT_BP):
     """Require the sealed integration slice and intact anchors outside the junction.
@@ -297,11 +326,13 @@ def degap_family_proposal(row, baseline, integration, full_candidate, gaps, *, s
         # Check from each intact exterior towards the gap. Never borrow the
         # central gap fill or bases reserved for the other displaced flank.
         repaired = bridge_len - gap_len
-        for cut, opposite, reverse in ((lcut, rcut, False), (rcut, lcut, True)):
+        for side, cut, opposite, reverse in (("L", lcut, rcut, False), ("R", rcut, lcut, True)):
             if cut <= RAW_TIP_BP:
                 continue
             span = min(cut + cut // 10, repaired - (opposite if opposite > RAW_TIP_BP else 0))
             if span <= 0:
+                if _verified_overhang_trim(row, side, cut):
+                    continue
                 return None, "unproven_native_flank_replacement"
             if reverse:
                 tip = baseline.fetch(name, g1, end)[::-1]
@@ -309,7 +340,7 @@ def degap_family_proposal(row, baseline, integration, full_candidate, gaps, *, s
             else:
                 tip = baseline.fetch(name, start, g0)
                 donor = full_candidate.fetch(full_name, a, a + span)
-            if not homologous(tip.decode(), donor.decode()):
+            if not homologous(tip.decode(), donor.decode()) and not _verified_overhang_trim(row, side, cut):
                 return None, "unproven_native_flank_replacement"
     method = "sealed_family_overlap" if mode == "overlap" else "sealed_family_junction"
     edit_id = "degap-" + identity([name, start, end, native_job, artifact_sha256])[:24]

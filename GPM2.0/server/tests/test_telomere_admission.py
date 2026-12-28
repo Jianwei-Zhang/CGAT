@@ -49,11 +49,11 @@ class Admission(Case):
         base = self.genome("base", BODY)
         native = self.genome("native", BODY + TRACT)
         strong = dict(net=len(TRACT), mapping_quality=0, proximal_clip_bp=5000,
-                      anchor_identity=0.97, anchor_aligned_bp=3000, **SUPPORT)
+                      anchor_identity=0.95, anchor_aligned_bp=3000, **SUPPORT)
         def check(candidate=native, **changes):
             return admit(base, candidate, {"chr.R": {**strong, **changes}}, ["chr.R"], RULES)[1]
         self.assertEqual(check(), {"chr.R": TRACT})
-        self.assertFalse(check(anchor_identity=0.969))
+        self.assertFalse(check(anchor_identity=0.949))
         self.assertFalse(check(anchor_aligned_bp=2999))
         self.assertFalse(check(proximal_clip_bp=None))
         self.assertFalse(check(bindings=[]))
