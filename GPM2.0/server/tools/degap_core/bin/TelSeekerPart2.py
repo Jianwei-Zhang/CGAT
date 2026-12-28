@@ -730,15 +730,29 @@ def _run_end(fn, args):
 
 class _ReadyCount:
     """Single coordinator writer; a killed reader cannot strand a semaphore."""
-    def __init__(self, directory):
+    def __init__(self, directory, initial=1):
         self.path = Path(directory) / 'ready-ends'
+        self._last = max(1, int(initial))
 
     @property
     def value(self):
-        return int(self.path.read_text())
+        import time
+        for attempt in range(5):
+            try:
+                val = int(self.path.read_text().strip())
+                if val >= 1:
+                    self._last = val
+                return max(1, val)
+            except (FileNotFoundError, OSError, ValueError):
+                if attempt < 4:
+                    time.sleep(0.02 * (attempt + 1))
+        return self._last
 
     def publish(self, count):
+        count = max(1, int(count))
+        self._last = count
         pending = self.path.with_suffix('.pending')
+        pending.parent.mkdir(parents=True, exist_ok=True)
         pending.write_text(str(count))
         os.replace(pending, self.path)
 
@@ -751,12 +765,12 @@ def _map_ends(fn, args, slots, total):
         _init_grant(remaining, slots, total, runtime if slots > 1 else None)
         return fn(*arg)
     with job_runtime("degap-ends-") as runtime, OwnedJobs(slots, runtime) as pool:
-        remaining = _ReadyCount(runtime)
+        remaining = _ReadyCount(runtime, len(args))
         remaining.publish(len(args))
         futures = [pool.submit(endpoint, a, runtime) for a in args]
         for completed in range(1, len(futures)+1):
             pool.next_done().result()  # includes successful group-drain proof
-            remaining.publish(len(args)-completed)
+            remaining.publish(max(1, len(args)-completed))
         return [f.result() for f in futures]
 
 
