@@ -120,6 +120,16 @@ class ReadsTests(unittest.TestCase):
                     _paf_stream=[*clips(), *(hit(i, 'splice:p') for i in range(5))])
             self.assertFalse(out['splice_support']['p']['supported'])
             self.assertEqual(out['flank_trims']['g']['L'], 0)
+        # Short/secondary/low-identity MITE fragments must not falsely trip hit_saturation.
+        seq = dna(6000)
+        junk = [hit(f'j{i}', 'splice:p', start=100, end=500) for i in range(10)] + [
+            hit(f's{i}', 'splice:p', tp='S') for i in range(10)]
+        with patch.object(assay, 'MAX_HITS', 5):
+            out = assay.run_lgz_reads_assay(
+                Path('.'), splice_probes=[dict(probe_id='p', sequence=seq, left_seam=2000, right_seam=4000)],
+                _paf_stream=[*junk, *(hit(i, 'splice:p') for i in range(4))])
+        self.assertTrue(out['splice_support']['p']['supported'])
+        self.assertEqual(out['splice_support']['p']['min_span'], 4)
 
     def test_reads_free_consensus(self):
         def row(target, trim, **kw):

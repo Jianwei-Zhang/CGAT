@@ -355,15 +355,23 @@ def _sparse_guide_variants(z, copy):
             j += 1
             continue
         if (min(i, j) < 20 or z[i-20:i] != copy[j-20:j] or
-                min(len(z)-i, len(copy)-j) < 20 or len(edits) >= min(32, max(4, len(z)//1000))):
+                min(len(z)-i, len(copy)-j) < 20 or len(edits) >= min(300, max(32, len(z)//1000))):
             return None
         if len(z)-i >= 21 and z[i+1:i+21] == copy[j+1:j+21]:
             edits.append((i, 1, True))
             i, j = i+1, j+1
             continue
         # Refuse uncertain or clustered edits; never align through an SV.
+        # Expand resync window up to 200 bp so short microsatellite indels
+        # (e.g. a 6 bp CTTC unit difference) resolve uniquely past the repeat.
         shifts = [(a,b) for n in range(1,51) for a,b in ((0,n),(n,0))
                   if len(z)-i-a >= 20 and z[i+a:i+a+20] == copy[j+b:j+b+20]]
+        if len(shifts) > 1:
+            long_shifts = [(a,b) for a,b in shifts
+                           if (sync := min(200, len(z)-i-a, len(copy)-j-b)) >= 40
+                           and z[i+a:i+a+sync] == copy[j+b:j+b+sync]]
+            if len(long_shifts) == 1:
+                shifts = long_shifts
         if len(shifts) != 1:
             return None
         a,b = shifts[0]
@@ -464,7 +472,10 @@ def guided_overlap_proofs(gap, path, working, lefts, rights, donors, members, di
         for i, n, snp, other, agreeing_ds in edits:
             allele = z[i-20:i+n+20]
             if other.count(allele) != 1:
-                break
+                if snp or not any(
+                        i >= pad and i + n + pad <= len(z) and other.count(z[i-pad:i+n+pad]) == 1
+                        for pad in (60, 120)):
+                    break
             if not snp:
                 continue
             # A third base in the same context is dissent too, not an abstention.

@@ -34,7 +34,7 @@ ANCHOR = 1500
 WINDOW = 10_000
 TERMINAL_WINDOW = 15_000
 MAX_PANEL_BP = 5_000_000
-MAX_HITS = 2000
+MAX_HITS = 20_000
 MAX_TRIM = 5000
 TERMINAL_MAX_TRIM = 12_000
 
@@ -332,14 +332,6 @@ def _consume(lines, targets, *, injected=False):
         t = targets.get(parts[5])
         if not t or t.reason:
             continue
-        t.hits += 1
-        if t.hits > MAX_HITS:
-            t.reason = 'hit_saturation'
-            t.clips.clear()
-            t.extents.clear()
-            t.spans.clear()
-            t.votes.clear()
-            continue
         tags = parts[12:]
         if any(s.startswith('tp:') and s != 'tp:A:P' for s in tags):
             continue
@@ -349,6 +341,15 @@ def _consume(lines, targets, *, injected=False):
             # An omitted spanning hit could turn an intact tip into a deletion.
             t.reason = 'invalid_alignment'
             continue
+        if h['d'] - h['c'] >= ANCHOR and 100 * h['m'] >= 92 * h['k']:
+            t.hits += 1
+            if t.hits > MAX_HITS:
+                t.reason = 'hit_saturation'
+                t.clips.clear()
+                t.extents.clear()
+                t.spans.clear()
+                t.votes.clear()
+                continue
         read = h['q']  # Conservatively deduplicate the same name across libraries.
         good = 0 < h['mq'] < 255 and 100 * h['m'] >= 92 * h['k']
         if t.side:
@@ -429,8 +430,10 @@ def _align(library, fasta, targets, threads, minimap2_bin, vote, *, collect_line
                             tname = parts[5]
                             if tname not in targets:
                                 continue
+                            if '\ttp:A:' in line and '\ttp:A:P' not in line:
+                                continue
                             per_target[tname] += 1
-                            if per_target[tname] <= MAX_HITS + 1:
+                            if per_target[tname] <= max(MAX_HITS * 5, 100_000):
                                 collected.append(line)
                     else:
                         _consume(mapper.stdout, targets)

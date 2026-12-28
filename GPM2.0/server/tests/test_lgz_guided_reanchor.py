@@ -151,3 +151,16 @@ class RecoveryTests(unittest.TestCase):
         c, = f.build()
         self.assertEqual(c["guide_overlap"]["snp_votes"], [[7000, z[7000], ["Q", "ds"]]])
         self.assertEqual(f.replay(c), a + z + b)
+
+    def test_microsatellite_indel_in_long_guide_overlap_resolves_and_replays(self):
+        f = self.f
+        a, b = dna(4000, 81), dna(4000, 82)
+        left_part, right_part = dna(11000, 83), dna(11000, 84)
+        # 6-bp repeat-unit indel inside a microsatellite tract outside the 10 kb flanks (matching 07_mhaESC 82833b49).
+        x = left_part + "TCTTTCTTTC" + "CTTC" * 10 + right_part
+        z = left_part + "TCTTTCTTTCTTTC" + "CTTC" * 10 + right_part
+        f.locus(a + x, z + b)
+        f.pair("ds", a + z + b, len(a + z), len(a))
+        c, = f.build()
+        self.assertEqual(c["guide_overlap"]["retained_copy"], "right")
+        self.assertEqual(f.replay(c), a + z + b)
