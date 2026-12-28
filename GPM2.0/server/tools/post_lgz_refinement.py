@@ -113,7 +113,7 @@ def final_result_lines(tool, paths, provenance, *, fasta=None, project_delivery=
             *([] if project_delivery else [f"[APP DELIVERY] {tool}: {paths['delivery']}"])]
 
 
-def run(root, lock, request, *, max_parallel_tools=None):
+def run(root, lock, request, *, max_parallel_tools=None, accept_highcopy_fallback=False):
     from lgz_contract import validate_contract
     from lgz_core.contract.validation_pass import can_reuse_validation, refinement_channel
     root = Path(root).resolve()
@@ -176,6 +176,15 @@ def run(root, lock, request, *, max_parallel_tools=None):
     batch = batch_result["batch"]
     if not batch.get("baseline_inputs"):
         batch["baseline_inputs"] = baseline_seal(root)
+    if accept_highcopy_fallback:
+        from lgz_core.highcopy_fallback import publish_fallbacks
+        inputs = {tool: (targets(layout, tool)["final"] / "assembly.fa",
+                         batch_result["staged_results"][tool]["provenance"])
+                  for tool, row in batch["tools"].items() if row["status"] == "published"}
+        result = publish_fallbacks(layout, batch, inputs)
+        if result:
+            batch["highcopy_fallback"] = result
+            batch.pop("overview", None)  # Re-render before the completion receipt seals the overview.
     if not batch.get("overview"):
         batch["overview"] = render_overview(root, batch, batch_result["staged_results"])
         atomic_write_json(layout.path(f".runtime/refinement/batches/{batch['batch_id']}.json"), batch)
@@ -412,6 +421,8 @@ def arguments():
     parser.add_argument("--gap-tools", "-gt", "--gapfill-tools", dest="gapfill_tools", help="gap tools: CSV, all or none (default degap with reads)")
     parser.add_argument("--threads", type=int)
     parser.add_argument("--scratch-dir", type=Path, help="Shared reads cache location (or CGAT_REFINEMENT_SCRATCH); native evidence remains in the workspace")
+    parser.add_argument("--accept-highcopy-fallback", action="store_true",
+                        help="Write separate provisional FASTAs after gap tools (or from Q3 with --gap-tools none)")
     parser.add_argument("--keep-native-intermediates", action="store_true", help="Keep full DEGAP stages and skip post-delivery compaction")
     parser.add_argument("--defer-native-check", action="store_true", help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
@@ -474,7 +485,8 @@ def main():
                 raise ValueError("legacy workspaces require explicit numbered-layout migration")
             if not args.runner_owned:
                 code = run_child_group(
-                    [sys.executable, "-B", str(Path(__file__).resolve()), "--server-dir", str(root), "--runner-owned"],
+                    [sys.executable, "-B", str(Path(__file__).resolve()), "--server-dir", str(root), "--runner-owned",
+                     *(["--accept-highcopy-fallback"] if args.accept_highcopy_fallback else [])],
                     environment={**os.environ, **(telemetry.channel() if telemetry else {}), "GPM_REPORT_RUN_ID": run_id},
                 )
                 if WorkspaceLayout.detect(root).project_delivery:
@@ -500,7 +512,7 @@ def main():
                 return code
             for number in (signal.SIGINT, signal.SIGTERM):
                 previous[number] = signal.signal(number, lambda n, _frame: (_ for _ in ()).throw(Terminated(n)))
-            code = run(root, lock, request)
+            code = run(root, lock, request, accept_highcopy_fallback=args.accept_highcopy_fallback)
             return code
         finally:
             for number, handler in previous.items():

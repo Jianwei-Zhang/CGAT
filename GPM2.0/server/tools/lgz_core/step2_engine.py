@@ -596,7 +596,7 @@ def run_refill_alignment(
     round_name: str = "round1",
     max_fill_length: int = REFILL_MAX_LENGTH,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
-    raw_round1=None, candidate_sink=None, unchanged_round=False,
+    raw_round1=None, candidate_sink=None, unchanged_round=False, highcopy=None,
     working_paths=None, reads_assay: dict | None = None, reads_bundle=None, assay_cache=None,
     chromosome_sha256_cache: dict[tuple[str, int, int], str] | None = None,
 ) -> tuple[
@@ -658,14 +658,15 @@ def run_refill_alignment(
         for side, (name, start, stop) in query_slices[width][obj].items():
             yield side, name, seq[start:stop]
 
-    def score(width, selected, rows, bindings, queries, stats, *, overrides=None, ranges=None):
+    def score(width, selected, rows, bindings, queries, stats, *, overrides=None, ranges=None, highcopy_axes=None):
         built, _ = build_candidates(
             'step2', rows, selected, members_by_record, donor_records,
             max_fill_length=max_fill_length, rejection_table=rejection_table, defer_fills=True,
             refill_queries=queries, corrected_gap_ids=frozenset(corrected_gap_ids),
             candidate_sink=candidate_sink, paf_bindings=bindings, working_records=records,
             assignment_policy=assignment_policy, working_paths=working_paths, reads_assay=reads_assay,
-            flank_width=width, diagnostics=stats, flank_trim_overrides=overrides, pair_ranges=ranges)
+            flank_width=width, diagnostics=stats, flank_trim_overrides=overrides, pair_ranges=ranges,
+            highcopy_axes=highcopy_axes)
         candidates.extend(built)
         return built
 
@@ -698,8 +699,15 @@ def run_refill_alignment(
             execution_profile, chromosome_sha256_cache, None if suffix else raw_round1)
         stats = attempts[width] = {}
         ranges = pair_ranges[width] = {}
+        axes = {} if highcopy is not None else None
         rows = score(width, list(active.values()), paf_rows, bindings, dict(flank_records), stats,
-                     ranges=ranges if auto else None)
+                     ranges=ranges if auto else None, highcopy_axes=axes)
+        for obj, hits in (axes or {}).items():
+            gap = active[obj]
+            seq = records[gap['chr']]
+            a, b = gap['start0'], gap['end0']
+            highcopy[gap['origin']['object_id']].append((
+                seq[max(0, a-600):a], seq[b:b+600], stats[obj]['dense_array'], width, hits))
         demand.update(obj for obj, info in stats.items() if info.get('needs_flank_assay'))
         if not suffix:
             artifact_identities.update(bindings)
@@ -1760,6 +1768,7 @@ def run_step2(
             "reads_flank_trims": assay_trims(reads_assay),
         }
         assay_cache = {}
+        highcopy = defaultdict(list) if getattr(authorization.assignment_policy, "locality_active", False) else None
         first_spool = RefillSpool(temporary, donor_members, fragment_rows)
         guard = authorization.frame(corrected_paths, donor_set["donor_set_id"], "q1_corrected")
         corrected_gaps, refill_candidates, refill_artifacts, _ = run_refill_alignment(
@@ -1776,7 +1785,7 @@ def run_step2(
             threads,
             working_paths=corrected_paths, reads_assay=reads_assay,
             reads_bundle=reads_bundle, assay_cache=assay_cache,
-            candidate_sink=first_spool, round_name="round1", assignment_policy=authorization.assignment_policy,
+            candidate_sink=first_spool, highcopy=highcopy, round_name="round1", assignment_policy=authorization.assignment_policy,
             resolve_origins=lambda rows: attach_gap_origins(rows, gap_origins), corrected_origins=corrected_origins,
             loaded_donor_records=donor_records,
             rejection_table=rejection_table,
@@ -1899,7 +1908,7 @@ def run_step2(
             unchanged_round=not modified_between_rounds,
             working_paths=pre_round2_paths, reads_assay=reads_assay,
             reads_bundle=reads_bundle, assay_cache=assay_cache,
-            candidate_sink=second_spool, round_name="round2", assignment_policy=authorization.assignment_policy,
+            candidate_sink=second_spool, highcopy=highcopy, round_name="round2", assignment_policy=authorization.assignment_policy,
             resolve_origins=lambda rows: attach_gap_origins_from_paths(pre_round2_paths, rows, gaps),
             corrected_origins=corrected_origins,
             loaded_donor_records=donor_records,
@@ -2012,6 +2021,10 @@ def run_step2(
             q_output_temporary,
             [(chromosome, output_records[chromosome]) for chromosome in chromosome_order],
         )
+        from .highcopy_fallback import collect_highcopy_fallbacks, SIDECAR
+        atomic_write_json(temporary / SIDECAR, collect_highcopy_fallbacks(
+            highcopy, output_paths, output_records, members_by_record, donor_records,
+            authorization.assignment_policy, refill_max_length, q_output_sha256))
         refill_by_origin = dict(refill_by_origin_round1)
         for object_id, event in refill_by_origin_round2.items():
             if (

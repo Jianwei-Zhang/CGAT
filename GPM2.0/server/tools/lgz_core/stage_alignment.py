@@ -774,6 +774,20 @@ def _refill_competition(hits, observed, members):
     return _competition(hits, observed, datasets)
 
 
+def highcopy_refill_axes(lefts, rights, stats):
+    """Export only the linear axes, never the Cartesian rejection matrix."""
+    if not stats.get('refill_ambiguous_rival_locus'):
+        return None
+    if not stats['dense_array']:
+        upper = max(len(h['offsets']) for h in lefts) * max(len(h['offsets']) for h in rights) - 1
+        if upper <= REANCHOR_POLICY['max_copy_disambig_rivals']:
+            return None
+    keys = ('target', 'strand', 'trim', 'tstart', 'tend', 'identity', 'block_length',
+            'qlen', 'qstart', 'qend', 'rival')
+    return tuple([dict({k: h[k] for k in keys}, copies=len(h['offsets']))
+                  for h in hits if h['trim'] <= 100] for hits in (lefts, rights))
+
+
 def build_candidates(
     stage: str,
     paf_rows: list[dict[str, object]],
@@ -789,7 +803,7 @@ def build_candidates(
     candidate_sink=None, paf_bindings=None, working_records=None, assignment_policy=None,
     corrected_gap_ids: frozenset[str] = frozenset(),
     flank_trim_overrides: dict | None = None, reads_assay: dict | None = None,
-    working_paths=None, flank_width=FLANK_LENGTH, diagnostics=None, pair_ranges=None,
+    working_paths=None, flank_width=FLANK_LENGTH, diagnostics=None, pair_ranges=None, highcopy_axes=None,
 ) -> tuple[list[dict[str, object]], RejectionTable]:
     """Keep legacy encounter order without allocating a dictionary per rejected pair.
 
@@ -1041,6 +1055,10 @@ def build_candidates(
                 table.count += evidence.write(out, prefix + f"{left['line_number']}\t".encode("ascii"), overrides)
             if pair_ranges is not None:
                 pair_ranges[object_id] = (pair_start, out.tell(), table.count-count_before, single_stats)
+            if highcopy_axes is not None and refill_queries is not None:
+                axes = highcopy_refill_axes(lefts, rights, stats)
+                if axes and all(axes):
+                    highcopy_axes[object_id] = axes
     return candidates, table
 
 
