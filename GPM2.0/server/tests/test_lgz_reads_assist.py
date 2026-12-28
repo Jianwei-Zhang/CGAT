@@ -1,8 +1,9 @@
-"""Only short synthetic windows, injected PAF and mocked pipes; no aligner or workspace reads."""
+"""Only short synthetic windows, injected PAF and simulated libraries; no workspace reads."""
 import io
 import json
 from pathlib import Path
 import random
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -172,6 +173,8 @@ class StreamTests(unittest.TestCase):
                 return self.process(io.BytesIO(b'fake'))
             panel = Path(cmd[-2])
             panels.append(panel)
+            self.assertEqual(cmd[3:7], ['-n', '5', '-m', '300'])
+            self.assertEqual(cmd[cmd.index('-K') + 1], '100M')
             self.assertIn('--secondary=no', cmd)
             self.assertIn('-c', cmd)
             self.assertEqual(cmd[-1], '-')
@@ -190,6 +193,29 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(panels[0], panels[1])
         self.assertFalse(panels[0].exists())
         self.assertEqual(out['splice_support']['p']['min_span'], 3)
+
+    def test_ont_fallback_requires_unresolved_probe_or_complete_flank_miss(self):
+        self.configure({'hifi': ['a.fa'], 'ont': ['b.fa']})
+        for flank, splice, terminal, expected in ((1, 3, 3, 1), (0, 3, 3, 2), (1, 2, 3, 2), (1, 3, 2, 2)):
+            with self.subTest(flank=flank, splice=splice, terminal=terminal):
+                def batch(libs, fasta, active, *args):
+                    if libs[0]['preset'] == 'map-hifi':
+                        for name, n in [('flank:g:L', flank), ('splice:p', splice), ('terminal:t', terminal)]:
+                            assay._consume((hit(i, name) for i in range(n)), active)
+                with patch.object(assay, '_run_library_batch', side_effect=batch) as stream:
+                    assay.run_lgz_reads_assay(self.root, gap_flanks=[dict(object_id='g', L=dna(6000), R=dna(6000, 7))],
+                        splice_probes=[dict(probe_id='p', sequence=dna(6000, 9), left_seam=2000, right_seam=4000)],
+                        terminal_probes=[dict(probe_id='t', sequence=dna(6000, 11), seam=3000)])
+                self.assertEqual(stream.call_count, expected)
+
+    @unittest.skipUnless(shutil.which('minimap2'), 'synthetic minimap2 test')
+    def test_real_mapper_preserves_minimum_anchors(self):
+        self.configure({'hifi': ['a.fa']})
+        seq = dna(6000, 19)
+        (self.root / 'a.fa').write_text(''.join(f'>r{i}\n{seq[1500:4500]}\n' for i in range(3)))
+        result = assay.run_lgz_reads_assay(self.root, work_dir=self.root,
+            splice_probes=[dict(probe_id='p', sequence=seq, left_seam=3000, right_seam=3000)])
+        self.assertEqual(result['splice_support']['p']['min_span'], 3)
 
     def test_panel_overflow_fails_before_reading(self):
         self.configure({'ont': ['a.fa']})

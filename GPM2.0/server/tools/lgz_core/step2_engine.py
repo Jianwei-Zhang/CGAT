@@ -44,6 +44,8 @@ from .repair_structural import (
     promote_direct_source_overlap_merges,
 )
 from .lgz_reads_assist import (
+    ANCHOR as READS_ANCHOR,
+    MAX_PANEL_BP,
     SCHEMA as READS_ASSAY_SCHEMA,
     WINDOW as READS_ASSAY_WINDOW,
     has_raw_reads,
@@ -52,133 +54,132 @@ from .lgz_reads_assist import (
 )
 
 
-def _auto_step2_flank_assay(
-    server_dir: Path,
-    temporary: Path,
-    chromosome_order: list[str],
-    records: dict[str, str],
-    q_version: str,
-    minimap: dict[str, str] | str,
-    threads: int,
-) -> dict | None:
-    if not has_raw_reads(server_dir):
+def _splice_probe(row, gap, working_records, donor_records):
+    seq = working_records[gap["chr"]]
+    left = max(0, gap["start0"] - row["trim_left"])
+    right = min(len(seq), gap["end0"] + row["trim_right"])
+    arm_l = seq[max(0, left - READS_ASSAY_WINDOW):left]
+    arm_r = seq[right:right + READS_ASSAY_WINDOW]
+    if min(len(arm_l), len(arm_r)) < READS_ANCHOR:
         return None
-    flank_records, gaps, query_map = build_flanks(q_version, chromosome_order, records)
-    by_gap: dict[str, dict[str, str]] = {}
-    for qname, seq in flank_records:
-        gap, side = query_map[qname]
-        by_gap.setdefault(str(gap["object_id"]), {"object_id": str(gap["object_id"])})[side] = seq
-    gap_flanks = [row for row in by_gap.values() if "L" in row or "R" in row]
-    if not gap_flanks:
+    if row.get("_fill_slice"):
+        target, start, end, strand = row["_fill_slice"]
+        fill = donor_records[target][start:end]
+        if strand == "-":
+            fill = reverse_complement(fill)
+    else:
+        fill = row.get("fill_sequence", "")
+    if not fill:
         return None
-    # Bound total panel safely below MAX_PANEL_BP (5 Mb; 20 kb per gap -> <= 240 gaps).
-    if len(gap_flanks) > 240:
-        gap_flanks = gap_flanks[:240]
-    minimap_bin = minimap["resolved"] if isinstance(minimap, dict) else str(minimap)
-    try:
-        assay = run_lgz_reads_assay(
-            server_dir,
-            gap_flanks=gap_flanks,
-            threads=max(1, execution_threads(threads)),
-            work_dir=temporary / "reads_assist",
-            minimap2_bin=minimap_bin,
-        )
-    except Exception as exc:
-        print(f"LGZ step2 reads_assist flank assay skipped ({exc})", flush=True)
-        return None
-    trimmed = sum(1 for v in assay.get("flank_trims", {}).values() if v.get("L") or v.get("R"))
-    print(f"LGZ step2 reads_assist flank assay: gaps={len(gap_flanks)}, trimmed={trimmed}", flush=True)
-    return assay
+    return dict(probe_id=row["candidate_id"], sequence=arm_l + fill + arm_r,
+                left_seam=len(arm_l), right_seam=len(arm_l) + len(fill))
 
 
-def _resolve_same_axis_with_reads(
-    server_dir: Path,
-    temporary: Path,
-    spool: RefillSpool,
-    gaps: list[dict[str, object]],
-    working_records: dict[str, str],
-    donor_records: dict[str, str],
-    policy,
-    minimap: dict[str, str] | str,
-    threads: int,
-    reads_bundle: dict,
-    *,
-    injected_assay: dict | None = None,
-) -> None:
-    pending = list(spool.same_axis_pending)
-    if not pending or policy is None:
-        return
-    gap_by_id = {str(g["object_id"]): g for g in gaps}
-    probes = []
-    probe_rows = []
-    if injected_assay and injected_assay.get("reads_present") is True and injected_assay.get("splice_support"):
-        assay = injected_assay
-    elif has_raw_reads(server_dir):
-        for row in pending:
-            gap = gap_by_id.get(str(row["object_id"]))
-            if gap is None:
+def _assay_refill_demand(server_dir, temporary, spool, objects, flanks, records, donor_records,
+                          minimap, threads, bundle, cache):
+    """One panel per round. Rebind previously measured (including negative) results
+    only to the same Q1 locus and identical physical targets, not round-specific IDs.
+    """
+    gap_panel, probes = [], []
+    budget = MAX_PANEL_BP
+    requested = {}
+
+    def locus(obj):
+        gap = objects[obj]
+        origin = gap.get("origin", {})
+        return (gap["chr"], origin.get("object_id", gap["start0"]), tuple(origin.get("coalesced_object_ids", ())))
+
+    for obj, flank in flanks.items():
+        key = ("flank_trims", locus(obj), sha256_ascii(flank["L"]), sha256_ascii(flank["R"]))
+        cost = len(flank["L"]) + len(flank["R"])
+        if key not in cache:
+            if cost > budget or len(gap_panel) >= 240:
                 continue
-            chrom = str(gap["chr"])
-            wseq = working_records.get(chrom, "")
-            l_end = max(0, int(gap["start0"]) - int(row["trim_left"]))
-            r_start = min(len(wseq), int(gap["end0"]) + int(row["trim_right"]))
-            left_arm = wseq[max(0, l_end - READS_ASSAY_WINDOW):l_end]
-            right_arm = wseq[r_start:min(len(wseq), r_start + READS_ASSAY_WINDOW)]
-            if len(left_arm) < 1500 or len(right_arm) < 1500:
+            budget -= cost
+            gap_panel.append(flank)
+        requested["flank_trims", obj] = key
+    # Do not transfer one candidate's result to a second, duplicate target
+    # in the same panel. Match repeated physical targets in encounter order.
+    occurrences = defaultdict(int)
+    for row in chain(spool.same_axis_pending, spool.conditional_splices):
+        obj = row["object_id"]
+        probe = _splice_probe(row, objects[obj], records, donor_records)
+        if not probe:
+            continue
+        key = ("splice_support", locus(obj), row["member_id"], row["source_start"], row["source_end"],
+               row["orientation"], row["trim_left"], row["trim_right"],
+               probe["left_seam"], probe["right_seam"], sha256_ascii(probe["sequence"]))
+        occurrences[key] += 1
+        key = (*key, occurrences[key])
+        if key not in cache:
+            cost = min(len(probe["sequence"]), 4 * READS_ASSAY_WINDOW)
+            if cost > budget or len(probes) >= 100:
                 continue
-            fill_slice = row.get("_fill_slice")
-            if fill_slice:
-                tname, s0, e0, strand = fill_slice
-                raw_fill = donor_records[tname][s0:e0]
-                fill_seq = raw_fill if strand == "+" else reverse_complement(raw_fill)
-            else:
-                fill_seq = str(row.get("fill_sequence", ""))
-            if not fill_seq:
-                continue
-            probes.append({
-                "probe_id": str(row["candidate_id"]),
-                "sequence": left_arm + fill_seq + right_arm,
-                "left_seam": len(left_arm),
-                "right_seam": len(left_arm) + len(fill_seq),
-            })
-            probe_rows.append(row)
-        if not probes:
-            return
-        # Cap panel at 100 probes (<= 4 Mb across two 20 kb seam windows each).
-        if len(probes) > 100:
-            probes = probes[:100]
-            probe_rows = probe_rows[:100]
-        minimap_bin = minimap["resolved"] if isinstance(minimap, dict) else str(minimap)
+            probes.append(probe)
+            budget -= cost
+        requested["splice_support", probe["probe_id"]] = key
+    if gap_panel or probes:
         try:
             assay = run_lgz_reads_assay(
-                server_dir,
-                splice_probes=probes,
-                threads=max(1, execution_threads(threads)),
-                work_dir=temporary / "reads_assist",
-                minimap2_bin=minimap_bin,
+                server_dir, gap_flanks=gap_panel, splice_probes=probes,
+                threads=max(1, execution_threads(threads)), work_dir=temporary / "reads_assist",
+                minimap2_bin=minimap["resolved"] if isinstance(minimap, dict) else str(minimap),
             )
         except Exception as exc:
-            print(f"LGZ step2 reads_assist splice assay skipped ({exc})", flush=True)
-            return
-    else:
+            print(f"LGZ step2 reads_assist skipped ({exc})", flush=True)
+        else:
+            if assay.get("schema") == READS_ASSAY_SCHEMA and assay.get("reads_present") is True:
+                bundle["reads_present"] = True
+                for (kind, identifier), key in requested.items():
+                    if key not in cache:
+                        cache[key] = assay.get(kind, {}).get(identifier)
+                print(f"LGZ step2 reads_assist: gaps={len(gap_panel)}, probes={len(probes)}", flush=True)
+    for (kind, identifier), key in requested.items():
+        if cache.get(key) is not None:
+            bundle[kind][identifier] = cache[key]
+    bundle["reads_flank_trims"] = assay_trims(bundle)
+
+
+def _promote_same_axis(spool, policy, assay, attempts):
+    if not spool.same_axis_pending or not policy or not assay or not assay.get("splice_support"):
         return
-    if assay.get("reads_present") is True:
-        reads_bundle["reads_present"] = True
-    reads_bundle.setdefault("splice_support", {}).update(assay.get("splice_support", {}))
-    prev_assay = getattr(policy, "reads_assay", None)
-    policy.reads_assay = reads_bundle
-    promoted = 0
+    previous = getattr(policy, "reads_assay", None)
+    policy.reads_assay = assay
     try:
-        for row in (probe_rows if probe_rows else pending):
-            row["outcome"] = "candidate"
-            row["reason"] = "passed_refill_flank_pair"
+        for row in spool.same_axis_pending:
+            if row["candidate_id"] not in assay["splice_support"]:
+                continue
+            row.update(outcome="candidate", reason="passed_refill_flank_pair")
             policy.annotate([row], "addition")
             if row.get("outcome") == "candidate":
-                promoted += 1
                 spool.promote(row)
+                attempts[row.get('flank_width', PATCH_FLANK)][row['object_id']]['status'] = 'eligible'
     finally:
-        policy.reads_assay = prev_assay
-    print(f"LGZ step2 reads_assist same-axis splice assay: probed={len(probes) or len(pending)}, promoted={promoted}", flush=True)
+        policy.reads_assay = previous
+
+
+def _remove_pair_blocks(table, blocks):
+    """Discard superseded pair records, not single-hit rejections or other gaps.
+
+    Each block is a complete compact PairIndex (or plain TSV) segment. Move the
+    remaining bytes forward in bounded chunks before appending replacement blocks.
+    """
+    with table.open("r+b") as stream:
+        end = stream.seek(0, 2)
+        src = dst = blocks[0][0]
+        for start, stop, count, _ in [*blocks, (end, end, 0, None)]:
+            while src < start:
+                stream.seek(src)
+                data = stream.read(min(1 << 20, start - src))
+                if not data:
+                    raise OSError("truncated refill rejection table")
+                stream.seek(dst)
+                stream.write(data)
+                dst += len(data)
+                src += len(data)
+            src = stop
+            table.count -= count
+        stream.truncate(dst)
 
 
 MIN_ISOLATED_MICRO_FRAGMENT_BP = 1000
@@ -596,7 +597,7 @@ def run_refill_alignment(
     max_fill_length: int = REFILL_MAX_LENGTH,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
     raw_round1=None, candidate_sink=None, unchanged_round=False,
-    working_paths=None, reads_assay: dict | None = None,
+    working_paths=None, reads_assay: dict | None = None, reads_bundle=None, assay_cache=None,
     chromosome_sha256_cache: dict[tuple[str, int, int], str] | None = None,
 ) -> tuple[
     list[dict[str, object]],
@@ -646,6 +647,28 @@ def run_refill_alignment(
     objects = {g['object_id']: g for g in gaps}
     pending = set(objects)
     attempts, candidates, artifact_identities = {}, [], {}
+    auto = (candidate_sink is not None and reads_bundle is not None and reads_assay is None
+            and has_raw_reads(server_dir))
+    pair_ranges, query_slices, demand = {}, {}, set()
+
+    def flank_sequences(width, obj):
+        # Retrieve only these two original queries, even for source-bounded
+        # wide anchors. Do not rescan chromosome N-runs or retain every FASTA.
+        seq = records[objects[obj]['chr']]
+        for side, (name, start, stop) in query_slices[width][obj].items():
+            yield side, name, seq[start:stop]
+
+    def score(width, selected, rows, bindings, queries, stats, *, overrides=None, ranges=None):
+        built, _ = build_candidates(
+            'step2', rows, selected, members_by_record, donor_records,
+            max_fill_length=max_fill_length, rejection_table=rejection_table, defer_fills=True,
+            refill_queries=queries, corrected_gap_ids=frozenset(corrected_gap_ids),
+            candidate_sink=candidate_sink, paf_bindings=bindings, working_records=records,
+            assignment_policy=assignment_policy, working_paths=working_paths, reads_assay=reads_assay,
+            flank_width=width, diagnostics=stats, flank_trim_overrides=overrides, pair_ranges=ranges)
+        candidates.extend(built)
+        return built
+
     for width in (PATCH_FLANK, *REANCHOR_POLICY['flank_bp']):
         suffix = '' if width == PATCH_FLANK else f'/wide_{width}'
         if suffix:
@@ -657,8 +680,16 @@ def run_refill_alignment(
                 break
             # Preserve the base round's origins, flush policy and object IDs.
             query_map = {n: (objects[g['object_id']], side) for n, (g, side) in query_map.items()}
-            if candidate_sink is not None:
+        if auto:
+            slices = query_slices[width] = defaultdict(dict)
+            for name, seq in flank_records:
+                gap, side = query_map[name]
+                start = gap['start0'] - len(seq) if side == 'L' else gap['end0']
+                slices[gap['object_id']][side] = (name, start, start + len(seq))
+        if candidate_sink is not None:
+            if suffix and not auto:
                 candidate_sink.clear_hits()
+            candidate_sink.width = width
         active = {g['object_id']: g for g, _ in query_map.values()}
         paf_rows, bindings = _map_refill_pass(
             server_dir, temporary / 'refill' / (round_name+suffix), artifact_relpath, round_name,
@@ -666,14 +697,10 @@ def run_refill_alignment(
             donor_set, minimap, threads, flank_records, query_map, target_lengths, max_fill_length,
             execution_profile, chromosome_sha256_cache, None if suffix else raw_round1)
         stats = attempts[width] = {}
-        rows, _ = build_candidates(
-            'step2', paf_rows, list(active.values()), members_by_record, donor_records,
-            max_fill_length=max_fill_length, rejection_table=rejection_table, defer_fills=True,
-            refill_queries=dict(flank_records), corrected_gap_ids=frozenset(corrected_gap_ids),
-            candidate_sink=candidate_sink, paf_bindings=bindings, working_records=records,
-            assignment_policy=assignment_policy, working_paths=working_paths, reads_assay=reads_assay,
-            flank_width=width, diagnostics=stats)
-        candidates.extend(rows)
+        ranges = pair_ranges[width] = {}
+        rows = score(width, list(active.values()), paf_rows, bindings, dict(flank_records), stats,
+                     ranges=ranges if auto else None)
+        demand.update(obj for obj, info in stats.items() if info.get('needs_flank_assay'))
         if not suffix:
             artifact_identities.update(bindings)
         else:
@@ -684,6 +711,49 @@ def run_refill_alignment(
         pending = {obj for obj in active if obj not in eligible and not stats[obj].get('dense_array')}
         for obj, info in stats.items():
             info['status'] = ('eligible' if obj in eligible else 'rejected' if info['candidates'] else 'no_span')
+    if auto and (demand or candidate_sink.same_axis_pending):
+        flanks = {}
+        for obj in objects:
+            if obj in demand:
+                arms = {side: seq for side, _, seq in flank_sequences(PATCH_FLANK, obj)}
+                flanks[obj] = dict(object_id=obj, **arms)
+        _assay_refill_demand(server_dir, temporary, candidate_sink, objects, flanks, records,
+                             donor_records, minimap, threads, reads_bundle, assay_cache if assay_cache is not None else {})
+        overrides = reads_bundle["reads_flank_trims"]
+        affected = demand.intersection(overrides)
+        if affected:
+            # The spool contains both CIGAR-validated hits and all competitors
+            # for each width. Replay only the pair phase, retaining original PAF
+            # line numbers, single-hit rejects, and the first eligible width rule.
+            blocks = [block for ranges in pair_ranges.values() for obj, block in ranges.items() if obj in affected]
+            _remove_pair_blocks(rejection_table, blocks)
+            candidate_sink.reset_pairs(affected)
+            eligible = set()
+            for width, ranges in pair_ranges.items():
+                stats = attempts[width]
+                selected = []
+                for obj in ranges:
+                    if obj not in affected:
+                        continue
+                    if obj in eligible:
+                        stats[obj]['status'] = 'superseded_by_narrower_anchor'
+                        continue
+                    stats[obj] = ranges[obj][3]
+                    selected.append(objects[obj])
+                if not selected:
+                    continue
+                queries = {name: seq for g in selected for _, name, seq in flank_sequences(width, g['object_id'])}
+                bindings = {g['chr']: artifact_identities[g['chr'] if width == PATCH_FLANK else (g['chr'], width)]
+                            for g in selected}
+                candidate_sink.width = width
+                score(width, selected, (), bindings, queries, stats, overrides=overrides)
+                eligible = candidate_sink.eligible_objects()
+                for gap in selected:
+                    obj = gap['object_id']
+                    stats[obj]['status'] = ('eligible' if obj in eligible else 'rejected'
+                                            if stats[obj]['candidates'] else 'no_span')
+    if candidate_sink is not None:
+        _promote_same_axis(candidate_sink, assignment_policy, reads_bundle if auto else reads_assay, attempts)
     atomic_write_json(round_dir / 'anchor_attempts.json', {str(k): v for k,v in attempts.items()})
     for candidate in candidates:
         _initialize_refill(candidate, round_name, flush_only)
@@ -1689,16 +1759,7 @@ def run_step2(
             "splice_support": dict(reads_assay.get("splice_support", {})) if isinstance(reads_assay, dict) else {},
             "reads_flank_trims": assay_trims(reads_assay),
         }
-        active_reads_assay = reads_assay
-        if active_reads_assay is None and has_raw_reads(server_dir):
-            auto_r1 = _auto_step2_flank_assay(
-                server_dir, temporary, chromosome_order, corrected_records, "q1_corrected_round1", minimap, threads
-            )
-            if auto_r1:
-                active_reads_assay = auto_r1
-                reads_bundle["reads_present"] = True
-                reads_bundle["flank_trims"].update(auto_r1.get("flank_trims", {}))
-                reads_bundle["reads_flank_trims"].update(assay_trims(auto_r1))
+        assay_cache = {}
         first_spool = RefillSpool(temporary, donor_members, fragment_rows)
         guard = authorization.frame(corrected_paths, donor_set["donor_set_id"], "q1_corrected")
         corrected_gaps, refill_candidates, refill_artifacts, _ = run_refill_alignment(
@@ -1713,7 +1774,8 @@ def run_step2(
             donor_members,
             minimap,
             threads,
-            working_paths=corrected_paths, reads_assay=active_reads_assay,
+            working_paths=corrected_paths, reads_assay=reads_assay,
+            reads_bundle=reads_bundle, assay_cache=assay_cache,
             candidate_sink=first_spool, round_name="round1", assignment_policy=authorization.assignment_policy,
             resolve_origins=lambda rows: attach_gap_origins(rows, gap_origins), corrected_origins=corrected_origins,
             loaded_donor_records=donor_records,
@@ -1721,10 +1783,6 @@ def run_step2(
             max_fill_length=refill_max_length,
             execution_profile=execution_profile,
             chromosome_sha256_cache=chromosome_sha256_cache, raw_round1=raw_round1,
-        )
-        _resolve_same_axis_with_reads(
-            server_dir, temporary, first_spool, corrected_gaps, corrected_records, donor_records,
-            authorization.assignment_policy, minimap, threads, reads_bundle, injected_assay=reads_assay,
         )
         annotate_gap_path_origins(corrected_paths, corrected_gaps)
         refill_candidates, refill_evidence = _compact_round(
@@ -1819,17 +1877,6 @@ def run_step2(
                 chromosome_sha256_cache[(chromosome, id(new_seq), len(new_seq))] = (
                     chromosome_sha256_cache[old_key]
                 )
-        round2_reads_assay = reads_assay
-        if round2_reads_assay is None and modified_between_rounds and has_raw_reads(server_dir):
-            auto_r2 = _auto_step2_flank_assay(
-                server_dir, temporary, sorted(modified_between_rounds), pre_round2_records,
-                "q1_corrected_round2", minimap, threads,
-            )
-            if auto_r2:
-                round2_reads_assay = auto_r2
-                reads_bundle["reads_present"] = True
-                reads_bundle["flank_trims"].update(auto_r2.get("flank_trims", {}))
-                reads_bundle["reads_flank_trims"].update(assay_trims(auto_r2))
         second_spool = RefillSpool(temporary, donor_members, fragment_rows)
         guard = authorization.frame(pre_round2_paths, donor_set["donor_set_id"], "q1_corrected_filtered")
         (
@@ -1850,7 +1897,8 @@ def run_step2(
             minimap,
             threads,
             unchanged_round=not modified_between_rounds,
-            working_paths=pre_round2_paths, reads_assay=round2_reads_assay,
+            working_paths=pre_round2_paths, reads_assay=reads_assay,
+            reads_bundle=reads_bundle, assay_cache=assay_cache,
             candidate_sink=second_spool, round_name="round2", assignment_policy=authorization.assignment_policy,
             resolve_origins=lambda rows: attach_gap_origins_from_paths(pre_round2_paths, rows, gaps),
             corrected_origins=corrected_origins,
@@ -1859,10 +1907,6 @@ def run_step2(
             max_fill_length=refill_max_length,
             execution_profile=execution_profile,
             chromosome_sha256_cache=chromosome_sha256_cache, raw_round1=raw_round1,
-        )
-        _resolve_same_axis_with_reads(
-            server_dir, temporary, second_spool, round2_gaps, pre_round2_records, donor_records,
-            authorization.assignment_policy, minimap, threads, reads_bundle, injected_assay=reads_assay,
         )
         round2_candidates, round2_evidence = _compact_round(
             second_spool, round2_gaps, guard, rejection_table, temporary, "round2", run_id,
@@ -2768,8 +2812,8 @@ class RefillSpool:
             PRAGMA temp_store=MEMORY;
             PRAGMA journal_mode=OFF;
             PRAGMA synchronous=OFF;
-            CREATE TABLE hits(obj,side,data);
-            CREATE INDEX hits_by_gap ON hits(obj,side);
+            CREATE TABLE hits(width,obj,side,data);
+            CREATE INDEX hits_by_gap ON hits(width,obj,side);
             CREATE TABLE pairs(obj, cid, eligible, overlap, tier, distance, clipped, identity_score, span, mq, data);
             CREATE UNIQUE INDEX encounter ON pairs(obj,cid);
             CREATE INDEX ranked ON pairs(obj,eligible,overlap,tier,distance,clipped,identity_score,span,mq,cid);
@@ -2786,6 +2830,8 @@ class RefillSpool:
         self.counts = defaultdict(int)
         self.ambiguous = set()
         self.same_axis_pending = []
+        self.conditional_splices = []
+        self.width = PATCH_FLANK
 
     def prepare(self, gaps, flush_only, name, policy, table):
         self.flush_only, self.name, self.policy, self.table = flush_only, name, policy, table
@@ -2798,16 +2844,24 @@ class RefillSpool:
     def clear_hits(self):
         self.db.execute('DELETE FROM hits')
 
+    def reset_pairs(self, objects):
+        self.same_axis_pending = [r for r in self.same_axis_pending if r['object_id'] not in objects]
+        for obj in objects:
+            self.db.execute('DELETE FROM pairs WHERE obj=?', (obj,))
+            self.counts[obj] = 0
+
     def eligible_objects(self):
         return {obj for obj, in self.db.execute('SELECT DISTINCT obj FROM pairs WHERE eligible=1')}
 
     def add_hit(self, row):
-        self.db.execute('INSERT INTO hits VALUES(?,?,?)', (row['object_id'], row['side'], canonical_json(row)))
+        self.db.execute('INSERT INTO hits VALUES(?,?,?,?)', (self.width, row['object_id'], row['side'], canonical_json(row)))
 
     def get(self, key, default):
-        return [json.loads(data) for data, in self.db.execute('SELECT data FROM hits WHERE obj=? AND side=? ORDER BY rowid', key)]
+        rows = self.db.execute('SELECT data FROM hits WHERE width=? AND obj=? AND side=? ORDER BY rowid',
+                               (self.width, *key))
+        return [json.loads(data) for data, in rows]
 
-    def add(self, row):
+    def add(self, row, *, probe_only=False):
         from bisect import bisect_left
         _initialize_refill(row, self.name, self.flush_only)
         if self.policy:
@@ -2823,7 +2877,10 @@ class RefillSpool:
         if self.policy:
             self.policy.annotate([row], 'addition')
         if row.get('outcome') == 'rejected' and row.get('reason') == 'same_axis_overlap_without_proof':
-            self.same_axis_pending.append(dict(row))
+            pending = self.conditional_splices if probe_only else self.same_axis_pending
+            pending.append(dict(row))
+        if probe_only:
+            return  # Never enter arbitration or promotion without the verified trim.
         if not row.get('assignment_anchor_proof'):
             row.pop('anchor_lines', None)
         self.counts[obj] += 1

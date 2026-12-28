@@ -377,7 +377,7 @@ def _trim(t, terminal, other):
 
 def _align(library, fasta, targets, threads, minimap2_bin, vote, *, collect_lines=False):
     path = library['path']
-    command = [minimap2_bin, '-x', library['preset'], '--secondary=no', '-c', '-K', '100M',
+    command = [minimap2_bin, '-x', library['preset'], '-n', '5', '-m', '300', '--secondary=no', '-c', '-K', '100M',
                '-t', str(threads)]
     if vote:
         command.append('--cs=short')
@@ -427,7 +427,7 @@ def _align(library, fasta, targets, threads, minimap2_bin, vote, *, collect_line
 
 
 def _needs_more_reads(active, groups, gap_flanks, splice_probes, terminal_probes):
-    """Return True if any non-blocked target still lacks resolution after HiFi."""
+    """Escalate unresolved probes or a complete miss of the active flank panel."""
     for row in splice_probes:
         sites = groups['splice', row['probe_id']]
         if any(t.reason for t in sites.values()):
@@ -438,13 +438,8 @@ def _needs_more_reads(active, groups, gap_flanks, splice_probes, terminal_probes
         t = groups['terminal', row['probe_id']]['T']
         if not t.reason and len(t.spans['T']) < MIN_SPANS:
             return True
-    for row in gap_flanks:
-        oid = row['object_id']
-        for side in ('L', 'R'):
-            t = active.get(f'flank:{oid}:{side}')
-            if t is not None and not t.reason and not t.clips and not t.extents:
-                return True
-    return False
+    flanks = [t for t in active.values() if t.side and not t.reason]
+    return bool(flanks) and not any(t.clips or t.extents for t in flanks)
 
 
 def _run_library_batch(batch, fasta, active, threads, minimap2_bin, vote):

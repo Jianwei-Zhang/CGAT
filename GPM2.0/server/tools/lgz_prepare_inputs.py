@@ -48,6 +48,7 @@ try:
     from lgz_core.q0_chimera_assay import (
         AssayConfig,
         analyze_workspace_pafs,
+        cached_qc_read_hashes,
         discover_hifi_reads,
         discover_ont_reads,
         generate_q0_breakpoints_certificate,
@@ -63,6 +64,7 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
     from .lgz_core.q0_chimera_assay import (
         AssayConfig,
         analyze_workspace_pafs,
+        cached_qc_read_hashes,
         discover_hifi_reads,
         discover_ont_reads,
         generate_q0_breakpoints_certificate,
@@ -1233,7 +1235,10 @@ def _prepare(args: argparse.Namespace, workers) -> None:
     input_identity = []
     input_stamps = {}
     hash_workers = min(max(1, execution_threads(args.threads)), 8)
-    input_sha256 = _hash_unique_paths(input_files, max_workers=hash_workers)
+    assay_cache = metadata_dir / "_cached_read_breakpoints_cert.json"
+    cached_reads = (cached_qc_read_hashes(assay_cache, reads)
+                    if not published and cert_path is None and not no_auto_breakpoints else {})
+    input_sha256 = _hash_unique_paths(input_files, max_workers=hash_workers, precomputed=cached_reads)
     for path in input_files:
         resolved_path = path.resolve()
         label = path.relative_to(server_dir).as_posix() if path.is_relative_to(server_dir) else str(path)
@@ -1317,6 +1322,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
                     ont_reads=ont_reads,
                     seam_panel=planned_seams if planned_seams else None,
                     precomputed_stage12=stage12_plan,
+                    cache_path=assay_cache,
                 )
             except (Q0EvidenceError, OSError, ValueError) as exc:
                 print(f"LGZ prepare phase: auto HiFi chimera assay skipped: {exc}", flush=True)

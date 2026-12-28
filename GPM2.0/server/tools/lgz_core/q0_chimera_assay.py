@@ -5336,6 +5336,56 @@ def analyze_workspace_pafs(
     }
 
 
+def _read_stamp(path: Path) -> list:
+    path = Path(path).resolve(strict=True)
+    st = path.stat()
+    return [str(path), st.st_size, st.st_mtime_ns]
+
+
+def _assay_cache(path: Path) -> dict:
+    """An unbound legacy certificate is not evidence of unchanged libraries."""
+    try:
+        entry = json.loads(path.read_bytes())
+        checksum = entry.pop("sha256")
+        if (entry["schema"] == "lgz_auto_breakpoints_cache_v1"
+                and isinstance(entry["certificate"], dict) and isinstance(entry["report"], dict)
+                and isinstance(entry["qc_reads"], dict)
+                and sha256_bytes(canonical_json(entry).encode()) == checksum):
+            return entry
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return {}
+
+
+def cached_qc_read_hashes(path: Path, reads: Sequence[Path]) -> dict[Path, str]:
+    # Explicit --reads are also hashed for QC before automatic assay discovery.
+    # Reuse only full, independently computed input digests, never a fast identity.
+    if not reads or strict_verify():
+        return {}
+    known = _assay_cache(path).get("qc_reads", {})
+    result = {}
+    for read in reads:
+        stamp = _read_stamp(read)
+        item = known.get(stamp[0])
+        if (isinstance(item, dict) and item.get("stamp") == stamp and isinstance(item.get("digest"), str)
+                and re.fullmatch(r"[a-f0-9]{64}", item["digest"])):
+            result[read] = item["digest"]
+    return result
+
+
+def _store_assay_cache(path, binding, cert, report, stamps, library_hashes):
+    from .stage_io import atomic_write_json
+    qc_reads = {stamp[0]: dict(stamp=stamp, digest=library_hashes[Path(stamp[0])])
+                for stamp in stamps if library_hashes and Path(stamp[0]) in library_hashes}
+    entry = dict(schema="lgz_auto_breakpoints_cache_v1", binding=binding, certificate=cert,
+                 report=report, qc_reads=qc_reads)
+    entry["sha256"] = sha256_bytes(canonical_json(entry).encode())
+    try:
+        atomic_write_json(path, entry)
+    except OSError as exc:
+        print(f"LGZ prepare: could not cache chimera assay: {exc}", flush=True)
+
+
 def generate_q0_breakpoints_certificate(
     server_dir: Path,
     read_libraries: Sequence[Path],
@@ -5364,6 +5414,7 @@ def generate_q0_breakpoints_certificate(
     ont_reads: Sequence[Path] = (),
     seam_panel: Mapping[str, Sequence[str]] | None = None,
     precomputed_stage12: Mapping[str, object] | None = None,
+    cache_path: Path | None = None,
 ) -> tuple[dict[str, object] | None, dict[str, object]]:
     """Run Stages 1-3 end-to-end and return ``(certificate_doc_or_None, report_dict)``.
 
@@ -5452,6 +5503,35 @@ def generate_q0_breakpoints_certificate(
     resolved_mm2 = resolve_minimap2(server_dir, explicit=minimap2_bin, paf_paths=pafs)
     if (selected or has_seams) and not resolved_mm2:
         raise Q0EvidenceError("minimap2 executable not found")
+
+    cache_enabled = cache_path is not None and not strict_verify() and bool(selected)
+    if cache_enabled:
+        libraries = [*read_libraries, *ont_reads]
+        stamps = [_read_stamp(p) for p in libraries]
+        binding = sha256_bytes(canonical_json(dict(
+            reference=ref_hash, fasta=fa_hashes, paf=p_hashes,
+            references=sorted(stage12["primary_references"]), methods=stage12["dataset_methods"],
+            proposals=[asdict(a) for a in selected], seams=seam_panel,
+            chimera=asdict(chimera_config or ChimeraConfig()), assay=asdict(acfg),
+            only_admitted=only_admitted, preset=preset, minimap2=_read_stamp(Path(resolved_mm2)),
+            samtools=samtools_bin, reads=stamps, ont_start=len(read_libraries),
+            digests=[(library_hashes or {}).get(Path(st[0])) for st in stamps],
+        )).encode())
+        cached = _assay_cache(cache_path)
+        if cached.get("binding") == binding:
+            # Reapply the same certificate contract as a cold run. The cache
+            # checksum covers the entire certificate including assay SHA-256s.
+            lengths = {(ds, ctg): n for ds, rows in ds_lens.items() for ctg, n in rows.items()}
+            try:
+                review(cached["certificate"], ref_hash, fa_hashes, p_hashes, lengths,
+                       set(stage12["primary_references"]))
+            except (Q0EvidenceError, KeyError, TypeError, ValueError, AttributeError):
+                pass
+            else:
+                if stamps != [_read_stamp(p) for p in libraries]:
+                    raise Q0EvidenceError("read libraries changed during cache verification")
+                print("LGZ prepare phase: reused cached chimera assay", flush=True)
+                return cached["certificate"], cached["report"]
 
     direct_ont_set = (
         {
@@ -5656,6 +5736,10 @@ def generate_q0_breakpoints_certificate(
         "seam_assays": seam_assays,
     }
     report["assay_diagnostics"] = compact_assay_diagnostics(report)
+    if cache_enabled:
+        if stamps != [_read_stamp(p) for p in libraries]:
+            raise Q0EvidenceError("read libraries changed during chimera assay")
+        _store_assay_cache(cache_path, binding, cert, report, stamps, library_hashes)
     return cert, report
 
 

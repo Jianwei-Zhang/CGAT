@@ -2310,15 +2310,10 @@ def _auto_step3_reads_assay(
     minimap: dict[str, str] | str,
     threads: int,
 ) -> dict | None:
-    if not has_raw_reads(server_dir):
+    if not aligned_items or not has_raw_reads(server_dir):
         return None
     terminal_probes = []
     seen_probes = set()
-    needed_flanks = {
-        str(row["object_id"])
-        for row in terminal_rows
-        if row["initial_status"] != "present" and row.get("internal_telomere") is not None
-    }
     for candidate, _cache_dir, _cache_hit, paf_rows, _candidate_key in aligned_items:
         left = candidate["terminal"] == "5prime"
         chrom = str(candidate["chr"])
@@ -2356,7 +2351,6 @@ def _auto_step3_reads_assay(
             if seam < 1500 or len(spliced) - seam < 1500:
                 continue
             oid = str(candidate["object_id"])
-            needed_flanks.add(oid)
             terminal_probes.append({
                 "probe_id": probe_id,
                 "sequence": spliced,
@@ -2364,33 +2358,31 @@ def _auto_step3_reads_assay(
                 "object_id": oid,
                 "side": "R" if left else "L",
             })
-    gap_flanks = []
-    seen_flanks = set()
-    panel_bp = 0
-    max_budget_bp = 4_800_000
-    for row in terminal_rows:
-        if row["initial_status"] == "present":
-            continue
-        oid = str(row["object_id"])
-        if oid not in needed_flanks or oid in seen_flanks:
-            continue
-        seq = input_records[str(row["chr"])]
-        side = "R" if row["terminal"] == "5prime" else "L"
-        chunk = seq[:READS_ASSAY_WINDOW] if side == "R" else seq[-READS_ASSAY_WINDOW:]
-        if panel_bp + len(chunk) > max_budget_bp:
-            continue
-        seen_flanks.add(oid)
-        panel_bp += len(chunk)
-        gap_flanks.append({"object_id": oid, "terminal": True, side: chunk})
+    if not terminal_probes:
+        return None
+    # Budget the probe and its tip together. A diagnostic tip alone never
+    # justifies streaming libraries, even when the panel is truncated.
+    tips = {str(row["object_id"]): row for row in terminal_rows if row["initial_status"] != "present"}
+    flanks = {}
     bounded_probes = []
+    panel_bp = 0
     for probe in terminal_probes:
-        if len(bounded_probes) >= 150 or panel_bp + len(probe["sequence"]) > max_budget_bp:
+        oid = probe["object_id"]
+        if oid not in tips:
+            continue
+        seq = input_records[str(tips[oid]["chr"])]
+        side = probe["side"]
+        chunk = seq[:READS_ASSAY_WINDOW] if side == "R" else seq[-READS_ASSAY_WINDOW:]
+        cost = len(probe["sequence"]) + (0 if oid in flanks else len(chunk))
+        if len(bounded_probes) >= 150 or panel_bp + cost > 4_800_000:
             break
-        panel_bp += len(probe["sequence"])
+        panel_bp += cost
+        flanks[oid] = {"object_id": oid, "terminal": True, side: chunk}
         bounded_probes.append(probe)
     terminal_probes = bounded_probes
-    if not gap_flanks and not terminal_probes:
+    if not terminal_probes:
         return None
+    gap_flanks = list(flanks.values())
     minimap_bin = minimap["resolved"] if isinstance(minimap, dict) else str(minimap)
     try:
         assay = run_lgz_reads_assay(
@@ -2664,7 +2656,7 @@ def run_step3(
             )
         )
         active_reads_assay = reads_assay
-        if active_reads_assay is None and has_raw_reads(server_dir):
+        if active_reads_assay is None:
             active_reads_assay = _auto_step3_reads_assay(
                 server_dir, temporary, terminal_rows, aligned_items, input_records, minimap, threads
             )

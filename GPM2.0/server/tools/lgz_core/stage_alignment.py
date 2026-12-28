@@ -29,6 +29,7 @@ REFILL_ADMISSION = dict(policy="paired_cigar_v3", min_identity=0.90, seam_bp=100
                         local_copies="seeded_edit_distance_v1", insert_screen="exclusive_foreign_v1",
                         local_repeat_radius=50000, proof="two_discriminating_target_flanks_v2")
 REFILL_RANKING = "positive_then_overlap_tier_flush_identity_unique_locus_v3"
+DENSE_ARRAY_TARGETS = 16
 MAX_REF_CONSISTENCY_BP = 50000
 UNKNOWN_REF_DISTANCE = MAX_REF_CONSISTENCY_BP + 1
 # An additive Step2 fingerprint pin, not a change to legacy paired_cigar_v3.
@@ -44,7 +45,7 @@ def _copy_disambig_allowed(left, right, overlap, reference, legacy):
         return False
     if left.get('trim') or right.get('trim'):
         return False
-    if len(left.get('ds_targets', set()) & right.get('ds_targets', set())) >= 16:
+    if len(left.get('ds_targets', set()) & right.get('ds_targets', set())) >= DENSE_ARRAY_TARGETS:
         return False
     rivals = len(left.get('offsets', ())) * len(right.get('offsets', ())) - 1
     return 0 < rivals <= REANCHOR_POLICY['max_copy_disambig_rivals']
@@ -81,7 +82,7 @@ def clip_consensus(hits, queries, members):
 def dense_array(left, right):
     # Include competitors that failed the cut check: a wider query must not
     # hide a two-sided high-copy array already observed at 10 kb.
-    return any(len(left[ds] & right[ds]) >= 16 for ds in left.keys() & right.keys())
+    return any(len(left[ds] & right[ds]) >= DENSE_ARRAY_TARGETS for ds in left.keys() & right.keys())
 
 
 def probe_edit(frame, row):
@@ -437,13 +438,20 @@ def _overlap_rival(ql, qr, donor, start, stop, left, right, spans, *, historical
     return any(extra_copy(word, seq, (origin+offset,)) for word, offset in witnesses for seq, origin in spaces)
 
 
+def _overlap_context(working, gap, l, r, k):
+    seq = working[gap['chr']]
+    a, b = gap['start0']-l, gap['end0']+r
+    radius = max(30000, 2*k+10000)
+    return seq[max(0,a-radius):a].upper(), seq[b:b+radius].upper()
+
+
 def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working, *,
                  historical=False, legacy=False, reference=False, spans=None, anchor_cache=None,
                  flank_trim_overrides=None, consensus=None, trim_proof=None):
     # Block high-copy repeat arrays (e.g. 45S rDNA / centromeric satellites)
     # where BOTH flanks co-occur on >=16 targets in the same dataset, without
     # false-rejecting a unique pair where one flank hits a dispersed TE/LINE-1.
-    if not legacy and len(left.get('ds_targets', set()) & right.get('ds_targets', set())) >= 16:
+    if not legacy and len(left.get('ds_targets', set()) & right.get('ds_targets', set())) >= DENSE_ARRAY_TARGETS:
         return 'refill_ambiguous_rival_locus'
     if left['rival'] or right['rival']:
         if not _copy_disambig_allowed(left, right, overlap, reference, legacy):
@@ -551,10 +559,7 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
     # Flank queries can end inside the shared tract. Read larger witnesses from
     # the SAME working chromosome; the frame checks actual component bounds.
     if working is not None:
-        seq = working[gap['chr']]
-        a, b = gap['start0']-l, gap['end0']+r
-        radius = max(30000, 2*k+10000)
-        ql, qr = seq[max(0,a-radius):a].upper(), seq[b:b+radius].upper()
+        ql, qr = _overlap_context(working, gap, l, r, k)
     else:
         ql, qr = ql[:len(ql)-l], qr[r:]
     z = donor[start:stop]
@@ -760,6 +765,15 @@ def _write_guided_axis(index, out, prefix, binding, left, overrides):
     return index.write_left(out, left, overrides)
 
 
+def _refill_competition(hits, observed, members):
+    # No anchor to annotate and too few observations to form a dense array.
+    # Otherwise keep even rejected competitors, including on sparse replay.
+    if not hits and len(observed) < DENSE_ARRAY_TARGETS:
+        return {}
+    datasets = {h['target']: members[h['target']]['dataset_name'] for h in observed}
+    return _competition(hits, observed, datasets)
+
+
 def build_candidates(
     stage: str,
     paf_rows: list[dict[str, object]],
@@ -775,7 +789,7 @@ def build_candidates(
     candidate_sink=None, paf_bindings=None, working_records=None, assignment_policy=None,
     corrected_gap_ids: frozenset[str] = frozenset(),
     flank_trim_overrides: dict | None = None, reads_assay: dict | None = None,
-    working_paths=None, flank_width=FLANK_LENGTH, diagnostics=None,
+    working_paths=None, flank_width=FLANK_LENGTH, diagnostics=None, pair_ranges=None,
 ) -> tuple[list[dict[str, object]], RejectionTable]:
     """Keep legacy encounter order without allocating a dictionary per rejected pair.
 
@@ -827,15 +841,16 @@ def build_candidates(
             table.count += 1
         donor_gaps = DonorGaps(donor_records)
         donor_non_acgt = DonorNonACGT(donor_records)
-        dataset_by_target = {t: m['dataset_name'] for t, m in members_by_record.items()} if refill_queries is not None else {}
         for object_id, gap in {str(g["object_id"]): g for g in gaps}.items():
             stats = diagnostics.setdefault(object_id, {})
+            if pair_ranges is not None:
+                single_stats = stats.copy()
             stats['width'] = flank_width
             stats['candidates'] = 0
             rights = groups.get((object_id, "R"), [])
             lefts = groups.get((object_id, "L"), [])
             if refill_queries is not None:
-                axes = [_competition(hits, groups.get((object_id, side+'_all'), []), dataset_by_target)
+                axes = [_refill_competition(hits, groups.get((object_id, side+'_all'), []), members_by_record)
                         for side, hits in [('L', lefts), ('R', rights)]]
                 stats.update(dense_array=dense_array(*axes), paired_hits=[len(lefts), len(rights)],
                              local_rivals=[sum(h['rival'] for h in hits) for hits in (lefts, rights)])
@@ -852,6 +867,8 @@ def build_candidates(
             extended = any(stop-start > limit for _, _, start, stop in guides)
             by_target = defaultdict(list)
             prefix = table.prefix(stage, gap["chr"], object_id)
+            if pair_ranges is not None:
+                pair_start, count_before = out.tell(), table.count
             if table.compact:
                 index = PairIndex(rights, max_fill_length)
                 if not extended:
@@ -927,9 +944,25 @@ def build_candidates(
                     if reason:
                         stats[reason] = stats.get(reason, 0)+1
                         overrides.append((i, reason if table.compact else evidence.suffix(right, reason)))
-                        continue
-                    stats['candidates'] += 1
-                    overrides.append((i, None))
+                        if not (reason == 'refill_unverified_flank_loss' and rescue
+                                and 100 < max(left['trim'], right['trim']) <= 5000):
+                            continue
+                        # Dense arrays were vetoed above, before _refill_pair.
+                        stats['needs_flank_assay'] = True
+                        # A pair may need BOTH an exact tip trim and a same-axis
+                        # proof. Ask policy for the physical splice now, but keep
+                        # the rejection. Only a successful replay can add a pair.
+                        if pair_ranges is None or not hasattr(assignment_policy, 'reads_assay'):
+                            continue
+                        if overlap:
+                            arms = _overlap_context(working_records, gap, left['trim'], right['trim'], -span)
+                            insert = donor_records[target][local_start-1:local_end]
+                            spans = overlap_spans(*arms, insert if left['strand'] == '+' else reverse_complement(insert))
+                            if not spans:
+                                continue
+                    else:
+                        stats['candidates'] += 1
+                        overrides.append((i, None))
                     member = members_by_record[target]
                     source_start, source_end = member_source_interval(member, local_start, local_end)
                     orientation = compose_orientation(member["orientation"], str(left["strand"]))
@@ -993,7 +1026,9 @@ def build_candidates(
                     candidate["_fill_slice"] = (target, local_start - 1, local_end, left["strand"])
                     if not defer_fills:
                         materialize_fill(candidate, donor_records)
-                    if candidate_sink is None:
+                    if reason:
+                        candidate_sink.add(candidate, probe_only=True)
+                    elif candidate_sink is None:
                         candidates.append(candidate)
                     else:
                         candidate_sink.add(candidate)
@@ -1004,6 +1039,8 @@ def build_candidates(
                         table.count += index.write_left(out, left, overrides)
                     continue
                 table.count += evidence.write(out, prefix + f"{left['line_number']}\t".encode("ascii"), overrides)
+            if pair_ranges is not None:
+                pair_ranges[object_id] = (pair_start, out.tell(), table.count-count_before, single_stats)
     return candidates, table
 
 
