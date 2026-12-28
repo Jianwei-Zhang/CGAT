@@ -373,8 +373,15 @@ def _validate_pair(candidate, left, right, members_by_record, input_records):
     la, ra = candidate.get("left_alignment"), candidate.get("right_alignment")
     delta = PATCH_CUT_POLICY["max_anchor_displacement_bp"]
     if (not la or not ra or la["orientation"] != ra["orientation"]
-            or la["orientation"] != candidate["patch_orientation"]
-            or max(abs(left_cut - int(la["query_max"])), abs(right_cut - (int(ra["query_min"]) - 1))) > delta):
+            or la["orientation"] != candidate["patch_orientation"]):
+        return "candidate_validation_cut_outside_nominated_anchor", None
+    # A MUMmer nomination can extend into a broken tip. Only retreat toward
+    # retained sequence, with the donor nomination and real seam still bound.
+    shifts = int(la['query_max']) - left_cut, right_cut - (int(ra['query_min']) - 1)
+    reanchored = max(map(abs, shifts)) > delta
+    if reanchored and (max(s-left_cut, right_cut-e) > 5000 or any(
+            abs(shift) > delta and not 0 < shift <= trim
+            for shift, trim in zip(shifts, (s-left_cut, right_cut-e)))):
         return "candidate_validation_cut_outside_nominated_anchor", None
     if max(s - left_cut, right_cut - e) > PATCH_CUT_POLICY["max_trim_per_flank_bp"]:
         return "candidate_validation_excessive_flank_trim", None
@@ -422,6 +429,8 @@ def _validate_pair(candidate, left, right, members_by_record, input_records):
             paired, m, clean = anchor_stats(h, query, record, at_end)
             minimum = (5000 if trim > 5000 else min(3000, max(1000, flank//2)) if trim > 500
                        else PATCH_MIN_MATCH)
+            if reanchored and (paired < 3000 or h['mq'] < 30 or 100*m < 95*h['k']):
+                return 'candidate_validation_weak_retained_anchor', None
             if (not clean or m != h['m'] or paired < minimum or
                     not (30 if trim > 5000 else 20) <= h['mq'] <= 254 or
                     100*m < (95 if trim > 500 else 70)*h['k']):

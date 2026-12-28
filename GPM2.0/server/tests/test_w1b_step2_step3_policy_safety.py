@@ -70,8 +70,9 @@ class RefillTests(unittest.TestCase):
         self.assertEqual((c['fill_sequence'], c['orientation'], c['anchor_source_interval']), ('TGC', '+', (101, 6103)))
 
     def test_refill_rounds_recheck_cached_rows_after_origin_renumbering(self):
-        records = {'C': 'A'*3000 + 'N'*100 + 'C'*3000}
-        donor = 'A'*3000 + 'G' + 'C'*3000
+        left, right = dna(3000, 7), dna(3000, 8)
+        records = {'C': left + 'N'*100 + right}
+        donor = left + 'G' + right
         member = dict(member_id='d', fasta_record_name='d', dataset_name='ds', contig_name='d',
                       orientation='+', source_start=1, source_end=len(donor))
         donor_set = dict(donor_set_id='D', fasta_sha256='0'*64)
@@ -103,7 +104,7 @@ class RefillTests(unittest.TestCase):
                 self.assertEqual([r['reason'] for r in rejected], ['refill_nonflush_crossing_gap', 'refill_cigar_invalid'])
                 self.assertEqual([(r['left_line'], r['validation_passed']) for r in rows], [(3, False)])
                 guard = frame({'C': [_src('ds', 'x', 3000), _gap(), _src('ds', 'y', 3000)]},
-                              {('ds', 'x'): 'A'*3000, ('ds', 'y'): 'C'*3000, ('ds', 'd'): donor}, ['d'])
+                              {('ds', 'x'): left, ('ds', 'y'): right, ('ds', 'd'): donor}, ['d'])
                 s2.arbitrate_refills(rows, guard, rejected)
                 self.assertTrue(rows[0]['validation_passed'])
                 self.assertEqual(rows[0]['anchor_source_interval'], (1, 6001))

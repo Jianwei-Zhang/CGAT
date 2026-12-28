@@ -603,7 +603,7 @@ class Splices(unittest.TestCase):
 
 
 class PatchCuts(unittest.TestCase):
-    def patch(self,n,*,mq=60,loss=False,unrelated=False,rival=False):
+    def patch(self,n,*,mq=60,loss=False,unrelated=False,rival=False,retreat=0):
         l,r,tip = dna(10000,1),dna(10000,2),dna(n,3)
         q = l+tip+'N'*100+r
         fill = dna(n,44) if unrelated else change(tip,15) if n > 15 else tip
@@ -613,7 +613,7 @@ class PatchCuts(unittest.TestCase):
         donor = l+fill+r
         m = {'guide':member(size=len(donor))}
         g = dict(chr='chr1',start0=len(l)+n,end0=len(l)+n+100,object_id='g')
-        rows = [row(1,1,10000,1,10000,query_length=len(q)),
+        rows = [row(1,1,10000+retreat,1,10000,query_length=len(q)),
                 row(2,len(q)-9999,len(q),len(donor)-9999,len(donor),query_length=len(q))]
         pool, rejected = s1.build_step1_candidates([g],rows,m,{'guide':donor})
         queries,names = s1.build_validation_queries(pool,{'guide':donor})
@@ -636,6 +636,12 @@ class PatchCuts(unittest.TestCase):
         for kw in [dict(loss=True),dict(unrelated=True),dict(mq=29),dict(rival=True)]:
             self.assertFalse(self.patch(15000,**kw)['validation_passed'])
         self.assertEqual(s1.PATCH_CUT_POLICY['max_anchor_displacement_bp'],100)
+
+    def test_step1_retreat_requires_clean_conserved_tip_and_bounded_nomination(self):
+        self.assertTrue(self.patch(5000,retreat=5000)['validation_passed'])
+        for kwargs in [dict(mq=29), dict(unrelated=True), dict(rival=True)]:
+            self.assertFalse(self.patch(5000,retreat=5000,**kwargs)['validation_passed'])
+        self.assertFalse(self.patch(5001,retreat=5001)['validation_passed'])
 
     def test_no_short_patch_tip_bypass(self):
         for n in (1,100):
@@ -978,7 +984,7 @@ class GappedProofs(unittest.TestCase):
     def test_terminal_tip_preservation_and_interrupted_outer_window(self):
         fixture = policy_fixture.TerminalTests()
         for side in ('5prime','3prime'):
-            for bases, expected in [(500,'candidate'),(501,'rejected')]:
+            for bases, expected in [(500,'candidate'),(501,'candidate'),(3044,'candidate'),(5000,'candidate'),(5001,'rejected')]:
                 tip = fixture.tip+'G'*bases if side=='5prime' else 'G'*bases+fixture.tip
                 c = fixture.validate(fixture.fixture(side,dna(15000,91),tip,tail=bases))
                 self.assertEqual(c['outcome'],expected)

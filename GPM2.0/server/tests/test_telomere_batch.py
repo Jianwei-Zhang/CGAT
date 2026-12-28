@@ -8,6 +8,7 @@ from telomere_alignment_cache import CacheQuotaError
 from telomere_baseline import scan
 from telomere_batch import run, _can_reuse_published_batch, execute_consumer, native_worker
 from telomere_config import HOME, save
+from telomere_admission import ADMISSION_POLICY_VERSION
 from telomere_report import overlay
 from post_lgz_telomere_refinement import validate_completion
 from refinement_commit import inventory
@@ -68,7 +69,7 @@ class Batch(Case):
         durable_json(
             details_dir / "provenance.json",
             {
-                "schema": "cgat.telomere-provenance.v1",
+                "schema": "cgat.telomere-provenance.v1", "admission_policy": ADMISSION_POLICY_VERSION,
                 "key": key,
                 "parent": lineage,
                 "attempt": attempt_id,
@@ -268,7 +269,7 @@ class Batch(Case):
             durable_json(
                 details_dir / "provenance.json",
                 {
-                    "schema": "cgat.telomere-provenance.v1",
+                    "schema": "cgat.telomere-provenance.v1", "admission_policy": ADMISSION_POLICY_VERSION,
                     "key": key,
                     "parent": lineage,
                     "attempt": attempt_id,
@@ -983,4 +984,25 @@ class Batch(Case):
         rows, adds = admit(base, cand, evidence, ["chr.R"], RULES)
         self.assertFalse(adds)
         self.assertEqual(rows["chr.R"]["reason"], "unanchored_low_mapq")
-        self.assertEqual(ADMISSION_POLICY_VERSION, "cgat.telomere-admission.v2")
+        self.assertEqual(ADMISSION_POLICY_VERSION, "cgat.telomere-admission.v3")
+
+    def test_low_mapq_native_winner_uses_bam_nm_and_aligned_pairs(self):
+        from telomere_batch import _backfill_anchor_alignment_metrics
+        from telomere_fixture import TRACT, SUPPORT
+        from telomere_admission import admit
+        job = self.dir / "winner"
+        job.mkdir()
+        (job / "combined.bam").touch()
+        cert = dict(net=len(TRACT), extension=TRACT, reads=["r"], interval=[1100, 4100], reverse=False,
+                    aligned_bp=3000, mapping_quality=0, proximal_clip_bp=10, **SUPPORT)
+        evidence = {"chr.R": cert}
+        sam = ("r\t0\tchr\t1101\t0\t10S1500M6I1500M24S\t*\t0\t0\t" + "C" * 3016
+               + TRACT.decode() + "\t*\tNM:i:30\n")
+        with patch("telomere_batch.shutil.which", return_value="samtools"), patch(
+            "telomere_batch.subprocess.check_output", return_value=sam
+        ):
+            _backfill_anchor_alignment_metrics("teloclip", job, evidence)
+        self.assertEqual(cert["anchor_aligned_bp"], 3000)
+        self.assertAlmostEqual(cert["anchor_identity"], 1 - 30 / 3006)
+        _, adds = admit(self.genome("a", BODY), self.genome("b", BODY + TRACT), evidence, ["chr.R"], RULES)
+        self.assertEqual(adds, {"chr.R": TRACT})

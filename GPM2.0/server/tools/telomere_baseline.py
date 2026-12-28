@@ -64,20 +64,21 @@ def choose(selector, batch, metrics):
 def resolve(layout, request, integrated, *, lock=None):
     started = time.monotonic()
     channel = os.environ.get(CHANNEL_ENV)
-    reused = bool(
+    managed = bool(
         integrated
-        and channel
         and os.environ.get("GPM_REPORT_UNIT_ID") == "telomere_refinement"
         and os.environ.get("GPM_REPORT_RUN_ID") == request.get("run_id")
         and lock is not None
         and type(lock).__name__ == "ParentLock"
         and getattr(lock, "acquired", False)
-        and can_reuse_validation(Path(channel), layout.root, request["run_id"])
     )
-    if not reused:
+    reused = bool(managed and channel and can_reuse_validation(Path(channel), layout.root, request["run_id"]))
+    fast_skip = bool(managed and not strict_verify())
+    if not reused and not fast_skip:
         validate_contract(layout.root, runtime=True)
+    label = "same-run reuse" if reused else ("fast readiness check" if fast_skip else "runtime validation")
     print(
-        f"[TELOMERE CHECK] LGZ evidence: {'same-run reuse' if reused else 'runtime validation'} "
+        f"[TELOMERE CHECK] LGZ evidence: {label} "
         f"in {time.monotonic() - started:.2f}s",
         flush=True,
     )

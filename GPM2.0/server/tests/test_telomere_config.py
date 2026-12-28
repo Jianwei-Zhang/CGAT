@@ -32,6 +32,14 @@ class Cli(Case):
         self.assertEqual(save(root, {"--telomere-tools": [["none"]]}, "disabled", groups)["selected"], [])
         self.assertEqual(save(root, {}, "resume", groups)["selected"], ["degap"])
 
+    def test_integrated_lgz_and_standalone_parent_selection(self):
+        groups = {"hifi": ["/reads"], "ont": []}
+        self.assertEqual(save(self.layout.root, {}, "integrated", groups, fresh=True)["baseline"], "lgz")
+        for i, base in enumerate((None, "auto", "gap:degap", "lgz")):
+            opts = {"--baseline": [[base]]} if base else {}
+            request = save(self.layout.root, opts, f"direct-{i}", groups, standalone=True)
+            self.assertEqual(request["baseline"], base or "auto")
+
     def test_canonical_selection_and_compatibility_alias(self):
         from refinement_config import ConfigError
 

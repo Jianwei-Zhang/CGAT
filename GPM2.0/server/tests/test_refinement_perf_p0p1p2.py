@@ -462,6 +462,7 @@ class CGATPerfP2AndReuseTests(unittest.TestCase):
                 (details / "provenance.json").write_text(json.dumps({
                     "attempt": attempt,
                     "parent": lineage,
+                    "admission_policy": telomere_batch.ADMISSION_POLICY_VERSION,
                     "recipe": {"mapper_policy": {}, "target_ends": ["chr1.L"]},
                 }))
                 direct_name = f"{layout.result_prefix or root.name}.{key}.fa"
@@ -488,6 +489,10 @@ class CGATPerfP2AndReuseTests(unittest.TestCase):
             }
             request = {"selected": ["teloclip", "telocomp"], "groups": {"hifi": [alias], "ont": []}}
             self.assertTrue(telomere_batch._can_reuse_published_batch(layout, request, lineage, seal, counts, state))
+            # Even an old zero-admission publication needs re-scoring under the new gate.
+            prov = details / "provenance.json"
+            prov.write_text(json.dumps(dict(json.loads(prov.read_text()), admission_policy="cgat.telomere-admission.v2")))
+            self.assertFalse(telomere_batch._can_reuse_published_batch(layout, request, lineage, seal, counts, state))
 
 
 class CGATRound2ReviewFixTests(unittest.TestCase):

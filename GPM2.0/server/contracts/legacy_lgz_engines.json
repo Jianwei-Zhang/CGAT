@@ -2,7 +2,7 @@
   "current_degap_core": {
     "files_sha256": {
       "tools/degap_core/README.md": "61442ce09f0e28ca884e4dd1874f8cfd971ea2d331c9ba21453b33ae1ad9a341",
-      "tools/degap_core/SOURCE.json": "e8d09a9e97b6947716b4b16a4a33b24a0c5f41014a0e0b724b2a2656a0fe86ae",
+      "tools/degap_core/SOURCE.json": "4a88a12adf99185cee481e51f9e1496a90f2f386cfd0dfef4e59f29eb6d78b48",
       "tools/degap_core/bin/AutoGapfiller.py": "baee8be92b7a0f4e1848b11b1b0ba1bc93ebdc518cfc12bbc9f722196d123f32",
       "tools/degap_core/bin/AutoGapfillerPart1.py": "db52dbb3694542df8ccbea2364bd9c549181564ae9a9d5383eb31c845d9f6706",
       "tools/degap_core/bin/AutoGapfillerPart2.py": "a347c235c289ae1af5f755f9b61823415a10606796c41b40de6930c07658b526",
@@ -48,7 +48,7 @@
       "tools/degap_core/bin/TelSeekerCtg.py": "83cec748ff54a0d3a67c6879b410a115da5f2426d36163e2418c7bc66c71a38e",
       "tools/degap_core/bin/TelSeekerMotifPlot.py": "7a48eea96bc850f218a400f3ba262a71ac8d9b11a4e0da720495b8978d4a27a5",
       "tools/degap_core/bin/TelSeekerPart1.py": "cfb61d4ccbe3433bf8ad0cf0a8d49806c57bf58767cb734079064491678ae634",
-      "tools/degap_core/bin/TelSeekerPart2.py": "bda70b1cde7a6d36c4356ae97c877319667e1e2927f143de47e1bb9f1e78f6bb",
+      "tools/degap_core/bin/TelSeekerPart2.py": "4f9c610553871c89b1974270e6b17b8883476cb9a418b4a13d7a097d690bb227",
       "tools/degap_core/bin/TelSeekerTargets.py": "953c048ebc81f0de39744f20c4a0b067cb3bf6ceebd1131a3aff232b6dd54d21",
       "tools/degap_core/bin/TelSeekerVisualizer.py": "ebed509b24d6e48a4b7b0c65f64045aa6399c5480c8574b74c4570e4ce86e184",
       "tools/degap_core/bin/TelomereEvidence.py": "cbf14892e4f918674b7e4f9839f396843942b465e30b02808c87781fda2f771e",

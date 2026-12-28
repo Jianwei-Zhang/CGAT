@@ -459,7 +459,7 @@ def run_refill_alignment(
     round_name: str = "round1",
     max_fill_length: int = REFILL_MAX_LENGTH,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
-    raw_round1=None, candidate_sink=None,
+    raw_round1=None, candidate_sink=None, unchanged_round=False,
     chromosome_sha256_cache: dict[tuple[str, int, int], str] | None = None,
 ) -> tuple[
     list[dict[str, object]],
@@ -467,6 +467,14 @@ def run_refill_alignment(
     dict[str, dict[str, str]],
     Iterable[dict[str, object]],
 ]:
+    round_dir = temporary / "refill" / round_name
+    round_dir.mkdir(parents=True, exist_ok=True)
+    if round_name == 'round2' and unchanged_round:
+        # No new occupancy, sequence, or origin changes. Retain the first
+        # round's actual attempts; _compact_round seals an empty second archive.
+        atomic_write_json(round_dir / 'status.json', dict(status='skipped', reason='unchanged_after_round1'))
+        print(f"LGZ step2 refill {round_name}: skipped (unchanged_after_round1)", flush=True)
+        return [], [], {}, rejection_table if rejection_table is not None else []
     working_q_version = f"q1_corrected_{round_name}"
     flank_records, gaps, query_map = build_flanks(
         working_q_version, chromosome_order, records
@@ -483,8 +491,6 @@ def run_refill_alignment(
             flush_only.add(gap['object_id'])
         elif origin.get('object_id') in corrected_origins:
             corrected_gap_ids.add(gap['object_id'])
-    round_dir = temporary / "refill" / round_name
-    round_dir.mkdir(parents=True, exist_ok=True)
     if not flank_records or not donor_members:
         reason = "no_valid_flank_queries" if not flank_records else "empty_donor_set"
         (round_dir / "status.json").write_text(canonical_json({
@@ -605,6 +611,7 @@ def run_refill_alignment(
         max_fill_length=max_fill_length, rejection_table=rejection_table, defer_fills=True,
         refill_queries=dict(flank_records), corrected_gap_ids=frozenset(corrected_gap_ids),
         candidate_sink=candidate_sink, paf_bindings=artifact_identities, working_records=records,
+        assignment_policy=assignment_policy,
     )
     for candidate in candidates:
         _initialize_refill(candidate, round_name, flush_only)
@@ -634,13 +641,14 @@ def _initialize_refill(candidate, round_name, flush_only):
 
 
 def refill_rank_key(row):
-    # All positive proposals precede overlaps. Within tier prefer flush cuts.
+    # Within assignment tier, compare both projected cuts before pair quality.
     identity = float(row["identity"])
     mapq = int(row["mapq"])
     return (
         bool(row.get("overlap_bp")),
         row.get("assignment_decision", {}).get("tier", 0),
-        bool(row["trim_left"] or row["trim_right"]),
+        row.get('reference_distance', UNKNOWN_REF_DISTANCE),
+        row["trim_left"] + row["trim_right"] - sum(row.get('copy_spans', (0, 0))),
         -identity, -int(row["aligned_length"]), -(mapq if mapq < 255 else 0),
     )
 
@@ -661,7 +669,8 @@ def arbitrate_refills(candidates, source_guard, rejection_table):
         if item:
             score, rivals = item
             # Assignment tier is local; overlaps and clips wait globally.
-            heappush(heads, ((score[0], score[2], *score[3:]), key, list(rivals), queue))
+            row = groups[key][0]
+            heappush(heads, ((score[0], *score[2:], row['chr'], row['target_start']), key, list(rivals), queue))
 
     for key, rows in groups.items():
         rows.sort(key=lambda r: (refill_rank_key(r), r["candidate_id"]))
@@ -669,21 +678,14 @@ def arbitrate_refills(candidates, source_guard, rejection_table):
     with rejection_table.append_late() as emit:
         while heads:
             _, key, rivals, queue = heappop(heads)
-            if len(rivals) > 1:
-                for row in rivals:
-                    reason = probe_edit(source_guard, row)
-                    if reason:
-                        row.update(outcome="conflicted", reason=reason)
-            legal = [r for r in rivals if r["outcome"] == "candidate"]
-            loci = {_refill_locus(r) for r in legal}
-            if len(loci) > 1:
+            winner, ambiguous = _select_refill(iter(rivals), source_guard)
+            if ambiguous:
                 for row in groups[key]:
                     if row["outcome"] == "candidate":
                         row.update(outcome="rejected", validation_passed=False, reason="refill_ambiguous_rival_locus")
                         emit(row)
                 continue
-            if legal:
-                winner = legal[0]
+            if winner:
                 reason = source_guard.try_accept(winner)
                 if not reason:
                     winner.update(outcome="accepted", validation_passed=True,
@@ -1628,6 +1630,7 @@ def run_step2(
             donor_members,
             minimap,
             threads,
+            unchanged_round=not modified_between_rounds,
             candidate_sink=second_spool, round_name="round2", assignment_policy=authorization.assignment_policy,
             resolve_origins=lambda rows: attach_gap_origins_from_paths(pre_round2_paths, rows, gaps),
             corrected_origins=corrected_origins,
@@ -1668,23 +1671,26 @@ def run_step2(
         refill_by_origin_round2 = finalize_refill_origins(
             round2_events, round2_gaps
         )
-        (
-            output_paths,
-            output_records,
-            post_round2_prune_events,
-        ) = prune_isolated_micro_fragments(
-            run_id,
-            chromosome_order,
-            output_paths,
-            output_records,
-            q_input_sha256,
-            sources,
-            pass_name="post_round2",
-            protected_intervals=authorization.protected_query_intervals(output_paths),
-            stage="step2",
-            q_input_version="q1",
-            q_output_version="q2",
-        )
+        if any(event["status"] == "accepted" for event in round2_events):
+            (
+                output_paths,
+                output_records,
+                post_round2_prune_events,
+            ) = prune_isolated_micro_fragments(
+                run_id,
+                chromosome_order,
+                output_paths,
+                output_records,
+                q_input_sha256,
+                sources,
+                pass_name="post_round2",
+                protected_intervals=authorization.protected_query_intervals(output_paths),
+                stage="step2",
+                q_input_version="q1",
+                q_output_version="q2",
+            )
+        else:
+            post_round2_prune_events = []
         if post_round2_prune_events:
             authorization.validate_paths(output_paths)
             mark_refills_removed_by_filter(
@@ -2536,9 +2542,9 @@ class RefillSpool:
             PRAGMA synchronous=OFF;
             CREATE TABLE hits(obj,side,data);
             CREATE INDEX hits_by_gap ON hits(obj,side);
-            CREATE TABLE pairs(obj, cid, eligible, overlap, tier, clipped, identity_score, span, mq, data);
+            CREATE TABLE pairs(obj, cid, eligible, overlap, tier, distance, clipped, identity_score, span, mq, data);
             CREATE UNIQUE INDEX encounter ON pairs(obj,cid);
-            CREATE INDEX ranked ON pairs(obj,eligible,overlap,tier,clipped,identity_score,span,mq,cid);
+            CREATE INDEX ranked ON pairs(obj,eligible,overlap,tier,distance,clipped,identity_score,span,mq,cid);
             CREATE TABLE decisions(cid PRIMARY KEY,data);
         ''')
         self.members = {m['member_id']: m for m in members}
@@ -2554,6 +2560,7 @@ class RefillSpool:
 
     def prepare(self, gaps, flush_only, name, policy, table):
         self.flush_only, self.name, self.policy, self.table = flush_only, name, policy, table
+        self.locations = {g['object_id']: (g['chr'], g['start0']+1) for g in gaps}
         self.neighbors = {}
         for i, gap in enumerate(gaps):
             self.neighbors[gap['object_id']] = [gaps[j] for j in (i-1, i+1)
@@ -2583,12 +2590,12 @@ class RefillSpool:
         if not row.get('assignment_anchor_proof'):
             row.pop('anchor_lines', None)
         self.counts[obj] += 1
-        self.db.execute('INSERT INTO pairs VALUES(?,?,?,?,?,?,?,?,?,?)',
+        self.db.execute('INSERT INTO pairs VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                         (obj, row['candidate_id'], row['outcome'] == 'candidate', *refill_rank_key(row), canonical_json(row)))
 
     def _ranked(self, obj):
         for data, in self.db.execute('''SELECT data FROM pairs WHERE obj=? AND eligible=1
-                ORDER BY overlap,tier,clipped,identity_score,span,mq,cid''', (obj,)):
+                ORDER BY overlap,tier,distance,clipped,identity_score,span,mq,cid''', (obj,)):
             yield json.loads(data)
 
     def _decide(self, row):
@@ -2610,7 +2617,7 @@ class RefillSpool:
             item = next(queue, None)
             if item:
                 rank, rivals = item
-                heappush(heads, ((rank[0], rank[2], *rank[3:]), obj, rivals, queue))
+                heappush(heads, ((rank[0], *rank[2:], *self.locations[obj]), obj, rivals, queue))
 
         with table.append_late() as emit:
             for data, in self.db.execute('SELECT data FROM pairs WHERE NOT eligible ORDER BY rowid'):
@@ -2621,24 +2628,13 @@ class RefillSpool:
                 advance(obj, groupby(self._ranked(obj), refill_rank_key))
             while heads:
                 _, obj, rivals, queue = heappop(heads)
-                first = next(rivals)
-                second = next(rivals, None)
-                legal = first if second is None else None
-                if second is not None:
-                    for row in chain((first, second), rivals):
-                        reason = probe_edit(guard, row)
-                        if reason:
-                            row.update(outcome='conflicted', reason=reason)
-                            self._decide(row)
-                        elif legal is None:
-                            legal = row
-                        elif _refill_locus(legal) != _refill_locus(row):
-                            self.ambiguous.add(obj)
-                if obj in self.ambiguous:
+                legal, ambiguous = _select_refill(rivals, guard, self._decide)
+                if ambiguous:
+                    self.ambiguous.add(obj)
                     # Legacy late rejects followed score/candidate order, not PAF order.
                     for data, in self.db.execute('''SELECT p.data FROM pairs p
                             LEFT JOIN decisions d ON d.cid=p.cid WHERE p.obj=? AND p.eligible=1 AND d.cid IS NULL
-                            ORDER BY overlap,tier,clipped,identity_score,span,mq,p.cid''', (obj,)):
+                            ORDER BY overlap,tier,distance,clipped,identity_score,span,mq,p.cid''', (obj,)):
                         emit(dict(json.loads(data), reason='refill_ambiguous_rival_locus'))
                     continue
                 if legal:
@@ -2658,9 +2654,48 @@ class RefillSpool:
         self.path.unlink()
 
 
-def _refill_locus(row):
-    return tuple(row[k] for k in ('source_dataset', 'source_contig', 'source_start', 'source_end',
-                                 'orientation', 'trim_left', 'trim_right'))
+def _select_refill(rivals, guard, record_conflict=None):
+    """Resolve equal scores on live edits. Each assembly supplies at most one vote per edit."""
+    first = next(rivals)
+    second = next(rivals, None)
+    if second is None:
+        return first, False
+    policy = guard.authorization.assignment_policy
+    votes = defaultdict(set)
+    representatives = {}
+    for row in chain((first, second), rivals):
+        reason = probe_edit(guard, row)
+        if reason:
+            row.update(outcome='conflicted', reason=reason)
+            if record_conflict:
+                record_conflict(row)
+            continue
+        ds, name = row['source_dataset'], row['source_contig']
+        start, end = row['source_start']-1, row['source_end']
+        identity = ds, name, start, end, row['orientation']
+        if policy and policy.locus and row.get('assignment_decision', {}).get('tier', 2) < 2:
+            seq = policy.locus.sources[ds, name][start:end]
+            identity = sha256_ascii(seq if row['orientation'] == '+' else reverse_complement(seq))
+        edit = identity, row['trim_left'], row['trim_right']
+        votes[edit].add(ds)
+        representatives.setdefault(edit, row)
+    best = max(map(len, votes.values()), default=0)
+    winners = [representatives[key] for key, datasets in votes.items() if len(datasets) == best]
+    if len(winners) == 1:
+        return winners[0], False
+    if (len(winners) > 1 and policy and policy.locus
+            and all(row.get('assignment_decision', {}).get('tier', 2) < 2
+                    and row.get('reference_distance', UNKNOWN_REF_DISTANCE) <= MAX_REF_CONSISTENCY_BP
+                    for row in winners)):
+        # All tied winners project cleanly to the same confirmed reference locus
+        # (allelic diploid/polyploid copies); break deterministically rather than
+        # leaving an unnecessary gap.
+        chosen = min(winners, key=lambda r: (
+            r['source_dataset'], r['source_contig'], r['source_start'],
+            r['source_end'], r['orientation'], r.get('candidate_id', ''),
+        ))
+        return chosen, False
+    return None, len(winners) > 1
 
 
 def _refill_evidence(candidate, gap, artifacts, parameters, donor, minimap, q_sha):
@@ -2700,10 +2735,10 @@ def _compact_round(spool, gaps, guard, table, directory, name, run_id, donor_rec
                 row = _refill_evidence(candidate, gap, *context)
                 if candidate['candidate_id'] == representative['candidate_id']:
                     if candidate['outcome'] == 'accepted':
-                        if candidate['overlap_bp']:
+                        if candidate.get('overlap_bp'):
                             target = candidate['input_start']-1, candidate['input_end']
-                            context = candidate['source_interval_authorization'].get('retained_context')
-                            if context != [list(pair) for pair in retained_context(target)]:
+                            arms = candidate['source_interval_authorization'].get('retained_context')
+                            if arms != [list(pair) for pair in retained_context(target)]:
                                 fail('refill winner lost its retained arms during arbitration')
                         materialize_fill(candidate, donor_records)
                     kept.append(candidate)

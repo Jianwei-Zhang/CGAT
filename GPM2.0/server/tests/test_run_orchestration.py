@@ -49,6 +49,15 @@ class RunOrchestrationContractTests(unittest.TestCase):
         self.assertEqual(by_id["chr:Chr01"].dependencies, ("grt_step3",))
         self.assertEqual(by_id["finalize_evidence"].dependencies, ("chr:Chr01", "chr:Chr02"))
 
+    def test_lgz_refinement_fanout_and_delivery_join(self):
+        for base in ("lgz", "auto", "gap:degap"):
+            plan = run_orchestration.build_unit_plan(["a"], ["chr"], telomere_baseline=base)
+            deps = {item.unit_id: item.dependencies for item in plan}
+            self.assertEqual(deps["refinement"], ("finalize_evidence",))
+            self.assertEqual(deps["telomere_refinement"], ("finalize_evidence" if base == "lgz" else "refinement",))
+            self.assertEqual(deps["package_full"], ("refinement", "telomere_refinement"))
+            self.assertEqual(deps["package_light"], ("package_full",))
+
     def test_unit_ids_validate_names_and_preserve_pair_direction(self):
         self.assertEqual(
             run_orchestration.chromosome_self_unit_id("Chr01", "hifiasm"),

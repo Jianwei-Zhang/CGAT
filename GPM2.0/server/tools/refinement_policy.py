@@ -13,6 +13,9 @@ from pathlib import Path
 import re
 from typing import Any
 
+MAX_FLANK_REPLACEMENT_BP = 5000
+RAW_TIP_BP = 100
+
 CONTRACT = Path(__file__).resolve().parents[1] / "contracts/refinement-policy.json"
 DEFAULT_POLICY_ID = "locus-priority-v2"
 LEGACY_POLICY_ID = "locus-priority-v1"

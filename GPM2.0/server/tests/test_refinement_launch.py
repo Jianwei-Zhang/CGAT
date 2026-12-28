@@ -302,6 +302,117 @@ time.sleep(60)
             lock.release()
 
 
+class PairedRefinementTests(unittest.TestCase):
+    def setUp(self):
+        from telomere_config import save_run_requests
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.layout = initialize_workspace(folder / "project", job_outputs=True, project_delivery=True)
+        self.root = self.layout.root
+        lock = WorkspaceLock(self.root, "paired")
+        lock.acquire()
+        self.addCleanup(lock.release)
+        reads = self.root / "tiny.fa"
+        reads.write_text(">r\nACGT\n")
+        opts = {"--gapfill-tools": [["all"]], "--telomere-tools": [["all"]], "--hifi": [[str(reads)]]}
+        save_run_requests(self.root, opts, "paired")
+        meta = self.layout.path("metadata/prepare_options.tsv")
+        meta.parent.mkdir(parents=True, exist_ok=True)
+        meta.write_text("key\tvalue\nthreads\t8\n")
+        # A rendezvous fails if either family runs serially. Use the real
+        # borrowed lock and shared read converter, never a native engine.
+        probe = folder / "probe.py"
+        probe.write_text(f"import sys;sys.path.insert(0, {str(TOOLS)!r})\n" + """
+import json, os, time
+from pathlib import Path
+from post_lgz_refinement import ParentLock
+from refinement_reads import shared_cache
+from refinement_recipes import prepare_native_reads
+from workspace_layout import WorkspaceLayout
+root = Path.cwd()
+lock = ParentLock(root, os.environ['GPM_REPORT_RUN_ID'])
+gap = os.environ['GPM_REPORT_UNIT_ID'] == 'refinement'
+name, other = ('gap', 'tel') if gap else ('tel', 'gap')
+if gap:
+    os.write(lock.refinement_fd, b'L')
+else:
+    assert os.read(lock.refinement_fd, 1) == b'L'
+Path(name + '.ready').touch()
+until = time.monotonic() + 8
+while not Path(other + '.ready').exists():
+    assert time.monotonic() < until
+    time.sleep(.01)
+print('both ready', flush=True)
+if Path('cancel').exists():
+    time.sleep(15)
+if not gap and Path('tel-fail').exists():
+    raise SystemExit(3)
+reads = prepare_native_reads('degap' if gap else 'teloclip', {'hifi':[str(root/'tiny.fa')], 'ont':[]},
+                             shared_cache(WorkspaceLayout.detect(root)), shared_degap=True)
+conv = reads['conversions']['hifi']
+if not gap:
+    assert os.read(lock.refinement_fd, 1) == b'P' and Path('gap.checked').exists()
+threads = int(os.environ['GPM_TASK_THREADS'])
+assert threads >= 1 and lock.acquired
+Path(name).write_text(json.dumps([threads, conv['cache_hit'], conv['fasta']]))
+""")
+        units = []
+        for name in ("refinement", "telomere_refinement", "package_full", "package_light"):
+            path = self.root / (name + ".sh")
+            cmd = ("test -s gap && test -s tel && touch " + name if name.startswith("package")
+                   else "exec " + shlex.join([sys.executable, "-B", str(probe)]))
+            path.write_text(cmd + "\n")
+            units.append(PlanUnit(name, path.name, ".runtime/logs/run_all.log"))
+        self.runner = Runner(self.root, units, "paired", color="never")
+        self.enterContext(mock.patch("run_all_runner._discover_memory_headroom_bytes", return_value=10 << 30))
+        self.enterContext(mock.patch.object(self.runner, "_delivery_stagings", return_value=[]))
+        def validate(unit, command):
+            if unit == "refinement":
+                (self.root / "gap.checked").touch()
+            return True, "fixture"
+        self.enterContext(mock.patch.object(self.runner, "_terminal_validation", side_effect=validate))
+
+    def test_shared_conversion_and_delivery_join(self):
+        self.assertIsNone(self.runner._refinement_pair(0, 1))
+        avail = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 8)
+        if avail < 2:
+            self.skipTest("two CPUs required")
+        grants = self.runner._refinement_pair(0, 8)
+        self.assertEqual([memory for _, memory in grants], [(3 * (10 << 30)) // 4, (10 << 30) // 4])
+        with mock.patch("telomere_config.load_record", return_value={"baseline": "auto"}):
+            self.assertIsNone(self.runner._refinement_pair(0, 8))
+        self.assertEqual(self.runner.run(), 0)
+        gap, tel = [json.loads((self.root / n).read_text()) for n in ("gap", "tel")]
+        self.assertEqual(gap[0] + tel[0], min(8, avail))
+        self.assertNotEqual(gap[1], tel[1])
+        self.assertEqual(gap[2], tel[2])
+        self.assertTrue(all((self.root / n).is_file() for n in ("package_full", "package_light")))
+
+    def test_qualified_peak_limits_pair_and_per_family_width(self):
+        from refinement_batch import parallel_width
+        with mock.patch.dict(os.environ, CGAT_REFINE_ATTEMPT_PEAK_BYTES=str(6 << 30)):
+            self.assertIsNone(self.runner._refinement_pair(0, 8))
+        with mock.patch.dict(os.environ, CGAT_REFINE_ATTEMPT_PEAK_BYTES=str(2 << 30),
+                             GPM_REFINEMENT_MEMORY_BYTES=str(6 << 30)):
+            self.assertEqual(parallel_width(16, 4, 4), 3)
+
+    def test_failed_tel_does_not_kill_gap_or_claim_success(self):
+        (self.root / "tel-fail").touch()
+        self.assertNotEqual(self.runner.run(), 0)
+        self.assertTrue((self.root / "gap.checked").is_file())
+        self.assertEqual([r["state"] for r in self.runner.status_rows[:2]], ["success", "failed"])
+
+    def test_stop_both_process_groups_before_return(self):
+        (self.root / "cancel").touch()
+        def cancel(unit, line):
+            if line == "both ready" and not self.runner.received_signal:
+                self.runner._handle_signal(signal.SIGTERM, None)
+        with mock.patch.object(self.runner, "_child_line", side_effect=cancel):
+            self.assertEqual(self.runner.run(), 143)
+        self.assertEqual([r["state"] for r in self.runner.status_rows[:2]], ["interrupted"] * 2)
+        self.assertFalse(self.runner.refinement_children or self.runner.refinement_stop_timers)
+        self.assertFalse((self.root / "package_full").exists())
+
+
 @unittest.skipUnless(shutil.which("samtools"), "real baseline source indexing required")
 class PublicRefinementWorkerTests(unittest.TestCase):
     def test_completed_lgz_only_worker_publishes_explicit_baseline_without_running_lgz(self):
