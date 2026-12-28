@@ -130,11 +130,15 @@ def main(argv=None):
             cap = execution_threads(int(meta.get("threads", 1)), root=root)
             if a.threads is not None:
                 cap = min(cap, a.threads)
+            task_threads = os.environ.get("GPM_TASK_THREADS")
+            if isinstance(lock, ParentLock) and task_threads and task_threads.isdecimal() and int(task_threads) >= 1:
+                cap = min(cap, int(task_threads))
+            available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or cap)
             code = run(
                 layout,
                 lock,
                 request,
-                min(cap, len(os.sched_getaffinity(0))),
+                min(cap, available),
                 integrated=not a.standalone_child,
             )
             return code

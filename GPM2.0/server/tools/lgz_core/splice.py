@@ -166,22 +166,33 @@ def _edit_block(a, b, prefix):
     """Unit-cost wavefront between exact seeds. One error per aligned edit column."""
     # Each diagonal retains the furthest reachable point. Prefer substitutions
     # on ties, and diagonal zero for an equally good free outer endpoint.
+    la, lb = len(a), len(b)
+    if not prefix and abs(la - lb) > 50:
+        return None
     front = {0: (0, b'')}
-    for _ in range(51):
+    for step in range(51):
+        remaining = 50 - step
         following = {}
         for diagonal in sorted(front, key=abs):
             i, errors = front[diagonal]
             j = i - diagonal
             start = i
-            while i < len(a) and j < len(b) and a[i] == b[j]:
+            while i < la and j < lb and a[i] == b[j]:
                 i += 1
                 j += 1
             errors += bytes(i-start)
-            if i == len(a) and (prefix or j == len(b)):
+            if i == la and (prefix or j == lb):
                 return errors, j
+            if not remaining:
+                continue
             for x, y in ((i+1, j+1), (i+1, j), (i, j+1)):
-                if x <= len(a) and y <= len(b) and x > following.get(x-y, (-1,))[0]:
-                    following[x-y] = x, errors + b'\x01'
+                if x <= la and y <= lb:
+                    if not prefix and abs((la - x) - (lb - y)) > remaining - 1:
+                        continue
+                    if x > following.get(x-y, (-1,))[0]:
+                        following[x-y] = x, errors + b'\x01'
+        if not following:
+            return None
         front = following
     return None
 

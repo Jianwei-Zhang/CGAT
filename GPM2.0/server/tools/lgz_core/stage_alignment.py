@@ -29,6 +29,8 @@ REFILL_ADMISSION = dict(policy="paired_cigar_v3", min_identity=0.90, seam_bp=100
                         local_copies="seeded_edit_distance_v1", insert_screen="exclusive_foreign_v1",
                         local_repeat_radius=50000, proof="two_discriminating_target_flanks_v2")
 REFILL_RANKING = "positive_then_overlap_tier_flush_identity_unique_locus_v3"
+MAX_REF_CONSISTENCY_BP = 50000
+UNKNOWN_REF_DISTANCE = MAX_REF_CONSISTENCY_BP + 1
 
 
 def probe_edit(frame, row):
@@ -129,11 +131,13 @@ def _competition(rows, observations, dataset_by_target=None, *, legacy=False):
         row['other_target'] = any(t != row['target'] for t, _, _ in dataset_offsets[ds])
 
 
-def refill_consistency(left, right, gap, member, start, stop, spans, policy, path, limit):
+def refill_consistency(left, right, gap, member, start, stop, spans, policy, path, limit, *, cache=None):
     """Rank by both retained edges on the frozen reference, never raw Q offsets.
 
     A distant single hit is harmless. A second feasible pair on this same
-    source needs positive locus evidence, even if its MAPQ is lower.
+    source needs positive locus evidence within MAX_REF_CONSISTENCY_BP, even
+    if its MAPQ is lower. Non-competing fills are ranked by distance without
+    false-rejecting natural sample-vs-reference structural indels (>1 kb).
     """
     from .stage_io import slice_path
     from .structural_support import project_edge
@@ -144,32 +148,53 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
         -REFILL_ADMISSION['max_overlap_bp'] <= (b[2]-a[2]) * (1 if a[1] == '+' else -1) <= limit
         for a in left['offsets'] for b in right['offsets'])
     chrom = gap['chr']
-    unknown = None if alternative else 1001
+    require_locus = alternative
     if spans[0] and (left['other_target'] or right['other_target']):
         # An unplaced source is not a chromosome witness just because the
         # workspace has an assignment policy. It needs both projected cuts.
         key = member['dataset_name'], member['contig_name']
         if not policy or not policy.profiles[key]['targets']:
-            unknown = None
+            require_locus = True
+    unknown = None if require_locus else UNKNOWN_REF_DISTANCE
     if not policy or not policy.locus or not path or not any(
             h['global_rival'] or h['multi'] for h in (left, right)):
         return unknown
 
+    pos_cache = cache.setdefault('pos', {}) if cache is not None else None
+    seg_cache = cache.setdefault('seg', {}) if cache is not None else None
+
     def position(seg, base, orientation):
+        ckey = (seg['dataset_name'], seg['contig_name'], base, orientation)
+        if pos_cache is not None and ckey in pos_cache:
+            return pos_cache[ckey]
         hits = policy.locus.alignments(seg['dataset_name'], seg['contig_name'])
         points = {project_edge(h, base) for h in hits if h['ops'] and h['t'] == chrom
                   and h['strand'] == orientation and not h['secondary'] and not h['window']
                   and 30 <= h['mq'] <= 254 and h['a'] <= base < h['b']}
-        return points.pop() if len(points) == 1 else None
+        val = points.pop() if len(points) == 1 else None
+        if pos_cache is not None:
+            pos_cache[ckey] = val
+        return val
+
+    total_len = cache.get('path_len') if cache is not None else None
+    if total_len is None:
+        total_len = sum(seg['length'] for seg in path)
+        if cache is not None:
+            cache['path_len'] = total_len
 
     cuts = (gap['start0']-left['trim']-spans[0]-1, gap['end0']+right['trim']+spans[1])
     edges = (start-1, stop) if strand == '+' else (stop, start-1)
     orientation = compose_orientation(member['orientation'], strand)
     distances = []
     for cut, edge in zip(cuts, edges):
-        if cut < 0 or cut >= sum(seg['length'] for seg in path):
+        if cut < 0 or cut >= total_len:
             continue
-        seg, = slice_path(path, cut, cut+1)
+        if seg_cache is not None and cut in seg_cache:
+            seg = seg_cache[cut]
+        else:
+            seg, = slice_path(path, cut, cut+1)
+            if seg_cache is not None:
+                seg_cache[cut] = seg
         if seg['segment_kind'] != 'source':
             continue
         expected = position(seg, seg['source_start']-1, seg['orientation'])
@@ -177,8 +202,10 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
         actual = position(member, base, orientation)
         if expected is not None and actual is not None:
             distances.append(abs(actual-expected))
-    if any(d > 1000 for d in distances):
-        return None
+    if require_locus:
+        if len(distances) < 2 or any(d > MAX_REF_CONSISTENCY_BP for d in distances):
+            return None
+        return max(distances)
     return max(distances) if len(distances) == 2 else unknown
 
 
@@ -189,13 +216,15 @@ def _reused_working_anchor(hit, gap, query, working, *, check_copy=True):
     donor can skip the only unique tip). Check the aligned tract, excluding
     the unaligned tip, in bounded context on both strands, once per hit.
     """
+    if 'repeat' in hit and (hit['repeat'] or not check_copy):
+        return hit['repeat']
+    if 'repeat' in hit and 'working_rival' in hit:
+        return hit['working_rival']
     anchor = query[hit['qstart']:hit['qend']].upper()
     if 'repeat' not in hit:
         hit['repeat'] = repetitive(anchor)
     if hit['repeat'] or not check_copy:
         return hit['repeat']
-    if 'working_rival' in hit:
-        return hit['working_rival']
     if working is None:
         return False
     origin = gap['start0']-len(query) if hit['side']=='L' else gap['end0']
@@ -275,9 +304,13 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
     if not reference and any(h[rival_key] for h in (left, right)):
         return 'refill_ambiguous_rival_locus'
     for hit, query in ((left, ql), (right, qr)):
-        if (hit['paired'] < 5000 or hit['identity'] < .97 or hit['trim'] > 1000 or
-                not anchor_stats(paired_cigar(hit['raw']), query, donor,
-                                 (hit['side']=='L') == (hit['strand']=='+'), exact=10)[2]):
+        if hit['paired'] < 5000 or hit['identity'] < .97 or hit['trim'] > 1000:
+            return 'refill_overlap_weak_anchor'
+        if '_overlap_anchor_ok' not in hit:
+            hit['_overlap_anchor_ok'] = anchor_stats(
+                paired_cigar(hit['raw']), query, donor,
+                (hit['side'] == 'L') == (hit['strand'] == '+'), exact=10)[2]
+        if not hit['_overlap_anchor_ok']:
             return 'refill_overlap_weak_anchor'
     k = stop-start
     if k < (l if l > 100 else 0)+(r if r > 100 else 0):
@@ -509,6 +542,7 @@ def build_candidates(
                 for i, right in enumerate(rights):
                     by_target[right["target"]].append((i, right))
                 evidence = RightEvidence(rights)
+            ref_cache = {}
             for left in lefts:
                 overrides = []
                 limit = REFILL_ADMISSION['max_overlap_bp'] if rescue else 0
@@ -523,7 +557,7 @@ def build_candidates(
                         local_start, local_end = local_end+1, local_start-1
                     fragment = None
                     spans = [-span, -span] if overlap else [0, 0]
-                    distance = 1001
+                    distance = UNKNOWN_REF_DISTANCE
                     if left["strand"] != right["strand"]:
                         reason = "anchor_strands_disagree"
                     elif local_start > local_end:
@@ -552,7 +586,7 @@ def build_candidates(
                                     left, right, gap, members_by_record[target], local_start-1, local_end, spans,
                                     assignment_policy if reference else None,
                                     (assignment_policy.paths or {}).get(gap['chr']) if reference else None,
-                                    max_fill_length)
+                                    max_fill_length, cache=ref_cache)
                                 if distance is None:
                                     reason = 'refill_ambiguous_rival_locus'
                         else:

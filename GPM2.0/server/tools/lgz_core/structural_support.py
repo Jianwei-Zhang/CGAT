@@ -877,23 +877,28 @@ def _spanning_support(placements, incident, endpoints, hits, sources, reference,
             continue
         aligned = False
         for endpoint_hit, pair in related[owner]:
-            # Both paths from this source to the reference must agree.
+            # Both paths from this source to the reference must agree within
+            # small-indel tolerance, while rejecting shifted repeat copies.
             bases = pair['a'], pair['b']-1
             points = [project_edge(pair, x) for x in bases]
             expected = [project_edge(h, x) for x in bases]
-            if (None in points or None in expected or
-                    [project_edge(endpoint_hit, x) for x in points] != expected):
+            if None in points or None in expected:
                 break
-            aligned |= min(expected) <= lo and max(expected) >= hi-1
+            projected = [project_edge(endpoint_hit, x) for x in points]
+            if any(p is None or abs(p - e) > 100 for p, e in zip(projected, expected)):
+                break
+            aligned |= min(expected) <= lo + 100 and max(expected) >= hi - 1 - 100
         else:
             if not aligned or repetitive(reference[lo-2000:hi+2000]):
                 continue
+            min_pct = POLICY["outer_flank_min_identity_percent"]
             for start, end in ((lo-2000, lo), (lo, hi), (hi, hi+2000)):
-                matches = columns = 0
-                for _, match in _rival_columns(h, sources[owner], reference, start, end, False):
+                covered = matches = columns = 0
+                for cov, match in _rival_columns(h, sources[owner], reference, start, end, False):
+                    covered += cov
                     matches += match
                     columns += 1
-                if columns < end-start or 100*matches < 99*columns:
+                if 10 * covered < 9 * (end - start) or not columns or 100 * matches < min_pct * columns:
                     break
             else:
                 support.add(owner)

@@ -59,7 +59,6 @@ class ParentLock:
         if "GPM_REFINEMENT_FD" in os.environ:
             self.refinement_fd = int(os.environ.pop("GPM_REFINEMENT_FD"))
             os.set_inheritable(self.refinement_fd, False)
-            os.sched_setaffinity(0, set(map(int, os.environ.pop("GPM_REFINEMENT_CPUS").split(","))))
 
     def _existing_owner(self):
         return json_file(self.state_dir / "lock/owner.json")
@@ -159,6 +158,9 @@ def run(root, lock, request, *, max_parallel_tools=None):
     budget = execution_threads(int(options.get("threads", "1")), root=root)
     cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     budget = min(budget, cpu)
+    task_threads = os.environ.get("GPM_TASK_THREADS")
+    if isinstance(lock, ParentLock) and task_threads and task_threads.isdecimal() and int(task_threads) >= 1:
+        budget = min(budget, int(task_threads))
     try:
         batch_result = execute_batch(root, request["groups"], budget, tools=request["tools"],
                                      max_parallel_tools=max_parallel_tools, defer_outcomes=True)

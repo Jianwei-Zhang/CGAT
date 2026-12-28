@@ -149,10 +149,38 @@ class Recovery(unittest.TestCase):
         rows = [dict(source_dataset=ds,source_contig=q,source_start=1,source_end=1,orientation='+',
                      assignment_decision={'tier':0},trim_left=0,trim_right=0) for ds,q in sources]
         with patch.object(engine,'probe_edit',return_value=''):
+            # Without confirmed reference locus projection, differing ties still abstain.
             self.assertEqual(engine._select_refill(iter(rows[:3]),guard), (None, True))
             winner, ambiguous = engine._select_refill(iter(rows),guard)
             self.assertFalse(ambiguous)
             self.assertEqual(winner['source_contig'], 'c')
+            # With confirmed same reference locus (diploid/polyploid allelic tie), break deterministically.
+            allelic = [dict(r, reference_distance=0) for r in (rows[0], rows[2])]
+            winner, ambiguous = engine._select_refill(iter(allelic), guard)
+            self.assertFalse(ambiguous)
+            self.assertEqual(winner['source_contig'], 'a')
+
+    def test_refill_consistency_tolerates_sv_indel_and_blocks_distant_rival(self):
+        left = dict(side='L', target='d', strand='+', qlen=5000, qstart=0, qend=5000,
+                    tstart=0, tend=5000, block_length=5000, identity=1., trim=0, tlen=50000000)
+        right = dict(left, side='R', tstart=5200, tend=10200)
+        aln._competition([left], [left])
+        aln._competition([right], [right])
+        left['multi'] = right['multi'] = True
+        # 5 kb sample-vs-reference structural indel (e.g. TE insertion) with no competing pair
+        refs = {q: [placement(q, n, start, 50000000)] for q, n, start in
+                [('d', 50000000, 0), ('x', 5000, 5000), ('y', 5000, 10200)]}
+        locus = fixture.locus_fixture({}, '', refs)
+        path = [source('x', 5000), gap(), source('y', 5000)]
+        args = left, right, dict(chr='C', start0=5000, end0=5100), source('d', 50000000), 5000, 5200, [0, 0]
+        self.assertEqual(aln.refill_consistency(*args, SimpleNamespace(locus=locus), path, 1000000), 5000)
+        # Distant rival pair (>200 kb away) still rejected when projecting >50 kb off
+        far_refs = {q: [placement(q, n, start, 50000000)] for q, n, start in
+                    [('d', 50000000, 0), ('x', 5000, 300000), ('y', 5000, 305200)]}
+        far_locus = fixture.locus_fixture({}, '', far_refs)
+        aln._competition([left], [left, dict(left, tstart=300000, tend=305000)])
+        aln._competition([right], [right, dict(right, tstart=305200, tend=310200)])
+        self.assertIsNone(aln.refill_consistency(*args, SimpleNamespace(locus=far_locus), path, 1000000))
 
     def test_dovetail_independent_haplotype_spans_both_outer_arms(self):
         ref = dna(18000, 601)
@@ -160,12 +188,46 @@ class Recovery(unittest.TestCase):
         refs = {'l':[placement('l',12000,0,18000)], 'r':[placement('r',12000,6000,18000)]}
         pair = fixture.paf('l',12000,6000,12000,'r',12000,0,6000,6000,'6000M')
         alternate = fixture.paf('l',12000,6000,12000,'h2',18000,6000,12000,6000,'6000M')
-        def verify(other):
+        def verify(other, h2_seq=None, h2_place=None):
+            srcs = {**sources, ('ds','h2'): h2_seq} if h2_seq is not None else sources
+            hp = h2_place if h2_place is not None else placement('h2', 18000, 0, 18000)
             return verify_dovetail(source('l',12000), source('r',12000), pair_hits=[pair,other], ref_hits=refs,
-                sources=sources, reference={'C':ref}, chromosome='C', secondary_limit=5,
-                rival_hits=[(('ds','h2'),placement('h2',18000,0,18000))])
+                sources=srcs, reference={'C':ref}, chromosome='C', secondary_limit=5,
+                rival_hits=[(('ds','h2'), hp)])
         self.assertEqual(verify(alternate)['spanning_support'], [('ds','h2')])
-        self.assertIsNone(verify(alternate.replace('\t18000\t6000\t12000\t','\t18000\t6001\t12001\t')))
+        # 2% sample-vs-ref divergence in corroborating 3rd haplotype still counts as spanning support.
+        div = list(ref)
+        for idx in range(50, len(div), 50):
+            div[idx] = 'A' if div[idx] != 'A' else 'C'
+        div_seq = ''.join(div)
+        div_place = paf_fields(fixture.paf('h2', 18000, 0, 18000, 'C', 18000, 0, 18000, 17640, '18000M'))
+        self.assertEqual(verify(alternate, h2_seq=div_seq, h2_place=div_place)['spanning_support'], [('ds','h2')])
+        # Shifted repeat copy (>100 bp off) is still rejected as a rival.
+        self.assertIsNone(verify(alternate.replace('\t18000\t6000\t12000\t','\t18000\t6200\t12200\t')))
+
+    def test_step3_displaced_terminal_accepts_snp_near_cut(self):
+        from server.tools import lgz_step3 as step3
+        tip = dna(3000, 801)
+        anchor = dna(10000, 802)
+        ext = dna(6000, 803)
+        target = tip + anchor
+        # 1 bp SNP 5 bp inside the 10 kb anchor (99.99% identity) on a 3 kb displaced left terminal
+        anchor_mut = anchor[:5] + ('A' if anchor[5] != 'A' else 'C') + anchor[6:]
+        donor = ext + tip + anchor_mut
+        hit = fixture.paf('donor', len(donor), len(ext) + len(tip), len(donor),
+                          'C', len(target), len(tip), len(target), len(anchor) - 1, f'{len(anchor)}M')
+        cand = dict(
+            chromosome='C', end='5_prime', candidate_id='c1', donor_record_name='donor',
+            donor_extract_sequence=donor,
+        )
+        row = dict(
+            donor_extract_sequence=donor,
+            paf_line=hit,
+            donor_strand='+',
+        )
+        # Verify _discriminating_anchor accepts 1 bp SNP at offset 5 with standard clean_window.
+        h = paf_fields(hit)
+        self.assertTrue(step3._discriminating_anchor(h, donor, target, True))
 
     def test_noop_round_preserves_empty_archive_without_candidates(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -15,7 +15,7 @@
       "distribution": "bundled",
       "source": {
         "manifest": "degap_core/SOURCE.json",
-        "sha256": "e8d09a9e97b6947716b4b16a4a33b24a0c5f41014a0e0b724b2a2656a0fe86ae"
+        "sha256": "4a88a12adf99185cee481e51f9e1496a90f2f386cfd0dfef4e59f29eb6d78b48"
       },
       "recipe": "cgat.tel.telseeker.v1",
       "read_policy": "native_mixed",

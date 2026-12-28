@@ -473,6 +473,7 @@ def run_refill_alignment(
         # No new occupancy, sequence, or origin changes. Retain the first
         # round's actual attempts; _compact_round seals an empty second archive.
         atomic_write_json(round_dir / 'status.json', dict(status='skipped', reason='unchanged_after_round1'))
+        print(f"LGZ step2 refill {round_name}: skipped (unchanged_after_round1)", flush=True)
         return [], [], {}, rejection_table if rejection_table is not None else []
     working_q_version = f"q1_corrected_{round_name}"
     flank_records, gaps, query_map = build_flanks(
@@ -646,7 +647,7 @@ def refill_rank_key(row):
     return (
         bool(row.get("overlap_bp")),
         row.get("assignment_decision", {}).get("tier", 0),
-        row.get('reference_distance', 1001),
+        row.get('reference_distance', UNKNOWN_REF_DISTANCE),
         row["trim_left"] + row["trim_right"] - sum(row.get('copy_spans', (0, 0))),
         -identity, -int(row["aligned_length"]), -(mapq if mapq < 255 else 0),
     )
@@ -1670,23 +1671,26 @@ def run_step2(
         refill_by_origin_round2 = finalize_refill_origins(
             round2_events, round2_gaps
         )
-        (
-            output_paths,
-            output_records,
-            post_round2_prune_events,
-        ) = prune_isolated_micro_fragments(
-            run_id,
-            chromosome_order,
-            output_paths,
-            output_records,
-            q_input_sha256,
-            sources,
-            pass_name="post_round2",
-            protected_intervals=authorization.protected_query_intervals(output_paths),
-            stage="step2",
-            q_input_version="q1",
-            q_output_version="q2",
-        )
+        if any(event["status"] == "accepted" for event in round2_events):
+            (
+                output_paths,
+                output_records,
+                post_round2_prune_events,
+            ) = prune_isolated_micro_fragments(
+                run_id,
+                chromosome_order,
+                output_paths,
+                output_records,
+                q_input_sha256,
+                sources,
+                pass_name="post_round2",
+                protected_intervals=authorization.protected_query_intervals(output_paths),
+                stage="step2",
+                q_input_version="q1",
+                q_output_version="q2",
+            )
+        else:
+            post_round2_prune_events = []
         if post_round2_prune_events:
             authorization.validate_paths(output_paths)
             mark_refills_removed_by_filter(
@@ -2677,7 +2681,21 @@ def _select_refill(rivals, guard, record_conflict=None):
         representatives.setdefault(edit, row)
     best = max(map(len, votes.values()), default=0)
     winners = [representatives[key] for key, datasets in votes.items() if len(datasets) == best]
-    return (winners[0] if len(winners) == 1 else None), len(winners) > 1
+    if len(winners) == 1:
+        return winners[0], False
+    if (len(winners) > 1 and policy and policy.locus
+            and all(row.get('assignment_decision', {}).get('tier', 2) < 2
+                    and row.get('reference_distance', UNKNOWN_REF_DISTANCE) <= MAX_REF_CONSISTENCY_BP
+                    for row in winners)):
+        # All tied winners project cleanly to the same confirmed reference locus
+        # (allelic diploid/polyploid copies); break deterministically rather than
+        # leaving an unnecessary gap.
+        chosen = min(winners, key=lambda r: (
+            r['source_dataset'], r['source_contig'], r['source_start'],
+            r['source_end'], r['orientation'], r.get('candidate_id', ''),
+        ))
+        return chosen, False
+    return None, len(winners) > 1
 
 
 def _refill_evidence(candidate, gap, artifacts, parameters, donor, minimap, q_sha):

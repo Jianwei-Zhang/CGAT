@@ -1339,7 +1339,7 @@ def terminal_candidate_alignments(server_dir, candidates, input_records, q2_sha2
             yield candidate, directory, hit, rows, directory.parent.name
 
 
-def _discriminating_anchor(h, query, target, left, *, seam=1):
+def _discriminating_anchor(h, query, target, left):
     """Verify the splice-side 3 kb, not just the mean over a long overlap.
 
     Require two spaced exact words unique in both searched sequences, in
@@ -1350,7 +1350,7 @@ def _discriminating_anchor(h, query, target, left, *, seam=1):
     nq, nt = consumed(ops)
     q0 = query[h['a']:h['a']+nq] if left else query[h['b']-nq:h['b']][::-1]
     t0 = target[h['c']:h['c']+nt] if left else target[h['d']-nt:h['d']][::-1]
-    if not clean_window(q0, t0, ops, contiguous=seam, exact=seam):
+    if not clean_window(q0, t0, ops):
         return False
     # Seed offsets are on the oriented extract, not the reversed walk.
     q = t = 0
@@ -1421,7 +1421,7 @@ def _terminal_splice(candidate, row, chromosome_length, target, rules):
     used = query[:h["a"]] if left else query[h["b"]:]
     if len(used) <= displaced:
         return "validated_overlap_does_not_extend_terminal"
-    if not _discriminating_anchor(h, query, target, left, seam=10 if displaced > 500 else 1):
+    if not _discriminating_anchor(h, query, target, left):
         return "terminal_anchor_not_discriminating"
     if displaced > 100 and not homologous(target[:displaced][::-1] if left else target[-displaced:],
                                           used[-2*displaced:][::-1] if left else used[:2*displaced]):

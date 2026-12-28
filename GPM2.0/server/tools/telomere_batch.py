@@ -394,7 +394,7 @@ def _backfill_anchor_alignment_metrics(tool, job, evidence):
         for k, c in evidence.items()
         if isinstance(c, dict)
         and (c.get("mapping_quality") is None or c.get("proximal_clip_bp") is None
-             or int(c["mapping_quality"]) < MIN_ANCHOR_MAPQ)
+             or (int(c["mapping_quality"]) < MIN_ANCHOR_MAPQ and c.get("anchor_identity") is None))
         and c.get("reads")
         and isinstance(c.get("interval"), list)
         and len(c["interval"]) == 2
@@ -475,8 +475,10 @@ def _backfill_anchor_alignment_metrics(tool, job, evidence):
                 distal = ops[0] if side == "L" else ops[-1]
                 length = cert["net"] + cert.get("trim", 0)
                 clip = cols[9][:length] if side == "L" else cols[9][-length:]
+                ext = cert.get("extension", b"")
+                ext_bytes = ext.encode("ascii") if isinstance(ext, str) else ext
                 if (mq < MIN_ANCHOR_MAPQ and nm is not None and paired and indels <= nm
-                        and distal == (length, "S") and clip.upper().encode() == cert.get("extension", b"").upper()
+                        and distal == (length, "S") and clip.upper().encode() == ext_bytes.upper()
                         and not any(op in "NP" for _, op in ops)):
                     cert.update(anchor_aligned_bp=paired, anchor_identity=1 - nm / (paired + indels))
                 break

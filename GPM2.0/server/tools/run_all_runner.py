@@ -495,7 +495,7 @@ class Runner:
         self.minimap2_failure_hints: dict[str, str] = {}
         self.from_stage = None
         self.child_environment = resource_environment(server_dir)
-        for key in ("GPM_REFINEMENT_FD", "GPM_REFINEMENT_CPUS", "GPM_REFINEMENT_MEMORY_BYTES"):
+        for key in ("GPM_REFINEMENT_FD", "GPM_REFINEMENT_MEMORY_BYTES"):
             self.child_environment.pop(key, None)
         self.child_environment["GPM_SKIP_UPSTREAM_CHECKS"] = "0" if strict_verify() else "1"
         self.refinement_exit_code = 0
@@ -879,10 +879,12 @@ class Runner:
 
     def _refinement_pair(self, index, threads):
         if ([u.unit_id for u in self.units[index:index + 2]] != ["refinement", "telomere_refinement"]
-                or not hasattr(os, "sched_getaffinity") or not threads):
+                or not threads or threads < 2):
             return None
-        cpus = sorted(os.sched_getaffinity(0))[:threads]
-        if len(cpus) < 2:
+        available = (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity")
+                     else (os.cpu_count() or threads))
+        total_threads = min(threads, available)
+        if total_threads < 2:
             return None
         from telomere_config import load_record
         from refinement_config import load_request
@@ -902,18 +904,24 @@ class Runner:
             try:
                 room, _ = available_room()
             except (OSError, ValueError):
-                return None
-        # Keep a reserve for the parent, page cache and sampling latency.
-        share = (room or 0) // 5
+                room = None
         peak = int(os.environ.get("CGAT_REFINE_ATTEMPT_PEAK_BYTES", "0"))
-        if share < max(256 << 20, peak):
+        if peak > 0 and room is not None and 2 * peak > room:
             return None
-        count = max(1, len(cpus) // 4)
-        return [(cpus[:-count], 3 * share), (cpus[-count:], share)]
+        # Split thread budgets (~3:1) without CPU affinity pinning so idle cores
+        # stay available to the surviving worker when the other finishes early.
+        tel_threads = max(1, total_threads // 4)
+        gap_threads = total_threads - tel_threads
+        # Pass soft memory shares solely as concurrency hints for parallel_width.
+        gap_mem = (3 * room) // 4 if room else None
+        tel_mem = room // 4 if room else None
+        if peak > 0 and tel_mem is not None and tel_mem < peak:
+            tel_mem = peak
+            gap_mem = max(peak, room - tel_mem)
+        return [(gap_threads, gap_mem), (tel_threads, tel_mem)]
 
     def _run_refinement_pair(self, index, grants):
         """Only this parent touches status, progress, validation and the workspace lock."""
-        from lgz_core.memory_scope import process_rss
         with ExitStack() as stack:
             selector = stack.enter_context(selectors.DefaultSelector())
             # L: gap worker has committed LGZ. P: parent has finished checking
@@ -922,30 +930,34 @@ class Runner:
             reader = stack.enter_context(os.fdopen(read, "rb"))
             writer = stack.enter_context(os.fdopen(write, "wb", buffering=0))
             buffers = {}
-            for offset, (cpus, memory) in enumerate(grants):
+            for offset, (family_threads, memory) in enumerate(grants):
                 if self.received_signal is not None:
                     break
                 unit = self.units[index + offset]
                 started, logs = self._start_unit(unit)
                 fd = read if offset else write
-                child = self._spawn_unit(index + offset, len(cpus), set(), pass_fds=(fd,),
-                    GPM_REFINEMENT_FD=str(fd), GPM_REFINEMENT_CPUS=",".join(map(str, cpus)),
-                    GPM_RUN_THREADS=str(len(cpus)), GPM_REFINEMENT_MEMORY_BYTES=str(memory),
-                    OMP_NUM_THREADS=str(len(cpus)),
-                    OPENBLAS_NUM_THREADS=str(len(cpus)))
+                extra = {
+                    "GPM_REFINEMENT_FD": str(fd),
+                    "GPM_RUN_THREADS": str(family_threads),
+                    "OMP_NUM_THREADS": str(family_threads),
+                    "OPENBLAS_NUM_THREADS": str(family_threads),
+                }
+                if memory is not None:
+                    extra["GPM_REFINEMENT_MEMORY_BYTES"] = str(memory)
+                child = self._spawn_unit(index + offset, family_threads, set(), pass_fds=(fd,), **extra)
                 self.refinement_children[child.pid] = child
                 stack.enter_context(child.stdout)
-                selector.register(child.stdout, selectors.EVENT_READ, (unit, child, started, logs, memory))
+                selector.register(child.stdout, selectors.EVENT_READ, (unit, child, started, logs))
                 buffers[child.pid] = b""
-                self._event("INFO", unit, f"parallel LGZ refinement threads={len(cpus)} memory_bytes={memory}")
+                mem_note = f" memory_hint_bytes={memory}" if memory is not None else ""
+                self._event("INFO", unit, f"parallel LGZ refinement threads={family_threads}{mem_note}")
                 if self.received_signal is not None:
                     self._stop_refinement(child.pid, self.received_signal)
                     break
             reader.close()
-            next_sample = time.monotonic() + 1
             while selector.get_map():
                 for key, _ in selector.select(timeout=0.5):
-                    unit, child, started, logs, memory = key.data
+                    unit, child, started, logs = key.data
                     data = os.read(key.fd, 65536)
                     lines = (buffers[child.pid] + data).split(b"\n")
                     buffers[child.pid] = lines.pop() if data else b""
@@ -957,22 +969,11 @@ class Runner:
                         result = _wait_with_rusage(child)
                         self._finish_refinement_group(child.pid)
                         self._finish_unit(unit, child, started, logs, *result)
-                        if unit.unit_id == "refinement" and self.received_signal is None:
-                            with suppress(BrokenPipeError):  # Tel already failed or reused a publication.
-                                writer.write(b"P")
-                if time.monotonic() >= next_sample:
-                    for key in selector.get_map().values():
-                        unit, child, _, _, memory = key.data
-                        if child.pid in self.refinement_stop_timers:
-                            continue
-                        try:
-                            used = process_rss(Path("/proc"), None, pid=child.pid, charge_swap=True)
-                        except (OSError, ValueError, IndexError):
-                            continue  # Process exited during the sample.
-                        if used > memory:
-                            self._event("INFO", unit, f"stopping: process tree {used} exceeds {memory} bytes")
-                            self._stop_refinement(child.pid, signal.SIGTERM)
-                    next_sample = time.monotonic() + 1
+                        if unit.unit_id == "refinement":
+                            if self.received_signal is None:
+                                with suppress(BrokenPipeError):  # Tel already failed or reused a publication.
+                                    writer.write(b"P")
+                            writer.close()
 
     def _start_unit(self, unit):
         row = self._row(unit)
