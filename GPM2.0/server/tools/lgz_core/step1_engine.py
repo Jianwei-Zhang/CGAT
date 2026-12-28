@@ -20,7 +20,7 @@ except ModuleNotFoundError:
 
 from .repair_common import *
 from .splice import anchor_stats, conserved_ends
-from .stage_alignment import paired_cigar
+from .stage_alignment import MAX_REF_CONSISTENCY_BP, UNKNOWN_REF_DISTANCE, paired_cigar
 from .source_store import IndexedSourceCatalog, LazyDonorRecords
 from .source_intervals import SourceAuthorization, attach_authorizations
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
@@ -466,12 +466,75 @@ def _validate_pair(candidate, left, right, members_by_record, input_records):
     }
 
 
+def _step1_ref_error(candidate, result, policy):
+    """Distance from this candidate splice to the frozen reference axis (bp)."""
+    if not policy or not policy.locus or not policy.paths:
+        return None
+    chrom = str(candidate["chr"])
+    path = policy.paths.get(chrom)
+    if chrom not in policy.axes or not path:
+        return None
+    from .stage_io import slice_path
+    from .structural_support import project_edge
+
+    total_len = sum(int(seg["length"]) for seg in path)
+
+    def project(ds, contig, base, orientation, *, near=None):
+        hits = policy.locus.alignments(ds, contig)
+        hi_pts = {project_edge(h, base) for h in hits if h["ops"] and h["t"] == chrom
+                  and h["strand"] == orientation and not h["secondary"] and not h["window"]
+                  and 30 <= h["mq"] <= 254 and h["a"] <= base < h["b"]}
+        if len(hi_pts) == 1:
+            return next(iter(hi_pts))
+        if hi_pts and near is not None:
+            return min(hi_pts, key=lambda p: abs(p - near))
+        lo_pts = {project_edge(h, base) for h in hits if h["ops"] and h["t"] == chrom
+                  and h["strand"] == orientation and not h["secondary"] and not h["window"]
+                  and 0 <= h["mq"] <= 254 and h["a"] <= base < h["b"]}
+        if len(lo_pts) == 1:
+            return next(iter(lo_pts))
+        if lo_pts and near is not None:
+            return min(lo_pts, key=lambda p: abs(p - near))
+        return None
+
+    cuts = (int(result["input_start"]) - 2, int(result["input_end"]))
+    ds, contig = str(candidate["source_dataset"]), str(candidate["source_contig"])
+    orient = str(candidate["orientation"])
+    edges = (
+        (int(result["source_start"]) - 2, int(result["source_end"]))
+        if orient == "+"
+        else (int(result["source_end"]), int(result["source_start"]) - 2)
+    )
+    expected_pts, distances = [], []
+    for cut, edge in zip(cuts, edges):
+        if cut < 0 or cut >= total_len:
+            expected_pts.append(None)
+            continue
+        seg, = slice_path(path, cut, cut + 1)
+        if seg["segment_kind"] != "source":
+            expected_pts.append(None)
+            continue
+        exp = project(seg["dataset_name"], seg["contig_name"], int(seg["source_start"]) - 1, seg["orientation"])
+        expected_pts.append(exp)
+        if exp is not None and edge >= 0:
+            act = project(ds, contig, edge, orient, near=exp)
+            if act is not None:
+                distances.append(abs(act - exp))
+    span_err = None
+    if expected_pts[0] is not None and expected_pts[1] is not None and expected_pts[1] >= expected_pts[0]:
+        fill_len = int(result.get("fill_length", 0))
+        span_err = abs(fill_len - (expected_pts[1] - expected_pts[0] - 1))
+    if len(distances) == 2:
+        return max(max(distances), span_err) if span_err is not None else max(distances)
+    return span_err
+
+
 def validate_step1_candidates(
     candidates: list[dict[str, object]],
     validation_rows: list[dict[str, object]],
     members_by_record: dict[str, dict[str, str]],
     rejections: list[dict[str, object]],
-    *, input_records=None,
+    *, input_records=None, assignment_policy=None,
 ) -> None:
     by_flank = defaultdict(list)
     for row in validation_rows:
@@ -501,14 +564,20 @@ def validate_step1_candidates(
                 ):
                     reason = reason or 'candidate_validation_ambiguous_pair'
                     continue
-                # Use the same displacement preference as patch arbitration.
-                score = (result["trim_left"] + result["trim_right"], -result["identity"],
+                ref_err = _step1_ref_error(candidate, result, assignment_policy)
+                ref_rank = ref_err if ref_err is not None else UNKNOWN_REF_DISTANCE
+                # Use the same displacement preference as patch arbitration,
+                # breaking competing cuts by reference consistency when available.
+                score = (result["trim_left"] + result["trim_right"], ref_rank, -result["identity"],
                          -result["aligned_length"], -result["mapq"])
                 cuts = tuple(result[k] for k in ("input_start", "input_end", "source_start", "source_end"))
                 if rank is None or score < rank:
                     winner, rank, geometry, ambiguous = result, score, cuts, False
                 elif score == rank and cuts != geometry:
-                    ambiguous = True
+                    # With reference confirmation at the same locus, keep the deterministic
+                    # reference-consistent splice rather than abstaining on an allelic tie.
+                    if ref_err is None or ref_err > MAX_REF_CONSISTENCY_BP:
+                        ambiguous = True
         candidate.pop("_patch_record", None)
         if winner and not ambiguous:
             candidate.update(winner)
@@ -1038,7 +1107,10 @@ def run_step1(
                         donor_fragment_index_sha256=donor_fragment_index_sha256,
                     )
                     paf = parse_validation_paf(cached/'result.paf', mapping, chromosome, len(input_records[chromosome]))
-                validate_step1_candidates(patches, paf, members_by_record, rejected, input_records=input_records)
+                validate_step1_candidates(
+                    patches, paf, members_by_record, rejected,
+                    input_records=input_records, assignment_policy=authorization.assignment_policy,
+                )
                 reject_candidates_spanning_other_gaps(patches, gaps, rejected)
                 annotate_candidate_fragments(patches, donor_members, fragment_rows)
                 cuts.protect_seams(patches)
@@ -1120,7 +1192,10 @@ def run_step1(
                 "raw_relpath": f"{artifact_relpath}/validation/by_chr/{chromosome_key}/result.paf",
                 "raw_sha256": cached_or_sha256(destination / "result.paf", cache_hashes, "result.paf"),
             }
-        validate_step1_candidates(candidates, validation_rows, members_by_record, rejections, input_records=input_records)
+        validate_step1_candidates(
+            candidates, validation_rows, members_by_record, rejections,
+            input_records=input_records, assignment_policy=authorization.assignment_policy,
+        )
         cuts.protect_seams(candidates)
         reject_candidates_spanning_other_gaps(candidates, gaps, rejections)
         annotate_candidate_fragments(candidates, donor_members, fragment_rows)

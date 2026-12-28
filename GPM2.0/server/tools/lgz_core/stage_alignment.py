@@ -117,12 +117,12 @@ def _competition(rows, observations, dataset_by_target=None, *, legacy=False):
             best = max(hits, key=lambda r: (r['block_length'], r['identity']))
             return {_offset(r) for r in hits if 100*r['block_length'] >= 85*best['block_length']
                     and r['identity'] >= best['identity'] - .02}
-        # Prefer a substantive flush anchor (>=70% of max length, trim <= 100)
+        # Prefer a substantive flush anchor (>=50% of max length, trim <= 100)
         # over a deeply clipped nested-TE hit (trim > 500), while preventing a
         # short flush junk fragment from outranking a long clipped anchor.
         max_len = max(r['block_length'] for r in hits)
         best = max(hits, key=lambda r: (
-            _trim(r) <= 100 and 100 * r['block_length'] >= 70 * max_len,
+            _trim(r) <= 100 and 100 * r['block_length'] >= 50 * max_len,
             r['block_length'],
             r['identity'],
         ))
@@ -183,15 +183,27 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
     pos_cache = cache.setdefault('pos', {}) if cache is not None else None
     seg_cache = cache.setdefault('seg', {}) if cache is not None else None
 
-    def position(seg, base, orientation):
-        ckey = (seg['dataset_name'], seg['contig_name'], base, orientation)
+    def position(seg, base, orientation, *, allow_low_mq=False, near=None):
+        ckey = (seg['dataset_name'], seg['contig_name'], base, orientation, allow_low_mq, near)
         if pos_cache is not None and ckey in pos_cache:
             return pos_cache[ckey]
         hits = policy.locus.alignments(seg['dataset_name'], seg['contig_name'])
         points = {project_edge(h, base) for h in hits if h['ops'] and h['t'] == chrom
                   and h['strand'] == orientation and not h['secondary'] and not h['window']
                   and 30 <= h['mq'] <= 254 and h['a'] <= base < h['b']}
-        val = points.pop() if len(points) == 1 else None
+        val = points.pop() if len(points) == 1 else (
+            min(points, key=lambda p: abs(p - near)) if points and near is not None else None
+        )
+        if val is None and allow_low_mq:
+            # In segmental duplications or polyploid homeologs, primary reference
+            # hits on the target chromosome can carry MAPQ < 30; still use them
+            # to project cut edges and pick the copy closest to the reference.
+            lo_pts = {project_edge(h, base) for h in hits if h['ops'] and h['t'] == chrom
+                      and h['strand'] == orientation and not h['secondary'] and not h['window']
+                      and 0 <= h['mq'] <= 254 and h['a'] <= base < h['b']}
+            val = lo_pts.pop() if len(lo_pts) == 1 else (
+                min(lo_pts, key=lambda p: abs(p - near)) if lo_pts and near is not None else None
+            )
         if pos_cache is not None:
             pos_cache[ckey] = val
         return val
@@ -205,9 +217,11 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
     cuts = (gap['start0']-left['trim']-spans[0]-1, gap['end0']+right['trim']+spans[1])
     edges = (start-1, stop) if strand == '+' else (stop, start-1)
     orientation = compose_orientation(member['orientation'], strand)
+    expected_pts = []
     distances = []
     for cut, edge in zip(cuts, edges):
         if cut < 0 or cut >= total_len:
+            expected_pts.append(None)
             continue
         if seg_cache is not None and cut in seg_cache:
             seg = seg_cache[cut]
@@ -216,17 +230,32 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
             if seg_cache is not None:
                 seg_cache[cut] = seg
         if seg['segment_kind'] != 'source':
+            expected_pts.append(None)
             continue
-        expected = position(seg, seg['source_start']-1, seg['orientation'])
+        expected = position(seg, seg['source_start']-1, seg['orientation'], allow_low_mq=True)
+        expected_pts.append(expected)
         base = member_source_interval(member, edge+1, edge+1)[0]-1
-        actual = position(member, base, orientation)
+        actual = position(member, base, orientation, allow_low_mq=True, near=expected)
         if expected is not None and actual is not None:
             distances.append(abs(actual-expected))
+    span_err = None
+    if (len(expected_pts) == 2 and expected_pts[0] is not None
+            and expected_pts[1] is not None and expected_pts[1] >= expected_pts[0]):
+        span_err = abs((stop - start) - (expected_pts[1] - expected_pts[0] - 1))
     if require_locus:
-        if len(distances) < 2 or any(d > MAX_REF_CONSISTENCY_BP for d in distances):
-            return None
-        return max(distances)
-    return max(distances) if len(distances) == 2 else unknown
+        if len(distances) == 2:
+            combined = max(max(distances), span_err) if span_err is not None else max(distances)
+            return combined if combined <= MAX_REF_CONSISTENCY_BP else None
+        # When competing copies on a placed donor differ by a repeat unit (e.g.
+        # 158 kb segmental dup), the expected reference span between retained cuts
+        # directly identifies the reference-consistent copy.
+        placed = bool(policy.profiles.get((member['dataset_name'], member['contig_name']), {}).get('targets'))
+        if span_err is not None and span_err <= MAX_REF_CONSISTENCY_BP and (not spans[0] or placed):
+            return span_err
+        return None
+    if len(distances) == 2:
+        return max(max(distances), span_err) if span_err is not None else max(distances)
+    return span_err if span_err is not None else unknown
 
 
 def _reused_working_anchor(hit, gap, query, working, *, check_copy=True, anchor_cache=None):

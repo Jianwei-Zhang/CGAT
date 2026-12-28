@@ -78,6 +78,7 @@ try:
     from lgz_core.source_intervals import SourceAuthorization, attach_authorizations
     from lgz_core.structural_support import project_edge
     from lgz_core.splice import clean_window, consumed, homologous, inward_ops
+    from lgz_core.stage_alignment import MAX_REF_CONSISTENCY_BP, UNKNOWN_REF_DISTANCE
     from lgz_core.contract.step1_ledger import current_decision_policy
     from lgz_core.mummer import (
         command_identity,
@@ -101,6 +102,7 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
     from .lgz_core.source_intervals import SourceAuthorization, attach_authorizations
     from .lgz_core.structural_support import project_edge
     from .lgz_core.splice import clean_window, consumed, homologous, inward_ops
+    from .lgz_core.stage_alignment import MAX_REF_CONSISTENCY_BP, UNKNOWN_REF_DISTANCE
     from .lgz_core.contract.step1_ledger import current_decision_policy
     from .lgz_core.mummer import (
         command_identity,
@@ -1579,6 +1581,41 @@ def terminal_preflight(candidate, other, spans, q2, rules):
     return None
 
 
+def _terminal_ref_distance(row, policy, chromosome, terminal):
+    """Distance (bp) from this terminal donor's outer end to the frozen reference end."""
+    if not policy or not policy.locus or chromosome not in policy.axes:
+        return None
+    ds, contig = str(row["source_dataset"]), str(row["source_contig"])
+    orient = str(row.get("orientation", "+"))
+    hits = policy.locus.alignments(ds, contig)
+    if not hits:
+        return None
+    used_s = int(row.get("used_source_start", row.get("extract_source_start", 1))) - 1
+    used_e = int(row.get("used_source_end", row.get("extract_source_end", 1)))
+    anchor_lo = max(0, used_s - 50000)
+    anchor_hi = used_e + 50000
+    matching = [h for h in hits if h["t"] == chromosome and h["strand"] == orient
+                and not h["secondary"] and not h["window"] and h["a"] < anchor_hi and h["b"] > anchor_lo]
+    if not matching:
+        return None
+    hi_mq = [h for h in matching if 30 <= h["mq"] <= 254]
+    pool = hi_mq or matching
+    if terminal == "5prime":
+        # Distance from projected outer 5' end to reference position 0.
+        dists = []
+        for h in pool:
+            outer_q = used_s if orient == "+" else used_e
+            ref_pos = (h["c"] - (h["a"] - outer_q)) if orient == "+" else (h["c"] - (outer_q - h["b"]))
+            dists.append(abs(ref_pos))
+        return min(dists) if dists else None
+    dists = []
+    for h in pool:
+        outer_q = used_e if orient == "+" else used_s
+        ref_pos = (h["d"] + (outer_q - h["b"])) if orient == "+" else (h["d"] + (h["a"] - outer_q))
+        dists.append(abs(h["tn"] - ref_pos))
+    return min(dists) if dists else None
+
+
 def arbitrate_terminal_candidates(
     chromosome_order: list[str],
     candidates: list[dict[str, object]],
@@ -1590,6 +1627,7 @@ def arbitrate_terminal_candidates(
         grouped[(str(candidate["chr"]), str(candidate["terminal"]))].append(candidate)
     accepted_intervals: list[dict[str, object]] = []
     accepted_by_chr: dict[str, dict[str, dict[str, object]]] = defaultdict(dict)
+    policy = source_guard.authorization.assignment_policy if source_guard is not None else None
     for chromosome in chromosome_order:
         for terminal in ("5prime", "3prime"):
             rows = sorted(grouped.get((chromosome, terminal), []), key=lambda c: (c.get("assignment_decision", {}).get("tier", 0), candidate_rank_key(c)))
@@ -1639,20 +1677,41 @@ def arbitrate_terminal_candidates(
                     reason = probe_edit(source_guard, dict(candidate, target_end=_terminal_cut(candidate)))
                     if reason:
                         candidate.update(outcome="conflicted", reason=reason)
-            # Compare only live, feasible edits. Lexical donor IDs cannot resolve
-            # a tie between equally supported but different physical splices.
+            # Compare only live, feasible edits. Prefer the candidate closest to
+            # the frozen reference chromosome end; break same-locus allelic ties
+            # deterministically when reference-confirmed, otherwise abstain.
             feasible = [row for row in rows if row["outcome"] == "candidate"]
             if feasible:
+                ref_dists = {
+                    row["candidate_id"]: _terminal_ref_distance(row, policy, chromosome, terminal)
+                    for row in feasible
+                }
                 def support(row):
-                    return row.get("assignment_decision", {}).get("tier", 0), candidate_rank_key(row)[:-4]
-
+                    rd = ref_dists.get(row["candidate_id"])
+                    return (
+                        row.get("assignment_decision", {}).get("tier", 0),
+                        rd if rd is not None else UNKNOWN_REF_DISTANCE,
+                        candidate_rank_key(row)[:-4],
+                    )
+                feasible.sort(key=lambda r: (support(r), candidate_rank_key(r)[-4:]))
                 best = support(feasible[0])
+                tied = [r for r in feasible if support(r) == best]
                 loci = {(r["source_dataset"], r["source_contig"], r["orientation"], r["used_source_start"],
-                         r["used_source_end"], _terminal_cut(r)) for r in feasible if support(r) == best}
+                         r["used_source_end"], _terminal_cut(r)) for r in tied}
                 if len(loci) > 1:
-                    for candidate in feasible:
-                        candidate.update(outcome="rejected", reason="terminal_ambiguous_rival_locus")
-                    continue
+                    ref_confirmed = (
+                        policy is not None and policy.locus is not None
+                        and all(
+                            r.get("assignment_decision", {}).get("tier", 2) < 2
+                            and ref_dists.get(r["candidate_id"]) is not None
+                            and ref_dists[r["candidate_id"]] <= MAX_REF_CONSISTENCY_BP
+                            for r in tied
+                        )
+                    )
+                    if not ref_confirmed:
+                        for candidate in feasible:
+                            candidate.update(outcome="rejected", reason="terminal_ambiguous_rival_locus")
+                        continue
             for candidate in feasible:
                 if source_guard is not None:
                     # Commit only after simulating both terminal windows and live occupancy.

@@ -315,6 +315,79 @@ class Recovery(unittest.TestCase):
         seq_uniq = pad + w + dna(25000, 958)
         self.assertFalse(extra_copy(w, seq_uniq, (len(pad),)))
 
+    def test_step2_refill_consistency_disambiguates_low_mapq_158kb_dup_by_ref_span(self):
+        # Simulate maize chr5 158 kb segmental duplication where primary reference
+        # hits have MAPQ=0, and two donor pairs propose +123.7 kb vs -34.6 kb.
+        left = dict(side='L', target='d', strand='+', qlen=10000, qstart=0, qend=10000,
+                    tstart=0, tend=10000, block_length=10000, identity=1.0, trim=0, mapq=0)
+        right_copy1 = dict(side='R', target='d', strand='+', qlen=10000, qstart=0, qend=10000,
+                           tstart=133708, tend=143708, block_length=10000, identity=1.0, trim=0, mapq=0)
+        right_copy2 = dict(side='R', target='d', strand='+', qlen=10000, qstart=0, qend=10000,
+                           tstart=292055, tend=302055, block_length=10000, identity=1.0, trim=0, mapq=0)
+        aln._competition([left], [left], {'d': 'DS1'})
+        aln._competition([right_copy1, right_copy2], [right_copy1, right_copy2], {'d': 'DS1'})
+        left['multi'] = right_copy1['multi'] = right_copy2['multi'] = True
+        member = dict(dataset_name='DS1', contig_name='ctg', orientation='+', source_start='1', source_end='500000')
+        # Reference has 123,708 bp between left cut (ref=19999) and right cut (ref=143708).
+        path = [
+            dict(segment_kind='source', dataset_name='DS0', contig_name='Lseg', orientation='+', source_start=1, source_end=20000, length=20000, evidence_ids=[]),
+            dict(segment_kind='gap', length=100, evidence_ids=[]),
+            dict(segment_kind='source', dataset_name='DS0', contig_name='Rseg', orientation='+', source_start=1, source_end=20000, length=20000, evidence_ids=[]),
+        ]
+        gap = dict(chr='chr5', start0=20000, end0=20100)
+        alns = {
+            ('DS0', 'Lseg'): [dict(t='chr5', strand='+', secondary=False, window=False, mq=0, a=0, b=20000, c=0, d=20000, tn=1000000, ops=[(20000, 'M')])],
+            ('DS0', 'Rseg'): [dict(t='chr5', strand='+', secondary=False, window=False, mq=0, a=0, b=20000, c=143708, d=163708, tn=1000000, ops=[(20000, 'M')])],
+            ('DS1', 'ctg'): [dict(t='chr5', strand='+', secondary=False, window=False, mq=0, a=0, b=400000, c=10000, d=410000, tn=1000000, ops=[(400000, 'M')])],
+        }
+        policy = SimpleNamespace(
+            axes=frozenset({'chr5'}),
+            profiles={('DS1', 'ctg'): {'targets': [{'target': 'chr5'}]}},
+            locus=SimpleNamespace(alignments=lambda ds, q: alns.get((ds, q), [])),
+        )
+        d1 = aln.refill_consistency(left, right_copy1, gap, member, 10000, 133708, [0, 0], policy, path, 500000)
+        d2 = aln.refill_consistency(left, right_copy2, gap, member, 10000, 292055, [0, 0], policy, path, 500000)
+        self.assertEqual(d1, 0)
+        self.assertIsNone(d2)
+
+    def test_step3_arbitrate_prefers_reference_closest_terminal_and_breaks_allelic_tie(self):
+        from server.tools import lgz_step3 as step3
+        base = dict(
+            chr='chr1', terminal='5prime', outcome='candidate', reason='',
+            q2_displaced_bp=0, q2_cut_after=0, target_end=0,
+            minimap_identity=0.999, minimap_overlap=10000, minimap_mapq=60,
+            mummer_identity=0.999, mummer_aligned_length=10000,
+            telomere_bp=1000, telomere_repeat_count=100,
+            orientation='+', used_source_start=1, used_source_end=5000,
+            extract_source_start=1, extract_source_end=15000,
+            assignment_decision={'tier': 0},
+        )
+        near = dict(base, candidate_id='c_near', source_dataset='DS1', source_contig='ctg_near')
+        far = dict(base, candidate_id='c_far', source_dataset='DS2', source_contig='ctg_far')
+        alns = {
+            ('DS1', 'ctg_near'): [dict(t='chr1', strand='+', secondary=False, window=False, mq=60, a=0, b=15000, c=100, d=15100, tn=1000000)],
+            ('DS2', 'ctg_far'): [dict(t='chr1', strand='+', secondary=False, window=False, mq=60, a=0, b=15000, c=80000, d=95000, tn=1000000)],
+        }
+        policy = SimpleNamespace(
+            axes=frozenset({'chr1'}),
+            locus=SimpleNamespace(alignments=lambda ds, q: alns.get((ds, q), [])),
+        )
+        guard = SimpleNamespace(
+            authorization=SimpleNamespace(assignment_policy=policy),
+            try_accept=lambda row: None,
+        )
+        with patch.object(step3, 'probe_edit', return_value=None):
+            step3.arbitrate_terminal_candidates(['chr1'], [far, near], source_guard=guard)
+        self.assertEqual(near['outcome'], 'accepted')
+        self.assertEqual(far['outcome'], 'rejected')
+        # Exact tie at same confirmed reference end (allelic diploid copy) breaks deterministically
+        a1 = dict(near, candidate_id='c_a1', source_dataset='DS1', source_contig='ctg_near')
+        a2 = dict(near, candidate_id='c_a2', source_dataset='DS2', source_contig='ctg_near2')
+        alns[('DS2', 'ctg_near2')] = alns[('DS1', 'ctg_near')]
+        with patch.object(step3, 'probe_edit', return_value=None):
+            step3.arbitrate_terminal_candidates(['chr1'], [a2, a1], source_guard=guard)
+        self.assertEqual(a1['outcome'], 'accepted')
+
     def test_donor_non_acgt_matches_regex_semantics(self):
         from server.tools.lgz_core.flank_pairs import DonorGaps, DonorNonACGT
         class ChunkedSeq:
