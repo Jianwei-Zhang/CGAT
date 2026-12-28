@@ -231,20 +231,34 @@ def _panel(flanks, splices, terminals):
                 else:
                     windows.append([start, end, {}])
                 windows[-1][2][label] = pos - windows[-1][0]
-            # Test uniqueness against *all* windows of this proposal, not
-            # just one side of a long insertion with a repeated boundary.
+            # Require outer (working-chromosome) shoulders to be unique across
+            # all windows of a proposal, while allowing inner insert-side
+            # shoulders of distant (>=20 kb) seams to be locally unique within
+            # their own 20 kb window (e.g. a 230 kb insertion flanked by paired
+            # segmental/LTR boundaries). Skip all windows of a blocked probe so
+            # we never stream reads for a doomed half-probe.
             pieces = [seq[start:end].upper() for start, end, _ in windows]
             context = 'N'.join(pieces)
+            probe_targets = []
             for piece, (_, _, local) in zip(pieces, windows):
                 t = _Target(piece, local)
                 for label, pos in local.items():
                     groups[key][label] = t
+                    left_ctx = t.seq if (kind == 'splice' and len(windows) > 1 and label == 'R') else context
+                    right_ctx = t.seq if (kind == 'splice' and len(windows) > 1 and label == 'L') else context
                     if (_blocked(row) or pos < ANCHOR or pos + ANCHOR > len(t.seq)
-                            or not _unique(context, t.seq[pos-ANCHOR:pos])
-                            or not _unique(context, t.seq[pos:pos+ANCHOR])):
+                            or not _unique(left_ctx, t.seq[pos-ANCHOR:pos])
+                            or not _unique(right_ctx, t.seq[pos:pos+ANCHOR])):
                         t.reason = 'repetitive_or_short_shoulder'
                 suffix = ':' + next(iter(local)) if len(windows) > 1 else ''
-                add(f'{kind}:{key[1]}{suffix}', t)
+                probe_targets.append((f'{kind}:{key[1]}{suffix}', t))
+            if kind == 'splice':
+                blocked_reason = next((t.reason for _, t in probe_targets if t.reason), '')
+                if blocked_reason:
+                    for _, t in probe_targets:
+                        t.reason = t.reason or blocked_reason
+            for name, t in probe_targets:
+                add(name, t)
     return targets, groups
 
 
