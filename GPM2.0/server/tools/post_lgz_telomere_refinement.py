@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 from refinement_config import resolve as reads_config, json_file
+from lgz_core.telomere_fallback import load_telomere_sidecar, publish_telomere_fallbacks
 from post_lgz_refinement import ParentLock, run_child_group
 from refinement_batch import check_seal
 from refinement_commit import inventory
@@ -80,6 +81,29 @@ except ImportError:  # an older prepared runtime has no observer
     telemetry = None
 
 
+def publish_current_fallbacks(layout, request):
+    """Only the committed variants of this invocation, never older catalog entries."""
+    sealed = load_telomere_sidecar(layout)
+    if not sealed or not sealed[0]["candidates"]:
+        return
+    if not request["selected"]:
+        return publish_telomere_fallbacks(layout, dict(batch_id=request["run_id"], tools={}), {})
+    state = current(layout)
+    done = json_file(layout.path(f"{HOME}/completions/{request['run_id']}.json"))
+    if not state or state["batch"] != done["batch"] or done["request_sha256"] != fingerprint(request):
+        raise ValueError("unbound telomere completion for provisional resolution")
+    inputs = {}
+    for tool, row in state["tools"].items():
+        if row["status"] == "published":
+            key = f"tel-{state['parent']['parent_id']}-{tool}"
+            path = layout.path(f"05_final/details/telomere/{key}/assembly.fa")
+            inputs[key] = path, state["publications"][key]
+    if not inputs and state.get("exit_code"):
+        return  # An entirely failed batch is not a successful LGZ-only publication.
+    batch = dict(batch_id=state["batch"], tools=state["tools"])
+    return publish_telomere_fallbacks(layout, batch, inputs)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--server-dir", required=True, type=Path)
@@ -141,8 +165,15 @@ def main(argv=None):
                 min(cap, available),
                 integrated=not a.standalone_child,
             )
+            publish_current_fallbacks(layout, request)
             return code
         _, g = reads_config(root, opts)
+        # Integrated requests already pin LGZ. Pin standalone auto selection too
+        # when there are unresolved Q3 tips, before signing the immutable request.
+        if not a.configure_prepare and a.baseline in (None, "auto"):
+            sealed = load_telomere_sidecar(layout)
+            if sealed and sealed[0]["candidates"]:
+                opts["--baseline"] = [["lgz"]]
         req = save(
             root,
             opts,

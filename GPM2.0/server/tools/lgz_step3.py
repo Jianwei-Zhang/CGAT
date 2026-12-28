@@ -12,9 +12,9 @@ the entrypoint.
 from __future__ import annotations
 
 try:
-    from workspace_layout import workspace_join
+    from workspace_layout import WorkspaceLayout, workspace_join
 except ModuleNotFoundError:
-    from .workspace_layout import workspace_join
+    from .workspace_layout import WorkspaceLayout, workspace_join
 
 
 try:
@@ -73,6 +73,7 @@ try:
         screen_aligner_for_partition,
     )
     from lgz_core import *
+    from lgz_core import telomere_fallback as fallback
     from lgz_core.common import *
     from lgz_core.stage_io import cached_or_sha256, copytree_hardlink, read_cache_output_hashes
     from lgz_core.source_intervals import SourceAuthorization, attach_authorizations
@@ -103,6 +104,7 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
         screen_aligner_for_partition,
     )
     from .lgz_core import *
+    from .lgz_core import telomere_fallback as fallback
     from .lgz_core.common import *
     from .lgz_core.stage_io import cached_or_sha256, copytree_hardlink, read_cache_output_hashes
     from .lgz_core.source_intervals import SourceAuthorization, attach_authorizations
@@ -1591,14 +1593,15 @@ def _tip_conserved(target, used, left, displaced):
         used[-2*displaced:][::-1] if left else used[:2*displaced])
 
 
-def _terminal_splice(candidate, row, chromosome_length, target, rules, *, reads_assay: dict | None = None):
+def _terminal_splice(candidate, row, chromosome_length, target, rules, *, reads_assay=None, provisional=False):
     left = candidate["terminal"] == "5prime"
     start, end = int(row["target_start"]) - 1, int(row["target_end"])
     displaced = start if left else chromosome_length - end
-    if not 0 <= displaced <= MAX_VERIFIED_TERMINAL_DISPLACEMENT:
+    limit = INTERNAL_TIP_WINDOW if provisional else MAX_VERIFIED_TERMINAL_DISPLACEMENT
+    if not 0 <= displaced <= limit:
         return "terminal_overlap_too_internal"
     proof = _terminal_read_proof(candidate, row, reads_assay, displaced) if displaced > 100 else None
-    if displaced > MAX_TERMINAL_DISPLACEMENT and not proof:
+    if not provisional and displaced > MAX_TERMINAL_DISPLACEMENT and not proof:
         return "terminal_overlap_too_internal"
     query = str(candidate["extract_sequence"])
     try:
@@ -1631,7 +1634,7 @@ def _terminal_splice(candidate, row, chromosome_length, target, rules, *, reads_
         return "terminal_addition_duplicates_retained_q2"
     if not _discriminating_anchor(h, query, target, left):
         return "terminal_anchor_not_discriminating"
-    if displaced > 100 and not _tip_conserved(target, used, left, displaced):
+    if not provisional and displaced > 100 and not _tip_conserved(target, used, left, displaced):
         if not proof:
             return "terminal_displaced_tip_not_conserved"
         # A clip peak for this splice cannot justify crossing a different
@@ -1730,6 +1733,33 @@ def _set_splice(candidate, best, splice, member, record_length, left):
             "reason": "passed_mummer_telomere_and_minimap_validation",
         }
     )
+
+
+def _fallback_trials(candidate, rows, member, record_length, q2, rules, status, policy, protected):
+    """Replay only failed cuts. Long displacements failed *before* the strict safety gates."""
+    if not policy or candidate["outcome"] != "rejected" or candidate["reason"] not in fallback.REASONS:
+        return
+    left = candidate["terminal"] == "5prime"
+    failures = {f["minimap_line"]: f for f in candidate["alignment_failures"]}
+    target = q2[:ALIGNMENT_QUERY_WINDOW] if left else q2[-ALIGNMENT_QUERY_WINDOW:]
+    for hit in rows:
+        failure = failures.get(hit["line_number"])
+        if not failure or failure["reason"] not in fallback.REASONS or failure["duplicate_line"]:
+            continue
+        displaced = hit["target_start"] - 1 if left else len(q2) - hit["target_end"]
+        tiers = fallback.eligible_tiers(failure["reason"], displaced, status.get("internal_telomere"),
+                                        MAX_TERMINAL_DISPLACEMENT)
+        if not tiers:
+            continue
+        trial = dict(candidate, fallback_tiers=tiers)
+        splice = _terminal_splice(trial, hit, len(q2), target, rules, provisional=True)
+        if isinstance(splice, str) or not re.fullmatch("[ACGT]+", splice[2]):
+            continue
+        _set_splice(trial, hit, splice, member, record_length, left)
+        if policy.check(trial, "terminal_addition") is not None:
+            continue
+        if terminal_preflight(trial, None, protected, q2, rules) is None:
+            yield trial
 
 
 def candidate_rank_key(candidate: dict[str, object]) -> tuple[object, ...]:
@@ -2494,6 +2524,7 @@ def run_step3(
         **({"assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
         **({"reference_locality": locality} if (locality := locality_identity(authorization.assignment_policy)) else {}),
         "engine_sha256": STEP3_PROTOCOL_SHA256,
+        "telomere_fallback": fallback.SCHEMA,
         "baseline_sha256": baseline_sha,
         "q_version": "q2",
         **({'suppression_sha256':authorization.mask_sha256} if authorization.assignment_policy else {}),
@@ -2543,12 +2574,20 @@ def run_step3(
         ),
     }
     fingerprint = json_hash(fingerprint_payload)
+
+    def publish_lgz_only():
+        # With no telomere enrollment the plan has no telomere unit at all.
+        layout = WorkspaceLayout.detect(server_dir)
+        if not layout.path(".runtime/telomere/config.json").exists():
+            fallback.publish_telomere_fallbacks(layout, dict(batch_id=fingerprint[:32], tools={}), {})
+
     cached = checkpoint_result(server_dir, "step3", fingerprint)
     if cached is not None:
         if authorization.assignment_policy:
             authorization.assignment_policy.verify_cached_evidence("step3")
         print(f"LGZ step3 cache hit: {fingerprint}")
         _prepare_backbone_publication(server_dir, baseline)
+        publish_lgz_only()
         return cached, True
     invalidate_step3(server_dir)
     artifact_relpath = "grt/evidence/step3"
@@ -2778,9 +2817,10 @@ def run_step3(
         trials = list(chain.from_iterable(by_query))
         if authorization.assignment_policy:
             authorization.assignment_policy.annotate(trials, "terminal_addition")
+        guard = authorization.frame(input_paths, donor_set["donor_set_id"], "q2")
         arbitrate_terminal_candidates(
             chromosome_order, trials, q2_records=input_records, protected=protected, rules=rules,
-            source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], "q2"),
+            source_guard=guard,
         )
         candidates = []
         for group in by_query:
@@ -2813,6 +2853,21 @@ def run_step3(
             placements,
             donor_set["donor_set_id"],
         )
+
+        # The strict paths, decisions and Q3 bytes are now fixed. Never feed a
+        # provisional trial back into strict arbitration or its evidence rows.
+        pending = {r["object_id"]: r for r in terminal_rows
+                   if r["initial_status"] == "missing_telomere" and r["final_status"] == "unresolved"}
+        proposals = defaultdict(list)
+        for c, _, _, hits, _ in aligned_items:
+            oid, chrom, ref = c["object_id"], c["chr"], c["ref_record"]
+            if oid in pending:
+                proposals[oid].extend(_fallback_trials(
+                    c, hits, members_by_record[ref], donor_lengths[ref], input_records[chrom], rules,
+                    pending[oid], authorization.assignment_policy, protected.get(chrom, ())))
+        sidecar = fallback.collect_telomere_fallbacks(
+            pending, proposals, input_records, output_records, rules, q3_sha256, guard)
+        (temporary / fallback.SIDECAR).write_text(canonical_json(sidecar) + "\n", encoding="utf-8")
 
         accepted_by_terminal = {
             (str(row["chr"]), str(row["terminal"])): row
@@ -3072,6 +3127,7 @@ def run_step3(
             f"unresolved={sum(row['final_status'] == 'unresolved' for row in terminal_rows)}"
         )
         _prepare_backbone_publication(server_dir, baseline)
+        publish_lgz_only()
         return result, False
     except BaseException:
         q3_temporary.unlink(missing_ok=True)
