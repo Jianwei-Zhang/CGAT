@@ -818,7 +818,29 @@ def build_telomere_rules(server_dir: Path) -> list[dict[str, object]]:
 
 
 
+def physical_telomere_tips(sequence: str, rules: list[dict[str, object]]) -> dict:
+    """Forward-source ends eligible for Step 3; never promote an internal tract."""
+    try:
+        from lgz_step3 import INTERRUPTED_WINDOW, tandem_matches, terminal_signal
+    except ModuleNotFoundError:
+        from .lgz_step3 import INTERRUPTED_WINDOW, tandem_matches, terminal_signal
+    locked = [{"min_telomere_bp": MIN_TELOMERE_BP, **rule} for rule in rules]
+    tips = {}
+    for end, window in (("5prime", sequence[:INTERRUPTED_WINDOW]),
+                        ("3prime", sequence[-INTERRUPTED_WINDOW:])):
+        signal = terminal_signal(window, end, locked)
+        if signal["present"]:
+            strict = tandem_matches(window, locked, "donor_min_repeat", True)
+            tips[end] = {"step3_bp": signal["max_telomere_bp"],
+                         "strict_bp": strict[0]["length"] if strict else 0,
+                         "rule_ids": signal["matched_rule_ids"]}
+    return tips
+
+
 def has_telomere_signal(sequence: str, rules: list[dict[str, object]]) -> bool:
+    if rules and all("chromosome_min_repeat" in rule for rule in rules):
+        return bool(physical_telomere_tips(sequence, rules))
+    # Legacy strict-only callers have no chromosome thresholds.
     for rule in rules:
         motif = str(rule["motif"])
         minimum = int(rule["donor_min_repeat"])
@@ -1334,7 +1356,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         "breakpoint_certificate": certificate,
         "q0_strategy": "dataset_backbone",
         "workflow": WORKFLOW,
-        "builder_version": 5,
+        "builder_version": 6,
         "q0_publication_identity": publication_identity(),
         "inputs": input_identity,
         "reads_qc_enabled": reads_qc_enabled,
@@ -1384,14 +1406,15 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         telomere_rules = build_telomere_rules(server_dir)
         qc_pass: dict[tuple[str, str], bool] = {}
         valid_sequence: dict[tuple[str, str], bool] = {}
-        tel_signal: dict[tuple[str, str], bool] = {}
+        tel_signal: dict[tuple[str, str], dict] = {}
         def progress(message):
             print(f"LGZ prepare phase: {message}", flush=True)
 
         def metrics(key):
             sequence = sequences[key]
             valid, digest, spans = source_profile(key, sequence)
-            return valid, digest, spans, sequence.count("N") / max(len(sequence), 1), valid and has_telomere_signal(sequence, telomere_rules)
+            tips = physical_telomere_tips(sequence, telomere_rules) if valid else {}
+            return valid, digest, spans, sequence.count("N") / max(len(sequence), 1), tips
 
         # These immutable ASCII payloads are inherited read-only. Exclude the
         # first page (object header/refcount) and boundary pages from the credit.
@@ -1781,6 +1804,12 @@ def _prepare(args: argparse.Namespace, workers) -> None:
             "recipe_id": recipe_id,
             "donor_set_id": ordinary_set["donor_set_id"],
             "tel_donor_set_id": telomere_set["donor_set_id"],
+            # The role and member TSV headers are locked. Keep the profile
+            # under the hash-bound stage receipt, keyed by forward Dtel member.
+            "tel_physical_tips": {
+                row["member_id"]: tel_signal[row["dataset_name"], row["contig_name"]]
+                for row in telomere_members
+            },
             "q0_sha256": q0_hash,
             "output_hashes": output_hashes,
             "required_directories": required_directories,
