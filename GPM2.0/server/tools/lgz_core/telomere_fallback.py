@@ -163,7 +163,7 @@ class _Splice:
         return first + self.b[max(start, self.split)+shift:end+shift]
 
 
-def resolve_telomere_fallbacks(genome_records, fallback_doc, source_catalog, *, mode, additions=()):
+def resolve_telomere_fallbacks(genome_records, fallback_doc, source_catalog, *, mode, additions=(), baseline=None):
     """Locate from each physical end: an opposite-end edit may have shifted the Q3 cut."""
     if mode not in ('lgz_only', 'post_telomere_refinement') or fallback_doc.get('schema') != SCHEMA:
         raise ValueError('invalid telomere fallback mode or schema')
@@ -182,8 +182,9 @@ def resolve_telomere_fallbacks(genome_records, fallback_doc, source_catalog, *, 
                 entry['outcome'] = SUPERSEDED
             continue
         cut, tip, anchor = _tip(seq, left, n)
+        original = genome_records[chrom] if baseline is None else baseline['q3', chrom]
         if (end not in ('5prime', '3prime') or n <= 0 or len(tip) != n
-                or (mode == 'lgz_only' and _tip(genome_records[chrom], left, n)[0] != row['q3_cut_after'])
+                or (mode == 'lgz_only' and (n if left else len(original)-n) != row['q3_cut_after'])
                 or len(anchor) != ANCHOR or row['inner_anchor_len'] != ANCHOR
                 or anchor != row['inner_anchor'] or sha256_ascii(anchor) != row['inner_anchor_sha256']
                 or sha256_ascii(tip) != row['displaced_sha256']):
@@ -193,7 +194,7 @@ def resolve_telomere_fallbacks(genome_records, fallback_doc, source_catalog, *, 
         if not _present(result, end, rules):
             raise ValueError('telomere fallback result lacks external signal')
         records[chrom] = result[:] if isinstance(seq, str) else result
-        entry.update(outcome=ACCEPTED, cut_after=cut, used_sha256=row['used_sha256'])
+        entry.update(outcome=ACCEPTED, cut_after=cut, displaced_bp=n, used_sha256=row['used_sha256'])
     return records, ledger
 
 

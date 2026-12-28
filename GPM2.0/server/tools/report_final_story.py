@@ -89,21 +89,63 @@ def check_fasta(layout,relative,expected,receipt,verify_content=False):
         raise ValueError('published FASTA differs from receipt')
 
 
-def supplied_version(layout, tool, receipt, files, final, *, quick, transaction, edits, verify_content=False, gap_args=({},False)):
+def _fallback_tracks(tracks, edits, sizes):
+    """Gap cuts use strict coordinates; terminal cuts follow them in ledger order."""
+    by_chr = {c['chr']: c for c in tracks}
+    gaps = sorted((e for e in edits if 'start0' in e), key=lambda e: -e['start0'])
+    for e in gaps + [e for e in edits if 'terminal' in e]:
+        c = by_chr[e['chr']]
+        if 'terminal' in e:
+            cut = e['cut_after']
+            a, b = (0, cut) if e['terminal'] == '5prime' else (cut, c['length'])
+            if b-a != e['displaced_bp']:
+                raise ValueError('inconsistent fallback terminal cut')
+        else:
+            a, b = e['start0'], e['end0']
+        if not 0 <= a < b <= c['length']:
+            raise ValueError('fallback outside chromosome')
+        donor = source(e['source'])
+        donor['length'] = sizes.get((donor['dataset'], donor['name']))
+        width = donor['span'][1] - donor['span'][0]
+        delta = width - (b-a)
+        parts = [dict(start=a, end=a+width, kind='source', source=donor, edit=e['outcome'], gaps=[])]
+        for part in c['parts']:
+            x, y = part['start'], part['end']
+            for lo, hi, shift in ((x, min(y, a), 0), (max(b, x), y, delta)):
+                if lo >= hi:
+                    continue
+                src = part['source']
+                if src and (lo, hi) != (x, y):
+                    left, right = lo-x, y-hi
+                    if src['strand'] == '-':
+                        left, right = right, left
+                    src = dict(src, span=[src['span'][0]+left, src['span'][1]-right])
+                parts.append(dict(part, start=lo+shift, end=hi+shift, source=src))
+        c.update(parts=sorted(parts, key=lambda p: p['start']), length=c['length']+delta, sha256=None)
+    return tracks
+
+
+def supplied_version(layout, tool, receipt, files, final, *, quick, transaction, edits, verify_content=False, gap_args=({},False), fallback=None):
     code = '00_lgz' if tool=='lgz' else TOOL_DIRECTORIES[tool]; folder=layout.relative('05_final/'+code)
     expected = files.get('assembly.fa'); detail = folder+'/assembly.fa'
     check_fasta(layout,detail,expected,receipt,verify_content)
-    relative = detail
+    relative, public_sha = detail, expected
+    accepted = []
     if layout.result_prefix:
         public=f'05_final/{layout.result_prefix}.{tool}.fa'
         # The overview can be generated before the direct-name catalog transaction.
         # Its committed details FASTA is still valid. Never borrow a previous public version.
-        if quick.get(tool,{}).get('publication_verified') and quick[tool]['relpath']==public and quick[tool]['sha256']==expected:
+        if fallback and fallback['strict_sha256'] == expected:
+            public_sha = fallback['sha256']
+        if quick.get(tool,{}).get('publication_verified') and quick[tool]['relpath']==public and quick[tool]['sha256']==public_sha:
             from job_final_catalog import _read_catalog
             auto,_ = _read_catalog(layout)
-            if any(r[0]==tool and r[7]==transaction and r[6]==expected for r in auto):
+            if any(r[0]==tool and r[7]==transaction and r[6]==public_sha for r in auto):
                 p=physical(layout.root,public)
-                if not p.samefile(physical(layout.root,detail)) and sha256_file(p)!=expected: raise ValueError('public FASTA changed')
+                if public_sha != expected:
+                    accepted = fallback['edits']
+                elif not p.samefile(physical(layout.root,detail)) and sha256_file(p)!=expected:
+                    raise ValueError('public FASTA changed')
                 relative=public
     path, absolute = recorded_output(receipt.get('server_final_directory'), relative)
     geometry_note=None
@@ -113,9 +155,12 @@ def supplied_version(layout, tool, receipt, files, final, *, quick, transaction,
         sizes={};geometry_note='source_extents_unverified'
     try:
         tracks=final_gap_tracks(project_path(final,sizes,refined=tool!='lgz'),physical(layout.root,detail),expected,*gap_args)
+        if accepted:
+            tracks = _fallback_tracks(tracks, accepted, sizes)
     except (KeyError,TypeError,ValueError):
         tracks=None;geometry_note='incomplete_or_unverified_path'
-    return dict(tool=tool, fasta=path, absolute=absolute, sha256=expected, edits=edits, tracks=tracks, geometry_note=geometry_note)
+    return dict(tool=tool, fasta=path, absolute=absolute, sha256=public_sha if accepted else expected,
+                edits=edits, tracks=tracks, geometry_note=geometry_note, fallback_edits=accepted)
 
 
 def _seal_matches_final_path(layout, seal, original, expected_sha):
@@ -149,6 +194,7 @@ def final_versions(layout, lgz, ref, batch, pickup, mode, verify_content=False, 
 
 def _published_versions(layout, lgz, ref, batch, pickup, mode, verify_content, recover_gap_positions):
     gap_args = (lgz.get('gap_inventory', {}), recover_gap_positions)
+    projections = (batch or {}).get('public_fallbacks', {})
     if mode in ('lgz_failed','manual_only') or (batch or {}).get('status')=='invalidated': return []
     quick={r['label_key']:r for r in pickup if r['category']=='fasta'}
     if ref['tools']:
@@ -159,7 +205,7 @@ def _published_versions(layout, lgz, ref, batch, pickup, mode, verify_content, r
             tool=t['tool'];j=current_publication(layout.root,tool,verify=False); rec=batch['tools'][tool]
             if not j or (j['transaction'],j['run_id'])!=(rec['publication_transaction'],t['run_id']): continue
             f=j['areas']['final']['new']['files'];folder=layout.relative('05_final/'+TOOL_DIRECTORIES[tool]);final=checked_json(layout,folder,'final_path.json',f)
-            versions.append(supplied_version(layout,tool,j,f,final,quick=quick,transaction=j['transaction'],edits=t.get('accepted_edit_count'), verify_content=verify_content,gap_args=gap_args))
+            versions.append(supplied_version(layout,tool,j,f,final,quick=quick,transaction=j['transaction'],edits=t.get('accepted_edit_count'), verify_content=verify_content,gap_args=gap_args, fallback=projections.get(tool)))
         if versions or (batch or {}).get('status') != 'no_remaining_gaps':
             return versions
     if layout.version==2:
@@ -175,7 +221,7 @@ def _published_versions(layout, lgz, ref, batch, pickup, mode, verify_content, r
         if (original in seal and not seal_ok or lgz.get('final_fasta_sha256') not in (None,f['assembly.fa'])
                 or not (seal_ok or lgz.get('final_fasta_sha256')==f['assembly.fa'])): return []
         final=checked_json(layout,folder,'final_path.json',f)
-        return [supplied_version(layout,'lgz',r,f,final,quick=quick,transaction=f['final_path.json'],edits=None,verify_content=verify_content,gap_args=gap_args)]
+        return [supplied_version(layout,'lgz',r,f,final,quick=quick,transaction=f['final_path.json'],edits=None,verify_content=verify_content,gap_args=gap_args, fallback=projections.get('lgz'))]
     ck='grt/checkpoints/finalize.json'
     if not physical(layout.root,ck).is_file():return []
     r=obj(layout.root,ck);f=r.get('output_hashes',{});raw='metadata/grt_final_path.json'

@@ -635,11 +635,14 @@ def build_overview_view_model(root, batch=None, *, mode=None, verify_content=Fal
     lgz.pop('gap_inventory', None)
     downstream = {}
     tel_batch = None
+    tip_batch = batch
     if layout.project_delivery and layout.path('.runtime/telomere/current.json').exists():
         from telomere_catalog import current
         from project_delivery_publish import tel_links
         tel_state = current(layout)
         tel_batch = tel_state['batch']
+        if (tel_state.get('fallback_seals') or {}).get('telomere_fallback'):
+            tip_batch = None  # Use the Tel transaction's sealed resolution rather than pre-Tel LGZ.
         downstream['telomere_batch'] = tel_batch
         downstream['telomere_delivery_links'] = tel_links(layout, tel_batch)
     elif layout.project_delivery and physical(layout.root, '06_report/report.html').is_file():
@@ -670,7 +673,7 @@ def build_overview_view_model(root, batch=None, *, mode=None, verify_content=Fal
         **_entry_blocks(layout, lgz, mode, batch),
         lgz_summary=lgz,
         highcopy_fallback_summary=fallback_summary(layout, batch),
-        telomere_fallback_summary=telomere_fallback_summary(layout, batch),
+        telomere_fallback_summary=telomere_fallback_summary(layout, tip_batch),
         refinement_summary=ref,
         manual_summary=dict(batches=manual),
         final_versions=finals,

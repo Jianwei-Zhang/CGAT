@@ -472,7 +472,7 @@ def _build(layout, rows, baseline, source, destination, scratch):
     _verify_written_zip(destination, seen, manifest)
 
 
-def _build_v2(layout, gap_rows, tel_info, baseline, source, destination, scratch, *, gap_attempts=None):
+def _build_v2(layout, gap_rows, tel_info, baseline, source, destination, scratch, *, gap_attempts=None, fallbacks=None):
     """Unified v2 automatic patch builder combining Gap variants and Tel versions."""
     seen = set()
     metadata_objs = set()
@@ -552,6 +552,8 @@ def _build_v2(layout, gap_rows, tel_info, baseline, source, destination, scratch
             'active_versions': active_versions,
             'attempts': attempts,
         }
+        if fallbacks:
+            descriptor['public_fallbacks'] = fallbacks
         gen = generation_id(descriptor)
         manifest = {
             'schema': SCHEMA,
@@ -616,6 +618,8 @@ def publish_auto_patch(root, lock, *, gap_batch=None):
             if tel_info is not None
             else None
         )
+        from job_final_catalog import public_fallbacks
+        fallbacks = public_fallbacks(layout)
         gap_attempts = _gap_attempts(layout, gap_rows, batch=gap_batch)
         key = canonical_sha256({
             'schema': SCHEMA,
@@ -625,6 +629,7 @@ def publish_auto_patch(root, lock, *, gap_batch=None):
             'origin': _origin_descriptor(layout),
             'gap_fp': gap_fp,
             'gap_attempts': gap_attempts,
+            **({'public_fallbacks': fallbacks} if fallbacks else {}),
             'tel': tel_fp,
         })
     else:
@@ -657,7 +662,7 @@ def publish_auto_patch(root, lock, *, gap_batch=None):
         staged = Path(pending) / 'patch.zip'
         if layout.project_delivery:
             descriptor_gen = _build_v2(
-                layout, gap_rows, tel_info, baseline, source, staged, Path(scratch), gap_attempts=gap_attempts
+                layout, gap_rows, tel_info, baseline, source, staged, Path(scratch), gap_attempts=gap_attempts, fallbacks=fallbacks
             )
         else:
             _build(layout, gap_rows, baseline, source, staged, Path(scratch))

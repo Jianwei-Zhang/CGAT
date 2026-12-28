@@ -2576,9 +2576,9 @@ def run_step3(
     fingerprint = json_hash(fingerprint_payload)
 
     def publish_lgz_only():
-        # With no telomere enrollment or committed refinement, publish LGZ-only provisional tips.
+        # Legacy layouts lack the joint job catalog. Named jobs resolve both families downstream.
         layout = WorkspaceLayout.detect(server_dir)
-        if (not layout.path(".runtime/telomere/config.json").exists()
+        if (not layout.result_prefix and not layout.path(".runtime/telomere/config.json").exists()
                 and not layout.path(".runtime/telomere/current.json").exists()):
             fallback.publish_telomere_fallbacks(layout, dict(batch_id=fingerprint[:32], tools={}), {})
 

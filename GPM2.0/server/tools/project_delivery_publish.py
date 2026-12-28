@@ -313,13 +313,16 @@ def publish_pair(root, lock, stages, patch, patch_sha):
         for mode, stage in stages.items()
     }
     inputs = {mode: fingerprint(inv) for mode, inv in stage_inventories.items()}
+    fallbacks = None
     if key is None:
+        from job_final_catalog import public_fallbacks
+        fallbacks = public_fallbacks(layout)
         app_base_sha = (
             stage_inventories["full"][FINAL_PATH]
             if (not strict_verify() and FINAL_PATH in stage_inventories["full"])
             else sha256_file(stages["full"] / FINAL_PATH)
         )
-        key = generation_v2(baseline_only_descriptor(baseline, app_base_sha, _origin_descriptor(layout)))
+        key = generation_v2(baseline_only_descriptor(baseline, app_base_sha, _origin_descriptor(layout), fallbacks))
     if prev and prev["inputs"] != inputs:
         raise PublicationError("LGZ delivery payload changed since this job was published")
     if prev and prev["generation"] == key:
@@ -357,6 +360,7 @@ def publish_pair(root, lock, stages, patch, patch_sha):
                     reference_sources=reference_sources,
                     known_hashes=stage_inventories[mode] if not strict_verify() else None,
                     patch_stamp=patch_stamp if not strict_verify() else None,
+                    fallbacks=fallbacks,
                 )
                 if manifest["generation"] != key:
                     raise PublicationError("Full and Light do not represent the same project generation")

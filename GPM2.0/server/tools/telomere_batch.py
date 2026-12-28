@@ -12,6 +12,7 @@ import tempfile
 import sys
 import uuid
 from contextlib import ExitStack, nullcontext
+from lgz_core import final_fallback, telomere_fallback
 from job_final_catalog import _read_catalog, _manual_rows, _encode, _inspect_entry, OWNERS
 from refine_report import automatic_overview_digest
 from refinement_batch import check_seal, parallel_width, supervise, freeze_reads, check_aliases, bounded_affinity
@@ -19,7 +20,7 @@ from workspace_layout import WorkspaceLayout
 from refinement_commit import layout_and_lock, inventory
 from refinement_tools import fingerprint
 from run_orchestration import sha256_file
-from runtime_verification import strict_verify
+from runtime_verification import strict_verify, verify_sealed_file, file_stat_stamp
 from workspace_migration import durable_json
 from telomere_anchor import (
     build_portable_tel_artifacts,
@@ -361,6 +362,10 @@ def check_telomere_publication_presence(layout, state):
                 patch_file = layout.path(patch_rel)
                 if not patch_file.is_file() or patch_file.stat().st_size <= 0:
                     raise ValueError("missing telomere patch file: " + key)
+    for family, sha in state.get("fallback_ledgers", {}).items():
+        ledger = layout.path(f"05_final/{family}/{state['batch']}/resolution.json")
+        if ledger.is_symlink() or sha256_file(ledger) != sha:
+            raise ValueError("changed telomere fallback resolution")
     catalog = state.get("catalog") if isinstance(state.get("catalog"), dict) else {}
     for tool in published_tools:
         key = f"tel-{base}-{tool}"
@@ -380,6 +385,12 @@ def check_telomere_publication_presence(layout, state):
             direct = layout.path("05_final/" + direct_name)
             if not direct.is_file() or direct.stat().st_size <= 0:
                 raise ValueError("missing catalog telomere assembly: " + direct_name)
+            if cat_row and cat_row[3] == "accepted_fallback":
+                pub = state["publications"][key]
+                if (not verify_sealed_file(assembly, pub["inventory"]["files"]["assembly.fa"],
+                                           stamp=pub["strict_stat"], allow_symlink=False)
+                        or not verify_sealed_file(direct, cat_row[6], stamp=pub["public_stat"], allow_symlink=False)):
+                    raise ValueError("telomere fallback publication changed: " + key)
             with direct.open("rb") as handle:
                 if handle.read(1) != b">":
                     raise ValueError("malformed catalog telomere assembly: " + direct_name)
@@ -495,6 +506,8 @@ def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
     """Fast O(1) reuse check: parent/policy/targets/ordered read stats + published files exist."""
     try:
         if not state or state.get("schema") != "cgat.telomere-batch.v2" or state.get("exit_code") != 0:
+            return False
+        if state.get("fallback_seals") != final_fallback.seals(layout):
             return False
         if state.get("parent") != lineage:
             return False
@@ -1157,6 +1170,20 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                     telemetry.outcome(phase, record)
             all_rows.extend(end_rows(batch, lineage, tool, counts, native_status, decisions))
         code = int(any(r["status"] == "failed" for r in tools.values()))
+        # Resolve against staged strict variants, never against a public parent.
+        # The same journal commits their ledgers, direct links and catalog.
+        resolutions, public = {}, {}
+        if variants:
+            fallback_inputs = {}
+            for key, (final, _) in variants.items():
+                files = {"assembly.fa": variant_assembly_shas[key],
+                         "final_path.json": sha256_file(final / "final_path.json")}
+                fallback_inputs[key] = (final / "assembly.fa", dict(
+                    transaction=batch, parent=lineage, inventory=dict(files=files)))
+            resolutions, public = final_fallback.stage(layout, batch, fallback_inputs, temp, tel_parent=parent_dir)
+            for key, projection in public.items():
+                tool = key.rsplit("-", 1)[1]
+                tools[tool]["public_fallbacks"] = projection["edits"]
         report = temp / "report"
         native_dirs = {}
         for stored_tool in request["selected"]:
@@ -1210,7 +1237,12 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
             prior = published.get(key)
             expected = prior["inventory"] if prior else None
             direct = temp / name
-            os.link(final / "assembly.fa", direct)
+            projection = public.get(key)
+            if projection:
+                family = Path(projection["fasta"]).parts[1]
+                os.link(temp / family / (key + ".provisional.fa"), direct)
+            else:
+                os.link(final / "assembly.fa", direct)
             known_sha = variant_assembly_shas.get(key)
             tx.add(
                 rel,
@@ -1220,12 +1252,15 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
             )
             inv = tx.entries[-1]["next"]
             sha = inv["files"]["assembly.fa"]
-            _inspect_entry(layout, name, sha, direct)
+            if resolutions and any(inv["files"][k] != v for k, v in fallback_inputs[key][1]["inventory"]["files"].items()):
+                raise ValueError("telomere fallback strict input changed")
+            public_sha = projection["sha256"] if projection else sha
+            _inspect_entry(layout, name, public_sha, direct)
             tx.add(
                 "05_final/" + name,
                 direct,
-                expected["files"]["assembly.fa"] if expected else None,
-                known_hashes=sha,
+                catalog[key][6] if expected else None,
+                known_hashes=public_sha,
             )
             tool_name, attempt_id, decisions_map, desc_map, recipe_map, n_status, patch_file = variant_meta[key]
             patch_sha = sha256_file(patch_file) if desc_map else None
@@ -1274,7 +1309,10 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
             )
             owner = f"{OWNERS}/{name}.json"
             staged = temp / (key + ".owner")
-            durable_json(staged, {"next": sha})
+            owner_state = {"next": public_sha}
+            if projection:
+                owner_state["fallback"] = dict(projection, publication=batch)
+            durable_json(staged, owner_state)
             tx.add(owner, staged, identity(layout.path(owner)))
             pub = dict(
                 transaction=batch,
@@ -1287,6 +1325,8 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                 patch_sha256=patch_sha,
                 has_anchor_certificate=portable["anchor_certificate"] is not None,
             )
+            if projection:
+                pub.update(strict_stat=file_stat_stamp(staged_final / "assembly.fa"), public_stat=projection["fasta_stat"])
             private = f"{HOME}/publication/{key}.json"
             previous = layout.path(private)
             if prior and json.loads(previous.read_bytes()) != prior:
@@ -1296,7 +1336,22 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
             tx.add(private, staged, identity(previous) if prior else None)
             published[key] = pub
             n = tools[key.rsplit("-", 1)[1]]["accepted"]
-            catalog[key][3:] = ["extended" if n else "unchanged_from_parent", str(n), name, sha, batch]
+            status = "extended" if n else "unchanged_from_parent"
+            if projection:
+                n += len(projection["edits"])
+                status = "accepted_fallback"
+            catalog[key][3:] = [status, str(n), name, public_sha, batch]
+        fallback_ledgers = {}
+        for family, resolution in resolutions.items():
+            directory = temp / family
+            fallback_ledgers[family] = sha256_file(directory / "resolution.json")
+            if family == final_fallback.TEL:
+                pointer = temp / "fallback-pointer"
+                durable_json(pointer, dict(batch_id=batch, sha256=fallback_ledgers[family]))
+                rel = telomere_fallback.CURRENT
+                tx.add(rel, pointer, identity(layout.path(rel)))
+            known = {key + ".provisional.fa": v["sha256"] for key, v in resolution["versions"].items() if "sha256" in v}
+            tx.add(f"05_final/{family}/{batch}", directory, known_hashes=known)
         auto, manual = _read_catalog(layout)
         if manual != _manual_rows(layout) or [r for r in auto if valid_key(r[0])] != catalog_rows(layout):
             raise ValueError("catalog projection changed")
@@ -1344,6 +1399,8 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
             archive_sha256=None,
             anchor_certified=anchor_cert is not None,
             immutable_variants=immutable_variants,
+            fallback_seals={k: v["sidecar_sha256"] for k, v in resolutions.items()} or None,
+            fallback_ledgers=fallback_ledgers,
             catalog=catalog,
             publications=published,
             tools=tools,

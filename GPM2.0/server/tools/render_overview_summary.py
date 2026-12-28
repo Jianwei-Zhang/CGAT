@@ -416,6 +416,10 @@ def _telomere_refinement_info(vm, tel_info, chr_order):
             if isinstance(r, dict) and r.get("decision") == "accepted" and r.get("chrom") and r.get("side"):
                 if not winning_tool or str(r.get("tool") or "").lower() == winning_tool:
                     extended_ends.add(f"{r['chrom']}.{r['side']}")
+    for record in tools_map.values():
+        for edit in record.get("public_fallbacks", []):
+            if "terminal" in edit:
+                extended_ends.add(edit["chr"] + (".L" if edit["terminal"] == "5prime" else ".R"))
     for ek in extended_ends:
         if "." not in ek:
             continue
@@ -701,7 +705,7 @@ def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_
     q2_rows = _from_stage_paths("q2") or _from_vt("q2")
     q3_rows = _from_stage_paths("q3") or _from_vt("q3") or _from_vt("q4") or _from_chromosomes()
     final_rows = _from_final()
-    if not auto and not q3_rows and final_rows:
+    if not auto and final_rows and (not q3_rows or winning_v.get("fallback_edits")):
         q3_rows = final_rows
 
     def _delta_pill(cur_g, prev_g):
@@ -722,7 +726,7 @@ def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_
     q3_g = _sv_final(sv).get("gap_count")
     if q0_g is None and q0_rows:
         q0_g = sum(int(r.get("gaps") or 0) for r in q0_rows.values())
-    if q3_g is None and q3_rows:
+    if q3_rows and (q3_g is None or (not auto and (winning_v or {}).get("fallback_edits"))):
         q3_g = sum(int(r.get("gaps") or 0) for r in q3_rows.values())
 
     tel_ran = bool((tel_ref or {}).get("ran"))
@@ -1062,6 +1066,8 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
             if g is not None:
                 base_stages.append((l_zh, l_en, int(g), int(gbp or 0)))
 
+    if not auto and (winning_v or {}).get("fallback_edits") and fstats and base_stages:
+        base_stages[-1] = ("LGZ 成品", "LGZ final", fstats["gaps"], fstats["gap_bp"])
     original_loci = (vm.get("refinement_summary") or {}).get("original_loci") or []
     loci_total = len(original_loci)
     if not base_stages:
@@ -4164,6 +4170,15 @@ def overview_summary_card(vm):
     eo = resolve_entry_overview(vm)
     tel_info = _telomere_summary(lgz, chr_order)
     tel_ref = _telomere_refinement_info(vm, tel_info, chr_order)
+    for edit in (winning_v or {}).get("fallback_edits", []):
+        if "terminal" in edit:
+            pair = list(tel_info["per_chr"].get(edit["chr"], (None, None)))
+            pair[int(edit["terminal"] == "3prime")] = "extended"
+            tel_info["per_chr"][edit["chr"]] = tuple(pair)
+    if (winning_v or {}).get("fallback_edits"):
+        tel_info = _summarize_tel_per_chr(tel_info["per_chr"], chr_order)
+        if not auto and fstats:
+            sv = {**sv, "q3": {**_sv_final(sv), "gap_count": fstats["gaps"], "gap_bp": fstats["gap_bp"]}}
     cen_map = _centromere_map(lgz)
     stages, default_key = _build_stage_tracks(
         vm, chr_order, colors, winning_v, winning_tool_rec, tel_info, auto, eo, tel_ref=tel_ref

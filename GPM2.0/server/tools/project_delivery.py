@@ -78,13 +78,14 @@ def _staging_origin(staging, app, final_origin):
     }, {}
 
 
-def baseline_only_descriptor(baseline, app_base_sha, origin_desc):
+def baseline_only_descriptor(baseline, app_base_sha, origin_desc, fallbacks=None):
     return {
         "schema": GENERATION_SCHEMA,
         "policy_id": DEFAULT_POLICY_ID,
         "baseline": baseline,
         "baseline_app_path": app_base_sha,
         "origin": origin_desc,
+        **({"public_fallbacks": fallbacks} if fallbacks else {}),
         "gap_variants": {},
         "tel_versions": {},
         "active_versions": {},
@@ -154,6 +155,7 @@ def project_payload(
     reference_sources=None,
     known_hashes=None,
     patch_stamp=None,
+    fallbacks=None,
 ):
     """Extend an isolated LGZ staging tree (NOT a live workspace or its source files)."""
     if mode not in ("full", "light"):
@@ -286,7 +288,7 @@ def project_payload(
         if patch_sha is not None:
             raise PublicationError("project delivery is missing its automatic patch")
         if "final_path_file_sha256" in baseline:
-            descriptor = baseline_only_descriptor(baseline, app_base_sha, origin_desc)
+            descriptor = baseline_only_descriptor(baseline, app_base_sha, origin_desc, fallbacks)
             gen = generation_v2(descriptor)
             manifest = {
                 "schema": SCHEMA,

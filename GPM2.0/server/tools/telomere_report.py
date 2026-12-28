@@ -94,7 +94,7 @@ OVERVIEW_TELOMERE_STYLE = """<style>
 .tel-end-mark::after{content:"";position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:28px;height:28px}
 .tel-end-mark.is-left{left:-7px}
 .tel-end-mark.is-right{right:-7px}
-.tel-end-mark.st-admitted{width:15px;height:20px;background:var(--gen-closed);color:#fff;box-shadow:0 0 0 1.5px var(--surface-panel),0 1px 3px rgba(15,23,42,.18);z-index:4}
+.tel-end-mark.st-fallback,.tel-end-mark.st-admitted{width:15px;height:20px;background:var(--gen-closed);color:#fff;box-shadow:0 0 0 1.5px var(--surface-panel),0 1px 3px rgba(15,23,42,.18);z-index:4}
 .tel-end-mark.st-retained{background:var(--tone-info-ink);color:#fff;box-shadow:0 0 0 1.5px var(--surface-panel)}
 .tel-end-mark.st-unresolved{background:var(--surface-panel);color:var(--tone-warn-ink);border:1.8px dashed var(--gen-patch);box-shadow:0 0 0 1px var(--surface-panel)}
 .tel-end-mark.st-rejected{background:var(--tone-err-bg);color:var(--tone-err-ink);border:1.8px solid var(--gen-rejected);box-shadow:0 0 0 1px var(--surface-panel)}
@@ -194,9 +194,10 @@ const isZh=()=>document.documentElement.dataset.lang!=='en';
 const fmt=n=>Number(n).toLocaleString('en-US');
 const fmtBpShort=n=>{if(typeof n!=='number'||n<=0)return '—';if(n>=1e6)return (n/1e6).toFixed(2)+' Mb';if(n>=1e3)return (n/1e3).toFixed(1)+' kb';return n+' bp';};
 const fmtSigned=n=>(typeof n==='number'&&Number.isFinite(n))?(n>0?'+'+fmt(n)+' bp':fmt(n)+' bp'):'—';
-const symMap={admitted:'+EXT',retained:'+',unresolved:'0',rejected:'!'};
-const markChar={admitted:'+',retained:'•',unresolved:'○',rejected:'!'};
+const symMap={fallback:'+F',admitted:'+EXT',retained:'+',unresolved:'0',rejected:'!'};
+const markChar={fallback:'F',admitted:'+',retained:'•',unresolved:'○',rejected:'!'};
 const bucketMeta={
+  fallback:['已接受端粒占位','Accepted fallback','is-ok'],
   admitted:['已采纳延伸','Admitted','is-ok'],
   retained:['保留原有端粒','Retained +','is-info'],
   unresolved:['未解决','Unresolved','is-warn'],
@@ -247,6 +248,7 @@ function renderKpi(tkey){
     const b=node(cls==='code'?'code':'b',cls==='code'?'':cls,val);
     sp.append(b);items.append(sp);
   };
+  if(t.fallback_count)addItem('已接受占位','Accepted fallbacks',fmt(t.fallback_count),'is-gain');
   addItem('新增采纳','Admitted',typeof t.new_positive==='number'?fmt(t.new_positive):'—','is-gain');
   const finTxt=typeof t.final_positive==='number'?`${fmt(t.final_positive)} / ${fmt(payload.total_ends||0)}`:'—';
   addItem('最终阳性','Final +',finTxt,'');
@@ -661,6 +663,9 @@ function openTelInspector(panel,chrName,side,preferredTool){
         `${tInfo.name} 原生提议 ${nTxt}，已采纳 ${aTxt} 写入交付序列${molNoteZh}。`,
         `${tInfo.name} proposed ${nTxt} and ${aTxt} was admitted into the delivered end${molNoteEn}.`
       ));
+    }else if(bkt==='fallback'){
+      vMain.append(bi('精修未补齐该末端。05_final 采用已接受的端粒占位。',
+                      'Refinement did not resolve this end. The 05_final FASTA uses the accepted terminal fallback.'));
     }else if(bkt==='retained'){
       vMain.append(bi(
         '精修前该端已检出达标端粒，未作为延伸目标，原样保留。',
@@ -856,6 +861,19 @@ def _render_overview_card(
     census = comp.get("census") or {}
     before_map = census.get("before") or {}
     rows = comp.get("ends") or []
+    # The native comparison and admission evidence stay strict. Only the
+    # delivery overlay counts resolved tips in the final-positive denominator.
+    fallback_ends = {
+        tk: {e["chr"] + (".L" if e["terminal"] == "5prime" else ".R")
+             for e in rec.get("public_fallbacks", []) if "terminal" in e}
+        for tk, rec in tools_map.items()
+    }
+    tools_map = {tk: dict(rec) for tk, rec in tools_map.items()}
+    for tk, ends in fallback_ends.items():
+        if ends:
+            tools_map[tk]["fallback_count"] = len(ends)
+            tools_map[tk]["final_positive"] = len(ends | {
+                r["chrom"] + "." + r["side"] for r in rows if r["tool"] == tk and r["final_present"]})
     total_ends = len(before_map) or (len(rows) // max(1, len(tool_keys)))
     target_cnt = comp.get("denominator") if isinstance(comp.get("denominator"), int) else len(census.get("targets") or [])
     parent_id = str((comp.get("parent") or {}).get("parent_id") or "lgz")
@@ -900,6 +918,7 @@ def _render_overview_card(
             "name": t_disp,
             "status": t_st,
             "new_positive": new_p,
+            "fallback_count": tr.get("fallback_count", 0),
             "final_positive": fin_p,
             "accepted_bp": acc_bp,
             "global_href": f"04_telomere/{batch}/degap/report.html" if tk == "degap" else None,
@@ -916,6 +935,8 @@ def _render_overview_card(
         f'<span class="tel-ov-kpi-item">{bi("净延伸", "Net")} <b class="is-gain">{esc(f"+{p_bp:,} bp" if p_bp is not None else "—")}</b></span>',
         f'<span class="tel-ov-kpi-item">{bi("输入基线", "Parent")} <b>{esc(parent_id)}</b></span>',
     ]
+    if p_rec.get("fallback_count"):
+        kpi_items.append(f'<span class="tel-ov-kpi-item">{bi("已接受占位", "Accepted fallbacks")} <b>{p_rec["fallback_count"]}</b></span>')
     if top_motif:
         kpi_items.append(f'<span class="tel-ov-kpi-item">Motif <code>{esc(top_motif)}</code></span>')
     kpi_strip = (
@@ -950,8 +971,9 @@ def _render_overview_card(
                 "signal_intervals": b_info.get("report_signal_intervals") or [],
                 "by_tool": {},
             }
+        fallback = ekey in fallback_ends.get(tkey, ())
         ends_payload[ekey]["by_tool"][tkey] = {
-            "bucket": _classify_end_bucket(r),
+            "bucket": "fallback" if fallback else _classify_end_bucket(r),
             "q3_status": r.get("q3_status"),
             "parent_present": bool(r.get("parent_present")),
             "target": bool(r.get("target")),
@@ -964,7 +986,7 @@ def _render_overview_card(
             "distinct_molecules": r.get("distinct_molecules"),
             "before_rule_ids": r.get("before_rule_ids") or "",
             "after_rule_ids": r.get("after_rule_ids") or "",
-            "final_present": r.get("final_present"),
+            "final_present": fallback or r.get("final_present"),
             "evidence_id": r.get("evidence_id"),
             "motif": top_motif,
             "href": f"04_telomere/{batch}/degap/report.html#end-{ekey}" if tkey == "degap" else None,
@@ -987,7 +1009,7 @@ def _render_overview_card(
     max_len = max(chrom_lengths.values(), default=0)
 
     # Initial interactive 14px chromosome track rows (aligned with 04/05/06/07a; in-page <button>, NO external <a>!)
-    mark_char = {"admitted": "+", "retained": "•", "unresolved": "○", "rejected": "!"}
+    mark_char = {"fallback": "F", "admitted": "+", "retained": "•", "unresolved": "○", "rejected": "!"}
     track_rows = []
     for chr_name in chrom_list:
         rec_l = (ends_payload.get(f"{chr_name}.L") or {}).get("by_tool", {}).get(primary_tool)
@@ -1035,11 +1057,12 @@ def _render_overview_card(
         "</div>"
     ) if track_rows else ""
 
+    fallback_key = ('<span>F ' + bi('已接受端粒占位', 'Accepted fallback') + '</span>') if any(fallback_ends.values()) else ''
     legend_html = (
         '<div class="tel-ov-legend"><div class="tel-ov-legend-items">'
         f'<span data-tel-legend-track><i class="tel-key-chr"></i>{bi("LGZ 序列", "LGZ track")}</span>'
         f'<span><i class="tel-ov-key st-admitted"></i>+EXT {bi("已采纳延伸", "Admitted")}</span>'
-        f'<span><i class="tel-ov-key st-retained"></i>+ {bi("保留原有端粒", "Retained +")}</span>'
+        f'{fallback_key}<span><i class="tel-ov-key st-retained"></i>+ {bi("保留原有端粒", "Retained +")}</span>'
         f'<span><i class="tel-ov-key st-unresolved"></i>0 {bi("未解决", "Unresolved")}</span>'
         f'<span><i class="tel-ov-key st-rejected"></i>! {bi("未通过准入", "Rejected")}</span>'
         "</div></div>"

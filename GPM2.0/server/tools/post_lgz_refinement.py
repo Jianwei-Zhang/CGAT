@@ -17,6 +17,7 @@ import sys
 
 from workspace_layout import TOOL_DIRECTORIES, WorkspaceLayout
 from run_orchestration import atomic_write_json, sha256_file
+from runtime_verification import verify_sealed_file
 from run_resources import execution_threads, update_resources
 from refinement_config import (resolve, save_request, load_request, preflight, json_file, validate_config, CONFIG)
 from refinement_tools import fingerprint
@@ -100,7 +101,7 @@ def overview_members(layout, batch):
     return files
 
 
-def final_result_lines(tool, paths, provenance, *, fasta=None, project_delivery=False):
+def final_result_lines(tool, paths, provenance, *, fasta=None, project_delivery=False, fallback_count=0):
     """Do not label a successful zero-admission run as an applied refinement."""
     accepted = provenance["accepted_edit_count"]
     counts = provenance["counts"]
@@ -108,6 +109,8 @@ def final_result_lines(tool, paths, provenance, *, fasta=None, project_delivery=
                f"accepted_edits={accepted} closed={counts['closed']} partial={counts['partial']} "
                f"unfilled={counts['unfilled']} rejected={counts['rejected']}")
     label = "REFINED FINAL" if accepted else "UNCHANGED AFTER REFINEMENT; ZERO ACCEPTED EDITS"
+    if fallback_count:
+        label = f"FINAL WITH {fallback_count} ACCEPTED FALLBACK(S)"
     return [outcome, f"[{label}] {tool}: {fasta if fasta is not None else paths['final'] / 'assembly.fa'}",
             f"[FINAL PATH] {tool}: {paths['final'] / 'final_path.json'}",
             *([] if project_delivery else [f"[APP DELIVERY] {tool}: {paths['delivery']}"])]
@@ -180,9 +183,12 @@ def run(root, lock, request, *, max_parallel_tools=None):
     inputs = {tool: (targets(layout, tool)["final"] / "assembly.fa",
                      batch_result["staged_results"][tool]["provenance"])
               for tool, row in batch["tools"].items() if row["status"] == "published"}
-    result = publish_fallbacks(layout, batch, inputs)
-    if result:
-        batch["highcopy_fallback"] = result
+    publish_fallbacks(layout, batch, inputs)
+    catalog_sha = None
+    if layout.result_prefix:
+        catalog_sha = publish_catalog(root, lock, request["run_id"], batch["tools"],
+                                      fallbacks=batch.get("public_fallbacks", {}))
+    if batch.get("highcopy_fallback") or batch.get("telomere_fallback"):
         batch.pop("overview", None)  # Re-render before the completion receipt seals the overview.
     if not batch.get("overview"):
         batch["overview"] = render_overview(root, batch, batch_result["staged_results"])
@@ -194,7 +200,7 @@ def run(root, lock, request, *, max_parallel_tools=None):
                "overview_files": {name: (automatic_overview_digest if name == "06_report/report.html" else sha256_file)(layout.path(name))
                                   for name in overview_paths}}
     if layout.result_prefix:
-        receipt["final_catalog_sha256"] = publish_catalog(root, lock, request["run_id"], batch["tools"])
+        receipt["final_catalog_sha256"] = catalog_sha
         receipt["auto_patch_sha256"] = publish_auto_patch(root, lock, gap_batch=batch)
     completion_path = layout.path(f".runtime/refinement/completions/{request['run_id']}.json")
     atomic_write_json(completion_path, receipt)
@@ -211,10 +217,12 @@ def run(root, lock, request, *, max_parallel_tools=None):
             paths = targets(layout, tool)
             provenance = batch_result["staged_results"][tool]["provenance"]
             fasta = layout.path(f"05_final/{layout.result_prefix}.{tool}.fa") if layout.result_prefix else None
-            for line in final_result_lines(tool, paths, provenance, fasta=fasta, project_delivery=layout.project_delivery):
+            projection = batch.get("public_fallbacks", {}).get(tool, {}) if fasta else {}
+            for line in final_result_lines(tool, paths, provenance, fasta=fasta, project_delivery=layout.project_delivery,
+                                           fallback_count=len(projection.get("edits", []))):
                 print(line, flush=True)
     baseline = layout.path(f"05_final/{layout.result_prefix}.lgz.fa" if layout.result_prefix else "05_final/00_lgz/assembly.fa")
-    print(f"[LGZ BASELINE, NOT REFINED] {baseline}", flush=True)
+    print(f"[LGZ RESULT] {baseline}", flush=True)
     if layout.result_prefix:
         print(f"[GENOME RESULTS] {layout.path('05_final/results.tsv')}", flush=True)
     print(f"[REPORT] {layout.path('06_report/report.html')}", flush=True)
@@ -249,6 +257,13 @@ def validate_completion(root, run_id):
                 or batch.get("batch_id") != receipt["batch_id"] or batch["exit_code"] != 0
                 or set(batch["tools"]) != set(request["selected"])):
             return False, "refinement batch is incomplete"
+        if batch.get("public_fallbacks") and receipt.get("batch_sha256") != sha256_file(batch_file):
+            return False, "refinement fallback batch changed"
+        for family in ("highcopy_fallback", "telomere_fallback"):
+            if batch.get(family) and batch.get("public_fallbacks"):
+                ledger = layout.path(f"05_final/{family}/{batch['batch_id']}/resolution.json")
+                if json_file(ledger) != batch[family]:
+                    return False, "refinement fallback resolution changed"
         overview_paths = set(overview_members(layout, batch))
         if (set(receipt.get("overview_files", {})) != overview_paths
                 or any(layout.path(name).is_symlink() or
@@ -277,6 +292,11 @@ def validate_completion(root, run_id):
             if row["status"] != "published":
                 return False, "refinement final/report/App delivery is not committed for this invocation"
             pub = current_publication(root, tool, verify=False)
+            if pub and tool in batch.get("public_fallbacks", {}):
+                strict = targets(layout, tool)["final"] / "assembly.fa"
+                if not verify_sealed_file(strict, pub["areas"]["final"]["new"]["files"]["assembly.fa"],
+                                          stamp=pub.get("fasta_stat"), allow_symlink=False):
+                    return False, "strict refinement input differs from the fallback publication"
             if (not pub or pub.get("run_id") != row.get("run_id")
                     or pub.get("transaction") != row.get("publication_transaction")
                     or not _fasta_nonempty(_published_fasta(layout, tool))):

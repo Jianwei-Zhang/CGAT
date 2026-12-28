@@ -354,7 +354,7 @@ def final_card(vm):
             else bi('本版本未新增闭合编辑，沿用 LGZ 序列。', 'No new edits were admitted; the LGZ sequence was retained.')
         )
         + '</p>'
-        if auto and closed_count == 0 else ''
+        if auto and closed_count == 0 and not v.get('fallback_edits') else ''
     )
 
     chr_count = len(v_tracks)
@@ -370,6 +370,10 @@ def final_card(vm):
         if auto and closed_count:
             meta_bits.append(f'<span class="final-closed-stat">{bi(f"精修闭合 {closed_count}", f"{closed_count} closed")}</span>')
         meta_bits.append(bi(f'剩余 {tot_gaps} Gap', f'{tot_gaps} gaps') if auto else bi(f'{tot_gaps} Gap', f'{tot_gaps} gaps'))
+    if v.get('fallback_edits'):
+        ng = sum('start0' in e for e in v['fallback_edits'])
+        nt = len(v['fallback_edits']) - ng
+        meta_bits.append(bi(f'已接受占位：补洞 {ng}，端粒 {nt}', f'Accepted fallbacks: {ng} gap, {nt} terminal'))
     chr_lbl = ' · '.join(meta_bits)
     toolbar = (
         '<div class="story-toolbar">'

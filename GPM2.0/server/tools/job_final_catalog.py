@@ -1,6 +1,6 @@
 """Publish direct FASTAs from sealed publications, never from a tool's native output.
 
-The public name and the assembly in details share data blocks. Each public entry
+Public names link to either strict details or the jointly resolved derivative. Each public entry
 has a write-ahead ownership record; recovery may finish an interrupted replacement
 but must not replace an unrelated file. The TSV (with sequence hashes) is last.
 """
@@ -42,11 +42,13 @@ def _inspect_entry(layout, name, expected, source):
     return target, owner, state, exists, actual, shared
 
 
-def _owned_entry(layout, name, expected, *, source=None, contents=None):
+def _owned_entry(layout, name, expected, *, source=None, contents=None, fallback=None):
     target, owner, state, exists, actual, shared = _inspect_entry(layout, name, expected, source)
     ensure_directory(owner.parent)
     ensure_directory(target.parent)
     committed = {'next': expected}
+    if fallback:
+        committed['fallback'] = fallback
     if exists and actual == expected and (source is None or shared):
         if state != committed:
             durable_json(owner, committed)
@@ -62,7 +64,7 @@ def _owned_entry(layout, name, expected, *, source=None, contents=None):
                 stream.write(contents)
                 stream.flush()
                 os.fsync(stream.fileno())
-        durable_json(owner, {'previous': actual, 'next': expected})
+        durable_json(owner, {'previous': actual, **committed})
         if exists:
             os.replace(staged, target)
         else:
@@ -71,7 +73,7 @@ def _owned_entry(layout, name, expected, *, source=None, contents=None):
         durable_json(owner, committed)
 
 
-def publish_catalog(root, lock, attempt, attempts, *, baseline_status='published'):
+def publish_catalog(root, lock, attempt, attempts, *, baseline_status='published', fallbacks=None):
     layout = layout_and_lock(root, lock)
     if layout.project_delivery and layout.path('.runtime/telomere/publishing.json').exists():
         from telomere_commit import recover
@@ -113,8 +115,29 @@ def publish_catalog(root, lock, attempt, attempts, *, baseline_status='published
             if prov['tool'] != tool:
                 raise PublicationError('job catalog provenance tool mismatch')
             name = f'{layout.result_prefix}.{tool}.fa'
-            entries.append((name, files['assembly.fa'], source))
-            row[3:] = [prov['status'], 0 if tool == 'lgz' else prov['accepted_edit_count'], name, files['assembly.fa'], publication]
+            sha = files['assembly.fa']
+            fallback = (fallbacks or {}).get(tool)
+            if fallbacks is None or (tool != 'lgz' and status != 'published'):
+                # Pending, failed and unrequested tools retain the previous public
+                # version only for the very same strict publication.
+                owner = layout.path(f'{OWNERS}/{name}.json')
+                state = read_json(owner) if owner.exists() else {}
+                prior = state.get('fallback')
+                if prior and prior['publication'] == publication and prior['sha256'] == state['next']:
+                    fallback = prior
+            edits = 0 if tool == 'lgz' else prov['accepted_edit_count']
+            if fallback:
+                if (fallback['strict_sha256'] != sha or not re.fullmatch(
+                        rf'05_final/(?:highcopy|telomere)_fallback/[\w.-]+/{tool}\.provisional\.fa', fallback['fasta'])):
+                    raise PublicationError('fallback differs from strict publication')
+                source = _regular(layout.path(fallback['fasta']))
+                sha = fallback['sha256']
+                if not verify_sealed_file(source, sha, stamp=fallback['fasta_stat'], allow_symlink=False):
+                    raise PublicationError('changed fallback FASTA')
+                fallback = dict(fallback, publication=publication)
+                edits += len(fallback['edits'])
+            entries.append((name, sha, source, fallback))
+            row[3:] = [prov['status'] if not fallback else 'accepted_fallback', edits, name, sha, publication]
         elif status == 'published':
             raise PublicationError(f'missing committed publication for {tool}')
         elif tool != 'lgz' and tool not in attempts:
@@ -126,11 +149,11 @@ def publish_catalog(root, lock, attempt, attempts, *, baseline_status='published
     digest = hashlib.sha256(data).hexdigest()
     # Do not advance any public name if another entry (including the TSV) is
     # already known to be unowned or modified. Recheck at each replace as well.
-    for name, sha, source in entries:
+    for name, sha, source, fallback in entries:
         _inspect_entry(layout, name, sha, source)
     _inspect_entry(layout, 'results.tsv', digest, None)
-    for name, sha, source in entries:
-        _owned_entry(layout, name, sha, source=source)
+    for name, sha, source, fallback in entries:
+        _owned_entry(layout, name, sha, source=source, fallback=fallback)
     _owned_entry(layout, 'results.tsv', digest, contents=data)
     return automatic_sha
 
@@ -180,6 +203,32 @@ def _read_catalog(layout,*,recover=False):
     return automatic, [r for r in rows if r[0].startswith('manual-')]
 
 
+def _checked_projection(layout, version, name, sha, publication):
+    if name != f'{layout.result_prefix}.{version}.fa':
+        raise PublicationError('unexpected fallback catalog name')
+    owner = read_json(layout.path(f'{OWNERS}/{name}.json'))
+    projection = owner.get('fallback') or {}
+    if (owner.get('next') != sha or projection.get('sha256') != sha
+            or projection.get('publication') != publication
+            or not verify_sealed_file(_regular(layout.path('05_final/' + name)), sha,
+                                      stamp=projection['fasta_stat'], allow_symlink=False, hasher=sha256_file)):
+        raise PublicationError('fallback projection differs from job result')
+    return projection
+
+
+def public_fallbacks(layout):
+    """Portable public projection, separate from strict App/engine version identities."""
+    if not layout.path('05_final/results.tsv').exists():
+        return {}
+    automatic, _ = _read_catalog(layout)
+    result = {}
+    for version, _, _, status, _, name, sha, publication in automatic:
+        if status == 'accepted_fallback':
+            projection = _checked_projection(layout, version, name, sha, publication)
+            result[version] = {k: projection[k] for k in ('strict_sha256', 'sha256', 'edits')}
+    return result
+
+
 def refresh_manual_catalog(layout):
     automatic,_=_read_catalog(layout,recover=True)
     data=_encode(automatic+_manual_rows(layout))
@@ -192,8 +241,11 @@ def validate_catalog(layout, expected):
     if ([r for r in automatic if valid_key(r[0])] != catalog_rows(layout) or not expected or
         hashlib.sha256(_encode([r for r in automatic if not valid_key(r[0])])).hexdigest()!=expected or manual!=_manual_rows(layout)):
         raise PublicationError('job result catalog changed after publication')
-    for version,_,_,_,_,file,sha,_ in automatic:
+    for version,_,_,status,_,file,sha,publication in automatic:
         if not file: continue
+        if status == 'accepted_fallback':
+            _checked_projection(layout, version, file, sha, publication)
+            continue
         if file!=f'{layout.result_prefix}.{version}.fa' or not verify_sealed_file(
             _regular(layout.path('05_final/'+file)), sha, check_header=True, allow_symlink=False, hasher=sha256_file
         ):

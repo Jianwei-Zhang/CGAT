@@ -92,6 +92,16 @@ def publish_current_fallbacks(layout, request):
     done = json_file(layout.path(f"{HOME}/completions/{request['run_id']}.json"))
     if not state or state["batch"] != done["batch"] or done["request_sha256"] != fingerprint(request):
         raise ValueError("unbound telomere completion for provisional resolution")
+    if "fallback_ledgers" in state:
+        # New transactions have already resolved both families. A second,
+        # tip-only publication would detach the ledger from the direct link.
+        digest = state["fallback_ledgers"].get("telomere_fallback")
+        if not digest:
+            return
+        ledger = layout.path(f"05_final/telomere_fallback/{state['batch']}/resolution.json")
+        if sha256_file(ledger) != digest:
+            raise ValueError("changed telomere fallback resolution")
+        return json_file(ledger)
     inputs = {}
     for tool, row in state["tools"].items():
         if row["status"] == "published":
@@ -165,7 +175,6 @@ def main(argv=None):
                 min(cap, available),
                 integrated=not a.standalone_child,
             )
-            publish_current_fallbacks(layout, request)
             return code
         _, g = reads_config(root, opts)
         # Integrated requests already pin LGZ. Pin standalone auto selection too

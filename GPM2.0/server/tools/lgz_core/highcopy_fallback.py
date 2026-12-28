@@ -6,15 +6,11 @@ from collections import defaultdict
 from functools import lru_cache
 from hashlib import sha256
 import json
-from pathlib import Path
 import re
-import shutil
-import tempfile
 
 from .common import compose_orientation, iter_n_runs, reverse_complement, sha256_ascii, sha256_file
 from .flank_pairs import DonorNonACGT
 from .stage_alignment import REANCHOR_POLICY, member_source_interval, wide_anchor_ok
-from .source_store import IndexedSourceCatalog
 from .stage_io import slice_path
 from .structural_support import cigar_ops, project_edge
 
@@ -570,8 +566,10 @@ def fallback_summary(layout, batch):
         if result.get('sidecar_sha256') == digest and result.get('q3_sha256') == q3:
             # Independent tools can disagree. Count each object once per outcome,
             # never multiply availability by the number of published versions.
+            variants = result['versions']
+            refined = [v for k, v in variants.items() if k != 'lgz']
             for status in (ACCEPTED, SUPERSEDED):
-                counts[status] = len({e['object_id'] for v in result['versions'].values()
+                counts[status] = len({e['object_id'] for v in (refined or variants.values())
                                       for e in v['ledger'] if e['outcome'] == status})
     except (KeyError, ValueError, TypeError, AttributeError, OSError):
         # Historical or incomplete workspace: no unsealed evidence in the report.
@@ -607,64 +605,6 @@ def _lift_candidates(doc, baseline, final):
 
 
 def publish_fallbacks(layout, batch, inputs):
-    """Separate, batch-scoped FASTAs only. The sealed baseline and tool sets stay immutable."""
-    from .common import write_fasta_and_sha256
-    from .stage_io import source_catalog, atomic_write_json
-
-    sealed = load_sidecar(layout)
-    if not sealed or not sealed[0]['candidates']:
-        return
-    doc, digest, q3 = sealed
-    mode = 'post_refinement' if batch['tools'] else 'lgz_only'
-    baseline = layout.path('grt/q/q3.fa')
-    if mode == 'lgz_only':
-        inputs = {'lgz': (baseline, None)}
-    if not inputs:
-        return
-    result = dict(sidecar_sha256=digest, q3_sha256=q3, mode=mode, versions={})
-    target = layout.path('05_final/highcopy_fallback/' + batch['batch_id'])
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if sha256_file(baseline) != q3:
-        raise ValueError('high-copy fallback Q3 binding changed')
-    sources = source_catalog(layout.root)
-    try:
-        with tempfile.TemporaryDirectory(dir=target.parent) as stage, IndexedSourceCatalog([('q3', baseline, None)]) as base:
-            for name, (path, provenance) in inputs.items():
-                expected, candidates = q3, doc
-                if mode == 'post_refinement':
-                    seals = provenance['artifacts']
-                    expected = seals['assembly.fa']
-                    final = path.with_name('final_path.json')
-                    if (provenance['baseline']['assembly_sha256'] != q3 or sha256_file(path) != expected
-                            or sha256_file(final) != seals['final_path.json']):
-                        raise ValueError('high-copy fallback refinement binding changed')
-                    candidates = _lift_candidates(doc, base, json.loads(final.read_bytes()))
-                with IndexedSourceCatalog([('input', path, None)]) as genome:
-                    records, ledger = resolve_highcopy_fallbacks(
-                        {c: genome[ds, c] for ds, c in genome}, candidates, sources, mode=mode)
-                    version = dict(input_sha256=expected, ledger=ledger)
-                    if any(e['outcome'] == ACCEPTED for e in ledger):
-                        filename = name + '.provisional.fa'
-                        version['fasta'] = (target / filename).relative_to(layout.root).as_posix()
-                        version['sha256'] = write_fasta_and_sha256(Path(stage) / filename, records.items())
-                    result['versions'][name] = version
-                    del records
-            atomic_write_json(Path(stage) / 'resolution.json', result)
-            backup = None
-            if target.exists():
-                backup = Path(tempfile.mkdtemp(prefix='.old-', dir=target.parent))
-                backup.rmdir()
-                target.rename(backup)
-            try:
-                Path(stage).rename(target)
-            except BaseException:
-                if backup is not None and backup.exists() and not target.exists():
-                    backup.rename(target)
-                raise
-            if backup is not None:
-                shutil.rmtree(backup, ignore_errors=True)
-    finally:
-        if hasattr(sources, 'close'):
-            sources.close()
-    print(f'[PROVISIONAL HIGH-COPY FALLBACK] {target}', flush=True)
-    return result
+    """Resolve gap and terminal fallbacks together, never modifying strict inputs."""
+    from .final_fallback import publish
+    return publish(layout, batch, inputs)
