@@ -76,6 +76,7 @@ CLASSES = (
     "unaligned",
 )
 NON_LOCALIZED = frozenset({"unaligned", "ref_absent_unplaced", "short_or_repeat_abstain"})
+TERMINAL_OVERHANG = "terminal_overhang_target_anchor"
 PARAMETERS = {
     "merge_dist": MERGE_DIST,
     "jump_floor": JUMP_FLOOR,
@@ -1642,6 +1643,48 @@ class ReferenceLocality:
                         return IntervalDecision("needs_proof", "minority_arm_without_two_flanks", c["cls"], True)
                     return IntervalDecision("fallback", "foreign_co_mapping_locus", c["cls"], True)
         return IntervalDecision("fallback", "unlocalized_interval", c["cls"], True)
+
+    def terminal_overhang(self, candidate, target_chr, decisions, fallback):
+        """Resolve a terminal fallback only AFTER the full relied hull passed all vetoes."""
+        used = _pair(candidate, "used_source_start", "used_source_end")
+        extract = _pair(candidate, "extract_source_start", "extract_source_end")
+        if not used or not extract:  # preliminary screen has no splice yet
+            return fallback
+        if not fallback.localized:
+            return IntervalDecision("rejected", "terminal_donor_not_localized", fallback.cls, False)
+        if decisions[used].reason == "foreign_co_mapping_locus":
+            return IntervalDecision("rejected", "ambiguous_assignment_single_terminal_anchor", fallback.cls, True)
+        if decisions[used].reason != "unlocalized_interval":
+            return fallback
+
+        # Forward-source coordinates: the outer tip and extract must share
+        # exactly one endpoint. Never borrow support from the wider screen hull.
+        end, orientation = candidate.get("terminal"), candidate.get("orientation")
+        if (end, orientation) in (("5prime", "+"), ("3prime", "-")) and extract[0] == used[0] < used[1] < extract[1]:
+            lo, hi = used[1], extract[1]
+        elif (end, orientation) in (("3prime", "+"), ("5prime", "-")) and extract[0] < used[0] < used[1] == extract[1]:
+            lo, hi = extract[0], used[0]
+        else:
+            return IntervalDecision("rejected", "invalid_terminal_overhang", fallback.cls, True)
+
+        profile = self.profiles[candidate["source_dataset"], candidate["source_contig"]]
+        anchored = False
+        ambiguous = False
+        for locus in profile["loci"]:
+            # As for a contained terminal interval, a minority or shared arm
+            # cannot be promoted by just one flank, even with a perfect splice.
+            if (locus["kind"] != "exclusive" or locus["chrs"] != [target_chr]
+                    or "minor" in locus["roles"]):
+                if any(a < extract[1] and extract[0] < b for a, b in locus["cores"]):
+                    return IntervalDecision("rejected", "ambiguous_assignment_single_terminal_anchor", fallback.cls, True)
+                ambiguous = True
+            elif any(a < hi and lo < b for a, b in locus["cores"]):
+                anchored = True
+        if anchored:
+            return IntervalDecision("allowed", TERMINAL_OVERHANG, fallback.cls, True)
+        if ambiguous or not profile["loci"]:
+            return IntervalDecision("rejected", "ambiguous_assignment_single_terminal_anchor", fallback.cls, True)
+        return fallback  # a single-axis donor can still supply an independent flank proof
 
 
 def build_document(profiles, axes, datasets):

@@ -192,6 +192,14 @@ def assess_donor_v2(profile, locality, *, target_chr, role, anchor_proof=None):
     if status == "rejected":
         return Decision("rejected", 5, reason)
     if status == "allowed":
+        if terminal:
+            from .reference_locality import TERMINAL_OVERHANG
+
+            if reason == TERMINAL_OVERHANG and profile["targets"]:
+                # Do not overturn a conflicting assignment from the preliminary screen.
+                gate = assess_donor(profile, target_chr=target_chr, role=role)
+                if gate.status == "rejected":
+                    return gate
         return Decision("allowed", 0, reason)
     if status == "needs_proof":
         if (reason == 'same_axis_overlap_without_proof' and role == 'addition'
@@ -374,7 +382,7 @@ class LocusAssignmentPolicy(AssignmentPolicy):
         self.locality_loader = locality_loader
         self.reads_assay = None
 
-    def locality_decision(self, candidate, role, target):
+    def locality_decision(self, candidate, role, target, *, legacy_terminal=False):
         from .reference_locality import relied_intervals
 
         ds, q = candidate["source_dataset"], candidate["source_contig"]
@@ -387,9 +395,12 @@ class LocusAssignmentPolicy(AssignmentPolicy):
             profile = locality.profiles.get((ds, q))
             return gate, (0, profile["length"]) if profile else None, True
         # Never let a broad fallback mask a hard denial on the actual insert.
-        decisions = [locality.authorize_donor_interval(ds, q, lo, hi, target, role) for lo, hi in intervals]
+        decisions = {(lo, hi): locality.authorize_donor_interval(ds, q, lo, hi, target, role) for lo, hi in intervals}
         priority = {"rejected": 0, "needs_proof": 1, "fallback": 2, "allowed": 3}
-        return min(decisions, key=lambda d: priority[d.status]), intervals[0], False
+        local = min(decisions.values(), key=lambda d: priority[d.status])
+        if role == "terminal_addition" and local.status == "fallback" and not legacy_terminal:
+            local = locality.terminal_overhang(candidate, target, decisions, local)
+        return local, intervals[0], False
 
     def check(self, candidate, role, *, preliminary=False, proof=None):
         target = candidate["chr"]

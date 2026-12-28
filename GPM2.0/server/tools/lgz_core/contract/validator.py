@@ -1728,12 +1728,13 @@ def _validate_v4_terminals(payload, events, evidence, members, donors, records, 
         from ... import lgz_step3 as tel
     from ..mummer import iter_mummer_coords
     from ..common import wrapped_fasta_sha256, stable_id
+    from ..reference_locality import TERMINAL_OVERHANG
     from ..source_intervals import SourceAuthorization, SourceKey
 
     if payload.get('engine_sha256') != tel.STEP3_PROTOCOL_SHA256:
         require(payload.get('parameters', {}).get('anchor_proof') != 'terminal_unique_anchor_v2',
                 'inconsistent terminal protocol')
-        return
+        return False
     q2, q3 = records['q2'], records['q3']
     require(set(q2) == set(q3), 'terminal chromosome set changed')
     ds, rules = payload['tel_donor_set_id'], payload['rules']
@@ -1827,6 +1828,9 @@ def _validate_v4_terminals(payload, events, evidence, members, donors, records, 
                         'extract_source_start','extract_source_end','used_source_start','used_source_end',
                         'source_dataset','source_contig','minimap_line','target_start','target_end','q2_cut_after')),
                     'terminal assignment differs from splice')
+            if row['assignment_decision'].get('reason') == TERMINAL_OVERHANG:
+                require(row.get('anchor_source_interval') == list(c['anchor_source_interval']),
+                        'terminal overhang screen hull differs from splice')
         start = c['used_record_start']-c['extract_record_start']
         used = c['extract_sequence'][start:start+src['end']-src['start']+1]
         expect = 1 if left else len(q3[chrom])-len(used)+1
@@ -1847,6 +1851,7 @@ def _validate_v4_terminals(payload, events, evidence, members, donors, records, 
             after = tel.terminal_signal(out, end, rules)['present']
             require((not before and after) if (chrom, end) in extensions else before == after,
                     'terminal signal preflight failed')
+    return True
 
 
 def _replay_anchor_proof(locus, candidate, role, working, bound, require, *, historical=False):
@@ -1887,6 +1892,7 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
         locality_snapshot, policy_class, reads_splice_proof, snapshot,
     )
     from ..structural_support import DOVETAIL, verify_dovetail, forward_slice, paf_fields
+    from ..reference_locality import TERMINAL_OVERHANG
     from ..stage_io import load_q_paths, slice_path, slice_segment, q_rows_for_paths, json_hash
     from ..repair_structural import guideless_inputs, matrix_pairs, rival_placements, rival_pair_index
 
@@ -1935,8 +1941,8 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                              artifact, require, publication=publication, assignment=assignment,
                              step2_reads_assay=step2_reads_assay)
     def replay_terminals(policy=None):
-        _validate_v4_terminals(cps['step3']['fingerprint_payload'], events, evidence, members, donors,
-                               q_records, artifact, require, frozen, policy, step3_reads_assay=step3_reads_assay)
+        return _validate_v4_terminals(cps['step3']['fingerprint_payload'], events, evidence, members, donors,
+                                      q_records, artifact, require, frozen, policy, step3_reads_assay=step3_reads_assay)
 
     prepare = cps["donor_freeze"].get("fingerprint_payload", {})
     binding = prepare.get("assignment_policy")
@@ -1970,7 +1976,7 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
         artifact("step1", SNAPSHOT).read_bytes() == policy.payload,
         "assignment snapshot differs from original recipe",
     )
-    replay_terminals(policy)
+    terminals_replayed = replay_terminals(policy)
     locus = LocusEvidence(root, sources, prepare["inputs"])
     locus.reference = refs
     locus.receipt_v2 = cls is LocusAssignmentPolicy
@@ -2115,6 +2121,16 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
             local = None
             if cls is LocusAssignmentPolicy:
                 local, interval, deferred = policy.locality_decision(row, role, chrom)
+                # Older audits recorded the generic fallback even for a clean
+                # overhang. Replay those read-only rejections or bound proofs,
+                # never overriding a veto on an accepted edit.
+                if (not publication and stage == 'step3' and role == 'terminal_addition'
+                        and local.status != 'fallback' and c['locality']['status'] == 'fallback'
+                        and (row['outcome'] != 'accepted' or
+                             (local.reason == TERMINAL_OVERHANG and row.get('assignment_anchor_proof')))):
+                    local, interval, deferred = policy.locality_decision(row, role, chrom, legacy_terminal=True)
+                if local.reason == TERMINAL_OVERHANG and row['outcome'] == 'accepted':
+                    require(stage == 'step3' and terminals_replayed, 'terminal overhang requires replayed splice')
                 if c["status"] == "deferred":
                     require(deferred and c["locality"] == dict(local.doc(), interval=None)
                             and row["outcome"] != "accepted" and c["tier"] == 1 and c["reason"] == local.reason,
