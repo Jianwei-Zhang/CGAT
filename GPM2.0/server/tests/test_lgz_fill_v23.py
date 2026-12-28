@@ -243,3 +243,65 @@ class Recovery(unittest.TestCase):
             self.assertEqual(json.loads((directory/'status.json').read_text())['reason'], 'unchanged_after_round1')
             self.assertTrue((directory/'alternatives.json').is_file())
             self.assertEqual((directory/'alternatives.bin').stat().st_size,0)
+
+    def test_paired_dense_allows_one_sided_te_and_blocks_both_sided_rdna(self):
+        # One flank hits 20 unrelated contigs (LINE-1/LTR), other flank hits only 1 -> NOT dense!
+        def make_hit(query, side, target, qs, qe, qlen, ts, te, trim=0):
+            return dict(
+                query=query, side=side, target=target, strand='+',
+                qlen=qlen, qstart=qs, qend=qe, tstart=ts, tend=te,
+                block_length=qe - qs, identity=1.0, mapq=0, trim=trim,
+            )
+        l_seq = dna(5000, 901)
+        r_seq = dna(5000, 902)
+        fill = dna(1000, 903)
+        donor = l_seq + fill + r_seq
+        left = make_hit('flank__g__L', 'L', 'd0', 0, 5000, 5000, 0, 5000)
+        right = make_hit('flank__g__R', 'R', 'd0', 0, 5000, 5000, 6000, 11000)
+        ds_map = {'d0': 'DS1', **{f'te_{i}': 'DS1' for i in range(20)}}
+        l_obs = [left] + [dict(left, target=f'te_{i}') for i in range(20)]
+        r_obs_unique = [right]
+        aln._competition([left], l_obs, ds_map)
+        aln._competition([right], r_obs_unique, ds_map)
+        queries = {'flank__g__L': l_seq, 'flank__g__R': r_seq}
+        gap_d = dict(chr='C', start0=5000, end0=5100)
+        self.assertEqual(aln._refill_pair(left, right, gap_d, queries, donor, 5000, 6000, False, None), '')
+        # Both flanks co-occurring on >=16 targets in same dataset (45S rDNA/satellite) -> BLOCKED!
+        r_obs_rdna = [right] + [dict(right, target=f'te_{i}') for i in range(20)]
+        aln._competition([left], l_obs, ds_map)
+        aln._competition([right], r_obs_rdna, ds_map)
+        self.assertEqual(
+            aln._refill_pair(left, right, gap_d, queries, donor, 5000, 6000, False, None),
+            'refill_ambiguous_rival_locus',
+        )
+
+    def test_clipped_ltr_does_not_rival_flush_hit_and_158kb_dup_uses_ref(self):
+        def make_hit(qs, qe, ts, te):
+            return dict(
+                query='flank__g__R', side='R', target='d0', strand='+',
+                qlen=10000, qstart=qs, qend=qe, tstart=ts, tend=te,
+                block_length=qe - qs, identity=1.0, mapq=0, trim=qs,
+            )
+        # Flush trim=0 hit vs deeply clipped trim=1400 nested LTR hit 3 kb away -> NOT rival!
+        flush_r = make_hit(0, 10000, 2000, 12000)
+        clipped_r = make_hit(1400, 10000, 5200, 13800)
+        aln._competition([flush_r], [flush_r, clipped_r], {'d0': 'DS1'})
+        self.assertFalse(flush_r['rival'])
+        # 158 kb segmental duplication (>50 kb tandem radius) -> NOT unconditional local rival!
+        dup_r = make_hit(0, 10000, 160000, 170000)
+        aln._competition([flush_r], [flush_r, dup_r], {'d0': 'DS1'})
+        self.assertFalse(flush_r['rival'])
+        # 10 kb tandem repeat (<=50 kb) -> STILL unconditional local rival!
+        tandem_r = make_hit(0, 10000, 12000, 22000)
+        aln._competition([flush_r], [flush_r, tandem_r], {'d0': 'DS1'})
+        self.assertTrue(flush_r['rival'])
+
+    def test_donor_non_acgt_matches_regex_semantics(self):
+        from server.tools.lgz_core.flank_pairs import DonorNonACGT
+        idx = DonorNonACGT({'t': 'ACGTacgtNNACGTyACGT'})
+        self.assertFalse(idx.has('t', 0, 8))
+        self.assertTrue(idx.has('t', 0, 9))
+        self.assertTrue(idx.has('t', 9, 10))
+        self.assertFalse(idx.has('t', 10, 14))
+        self.assertTrue(idx.has('t', 14, 15))
+        self.assertFalse(idx.has('t', 15, 19))

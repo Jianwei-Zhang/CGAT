@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from collections import Counter, defaultdict
 from bisect import bisect_left
 from contextlib import contextmanager
@@ -13,6 +14,8 @@ from tempfile import TemporaryFile
 from weakref import finalize
 
 from .common import iter_n_runs
+
+_NON_ACGT_RE = re.compile(r"[^ACGTacgt]+")
 
 
 class DonorGaps:
@@ -34,6 +37,27 @@ class DonorGaps:
         starts, ends = self.runs[target]
         i = bisect_left(ends, start + 100)
         return i < len(starts) and starts[i] <= end - 100
+
+
+class DonorNonACGT:
+    """Index non-ACGT runs once per queried record; O(log N) lookup per slice."""
+    def __init__(self, records):
+        self.records = records
+        self.runs = {}
+
+    def has(self, target, start, end):  # zero-based half-open
+        if start >= end:
+            return False
+        if target not in self.runs:
+            seq = self.records[target]
+            starts, ends = [], []
+            for m in _NON_ACGT_RE.finditer(seq):
+                starts.append(m.start())
+                ends.append(m.end())
+            self.runs[target] = starts, ends
+        starts, ends = self.runs[target]
+        i = bisect_left(ends, start + 1)
+        return i < len(starts) and starts[i] < end
 
 
 def tsv(values):

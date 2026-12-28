@@ -15,7 +15,7 @@ from typing import Iterable
 from .common import *
 from .stage_schema import *
 from .stage_io import *
-from .flank_pairs import DonorGaps, RejectionTable, RightEvidence, PairIndex
+from .flank_pairs import DonorGaps, DonorNonACGT, RejectionTable, RightEvidence, PairIndex
 
 LEGACY_REFILL_ADMISSION = dict(policy="paired_cigar_v2", min_identity=0.90, seam_bp=100,
                         max_trim_bp=100, max_trim_fraction=0.01, intact_flush=True)
@@ -109,24 +109,38 @@ def _competition(rows, observations, dataset_by_target=None, *, legacy=False):
         ds = dataset_by_target.get(hit['target'], '') if dataset_by_target else ''
         by_dataset[ds].append(hit)
 
+    def _trim(r):
+        return (r['qlen'] - r['qend']) if r['side'].startswith('L') else r['qstart']
+
     def competitive(hits):
-        best = max(hits, key=lambda r: (r['block_length'], r['identity']))
-        return {_offset(r) for r in hits if 100*r['block_length'] >= 85*best['block_length']
-                and r['identity'] >= best['identity'] - .02}
+        if legacy:
+            best = max(hits, key=lambda r: (r['block_length'], r['identity']))
+            return {_offset(r) for r in hits if 100*r['block_length'] >= 85*best['block_length']
+                    and r['identity'] >= best['identity'] - .02}
+        # When the best hit is flush (trim <= 100), a deeply clipped partial
+        # hit (trim > 500, e.g. nested LTR) is not a competitive cut-site rival.
+        best = max(hits, key=lambda r: (_trim(r) <= 100, r['block_length'], r['identity']))
+        flush_best = _trim(best) <= 100
+        return {_offset(r) for r in hits
+                if 100*r['block_length'] >= 85*best['block_length']
+                and r['identity'] >= best['identity'] - .02
+                and (not flush_best or _trim(r) <= 500)}
 
     local = {target: competitive(hits) for target, hits in groups.items()}
     dataset_offsets = {ds: competitive(hits) for ds, hits in by_dataset.items()}
+    dataset_targets = {ds: {t for t, _, _ in offs} for ds, offs in dataset_offsets.items()}
     for row in rows:
         ds = dataset_by_target.get(row['target'], '') if dataset_by_target else ''
         where = _offset(row)
         offsets = local[row['target']]
-        # Only nearby alternative cuts are a tandem veto. Keep the other
-        # diagonals for pair-level competition, including partial/failed hits.
+        # Only nearby alternative cuts (<=50 kb tandem radius) are an
+        # unconditional local tandem veto. Distant segmental duplications
+        # (>50 kb, e.g. 158 kb paralogs) are disambiguated by reference locus.
         row['rival'] = (offsets != {where} if legacy else
-                        any(other != where and abs(other[2]-where[2]) <= 200000 for other in offsets))
+                        any(other != where and abs(other[2]-where[2]) <= 50000 for other in offsets))
         row['offsets'] = offsets if where in offsets else offsets | {where}
         row['multi'] = len(by_dataset) > 1
-        row['dense'] = not legacy and len(dataset_offsets[ds]) >= 16
+        row['ds_targets'] = dataset_targets[ds]
         row['global_rival'] = dataset_offsets[ds] != {where}
         row['other_target'] = any(t != row['target'] for t, _, _ in dataset_offsets[ds])
 
@@ -277,7 +291,12 @@ def _overlap_rival(ql, qr, donor, start, stop, left, right, spans, *, historical
 
 def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working, *,
                  historical=False, legacy=False, reference=False, spans=None):
-    if any(h['rival'] or h.get('dense') for h in (left, right)):
+    if left['rival'] or right['rival']:
+        return 'refill_ambiguous_rival_locus'
+    # Block high-copy repeat arrays (e.g. 45S rDNA / centromeric satellites)
+    # where BOTH flanks co-occur on >=16 targets in the same dataset, without
+    # false-rejecting a unique pair where one flank hits a dispersed TE/LINE-1.
+    if not legacy and len(left.get('ds_targets', ()) & right.get('ds_targets', ())) >= 16:
         return 'refill_ambiguous_rival_locus'
     l, r = left['trim'], right['trim']
     ql, qr = queries[left['query']], queries[right['query']]
@@ -520,6 +539,7 @@ def build_candidates(
             table.literal(out, prefix + f"{left}\t{right}\t{reason}\n".encode("ascii"))
             table.count += 1
         donor_gaps = DonorGaps(donor_records)
+        donor_non_acgt = DonorNonACGT(donor_records)
         for object_id, gap in {str(g["object_id"]): g for g in gaps}.items():
             rights = groups.get((object_id, "R"), [])
             if not rights:
@@ -575,7 +595,7 @@ def build_candidates(
                             reason = "donor_interval_crosses_unresolved_gap"
                         elif (refill_queries is not None and (object_id not in corrected_gap_ids or overlap
                               or left["trim"] or right["trim"])
-                              and re.search("[^ACGTacgt]", donor_records[target][local_start - 1:local_end])):
+                              and donor_non_acgt.has(target, local_start - 1, local_end)):
                             reason = "refill_ambiguous_insert"
                         elif refill_queries is not None:
                             reason = _refill_pair(left, right, gap, refill_queries, donor_records[target],
