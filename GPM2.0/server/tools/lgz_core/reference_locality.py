@@ -1446,6 +1446,39 @@ def group_targets(summary, length, coverage_percent):
     return out
 
 
+def _same_axis_overlap(c, lo, hi, target):
+    """Distinguish overlapping ownership from a gap, flip or reference jump.
+
+    Arm hulls alone can hide holes. Require two actual exclusive owners on
+    opposite sides, each continuously covering the entire disputed interval.
+    Even a discarded foreign arm touching either boundary is a veto.
+    """
+    if lo >= hi:
+        return False
+
+    def touches(a):
+        return a['q_lo'] <= hi and lo <= a['q_hi']
+
+    arms = [a for a in c['arms'] if touches(a)]
+    if (len(arms) != 2 or any(a['target'] != target or a['window_only'] for a in arms)
+            or any(a['target'] != target and touches(a) for a in c['others'])):
+        return False
+    left, right = sorted(arms, key=lambda a: a['q_lo'])
+    if not (left['q_lo'] < lo == right['q_lo'] < left['q_hi'] == hi < right['q_hi']
+            and left['strand'] == right['strand'] in ('+', '-')):
+        return False
+    owners = [locus for locus in c['loci'] if locus['kind'] == 'exclusive'
+              and locus['chrs'] == [target] and any(a <= lo and hi <= b for a, b in locus['intervals'])]
+    if not (len(owners) == 2 and any(b == lo for o in owners for _, b in o['cores'])
+            and any(a == hi for o in owners for a, _ in o['cores'])):
+        return False
+    if left['strand'] == '-':
+        left, right = right, left
+    # Same jump bound as the chain kernel, but permit a large query overlap.
+    return (left['r_lo'] < right['r_lo'] and left['r_hi'] < right['r_hi']
+            and abs(right['r_lo'] - left['r_hi'] + (hi - lo)) <= JUMP_FLOOR)
+
+
 class ReferenceLocality:
     def __init__(self, document):
         if document.get("schema") != SCHEMA or document.get("kernel") != KERNEL:
@@ -1582,16 +1615,21 @@ class ReferenceLocality:
         localized = c["cls"] not in NON_LOCALIZED
         if not localized:
             return _unlocalized_contig(c["cls"])
+        overlap = False
         for lo, hi in c["junctions"]:
             crossing = (used_lo < hi and lo < used_hi) if lo < hi else (used_lo < lo < used_hi)
             if crossing:
-                return IntervalDecision("rejected", "donor_crosses_suspected_junction", c["cls"], True)
+                if overlap or role not in ('addition', 'guide') or not _same_axis_overlap(c, lo, hi, target_chr):
+                    return IntervalDecision("rejected", "donor_crosses_suspected_junction", c["cls"], True)
+                overlap = True
         # Partial overlap is not an unlocalized tail. Check all foreign cores
         # before accepting a target core, independent of their ordering.
         for locus in c["loci"]:
             if (locus["kind"] == "exclusive" and target_chr not in locus["chrs"]
                     and any(used_lo < hi and lo < used_hi for lo, hi in locus["cores"])):
                 return IntervalDecision("rejected", "donor_in_foreign_arm", c["cls"], True)
+        if overlap:
+            return IntervalDecision("needs_proof", "same_axis_overlap_without_proof", c["cls"], True)
         for locus in c["loci"]:
             for clo, chi in locus["cores"]:
                 if clo <= used_lo and used_hi <= chi:

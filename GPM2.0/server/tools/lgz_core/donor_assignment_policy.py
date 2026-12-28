@@ -14,7 +14,8 @@ SNAPSHOT = "grt/evidence/step1/assignment_snapshot.json"
 LOCALITY_NAME = "reference_locality.json"
 SCOPE_POLICY = "safe_donor_pool_v2"
 PROOF_REASONS = frozenset({"unplaced_terminal_anchor_not_unique", "ambiguous_assignment_without_two_flanks"})
-PROOF_REASONS_V2 = PROOF_REASONS | {"minority_arm_without_two_flanks", "unlocalized_interval_without_proof"}
+PROOF_REASONS_V2 = PROOF_REASONS | {"minority_arm_without_two_flanks", "unlocalized_interval_without_proof",
+                                    "same_axis_overlap_without_proof"}
 
 
 def locality_snapshot(stage):
@@ -108,6 +109,30 @@ class AnchorProof:
     evidence_ids: tuple
 
 
+@dataclass(frozen=True)
+class ReadsSpliceProof(AnchorProof):
+    probe_id: str
+
+
+def reads_splice_proof(assay, *, probe_id, target_chr):
+    """Convert a trusted live assay result, never a candidate flag, into a two-seam proof.
+
+    The caller must build the probe from this candidate, using candidate_id as probe_id.
+    """
+    from .lgz_reads_assist import SCHEMA, MIN_SPANS
+
+    if not probe_id or assay.get('schema') != SCHEMA or assay.get('reads_present') is not True:
+        return None
+    support = assay.get('splice_support', {}).get(probe_id, {})
+    counts = [support.get(side) for side in ('left_span', 'right_span')]
+    if (support.get('supported') is not True or support.get('reason') != 'supported'
+            or not all(type(n) is int and n >= MIN_SPANS for n in counts)
+            or support.get('min_span') != min(counts)):
+        return None
+    ids = tuple(sha256(snapshot_bytes([probe_id, target_chr, side, support])).hexdigest() for side in ('L', 'R'))
+    return ReadsSpliceProof(target_chr, 'reads_splice_proof', ids, probe_id)
+
+
 def assess_donor(profile, *, target_chr, role, anchor_proof=None):
     if role not in {"guide", "addition", "terminal_addition"} or profile is None:
         raise Q0EvidenceError("missing donor profile or invalid role")
@@ -169,6 +194,10 @@ def assess_donor_v2(profile, locality, *, target_chr, role, anchor_proof=None):
     if status == "allowed":
         return Decision("allowed", 0, reason)
     if status == "needs_proof":
+        if (reason == 'same_axis_overlap_without_proof' and role == 'addition'
+                and isinstance(anchor_proof, ReadsSpliceProof) and anchor_proof.target == target_chr
+                and anchor_proof.kind == 'reads_splice_proof' and len(set(anchor_proof.evidence_ids)) == 2):
+            return Decision('allowed', 1, anchor_proof.kind)
         if not terminal and _proven(anchor_proof, "two_discriminating_target_flanks_v1", target_chr, False, role):
             return Decision("allowed", 1, anchor_proof.kind)
         return Decision("rejected", 1, "ambiguous_assignment_single_terminal_anchor" if terminal else reason)
@@ -382,6 +411,8 @@ class LocusAssignmentPolicy(AssignmentPolicy):
         if deferred:
             ds, q = candidate["source_dataset"], candidate["source_contig"]
             local = self.locality().authorize_donor_interval(ds, q, interval[0], interval[1], target, role)
+        if isinstance(proof, ReadsSpliceProof) and proof.probe_id != candidate.get('candidate_id'):
+            proof = None
         decision = assess_donor_v2(profile, local, target_chr=target, role=role, anchor_proof=proof)
         if not preliminary and self.locus and decision.reason in PROOF_REASONS_V2:
             proof = self.locus.prove(candidate, role, self.paths)
