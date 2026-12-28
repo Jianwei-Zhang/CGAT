@@ -121,6 +121,9 @@ def main(argv=None):
     try:
         if a.runner_owned:
             request = load_record(layout, run_id)
+            if lock.refinement_fd is not None:
+                if request["baseline"] != "lgz" or os.read(lock.refinement_fd, 1) != b"L":
+                    raise ValueError("parallel refinement requires a committed LGZ baseline")
             options = layout.path("metadata/prepare_options.tsv")
             with options.open() as f:
                 meta = {r["key"]: r["value"] for r in csv.DictReader(f, delimiter="\t")}

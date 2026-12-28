@@ -10,9 +10,13 @@ import re
 from typing import Protocol
 
 try:
+    from lgz_core.splice import homologous
+    from refinement_policy import MAX_FLANK_REPLACEMENT_BP, RAW_TIP_BP
     from refinement_short_island import diagnostic, short_island, SLIPPAGE, POLISHED
     from refinement_path import BLOCK, Edit, Gap, identity, slice_source, source_blocks
 except ModuleNotFoundError:
+    from .lgz_core.splice import homologous
+    from .refinement_policy import MAX_FLANK_REPLACEMENT_BP, RAW_TIP_BP
     from .refinement_short_island import diagnostic, short_island, SLIPPAGE, POLISHED
     from .refinement_path import BLOCK, Edit, Gap, identity, slice_source, source_blocks
 
@@ -217,7 +221,7 @@ def degap_proposal(row: dict, baseline: Genome, candidate: Genome, gaps: list[Ga
 
 
 def degap_family_proposal(row, baseline, integration, full_candidate, gaps, *, source_dataset, native_job,
-                          artifact_sha256, junction_policy, max_flank_replacement_bp):
+                          artifact_sha256, junction_policy, max_flank_replacement_bp=MAX_FLANK_REPLACEMENT_BP):
     """Require the sealed integration slice and intact anchors outside the junction.
 
     GAP coordinates remain 1-based inclusive; the new integrator's replace_*
@@ -268,7 +272,7 @@ def degap_family_proposal(row, baseline, integration, full_candidate, gaps, *, s
         if lcut != 0 or delta != 0 or not 0 < trim == rcut or gap_len != -trim or not overlap_ok:
             return None, "unproven_native_overlap"
     elif (mode != "gap" or trim != 0 or min(gap_len, lcut + rcut + delta) < 0
-          or max(lcut, rcut) > max_flank_replacement_bp):
+          or max(lcut, rcut) > min(max_flank_replacement_bp, MAX_FLANK_REPLACEMENT_BP)):
         return None, "native_flank_replacement_exceeds_policy"
     if row.get('bridge') and mode == 'gap' and (lcut or rcut or delta):
         return None, 'bridge_must_preserve_original_flanks'
@@ -289,6 +293,24 @@ def degap_family_proposal(row, baseline, integration, full_candidate, gaps, *, s
         replacement = {"dataset": source_dataset, "contig": cname, "start": 1, "end": length, "orientation": "+"}
     elif bridge_len != 0:
         return None, "missing_native_junction_sequence"
+    if mode == "gap" and max(lcut, rcut) > RAW_TIP_BP:
+        # Check from each intact exterior towards the gap. Never borrow the
+        # central gap fill or bases reserved for the other displaced flank.
+        repaired = bridge_len - gap_len
+        for cut, opposite, reverse in ((lcut, rcut, False), (rcut, lcut, True)):
+            if cut <= RAW_TIP_BP:
+                continue
+            span = min(cut + cut // 10, repaired - (opposite if opposite > RAW_TIP_BP else 0))
+            if span <= 0:
+                return None, "unproven_native_flank_replacement"
+            if reverse:
+                tip = baseline.fetch(name, g1, end)[::-1]
+                donor = full_candidate.fetch(full_name, a + bridge_len - span, a + bridge_len)[::-1]
+            else:
+                tip = baseline.fetch(name, start, g0)
+                donor = full_candidate.fetch(full_name, a, a + span)
+            if not homologous(tip.decode(), donor.decode()):
+                return None, "unproven_native_flank_replacement"
     method = "sealed_family_overlap" if mode == "overlap" else "sealed_family_junction"
     edit_id = "degap-" + identity([name, start, end, native_job, artifact_sha256])[:24]
     return Edit(edit_id, "degap", name, start, end, replacement, tuple(g.gap_id for g in distinct), native_job,

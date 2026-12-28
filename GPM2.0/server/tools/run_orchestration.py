@@ -154,8 +154,18 @@ def breakpoint_index(ids, requested):
     raise OrchestrationContractError(f"unknown breakpoint {requested!r}; available units: {', '.join(ids)}")
 
 
+def refinement_plan(telomere_baseline: str) -> tuple[UnitPlanItem, ...]:
+    """The TSV retains stable breakpoint order; dependencies determine concurrency."""
+    return (
+        UnitPlanItem("refinement", (FINALIZE_EVIDENCE_UNIT_ID,)),
+        UnitPlanItem("telomere_refinement", (FINALIZE_EVIDENCE_UNIT_ID if telomere_baseline == "lgz" else "refinement",)),
+        UnitPlanItem(PACKAGE_FULL_UNIT_ID, ("refinement", "telomere_refinement")),
+    )
+
+
 def build_unit_plan(
     dataset_names: Iterable[str], chromosome_names: Iterable[str], *, degap_enabled: bool = False,
+    telomere_baseline: str | None = None,
 ) -> tuple[UnitPlanItem, ...]:
     datasets = _unique_names(dataset_names, "dataset name")
     chromosomes = _unique_names(chromosome_names, "chromosome name")
@@ -187,16 +197,12 @@ def build_unit_plan(
         UnitPlanItem(unit_id, ("degap_gapfill" if degap_enabled else LGZ_STEP3_UNIT_ID,))
         for unit_id in chromosome_ids
     )
-    items.extend(
-        [
-            UnitPlanItem(
-                FINALIZE_EVIDENCE_UNIT_ID,
-                chromosome_ids or (LGZ_STEP3_UNIT_ID,),
-            ),
-            UnitPlanItem(PACKAGE_FULL_UNIT_ID, (FINALIZE_EVIDENCE_UNIT_ID,)),
-            UnitPlanItem(PACKAGE_LIGHT_UNIT_ID, (PACKAGE_FULL_UNIT_ID,)),
-        ]
-    )
+    items.append(UnitPlanItem(FINALIZE_EVIDENCE_UNIT_ID, chromosome_ids or (LGZ_STEP3_UNIT_ID,)))
+    if telomere_baseline is None:
+        items.append(UnitPlanItem(PACKAGE_FULL_UNIT_ID, (FINALIZE_EVIDENCE_UNIT_ID,)))
+    else:
+        items.extend(refinement_plan(telomere_baseline))
+    items.append(UnitPlanItem(PACKAGE_LIGHT_UNIT_ID, (PACKAGE_FULL_UNIT_ID,)))
     return tuple(items)
 
 

@@ -150,7 +150,16 @@ def parallel_width(threads, count, explicit):
         value = 2 if threads >= 8 else 1
     if not re.fullmatch(r"[1-9][0-9]*", str(value)):
         raise ToolError("max_parallel_tools must be positive")
-    return min(int(value), threads, count)
+    width = min(int(value), threads, count)
+    # When the launcher has a qualified per-attempt envelope, budget all
+    # simultaneous attempts against this family's share, not the entire job.
+    if "GPM_REFINEMENT_MEMORY_BYTES" in os.environ and "CGAT_REFINE_ATTEMPT_PEAK_BYTES" in os.environ:
+        peak = int(os.environ["CGAT_REFINE_ATTEMPT_PEAK_BYTES"])
+        if peak > 0:
+            width = min(width, int(os.environ["GPM_REFINEMENT_MEMORY_BYTES"]) // peak)
+            if width < 1:
+                raise ToolError("refinement memory budget cannot cover one attempt")
+    return width
 
 
 def _cancel_scope(env):

@@ -88,7 +88,7 @@ def save(root, options, run, groups, *, fresh=False, standalone=False, previous_
     if old and (old.get("schema") != "cgat.telomere-config.v1" or not selection(old["tools"])):
         raise ConfigError("invalid saved telomere configuration")
     pick = options.get("--telomere-tools", [[(old or {}).get("tools", "degap")]])[-1][0]
-    base = selector(options.get("--baseline", [["auto"]])[-1][0]) if standalone else "auto"
+    base = selector(options.get("--baseline", [["auto"]])[-1][0]) if standalone else "lgz"
     selected = selection(pick)
     if selected and not any(groups.values()):
         raise ConfigError("selected telomere tools require typed reads")
