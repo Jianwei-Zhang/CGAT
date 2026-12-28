@@ -58,13 +58,18 @@ class FinalStoryTests(unittest.TestCase):
         import report_q0_tracks
         with patch.object(report_q0_tracks, '_indexed_row', wraps=report_q0_tracks._indexed_row) as read:
             self.assertIs(project_final_bands(self.layout, tracks, refs, q0_selection_sha=sha), tracks)
-            self.assertEqual(read.call_count, 4)
+            # Each slice intersects two distinct arm windows [60,70), [70,90).
+            # The negative hit spans both; the positive hit is proved only on
+            # the second arm, so its [63,70) prefix cannot contribute a band.
+            self.assertEqual(read.call_count, 6)
         self.assertEqual(tracks[1]['bands'], [])
         self.assertEqual(tracks[0]['bands'], [
-            dict(q=17, ref=5, bp=17, q_bp=17, ref_bp=16, via='reference', inverted=True),
-            dict(q=40, ref=5, bp=17, q_bp=17, ref_bp=16, via='reference'),
-            dict(q=7, ref=110, bp=30, q_bp=30, ref_bp=40, via='reference'),
-            dict(q=37, ref=110, bp=30, q_bp=30, ref_bp=40, via='reference', inverted=True),
+            dict(q=17, ref=11, bp=10, q_bp=10, ref_bp=10, via='reference', inverted=True),
+            dict(q=47, ref=11, bp=10, q_bp=10, ref_bp=10, via='reference'),
+            dict(q=7, ref=110, bp=20, q_bp=20, ref_bp=30, via='reference'),
+            dict(q=47, ref=110, bp=20, q_bp=20, ref_bp=30, via='reference', inverted=True),
+            dict(q=27, ref=140, bp=10, q_bp=10, ref_bp=10, via='reference'),
+            dict(q=37, ref=140, bp=10, q_bp=10, ref_bp=10, via='reference', inverted=True),
         ])
         original = report_q0_tracks.file_signature
         with patch.object(report_q0_tracks, 'file_signature', side_effect=[original(paf)] * 3 + [None]):
