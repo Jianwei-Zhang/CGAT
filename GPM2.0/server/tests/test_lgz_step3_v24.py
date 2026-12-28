@@ -51,6 +51,16 @@ class PhysicalTipTests(unittest.TestCase):
         custom = [dict(RULES[0], chromosome_min_repeat=200)]
         self.assertEqual(prepare.physical_telomere_tips(TRACT * 6 + "A" * 6000, custom)["5prime"]["strict_bp"], 630)
 
+    def test_isolated_perfect_cluster_must_fit_the_outer_five_kb(self):
+        for terminal in ("5prime", "3prime"):
+            for distance in (2001, 3000, 5000 - len(TRACT), 5001):
+                tail, body = "C" * distance, "A" * 15000
+                seq = tail + TRACT + body if terminal == "5prime" else body + TRACT + tail
+                signal = tel.candidate_terminal_signal(seq, terminal, RULES)
+                self.assertEqual(signal["present"], distance < 5000)
+                if signal["present"]:
+                    self.assertEqual(signal["max_telomere_bp"], len(TRACT))
+
     def test_reverse_record_and_capped_extract_are_distinct(self):
         seq = "A" * 20000 + TRACT
         member = dict(member_id="m", dataset_name="s", contig_name="x", source_start=1,
@@ -90,10 +100,25 @@ class InwardAnchorTests(unittest.TestCase):
         self.assertTrue(self.anchor(seq, "A" + "C" * 150 + seq[151:]))
         self.assertFalse(self.anchor(seq, "A" + "C" * 151 + seq[152:]))
         self.assertFalse(self.anchor(seq, "A" * 4989 + seq[5000:],
-                                     ops=[(4000, "M"), (11, "I"), (4989, "M")]))
+                                     ops=[(2000, "M"), (11, "I"), (6989, "M")]))
         self.assertTrue(self.anchor(seq, "A" * 4994 + seq[5000:],
                                     ops=[(4000, "M"), (6, "I"), (4994, "M")]))
         self.assertFalse(self.anchor("A" * 25000 + dna(15000, 3)))
+
+    def test_noisy_tandem_walk_requires_continuity_and_prefix_identity(self):
+        repeat = "ACGT" * 3000
+        islands = dna(250, 11) + "ACGT" * 400 + dna(250, 12)
+        for gap, stride, accepted in ((11, 25, True), (50, 25, True), (51, 25, False), (12, 10, False)):
+            # Two small indels and ~4% substitutions after the clean 3 kb.
+            target = list(repeat)
+            for i in range(3000, len(repeat), stride):
+                target[i] = "T" if target[i] != "T" else "A"
+            target = "".join(target) + islands
+            query = repeat[:5000] + "C" * gap + repeat[5000:9000] + "A" * 25 + repeat[9000:] + islands
+            ops = [(5000, "M"), (gap, "I"), (4000, "M"), (25, "I"), (3000 + len(islands), "M")]
+            self.assertEqual(self.anchor(query, target, ops=ops), accepted)
+            self.assertEqual(self.anchor(target[::-1], query[::-1], left=False,
+                                         ops=[(n, "D" if op == "I" else op) for n, op in reversed(ops)]), accepted)
 
     def test_rc_copy_cannot_supply_unique_words(self):
         island = dna(25000, 700)
@@ -131,47 +156,100 @@ def assay(**sections):
 
 
 class ReadsAndDiagnosticsTests(unittest.TestCase):
-    def displaced(self, tail, *, support=None, extra_failure=False, internal=False, flank=None):
+    def splice_fixture(self, tail, *, cluster_offset=0, terminal="5prime", conserved=False):
         helper = safety.TerminalTests()
-        overlap = TRACT + dna(15000-len(TRACT), 11) if internal else dna(15000, 11)
-        c, member, q2, donor = helper.fixture("5prime", overlap, helper.tip + "C" * 5500, tail=tail)
-        a = len(donor) - 15000
-        raw = (f'{c["candidate_id"]}\t{len(donor)}\t{a}\t{len(donor)}\t+\tT\t{len(q2)}\t{tail}'
-               f'\t{len(q2)}\t15000\t15000\t60\tcg:Z:15000M')
-        row = dict(raw_line=raw, query_start0=a, query_end0=len(donor), target_start=tail+1,
-                   target_end=len(q2), strand="+", mapq=60, identity=1., overlap=15000, line_number=1)
+        left = terminal == "5prime"
+        tract = TRACT if cluster_offset else ""
+        pad = "C" * cluster_offset
+        body = dna(15000-len(tract)-cluster_offset, 11)
+        overlap = pad + tract + body if left else body + tract + pad
+        spacer = ("G" if conserved else "C") * max(5500, tail)
+        extension = helper.tip + spacer if left else spacer + helper.tip
+        c, member, q2, donor = helper.fixture(terminal, overlap, extension, tail=tail)
+        a, t = (len(extension), tail) if left else (0, 0)
+        raw = (f'{c["candidate_id"]}\t{len(donor)}\t{a}\t{a+15000}\t+\tT\t{len(q2)}\t{t}'
+               f'\t{t+15000}\t15000\t15000\t60\tcg:Z:15000M')
+        row = dict(raw_line=raw, query_start0=a, query_end0=a+15000, target_start=t+1,
+                   target_end=t+15000, strand="+", mapq=60, identity=1., overlap=15000, line_number=1)
+        return c, member, q2, donor, row
+
+    def displaced(self, tail, *, support=None, extra_failure=False, flank=None, **kwargs):
+        c, member, q2, donor, row = self.splice_fixture(tail, **kwargs)
         rows = [row]
         if extra_failure:
             rows.append(dict(row, line_number=2, target_start=6001))
         reads = assay(terminal_support={c["candidate_id"]: support}, flank_trims=flank or {}) if support else None
         tel.validate_candidate_alignment(c, rows, member, len(donor), len(q2),
-                                         q2_sequence=q2, rules=helper.rules, reads_assay=reads)
+                                         q2_sequence=q2, rules=safety.TerminalTests.rules, reads_assay=reads)
         return c
 
     def test_reads_alternative_is_bounded_and_specific_to_splice(self):
-        support = dict(supported=True, seam_span=3, tip_trim_bp=0, reason="supported")
-        self.assertEqual(self.displaced(100)["outcome"], "candidate")
-        self.assertEqual(self.displaced(101)["reason"], "terminal_displaced_tip_not_conserved")
-        self.assertEqual(self.displaced(5000, support=support)["outcome"], "candidate")
-        self.assertEqual(self.displaced(5001, support=support)["reason"], "terminal_overlap_too_internal")
-        self.assertEqual(self.displaced(500, support=dict(support, seam_span=2))["outcome"], "rejected")
-        clipped = dict(supported=False, seam_span=0, tip_trim_bp=500, reason="soft_clip")
-        self.assertEqual(self.displaced(500, support=clipped)["outcome"], "candidate")
-        self.assertEqual(self.displaced(501, support=clipped)["outcome"], "rejected")
-        self.assertEqual(self.displaced(500, support=support, extra_failure=True)["outcome"], "rejected")
+        support = dict(supported=True, seam_span=3, tip_trim_bp=1811, reason="supported")
+        for tail in (100, 101, 2612, 5000):
+            self.assertEqual(self.displaced(tail, conserved=True)["outcome"], "candidate")
+            self.assertEqual(self.displaced(tail)["reason"], "terminal_displaced_tip_not_conserved")
+        for peak in (1791, 1805, 1811, 1831):
+            self.assertEqual(self.displaced(1811, support=dict(support, tip_trim_bp=peak))["outcome"], "candidate")
+        for change in (dict(seam_span=2), dict(supported=False), dict(tip_trim_bp=0), dict(spanning_reads=1),
+                       dict(tip_trim_bp=1750), dict(tip_trim_bp=1790), dict(tip_trim_bp=1832)):
+            self.assertEqual(self.displaced(1811, support=dict(support, **change))["outcome"], "rejected")
+        self.assertEqual(self.displaced(1811, support=support, extra_failure=True)["outcome"], "rejected")
 
-    def test_seam_alone_does_not_authorize_deleting_internal_cluster_tail(self):
-        support = dict(supported=True, seam_span=4, tip_trim_bp=0, reason="supported")
-        self.assertEqual(self.displaced(3200, support=support, internal=True)["reason"],
-                         "internal_telomere_outer_tail_unverified")
-        proof = dict(reason="supported", peak_bp=3200, clip_reads=5, spanning_reads=0)
-        flank = {"5prime": dict(L=0, R=3200, evidence={"R": proof})}
-        accepted = self.displaced(3200, support=support, internal=True, flank=flank)
-        self.assertEqual(accepted["outcome"], "candidate")
-        self.assertEqual(accepted["terminal_read_proof"]["flank_trim"], proof)
+    def test_long_internal_cluster_tail_requires_a_matching_zero_span_trim_and_seam(self):
+        for tail in (5001, 6011, 9988, 12000, 12001):
+            peak = tail - 6
+            support = dict(supported=True, seam_span=4, tip_trim_bp=peak)
+            proof = dict(reason="supported", peak_bp=peak, clip_reads=5, spanning_reads=0)
+            def check(support, evidence=proof):
+                flank = {"3prime": dict(L=peak, evidence={"L": evidence})}
+                return self.displaced(tail, terminal="3prime", support=support, cluster_offset=1, flank=flank)
+            self.assertEqual(self.displaced(tail, conserved=True)["reason"], "terminal_overlap_too_internal")
+            self.assertEqual(check(dict(support, seam_span=2))["outcome"], "rejected")
+            self.assertEqual(check(support, dict(proof, spanning_reads=1))["outcome"], "rejected")
+            self.assertEqual(check(dict(support, tip_trim_bp=tail-21))["outcome"], "rejected")
+            result = check(support)
+            self.assertEqual(result["outcome"], "candidate" if tail <= 12000 else "rejected")
+            if tail <= 12000:
+                self.assertEqual(result["terminal_read_proof"]["flank_trim"], proof)
+                self.assertEqual(result["q2_displaced_bp"], tail)
+
+    def test_seam_alone_cannot_replace_a_tip_but_a_verified_flank_can(self):
+        support = dict(supported=True, seam_span=4, tip_trim_bp=0)
+        self.assertEqual(self.displaced(1811, support=support)["outcome"], "rejected")
+        proof = dict(reason="supported", peak_bp=1805, spanning_reads=0)
+        flank = {"5prime": dict(R=1805, evidence={"R": proof})}
+        self.assertEqual(self.displaced(1811, support=support, flank=flank)["outcome"], "candidate")
+        self.assertEqual(self.displaced(6011, support=support, cluster_offset=1)["outcome"], "rejected")
+        unrelated = self.displaced(6011, terminal="3prime", support=dict(support, tip_trim_bp=6011), cluster_offset=100)
+        self.assertEqual(unrelated["reason"], "internal_telomere_outer_tail_unverified")
+
+    def test_probe_panel_is_bounded_and_empty_panel_never_streams_reads(self):
+        def run(tail, *, rejected=False, off_axis=False, conserved=False):
+            c, _, q2, _, row = self.splice_fixture(tail, terminal="3prime", conserved=conserved)
+            if rejected:
+                c.update(outcome="rejected", reason="donor_in_foreign_arm")
+            if off_axis:
+                c["screen_record_end"] -= 101
+            tips = [dict(chr="C", object_id=c["object_id"], initial_status="missing_telomere")]
+            with patch.object(tel, "has_raw_reads", return_value=True), \
+                    patch.object(tel, "run_lgz_reads_assay", return_value=assay()) as runner:
+                tel._auto_step3_reads_assay(Path("."), Path("."), tips, [(c, None, False, [row], None)],
+                                            {"C": q2}, "synthetic", 1)
+            return runner
+        for tail in (1811, 6011, 9988, 12000):
+            runner = run(tail)
+            runner.assert_called_once()
+            probe, = runner.call_args.kwargs["terminal_probes"]
+            flank, = runner.call_args.kwargs["gap_flanks"]
+            self.assertEqual((probe["side"], probe["seam"]), ("L", 10000))
+            self.assertTrue(flank["L"].endswith("G" * tail))
+            self.assertGreaterEqual(len(flank["L"]), tail + 3000)
+        for runner in (run(100), run(12001), run(1811, conserved=True), run(9988, rejected=True),
+                       run(6011, off_axis=True)):
+            runner.assert_not_called()
 
     def test_internal_cluster_requires_exact_side_and_explicit_zero_spans(self):
-        for terminal, side, tail in (("5prime", "R", 3400), ("3prime", "L", 6011), ("3prime", "L", 9989)):
+        for terminal, side, tail in (("5prime", "R", 5400), ("3prime", "L", 6011), ("3prime", "L", 9989)):
             seq = "C" * tail + TRACT + "A" * 16000 if side == "R" else "A" * 16000 + TRACT + "C" * tail
             path = [safety._src("ds", "src", len(seq))]
             def trim(proof, *, amount=tail, protected=()):

@@ -278,7 +278,7 @@ class TerminalTests(unittest.TestCase):
     def test_subtelomere_first_and_outer_tip_not_interstitial(self):
         self.assertFalse(tel.tandem_matches(self.tip, self.rules, 'donor_min_repeat', True))
         self.assertTrue(tel.candidate_terminal_signal(self.tip, '5prime', self.rules)['present'])
-        interstitial = 'C'*3000 + 'TTTAGGG'*100 + 'C'*60000
+        interstitial = 'C'*5001 + 'TTTAGGG'*100 + 'C'*60000
         self.assertFalse(tel.candidate_terminal_signal(interstitial, '5prime', self.rules)['present'])
         c = dict(candidate_id='a', source_dataset='ds', source_contig='d', extract_source_start=1,
                  minimap_identity=1., minimap_mapq=60, minimap_overlap=15000, telomere_bp=210)
