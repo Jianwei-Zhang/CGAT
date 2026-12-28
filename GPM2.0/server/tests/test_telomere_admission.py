@@ -26,19 +26,40 @@ class Admission(Case):
         with self.assertRaisesRegex(ValueError, "interior"):
             admit(a, b, {"chr.L": dict(net=len(TRACT), **SUPPORT)}, ["chr.L"], RULES)
 
-    def test_replacements(self):
-        for t in [4, 30]:
-            a = self.genome("a", BODY)
-            b = self.genome("b", TRACT + BODY[:-t] + b"N" * t + TRACT)
-            cert = {
-                "chr.L": dict(net=len(TRACT), **SUPPORT),
-                "chr.R": dict(net=len(TRACT), trim=t, **SUPPORT),
-            }
-            rows, adds = admit(a, b, cert, list(cert), RULES)
-            self.assertEqual(set(adds), {"chr.L"})
-            self.assertEqual(rows["chr.R"]["reason"], "rejected_terminal_replacement")
-            b = self.genome("b1", BODY + TRACT)
-            self.assertEqual(admit(a, b, {"chr.R": cert["chr.R"]}, ["chr.R"], RULES)[1], {"chr.R": TRACT})
+    def test_bounded_replacement_preserves_parent_on_both_sides(self):
+        import random
+        body = bytes(random.Random(12).choices(b"ACGT", k=12000))
+        base = self.genome("base", body)
+        for side in "LR":
+            for t, related, ok in [(100, False, True), (101, False, False), (5000, True, True), (5001, True, False)]:
+                with self.subTest(side=side, trim=t, related=related):
+                    tip = body[:t] if side == "L" else body[-t:]
+                    changed = tip.translate(bytes.maketrans(b"ACGT", b"TGCA"))
+                    graft = changed[:10] + tip[10:] if related else changed
+                    seq = TRACT + graft + body[t:] if side == "L" else body[:-t] + graft + TRACT
+                    key = "chr." + side
+                    native = self.genome(key + str(t), seq)
+                    cert = {key: dict(net=len(TRACT), trim=t, **SUPPORT)}
+                    rows, adds = admit(base, native, cert, [key], RULES)
+                    self.assertEqual(adds, {key: TRACT} if ok else {})
+                    if not ok:
+                        self.assertEqual(rows[key]["reason"], "rejected_terminal_replacement")
+
+    def test_low_mapq_needs_concordant_anchor_support_and_new_signal(self):
+        base = self.genome("base", BODY)
+        native = self.genome("native", BODY + TRACT)
+        strong = dict(net=len(TRACT), mapping_quality=0, proximal_clip_bp=5000,
+                      anchor_identity=0.97, anchor_aligned_bp=3000, **SUPPORT)
+        def check(candidate=native, **changes):
+            return admit(base, candidate, {"chr.R": {**strong, **changes}}, ["chr.R"], RULES)[1]
+        self.assertEqual(check(), {"chr.R": TRACT})
+        self.assertFalse(check(anchor_identity=0.969))
+        self.assertFalse(check(anchor_aligned_bp=2999))
+        self.assertFalse(check(proximal_clip_bp=None))
+        self.assertFalse(check(bindings=[]))
+        self.assertFalse(check(bindings=[{}]))
+        self.assertFalse(check(support_tier="multi_molecule"))
+        self.assertFalse(check(self.genome("absent", BODY + b"A" * len(TRACT))))
 
     def test_short_coupled_and_absent_support(self):
         a = self.genome("a", b"ACGT")
@@ -64,11 +85,11 @@ class Admission(Case):
         self.assertEqual(rows["chr.R"]["decision"], "rejected")
         self.assertEqual(rows["chr.R"]["reason"], "unanchored_low_mapq")
 
-        # High MAPQ but large proximal soft-clip (>500 bp) -> rejected
+        # High MAPQ but large proximal soft-clip (>5000 bp) -> rejected
         rows, adds = admit(
             base,
             other,
-            {"chr.R": dict(net=len(TRACT), mapping_quality=60, proximal_clip_bp=1314, **SUPPORT)},
+            {"chr.R": dict(net=len(TRACT), mapping_quality=60, proximal_clip_bp=5001, **SUPPORT)},
             ["chr.R"],
             RULES,
         )
@@ -76,8 +97,8 @@ class Admission(Case):
         self.assertEqual(rows["chr.R"]["decision"], "rejected")
         self.assertEqual(rows["chr.R"]["reason"], "unanchored_proximal_clip")
 
-        # Uniquely anchored read with small proximal clip (and exact boundary MQ=20, clip=500) -> accepted
-        for mq, clip in ((60, 39), (56, 11), (20, 500)):
+        # Uniquely anchored read with small proximal clip (and exact boundary MQ=20, clip=5000) -> accepted
+        for mq, clip in ((60, 39), (56, 11), (20, 5000)):
             rows, adds = admit(
                 base,
                 other,

@@ -28,7 +28,7 @@ from telomere_anchor import (
 )
 from telomere_config import HOME, canonical_tool, load_record
 from telomere_baseline import resolve, census, scan
-from telomere_admission import ADMISSION_POLICY_VERSION, admit
+from telomere_admission import ADMISSION_POLICY_VERSION, MIN_ANCHOR_MAPQ, admit
 from telomere_catalog import current, valid_key, catalog_rows
 from telomere_commit import Transaction, identity, recover
 from telomere_path import Genome, write_assembly, write_assembly_and_sha256
@@ -386,14 +386,15 @@ def check_telomere_publication_presence(layout, state):
 
 
 def _backfill_anchor_alignment_metrics(tool, job, evidence):
-    """Populate MAPQ / proximal soft-clip from the job BAM for legacy cached native completions."""
+    """Recover legacy metrics and measure low-MAPQ concordance on the winning primary alignment."""
     if tool not in ("teloclip", "telocomp") or not job or not evidence:
         return
     needs = [
         (k, c)
         for k, c in evidence.items()
         if isinstance(c, dict)
-        and (c.get("mapping_quality") is None or c.get("proximal_clip_bp") is None)
+        and (c.get("mapping_quality") is None or c.get("proximal_clip_bp") is None
+             or int(c["mapping_quality"]) < MIN_ANCHOR_MAPQ)
         and c.get("reads")
         and isinstance(c.get("interval"), list)
         and len(c["interval"]) == 2
@@ -460,14 +461,30 @@ def _backfill_anchor_alignment_metrics(tool, job, evidence):
                     continue
                 prox_len, prox_op = ops[-1] if side == "L" else ops[0]
                 prox_clip = prox_len if prox_op in ("S", "H") else 0
-                matched = (int(cols[4]), int(prox_clip), int(ref_bp), len(cols[9]))
+                mq = int(cols[4])
+                if (cert.get("mapping_quality") not in (None, mq)
+                        or cert.get("proximal_clip_bp") not in (None, prox_clip)
+                        or cert.get("reverse", bool(int(cols[1]) & 16)) != bool(int(cols[1]) & 16)):
+                    continue
+                matched = (mq, prox_clip, ref_bp, len(cols[9]))
+                # M alone does not establish identity. Count indels against
+                # concordance, never as aligned pairs, and fail closed without NM.
+                nm = next((int(t[5:]) for t in cols[11:] if re.fullmatch(r"NM:i:\d+", t)), None)
+                paired = sum(n for n, op in ops if op in "M=X")
+                indels = sum(n for n, op in ops if op in "ID")
+                distal = ops[0] if side == "L" else ops[-1]
+                length = cert["net"] + cert.get("trim", 0)
+                clip = cols[9][:length] if side == "L" else cols[9][-length:]
+                if (mq < MIN_ANCHOR_MAPQ and nm is not None and paired and indels <= nm
+                        and distal == (length, "S") and clip.upper().encode() == cert.get("extension", b"").upper()
+                        and not any(op in "NP" for _, op in ops)):
+                    cert.update(anchor_aligned_bp=paired, anchor_identity=1 - nm / (paired + indels))
                 break
             if matched is not None:
                 break
         if matched is not None:
             mq, prox_clip, ref_bp, qlen = matched
-            cert.setdefault("mapping_quality", mq)
-            cert.setdefault("proximal_clip_bp", prox_clip)
+            cert.update(mapping_quality=mq, proximal_clip_bp=prox_clip)
             cert.setdefault("aligned_bp", ref_bp)
             cert.setdefault("query_length", qlen)
 
@@ -504,6 +521,7 @@ def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
             recipe = prov.get("recipe") or {}
             if (
                 prov.get("attempt") != prior_tools[tool].get("attempt")
+                or prov.get("admission_policy") != ADMISSION_POLICY_VERSION
                 or prov.get("parent") != lineage
                 or recipe.get("mapper_policy") != policy
                 or recipe.get("target_ends") != counts["targets"]
@@ -518,9 +536,6 @@ def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
                     if saved_degap != current_degap:
                         return False
                 elif current_degap != default_degap(include_env=False):
-                    return False
-            elif tool in ("teloclip", "telocomp") and prov.get("accepted_edits", 0) > 0:
-                if prov.get("admission_policy") != ADMISSION_POLICY_VERSION:
                     return False
         overview = layout.path("06_report/report.html")
         if not overview.is_file() or overview.stat().st_size <= 0:
@@ -565,7 +580,6 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
     if any(canonical_tool(t) == "degap" for t in request["selected"]):
         sync_workspace(layout.root)
     state = current(layout) or {}
-    catalog = {r[0]: r for r in catalog_rows(layout)}
     published = dict(state.get("publications", {}))
     if layout.path("metadata/backbone_entry.json").is_file():
         from backbone_entry import origin
@@ -1140,13 +1154,6 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                 if telemetry and not supervised:
                     telemetry.outcome(phase, record)
             all_rows.extend(end_rows(batch, lineage, tool, counts, native_status, decisions))
-            old = catalog.get(key, [key, "", "", "", "", "", "", ""])
-            catalog[key] = [key, attempt, record["status"], *old[3:]]
-        try:
-            check_seal(seal)
-        except (OSError, ValueError):
-            durable_json(progress, dict(batch=batch, status="invalidated", request_sha256=rid))
-            raise
         code = int(any(r["status"] == "failed" for r in tools.values()))
         report = temp / "report"
         native_dirs = {}
@@ -1180,6 +1187,17 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                 measure(layout.root, directory/"assembly.fa", key, output=report/(key+".comparison.json"), threads=threads)
         coupled_matrix = compute_coupled_end_matrix(parent, accepted_by_tool, counts["before"], rules)
         anchor_cert = certify_parent_anchors(parent_dir, parent, lineage, coupled_end_matrix=coupled_matrix)
+        # Native work is independent; results.tsv and the overview are not.
+        # Read historical parent statuses only once gap publication is stable.
+        if getattr(lock, "refinement_fd", None) is not None:
+            if os.read(lock.refinement_fd, 1) != b"P":
+                raise ValueError("invalid refinement publication barrier")
+        catalog = {r[0]: r for r in catalog_rows(layout)}
+        for tool, record in tools.items():
+            key = f"tel-{base}-{tool}"
+            old = catalog.get(key, [key, "", "", "", "", "", "", ""])
+            catalog[key] = [key, record["attempt"], record["status"], *old[3:]]
+        verify()
         tx = Transaction(layout, lock, batch)
         report_rel = "06_report/04_telomere/" + batch
         tx.add(report_rel, report)

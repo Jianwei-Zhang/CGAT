@@ -5,16 +5,21 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from backbone_test_support import job, load
+from backbone_test_support import inputs, launch, load
 from project_auto_patch import INDEX as PATCH_INDEX
 from project_delivery import INDEX as PROJECT_INDEX
 from telomere_catalog import current as current_tel
+from workspace_layout import WorkspaceLayout
 
 
 class TelDelivery(unittest.TestCase):
     def test_zero_structural_gaps_go_to_real_census_not_native_gap_tools(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = job(Path(tmp), gap=99, gt="all", tt="all")
+            draft, _, _, reads = inputs(Path(tmp), gap=99)
+            root = Path(tmp) / "job"
+            launch(root, "-b", draft, "--skip-self", "-t", "4", "--minimap-preset", "asm5",
+                   "-gt", "all", "-tt", "all", "--hifi", reads)
+            self.assertEqual(current_tel(WorkspaceLayout.detect(root))["parent"]["parent_id"], "lgz")
             batch = load(next((root / ".runtime/refinement/batches").glob("*.json")))
             self.assertEqual(batch["status"], "no_remaining_gaps")
             self.assertEqual(len(batch["tools"]), 4)
@@ -39,11 +44,9 @@ class TelDelivery(unittest.TestCase):
     def test_three_unchanged_tool_proposals_share_current_parent(self):
         from unittest.mock import patch
 
-        from backbone_test_support import inputs, launch
         from run_all_runner import WorkspaceLock
         from telomere_batch import run
         from telomere_config import save
-        from workspace_layout import WorkspaceLayout
 
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

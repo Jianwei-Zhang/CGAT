@@ -22,6 +22,7 @@ try:
     from runtime_verification import strict_verify
 except ModuleNotFoundError:
     from .runtime_verification import strict_verify
+import selectors
 import shutil
 import signal
 import socket
@@ -31,6 +32,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,7 +44,7 @@ from minimap2_diagnostics import (CIGAR_ASSERTION_CODE, CIGAR_ASSERTION_HINT,
                                   changed_log_hint, cigar_assertion_hint, log_identity, runtime_snapshot)
 from run_outer_checkpoints import OuterCheckpointManager, PreparedOuterCheckpoint
 from lgz_core.contract.validation_pass import CHANNEL_ENV, DEFER_ENV, READY
-from run_orchestration import breakpoint_index, LGZ_PREPARE_IDS, LGZ_PREPARE_UNIT_ID, OrchestrationContractError, atomic_write_json
+from run_orchestration import refinement_plan, breakpoint_index, LGZ_PREPARE_IDS, LGZ_PREPARE_UNIT_ID, OrchestrationContractError, atomic_write_json
 from server_report import ReportSession, finalize_delivery_archives_from_staging
 from alignment_tasks import (AdaptiveDispatcher, AlignmentPlan, AlignmentTask, dispatch_environment,
                              load_task_plan, run_tasks)
@@ -493,10 +495,12 @@ class Runner:
         self.minimap2_failure_hints: dict[str, str] = {}
         self.from_stage = None
         self.child_environment = resource_environment(server_dir)
+        for key in ("GPM_REFINEMENT_FD", "GPM_REFINEMENT_CPUS", "GPM_REFINEMENT_MEMORY_BYTES"):
+            self.child_environment.pop(key, None)
         self.child_environment["GPM_SKIP_UPSTREAM_CHECKS"] = "0" if strict_verify() else "1"
         self.refinement_exit_code = 0
-        self.refinement_child = None
-        self.refinement_stop_timer = None
+        self.refinement_children = {}
+        self.refinement_stop_timers = {}
 
     def _event(self, event: str, unit: PlanUnit | None, message: str) -> None:
         if unit is None:
@@ -573,12 +577,8 @@ class Runner:
                 os.killpg(child.pid, signal_number)
             except ProcessLookupError:
                 pass
-        if self.refinement_child is not None and self.refinement_stop_timer is None:
-            # Native tools can ignore TERM or keep inherited pipes open after
-            # their worker exits. Bound cancellation without releasing the lock.
-            self.refinement_stop_timer = threading.Timer(5, self._kill_refinement_group, (self.refinement_child.pid,))
-            self.refinement_stop_timer.daemon = True
-            self.refinement_stop_timer.start()
+        for pid in list(self.refinement_children):
+            self._stop_refinement(pid, signal_number)
         for child in list(self.active_children.values()):
             try:
                 os.killpg(child.pid, signal_number)
@@ -592,13 +592,23 @@ class Runner:
         except ProcessLookupError:
             pass
 
-    def _finish_refinement_group(self):
-        if self.received_signal is not None and self.refinement_child is not None:
-            self._kill_refinement_group(self.refinement_child.pid)
-        if self.refinement_stop_timer is not None:
-            self.refinement_stop_timer.cancel()
-            self.refinement_stop_timer = None
-        self.refinement_child = None
+    def _stop_refinement(self, pid, number):
+        try:
+            os.killpg(pid, number)
+        except ProcessLookupError:
+            return
+        if pid not in self.refinement_stop_timers:
+            timer = threading.Timer(5, self._kill_refinement_group, (pid,))
+            timer.daemon = True
+            self.refinement_stop_timers[pid] = timer
+            timer.start()
+
+    def _finish_refinement_group(self, pid):
+        self.refinement_children.pop(pid, None)
+        timer = self.refinement_stop_timers.pop(pid, None)
+        if timer:
+            timer.cancel()
+            self._kill_refinement_group(pid)
 
     def _ref_concurrency(self, pending_count: int, budget: int) -> int:
         if pending_count <= 1 or budget < 2:
@@ -867,6 +877,245 @@ class Runner:
         )
         self._emit_summary(lines)
 
+    def _refinement_pair(self, index, threads):
+        if ([u.unit_id for u in self.units[index:index + 2]] != ["refinement", "telomere_refinement"]
+                or not hasattr(os, "sched_getaffinity") or not threads):
+            return None
+        cpus = sorted(os.sched_getaffinity(0))[:threads]
+        if len(cpus) < 2:
+            return None
+        from telomere_config import load_record
+        from refinement_config import load_request
+        try:
+            request = load_record(WorkspaceLayout.detect(self.server_dir), self.run_id)
+            gap, tel, _ = refinement_plan(request["baseline"])
+            if (gap.dependencies != tel.dependencies or not request["selected"]
+                    or not load_request(self.server_dir, self.run_id)["selected"]):
+                return None
+        except (OSError, ValueError, KeyError, TypeError):
+            # Missing or invalid requests cannot authorize fan-out. The regular
+            # workers still validate their own receipts and report failures.
+            return None
+        room = _discover_memory_headroom_bytes()
+        if room is None and "GPM_JOB_MEMORY_LIMIT_BYTES" not in os.environ:
+            from lgz_display_schedule import available_room
+            try:
+                room, _ = available_room()
+            except (OSError, ValueError):
+                return None
+        # Keep a reserve for the parent, page cache and sampling latency.
+        share = (room or 0) // 5
+        peak = int(os.environ.get("CGAT_REFINE_ATTEMPT_PEAK_BYTES", "0"))
+        if share < max(256 << 20, peak):
+            return None
+        count = max(1, len(cpus) // 4)
+        return [(cpus[:-count], 3 * share), (cpus[-count:], share)]
+
+    def _run_refinement_pair(self, index, grants):
+        """Only this parent touches status, progress, validation and the workspace lock."""
+        from lgz_core.memory_scope import process_rss
+        with ExitStack() as stack:
+            selector = stack.enter_context(selectors.DefaultSelector())
+            # L: gap worker has committed LGZ. P: parent has finished checking
+            # gap publication. Unexpected EOF never authorizes a catalog write.
+            read, write = os.pipe()
+            reader = stack.enter_context(os.fdopen(read, "rb"))
+            writer = stack.enter_context(os.fdopen(write, "wb", buffering=0))
+            buffers = {}
+            for offset, (cpus, memory) in enumerate(grants):
+                if self.received_signal is not None:
+                    break
+                unit = self.units[index + offset]
+                started, logs = self._start_unit(unit)
+                fd = read if offset else write
+                child = self._spawn_unit(index + offset, len(cpus), set(), pass_fds=(fd,),
+                    GPM_REFINEMENT_FD=str(fd), GPM_REFINEMENT_CPUS=",".join(map(str, cpus)),
+                    GPM_RUN_THREADS=str(len(cpus)), GPM_REFINEMENT_MEMORY_BYTES=str(memory),
+                    OMP_NUM_THREADS=str(len(cpus)),
+                    OPENBLAS_NUM_THREADS=str(len(cpus)))
+                self.refinement_children[child.pid] = child
+                stack.enter_context(child.stdout)
+                selector.register(child.stdout, selectors.EVENT_READ, (unit, child, started, logs, memory))
+                buffers[child.pid] = b""
+                self._event("INFO", unit, f"parallel LGZ refinement threads={len(cpus)} memory_bytes={memory}")
+                if self.received_signal is not None:
+                    self._stop_refinement(child.pid, self.received_signal)
+                    break
+            reader.close()
+            next_sample = time.monotonic() + 1
+            while selector.get_map():
+                for key, _ in selector.select(timeout=0.5):
+                    unit, child, started, logs, memory = key.data
+                    data = os.read(key.fd, 65536)
+                    lines = (buffers[child.pid] + data).split(b"\n")
+                    buffers[child.pid] = lines.pop() if data else b""
+                    for line in lines:
+                        if line or data:
+                            self._child_line(unit, line.rstrip(b"\r").decode("utf-8", "replace"))
+                    if not data:
+                        selector.unregister(key.fileobj)
+                        result = _wait_with_rusage(child)
+                        self._finish_refinement_group(child.pid)
+                        self._finish_unit(unit, child, started, logs, *result)
+                        if unit.unit_id == "refinement" and self.received_signal is None:
+                            with suppress(BrokenPipeError):  # Tel already failed or reused a publication.
+                                writer.write(b"P")
+                if time.monotonic() >= next_sample:
+                    for key in selector.get_map().values():
+                        unit, child, _, _, memory = key.data
+                        if child.pid in self.refinement_stop_timers:
+                            continue
+                        try:
+                            used = process_rss(Path("/proc"), None, pid=child.pid, charge_swap=True)
+                        except (OSError, ValueError, IndexError):
+                            continue  # Process exited during the sample.
+                        if used > memory:
+                            self._event("INFO", unit, f"stopping: process tree {used} exceeds {memory} bytes")
+                            self._stop_refinement(child.pid, signal.SIGTERM)
+                    next_sample = time.monotonic() + 1
+
+    def _start_unit(self, unit):
+        row = self._row(unit)
+        attempt = int(row["attempt"] or "0") + 1
+        started = time.monotonic()
+        row.update(state="running", attempt=str(attempt), started_at=timestamp(), ended_at="",
+                   elapsed_seconds="", exit_code="")
+        atomic_write_status(self.status_path, self.status_rows)
+        self._event("START", unit, f"attempt={attempt} command={unit.command_relpath}")
+        self.child_cache_markers.clear()
+        return started, self._failure_logs(unit, workspace_join(self.server_dir, unit.command_relpath))
+
+    def _spawn_unit(self, unit_index, child_threads, breakpoint_skipped, *, pass_fds=(), **extra):
+        unit = self.units[unit_index]
+        command = workspace_join(self.server_dir, unit.command_relpath)
+        task = AlignmentTask(unit.unit_id, command, child_threads or 1)
+        env = dispatch_environment({**self.child_environment, "GPM_REPORT_RUN_ID": self.run_id},
+                                   task, child_threads or 1, exclusive=not pass_fds)
+        downstream = unit.unit_id in ("refinement", "telomere_refinement", "package_full", "package_light")
+        env["GPM_REPORT_UNIT_ID"] = unit.unit_id
+        env["GPM_APP_PROJECTION_PAIR"] = self._app_pair_channel(unit_index)
+        env[DEFER_ENV] = "1" if self.contract_channel and unit.unit_id == "finalize_evidence" else ""
+        env[CHANNEL_ENV] = str(self.contract_channel) if (
+            downstream and self.contract_channel and self.contract_channel.is_file()) else ""
+        if telemetry and downstream:
+            env.update(telemetry.channel())
+        if unit.unit_id == "telomere_refinement" and "refinement" in breakpoint_skipped:
+            env["GPM_BREAKPOINT_SKIPPED_REFINEMENT"] = "1"
+        if child_threads is not None:
+            env["GPM_TASK_THREADS"] = str(child_threads)
+        return subprocess.Popen(
+            ["bash", str(command)],
+            cwd=self.server_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            start_new_session=True,
+            pass_fds=pass_fds,
+            env={**env, **extra},
+        )
+
+    def _finish_unit(self, unit, child, started_monotonic, failure_logs, child_return_code,
+                     peak_rss_mb, prepared=None):
+        row = self._row(unit)
+        if telemetry:
+            telemetry.event("WAIT", unit.unit_id, child=child.pid)
+        exit_code = (
+            128 - child_return_code
+            if child_return_code < 0
+            else child_return_code
+        )
+        elapsed = time.monotonic() - started_monotonic
+        row.update(
+            {
+                "ended_at": timestamp(),
+                "elapsed_seconds": f"{elapsed:.3f}",
+                "exit_code": str(exit_code),
+                "peak_rss_mb": f"{peak_rss_mb:.2f}" if peak_rss_mb is not None else "",
+            }
+        )
+        if self.received_signal is not None:
+            row["state"] = "interrupted"
+            atomic_write_status(self.status_path, self.status_rows)
+            self._event(
+                "INTERRUPTED",
+                unit,
+                f"signal={self.received_signal} exit_code={exit_code} "
+                f"detail={unit.detail_log_relpath} rerun='bash {workspace_join(self.server_dir, 'run_all.sh')}'",
+            )
+            return 128 + self.received_signal
+        if exit_code != 0:
+            row["state"] = "failed"
+            atomic_write_status(self.status_path, self.status_rows)
+            self._event(
+                "FAILED",
+                unit,
+                f"exit_code={exit_code} detail={unit.detail_log_relpath} "
+                f"rerun='bash {workspace_join(self.server_dir, 'run_all.sh')}'"
+                + self._failure_hint(unit, failure_logs),
+            )
+            if unit.unit_id in ("telomere_refinement", "refinement"):
+                self.refinement_exit_code = self.refinement_exit_code or exit_code
+                return 0
+            return exit_code
+        try:
+            valid, reason = self._terminal_validation(unit.unit_id, unit.command_relpath)
+        except (OSError, OrchestrationContractError) as exc:
+            valid, reason = False, str(exc)
+        if unit.unit_id == "finalize_evidence":
+            # This stage finishes when the owner has checked and published
+            # the evidence, not when the assembler process exits.
+            child_seconds, elapsed = elapsed, time.monotonic() - started_monotonic
+            row.update(ended_at=timestamp(), elapsed_seconds=f"{elapsed:.3f}")
+            self._event("INFO", unit, f"child={child_seconds:.3f}s terminal_check={elapsed - child_seconds:.3f}s; {reason}")
+        if not valid:
+            row["state"] = "failed"
+            row["exit_code"] = "2"
+            atomic_write_status(self.status_path, self.status_rows)
+            self._event(
+                "FAILED",
+                unit,
+                f"exit_code=2 terminal validation failed: {reason} "
+                f"detail={unit.detail_log_relpath} "
+                f"rerun='bash {workspace_join(self.server_dir, 'run_all.sh')}'",
+            )
+            if unit.unit_id in ("telomere_refinement", "refinement"):
+                self.refinement_exit_code = self.refinement_exit_code or 2
+                return 0
+            return 2
+        cache_markers = STAGE_CACHE_MARKERS.get(unit.unit_id, ())
+        if cache_markers and self.child_cache_markers == set(cache_markers):
+            self._event("CACHE_HIT", unit, f"elapsed={elapsed:.3f}s {reason}")
+        if prepared is not None:
+            try:
+                checkpoint_path = self.outer_checkpoints.commit(prepared)
+            except (OSError, OrchestrationContractError) as exc:
+                row["state"] = "failed"
+                row["exit_code"] = "2"
+                atomic_write_status(self.status_path, self.status_rows)
+                self._event(
+                    "FAILED",
+                    unit,
+                    f"exit_code=2 output validation/checkpoint failed: {exc} "
+                    f"detail={unit.detail_log_relpath} "
+                    f"rerun='bash {workspace_join(self.server_dir, 'run_all.sh')}'",
+                )
+                return 2
+            row["state"] = "success"
+            atomic_write_status(self.status_path, self.status_rows)
+            self._event(
+                "SUCCESS",
+                unit,
+                f"elapsed={elapsed:.3f}s checkpoint={checkpoint_path.relative_to(self.server_dir)}",
+            )
+            return 0
+        row["state"] = "success"
+        atomic_write_status(self.status_path, self.status_rows)
+        self._event("SUCCESS", unit, f"elapsed={elapsed:.3f}s")
+        return 0
+
     def run(self) -> int:
         from migrated_lgz import verified_baseline
         start = breakpoint_index([u.unit_id for u in self.units], self.from_stage)
@@ -1088,161 +1337,43 @@ class Runner:
                                 f"rerunning; {check_times}",
                             )
 
-                    attempt = int(row["attempt"] or "0") + 1
-                    started_at = timestamp()
-                    started_monotonic = time.monotonic()
-                    row.update(
-                        {
-                            "state": "running",
-                            "attempt": str(attempt),
-                            "started_at": started_at,
-                            "ended_at": "",
-                            "elapsed_seconds": "",
-                            "exit_code": "",
-                        }
-                    )
-                    atomic_write_status(self.status_path, self.status_rows)
-                    self._event("START", unit, f"attempt={attempt} command={unit.command_relpath}")
-                    self.child_cache_markers.clear()
-                    failure_logs = self._failure_logs(unit, workspace_join(self.server_dir, unit.command_relpath))
-                    child_threads = int(threads) if threads != "unknown" else 1
+                    child_threads = int(threads) if threads != "unknown" else None
                     if kind == "ref":  # Legacy workspace without a leaf-task manifest.
-                        child_threads = _available_threads(child_threads)
-                    child = subprocess.Popen(
-                        ["bash", str(workspace_join(self.server_dir, unit.command_relpath))],
-                        cwd=self.server_dir,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        bufsize=1,
-                        start_new_session=True,
-                        env={**dispatch_environment(
-                                {**self.child_environment, "GPM_REPORT_RUN_ID": self.run_id},
-                                AlignmentTask(unit.unit_id, workspace_join(self.server_dir, unit.command_relpath),
-                                              child_threads), child_threads, exclusive=True),
-                             "GPM_APP_PROJECTION_PAIR": self._app_pair_channel(unit_index),
-                             DEFER_ENV: "1" if self.contract_channel and unit.unit_id == "finalize_evidence" else "",
-                             CHANNEL_ENV: str(self.contract_channel) if (
-                                 self.contract_channel
-                                 and self.contract_channel.is_file()
-                                 and unit.unit_id in ("refinement", "telomere_refinement", "package_full", "package_light")
-                             ) else "",
-                             **(telemetry.channel() if telemetry and unit.unit_id in ("refinement", "telomere_refinement", "package_full", "package_light") else {}),
-                             "GPM_REPORT_UNIT_ID": unit.unit_id,
-                             **({"GPM_BREAKPOINT_SKIPPED_REFINEMENT": "1"} if unit.unit_id == "telomere_refinement" and "refinement" in breakpoint_skipped else {}),
-                             **({"GPM_TASK_THREADS": str(child_threads)} if threads != "unknown" else {})},
-                    )
-                    self.active_child = child
-                    self.refinement_child = child if unit.unit_id in ("refinement", "telomere_refinement") else None
+                        child_threads = _available_threads(child_threads or 1)
+                    grants = self._refinement_pair(unit_index, child_threads)
+                    if grants:
+                        self._run_refinement_pair(unit_index, grants)
+                        handled.add("telomere_refinement")
+                        if self.received_signal is not None:
+                            return 128 + self.received_signal
+                        continue
+                    started, logs = self._start_unit(unit)
+                    child = self._spawn_unit(unit_index, child_threads, breakpoint_skipped)
+                    refinement = unit.unit_id in ("refinement", "telomere_refinement")
+                    if refinement:
+                        self.refinement_children[child.pid] = child
+                    else:
+                        self.active_child = child
                     if self.received_signal is not None:
                         self._handle_signal(self.received_signal, None)
                     self._stream_child(unit, child)
-                    self._finish_refinement_group()
-                    child_return_code, peak_rss_mb = _wait_with_rusage(child)
-                    if telemetry:
-                        telemetry.event("WAIT", unit.unit_id, child=child.pid)
-                    exit_code = (
-                        128 - child_return_code
-                        if child_return_code < 0
-                        else child_return_code
-                    )
+                    result = _wait_with_rusage(child)
+                    if refinement:
+                        self._finish_refinement_group(child.pid)
                     self.active_child = None
-                    elapsed = time.monotonic() - started_monotonic
-                    row.update(
-                        {
-                            "ended_at": timestamp(),
-                            "elapsed_seconds": f"{elapsed:.3f}",
-                            "exit_code": str(exit_code),
-                            "peak_rss_mb": f"{peak_rss_mb:.2f}" if peak_rss_mb is not None else "",
-                        }
-                    )
-                    if self.received_signal is not None:
-                        row["state"] = "interrupted"
-                        atomic_write_status(self.status_path, self.status_rows)
-                        self._event(
-                            "INTERRUPTED",
-                            unit,
-                            f"signal={self.received_signal} exit_code={exit_code} "
-                            f"detail={unit.detail_log_relpath} rerun='bash {workspace_join(self.server_dir, 'run_all.sh')}'",
-                        )
-                        return 128 + self.received_signal
-                    if exit_code != 0:
-                        row["state"] = "failed"
-                        atomic_write_status(self.status_path, self.status_rows)
-                        self._event(
-                            "FAILED",
-                            unit,
-                            f"exit_code={exit_code} detail={unit.detail_log_relpath} "
-                            f"rerun='bash {workspace_join(self.server_dir, 'run_all.sh')}'"
-                            + self._failure_hint(unit, failure_logs),
-                        )
-                        if unit.unit_id in ("telomere_refinement", "refinement"):
-                            self.refinement_exit_code = self.refinement_exit_code or exit_code
-                            continue
-                        return exit_code
-                    try:
-                        valid, reason = self._terminal_validation(unit.unit_id, unit.command_relpath)
-                    except (OSError, OrchestrationContractError) as exc:
-                        valid, reason = False, str(exc)
-                    if unit.unit_id == "finalize_evidence":
-                        # This stage finishes when the owner has checked and published
-                        # the evidence, not when the assembler process exits.
-                        child_seconds, elapsed = elapsed, time.monotonic() - started_monotonic
-                        row.update(ended_at=timestamp(), elapsed_seconds=f"{elapsed:.3f}")
-                        self._event("INFO", unit, f"child={child_seconds:.3f}s terminal_check={elapsed - child_seconds:.3f}s; {reason}")
-                    if not valid:
-                        row["state"] = "failed"
-                        row["exit_code"] = "2"
-                        atomic_write_status(self.status_path, self.status_rows)
-                        self._event(
-                            "FAILED",
-                            unit,
-                            f"exit_code=2 terminal validation failed: {reason} "
-                            f"detail={unit.detail_log_relpath} "
-                            f"rerun='bash {workspace_join(self.server_dir, 'run_all.sh')}'",
-                        )
-                        if unit.unit_id in ("telomere_refinement", "refinement"):
-                            self.refinement_exit_code = self.refinement_exit_code or 2
-                            continue
-                        return 2
-                    cache_markers = STAGE_CACHE_MARKERS.get(unit.unit_id, ())
-                    if cache_markers and self.child_cache_markers == set(cache_markers):
-                        self._event("CACHE_HIT", unit, f"elapsed={elapsed:.3f}s {reason}")
-                    if prepared is not None:
-                        try:
-                            checkpoint_path = self.outer_checkpoints.commit(prepared)
-                        except (OSError, OrchestrationContractError) as exc:
-                            row["state"] = "failed"
-                            row["exit_code"] = "2"
-                            atomic_write_status(self.status_path, self.status_rows)
-                            self._event(
-                                "FAILED",
-                                unit,
-                                f"exit_code=2 output validation/checkpoint failed: {exc} "
-                                f"detail={unit.detail_log_relpath} "
-                                f"rerun='bash {workspace_join(self.server_dir, 'run_all.sh')}'",
-                            )
-                            return 2
-                        row["state"] = "success"
-                        atomic_write_status(self.status_path, self.status_rows)
-                        self._event(
-                            "SUCCESS",
-                            unit,
-                            f"elapsed={elapsed:.3f}s checkpoint={checkpoint_path.relative_to(self.server_dir)}",
-                        )
-                        continue
-                    row["state"] = "success"
-                    atomic_write_status(self.status_path, self.status_rows)
-                    self._event("SUCCESS", unit, f"elapsed={elapsed:.3f}s")
+                    code = self._finish_unit(unit, child, started, logs, *result, prepared)
+                    if code:
+                        return code
                 self._event("FAILED" if self.refinement_exit_code else "SUCCESS", None,
                             "LGZ complete; refinement has failures" if self.refinement_exit_code else "pipeline completed")
                 completed = True
                 return self.refinement_exit_code
             finally:
                 error = sys.exc_info()[1]
-                self._finish_refinement_group()
+                for pid, child in list(self.refinement_children.items()):
+                    self._kill_refinement_group(pid)
+                    child.wait()
+                    self._finish_refinement_group(pid)
                 self.active_child = None
                 for signal_number, handler in previous_handlers.items():
                     signal.signal(signal_number, handler)

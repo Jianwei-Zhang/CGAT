@@ -1,10 +1,36 @@
 """Structural certificates are checked before scoring either side of a proposal."""
 
+from lgz_core.splice import homologous
+from refinement_policy import MAX_FLANK_REPLACEMENT_BP, RAW_TIP_BP
 from lgz_step3 import terminal_signal, END_SEARCH_WINDOW as W
 
-ADMISSION_POLICY_VERSION = "cgat.telomere-admission.v2"
+ADMISSION_POLICY_VERSION = "cgat.telomere-admission.v3"
 MIN_ANCHOR_MAPQ = 20
-MAX_PROXIMAL_CLIP_BP = 500
+MAX_PROXIMAL_CLIP_BP = MAX_FLANK_REPLACEMENT_BP
+
+
+def conserved_tip(parent, chrom, n, side, t, ext):
+    if t <= RAW_TIP_BP:
+        return True
+    # Compare from the intact chromosome outwards. The published patch is
+    # still addition-only: never swap native bases into the LGZ parent.
+    if side == "L":
+        tip, donor = parent.seq(chrom, 0, t)[::-1], ext[-t:][::-1]
+    else:
+        tip, donor = parent.seq(chrom, n - t, n), ext[:t]
+    return tip.upper() == donor.upper() or (
+        t <= MAX_FLANK_REPLACEMENT_BP and homologous(tip.decode(), donor.decode())
+    )
+
+
+def strong_anchor(cert):
+    identity = cert.get("anchor_identity")
+    aligned = cert.get("anchor_aligned_bp", cert.get("aligned_bp"))
+    clip = cert.get("proximal_clip_bp")
+    return (type(identity) in (int, float) and 0.97 <= identity <= 1
+            and type(aligned) is int and aligned >= 3000
+            and type(clip) is int and 0 <= clip <= MAX_PROXIMAL_CLIP_BP
+            and all(row.get("original_id") and row.get("input_sha256") for row in cert["bindings"]))
 
 
 def score(window, side, rules):
@@ -72,11 +98,6 @@ def admit(parent, native, evidence, targets, rules):
             expected = c.get("extension")
             if expected is not None and ext.upper() != expected.upper():
                 raise ValueError("native graft contradicts winning sequence: " + k)
-            same = not t or (
-                ext[-t:].upper() == parent.seq(chrom, 0, t).upper()
-                if i == 0
-                else ext[:t].upper() == parent.seq(chrom, n - t, n).upper()
-            )
             row["native_evidence"] = {k: v for k, v in c.items() if k not in ("extension", "bindings")}
             row.update(
                 decision="rejected",
@@ -90,11 +111,11 @@ def admit(parent, native, evidence, targets, rules):
             hits = after["report_signal_intervals"]
             after = absolute_signal(after, n + g, side)
             row["proposal_signal"] = after
-            if not same:
+            if not conserved_tip(parent, chrom, n, side, t, ext):
                 row["reason"] = "rejected_terminal_replacement"
             elif k not in targets or before["present"]:
                 row["reason"] = "protected_end"
-            elif not any(a < g if i == 0 else b > len(combined) - g for a, b in hits):
+            elif not after["present"] or not any(a < g if i == 0 else b > len(combined) - g for a, b in hits):
                 row["reason"] = "no_new_terminal_signal"
             elif c.get("support_tier") not in (
                 "multi_molecule",
@@ -104,7 +125,8 @@ def admit(parent, native, evidence, targets, rules):
                 row["reason"] = "unverified_read_support"
             elif c["support_tier"] == "multi_molecule" and molecule_count(c["bindings"]) < 2:
                 row["reason"] = "unverified_multi_molecule_support"
-            elif c.get("mapping_quality") is not None and int(c["mapping_quality"]) < MIN_ANCHOR_MAPQ:
+            elif (c.get("mapping_quality") is not None and int(c["mapping_quality"]) < MIN_ANCHOR_MAPQ
+                  and not strong_anchor(c)):
                 row["reason"] = "unanchored_low_mapq"
             elif c.get("proximal_clip_bp") is not None and int(c["proximal_clip_bp"]) > MAX_PROXIMAL_CLIP_BP:
                 row["reason"] = "unanchored_proximal_clip"

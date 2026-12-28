@@ -55,6 +55,12 @@ class ParentLock:
                 or self.owner.get("hostname") != socket.gethostname()
                 or self.owner.get("workspace") != str(self.server_dir)):
             raise ValueError("refinement worker requires its live runner parent's workspace lock")
+        self.refinement_fd = None
+        if "GPM_REFINEMENT_FD" in os.environ:
+            self.refinement_fd = int(os.environ.pop("GPM_REFINEMENT_FD"))
+            os.set_inheritable(self.refinement_fd, False)
+            os.sched_setaffinity(0, set(map(int, os.environ.pop("GPM_REFINEMENT_CPUS").split(","))))
+
     def _existing_owner(self):
         return json_file(self.state_dir / "lock/owner.json")
     @property
@@ -134,6 +140,12 @@ def run(root, lock, request, *, max_parallel_tools=None):
     print(f"[REFINE CHECK] LGZ evidence: {label} in {validated - started:.2f}s", flush=True)
     publish_baseline(root, lock)
     print(f"[REFINE CHECK] LGZ baseline ready in {time.monotonic() - validated:.2f}s", flush=True)
+    if isinstance(lock, ParentLock) and lock.refinement_fd is not None:
+        with os.fdopen(lock.refinement_fd, "wb", buffering=0) as ready:
+            try:
+                ready.write(b"L")
+            except BrokenPipeError:
+                pass  # A failed Tel worker must not cancel independent gap tools.
     for tool in (TOOL_DIRECTORIES if layout.result_prefix else request["selected"]):
         pointer = layout.path(f".runtime/refinement/publication/{tool}.json")
         if pointer.exists() and json_file(pointer).get("status") in ("publishing", "rolling_back"):

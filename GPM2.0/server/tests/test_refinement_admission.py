@@ -170,6 +170,26 @@ class RefinementAdmissionTests(unittest.TestCase):
         self.assertEqual(admit(row, "TTTC", "GCCTTTCAGG")[1], "native_junction_exterior_does_not_reconstruct_baseline")
         self.assertEqual(admit({**row, "replace_start": 4}, "TTTC", "AACTTTCAGG")[1], "invalid_native_junction_coordinates")
 
+    def test_displaced_flanks_require_bounded_inner_homology(self):
+        def check(size, related, **limits):
+            flank = "A" * size
+            repair = "C" + flank[1:] if related else "C" * size
+            patch = repair + "TT" + repair
+            gap = Gap("g", "chr1", size + 1, size + 3)
+            row = dict(chromosome="chr1", gap_start=gap.start + 1, gap_end=gap.end, gap_len=2,
+                       left_flank_len=size+1, right_flank_len=size+1, filled=True,
+                       replace_start=1, replace_end=len(patch), replace_len=len(patch),
+                       junction=dict(mode="gap", gap_length=2, overlap_trim=0, left_replace_bases=size,
+                                     right_replace_bases=size, flank_length_delta=0, policy={"version": "test"}))
+            return degap_family_proposal(row, Genome("chr1", "G" + flank + "NN" + flank + "G"),
+                Genome("slice", patch), Genome("full", "G" + patch + "G"), [gap], source_dataset="patch",
+                native_job="sealed", artifact_sha256="a" * 64, junction_policy="test", **limits)[1]
+        self.assertEqual(check(100, False), "accepted")
+        self.assertEqual(check(101, False), "unproven_native_flank_replacement")
+        self.assertEqual(check(5000, True), "accepted")
+        self.assertEqual(check(5001, True), "native_flank_replacement_exceeds_policy")
+        self.assertEqual(check(2001, True, max_flank_replacement_bp=2000), "native_flank_replacement_exceeds_policy")
+
     def test_family_overlap_creates_deletion_without_fake_patch(self):
         row = dict(chromosome="chr1", gap_start=7, gap_end=8, gap_len=2, left_flank_len=6, right_flank_len=6,
                    replace_start=6, replace_end=9, replace_len=4, filled=True, gap_id=1,
