@@ -1567,7 +1567,7 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
                                    refill_flank_rejection, _competition, _refill_pair, refill_consistency,
                                    member_source_interval, compose_orientation, FLANK_LENGTH,
                                    REANCHOR_POLICY, refill_support, guide_for_pair, wide_anchor_ok,
-                                   refill_anchor_interval, dense_array)
+                                   refill_anchor_interval, dense_array, assay_trims, _rival_pairs)
     policy = payload.get('refill_parameters', {})
     if policy.get('admission', {}).get('policy') != 'paired_cigar_v3':
         return
@@ -1576,6 +1576,12 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
     legacy = not publication and previous_decision_policy('step2', payload)
     enhanced = 'reanchor' in policy
     require(not enhanced or (not legacy and policy['reanchor'] == REANCHOR_POLICY), 'invalid reanchor recipe')
+    flank_trims = payload.get('reads_flank_trims', {})
+    if enhanced and step2_reads_assay is not None:
+        sealed = assay_trims(step2_reads_assay)
+        require(sealed == step2_reads_assay.get('reads_flank_trims', sealed) and
+                (not flank_trims or flank_trims == sealed), 'inconsistent Step2 reads trims')
+        flank_trims = sealed
     historical = legacy and payload['correction_parameters']['source_structural_support']['decision_policy'] != 'repair_decisions_v22'
     from .fast import emitting_refills, refill_projection_path, check_refill_removal
     from ..source_intervals import retained_context, context_conflict, overlaps
@@ -1661,6 +1667,7 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
                     {t: members[ds,t] for t in dataset_by_target}, donors[ds], work, path, stats, assignment)
             guide = guide_for_pair(guides, left, right, start, stop) if k else None
             require(wide_anchor_ok(left, right, width) and not stats.get('dense_array') and span and span <= policy['max_fill_length'] and
+                    (not enhanced or _rival_pairs(left, right) <= REANCHOR_POLICY['max_copy_disambig_rivals']) and
                     k == params['overlap_bp'] and not (k and params['flush_required']) and
                     not (k and stats.get('guide_continuous_unique') and not guide) and
                     guide == params.get('guide_overlap'), 'unsafe refill splice')
@@ -1671,7 +1678,6 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
             if guide:
                 spans = guide['copy_spans']
             else:
-                flank_trims = payload.get('reads_flank_trims') or (step2_reads_assay or {}).get('reads_flank_trims')
                 require(k <= REFILL_ADMISSION['max_overlap_bp'] and
                         not _refill_pair(left,right,gap,queries,donor,start,stop,k,work,historical=historical,
                                          legacy=legacy, reference=reference, spans=spans, consensus=consensus,
@@ -1680,8 +1686,8 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
                 if not legacy:
                     require(refill_consistency(left, right, gap, member, start, stop, spans,
                                                assignment if reference else None, path, policy['max_fill_length'],
-                                               near_cut=enhanced,
-                                               local_copy_disambig=bool((left['rival'] or right['rival']) and not k)) is not None,
+                                               near_cut=enhanced, overlap=bool(k),
+                                               local_copy_disambig=bool(left['rival'] or right['rival'])) is not None,
                             'ambiguous refill reference locus')
             require(trim_proof == params.get('trim_proof', {}), 'unverified refill trim authority')
             src = event['source']

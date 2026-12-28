@@ -39,16 +39,19 @@ REANCHOR_POLICY = dict(schema='guided_reanchor_v1', near_cut_bp=200,
                        max_copy_disambig_rivals=1000)
 
 
+def _rival_pairs(left, right):
+    return len(left.get('offsets', ())) * len(right.get('offsets', ())) - 1
+
+
 def _copy_disambig_allowed(left, right, overlap, reference, legacy):
     """Allow strict reference copy-number disambiguation for flush low/medium-copy local rivals."""
-    if legacy or not reference or overlap:
+    if legacy or not reference:
         return False
-    if left.get('trim') or right.get('trim'):
+    if max(left.get('trim', 0), right.get('trim', 0)) > 100:
         return False
     if len(left.get('ds_targets', set()) & right.get('ds_targets', set())) >= DENSE_ARRAY_TARGETS:
         return False
-    rivals = len(left.get('offsets', ())) * len(right.get('offsets', ())) - 1
-    return 0 < rivals <= REANCHOR_POLICY['max_copy_disambig_rivals']
+    return 0 < _rival_pairs(left, right) <= REANCHOR_POLICY['max_copy_disambig_rivals']
 
 
 def assay_trims(reads_assay):
@@ -204,8 +207,9 @@ def _competition(rows, observations, dataset_by_target=None, *, legacy=False):
     return dataset_targets
 
 
-def refill_consistency(left, right, gap, member, start, stop, spans, policy, path, limit, *, cache=None, near_cut=True, diagnostics=None, local_copy_disambig=False):
-    """Rank by both retained edges on the frozen reference, never raw Q offsets.
+def refill_consistency(left, right, gap, member, start, stop, spans, policy, path, limit, *,
+                       cache=None, near_cut=True, diagnostics=None, local_copy_disambig=False, overlap=False):
+    """Rank by both facing edges on the frozen reference, never raw Q offsets.
 
     A distant single hit is harmless. A second feasible pair on this same
     source needs positive locus evidence within MAX_REF_CONSISTENCY_BP, even
@@ -216,12 +220,18 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
     from .structural_support import project_edge
     strand = left['strand']
     chosen = _offset(left), _offset(right)
-    alternative = any(
-        a[1] == b[1] and (a, b) != chosen and
-        -REFILL_ADMISSION['max_overlap_bp'] <= (b[2]-a[2]) * (1 if a[1] == '+' else -1) <= limit
-        for a in left['offsets'] for b in right['offsets'])
+
+    def alternative_spans():
+        for a in left['offsets']:
+            for b in right['offsets']:
+                if a[1] != b[1] or (a, b) == chosen:
+                    continue
+                span = (b[2] - a[2]) * (1 if a[1] == '+' else -1)
+                if -REFILL_ADMISSION['max_overlap_bp'] <= span <= limit:
+                    yield span
+
     chrom = gap['chr']
-    require_locus = alternative or local_copy_disambig
+    require_locus = local_copy_disambig or next(alternative_spans(), None) is not None
     if spans[0] and (left['other_target'] or right['other_target']):
         # An unplaced source is not a chromosome witness just because the
         # workspace has an assignment policy. It needs both projected cuts.
@@ -229,8 +239,8 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
         if not policy or not policy.profiles[key]['targets']:
             require_locus = True
     unknown = None if require_locus else UNKNOWN_REF_DISTANCE
-    if not policy or not policy.locus or not path or not any(
-            h['global_rival'] or h['multi'] for h in (left, right)):
+    if not policy or not policy.locus or not path or not (local_copy_disambig or any(
+            h['global_rival'] or h['multi'] for h in (left, right))):
         return unknown
 
     pos_cache = cache.setdefault('pos', {}) if cache is not None else None
@@ -290,8 +300,12 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
         if cache is not None:
             cache['path_len'] = total_len
 
-    cuts = (gap['start0']-left['trim']-spans[0]-1, gap['end0']+right['trim']+spans[1])
-    edges = (start-1, stop) if strand == '+' else (stop, start-1)
+    # Project facing tips, not the outer edges after both copies are removed:
+    # the latter would turn a negative reference overlap into a positive gap.
+    cuts = (gap['start0']-left['trim']-1, gap['end0']+right['trim'])
+    edges = (stop-1, start) if overlap else (start-1, stop)
+    if strand == '-':
+        edges = edges[::-1]
     orientation = compose_orientation(member['orientation'], strand)
     expected_pts = []
     distances = []
@@ -316,14 +330,14 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
             distances.append(abs(actual-expected))
     span_err = None
     ref_delta = None
-    if (len(expected_pts) == 2 and expected_pts[0] is not None
-            and expected_pts[1] is not None and expected_pts[1] >= expected_pts[0]):
+    if None not in expected_pts:
         ref_delta = expected_pts[1] - expected_pts[0] - 1
-        span_err = abs((stop - start) - ref_delta)
+        cand_span = start - stop if overlap else stop - start
+        span_err = abs(cand_span - ref_delta)
     if local_copy_disambig:
-        if ref_delta is None or ref_delta <= 0 or span_err is None:
+        if ref_delta is None or (ref_delta >= 0 if overlap else ref_delta <= 0):
             return None
-        tol = max(2000, int(0.02 * ref_delta))
+        tol = max(2000, int(0.02 * abs(ref_delta)))
         if span_err > tol:
             return None
         # Conflicting donor reference projections are a hard reject; never fall back to span-only.
@@ -335,14 +349,9 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
             return None
         # Always require strict span separation from every alternative feasible copy
         # on this target (blocks equal-length shifted tandem phases).
-        sep = max(500, int(0.01 * ref_delta))
-        for a in left['offsets']:
-            for b in right['offsets']:
-                if a[1] != b[1] or (a, b) == chosen:
-                    continue
-                alt_span = (b[2] - a[2]) * (1 if a[1] == '+' else -1)
-                if 0 < alt_span <= limit and abs(alt_span - ref_delta) < span_err + sep:
-                    return None
+        sep = max(500, int(0.01 * abs(ref_delta)))
+        if any(abs(span - ref_delta) < span_err + sep for span in alternative_spans()):
+            return None
         return max(max(distances), span_err) if len(distances) == 2 else span_err
     if require_locus:
         if len(distances) == 2:
@@ -453,9 +462,9 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
     # false-rejecting a unique pair where one flank hits a dispersed TE/LINE-1.
     if not legacy and len(left.get('ds_targets', set()) & right.get('ds_targets', set())) >= DENSE_ARRAY_TARGETS:
         return 'refill_ambiguous_rival_locus'
-    if left['rival'] or right['rival']:
-        if not _copy_disambig_allowed(left, right, overlap, reference, legacy):
-            return 'refill_ambiguous_rival_locus'
+    local_rival = left['rival'] or right['rival']
+    if local_rival and not _copy_disambig_allowed(left, right, overlap, reference, legacy):
+        return 'refill_ambiguous_rival_locus'
     l, r = left['trim'], right['trim']
     ql, qr = queries[left['query']], queries[right['query']]
     if max(l, r) > REFILL_ADMISSION['max_trim_bp']:
@@ -471,8 +480,11 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
             if n <= 100:
                 continue
             votes = (consensus or {}).get(side, {}).get(n, [])
-            if overrides.get(side) == n:
+            peak = overrides.get(side)
+            if type(peak) is int and abs(peak - n) <= REANCHOR_POLICY['clip_slop_bp']:
                 proof = dict(trim=n, authority='reads', evidence_sha256=overrides.get('evidence_sha256'))
+                if peak != n:
+                    proof['reads_peak'] = peak
             elif len(votes) >= 2 and hit['paired'] >= 3000 and hit['identity'] >= .98:
                 proof = dict(trim=n, authority='independent_clips', datasets=votes)
             else:
@@ -503,10 +515,10 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
             fill = reverse_complement(fill)
         return '' if conserved_ends(ql[len(ql)-check_l:], qr[:check_r], fill) else 'refill_unverified_flank_loss'
     k = stop-start
-    # For an overlap of length k, an alternative cut on the same donor within
-    # k + 50 kb is a repeat copy at the overlap's own scale.
-    if not legacy:
-        scale = max(50000, k + 50000)
+    # Keep the overlap-scale veto unless this pair must pass the stricter
+    # signed reference separation test for local rivals.
+    if not legacy and not local_rival:
+        scale = k + 50000
         for hit in (left, right):
             where = _offset(hit)
             if any(other != where and other[0] == where[0] and abs(other[2] - where[2]) <= scale
@@ -931,7 +943,8 @@ def build_candidates(
                               or left["trim"] or right["trim"])
                               and donor_non_acgt.has(target, local_start - 1, local_end)):
                             reason = "refill_ambiguous_insert"
-                        elif stats.get('dense_array'):
+                        elif stats.get('dense_array') or (refill_queries is not None and
+                                _rival_pairs(left, right) > REANCHOR_POLICY['max_copy_disambig_rivals']):
                             reason = 'refill_ambiguous_rival_locus'
                         elif overlap and stats.get('guide_continuous_unique') and not guide:
                             reason = 'refill_guide_incompatible_copy'
@@ -950,7 +963,7 @@ def build_candidates(
                                     assignment_policy if reference else None,
                                     (assignment_policy.paths or {}).get(gap['chr']) if reference else None,
                                     max_fill_length, cache=ref_cache, diagnostics=stats,
-                                    local_copy_disambig=bool((left['rival'] or right['rival']) and not overlap))
+                                    overlap=overlap, local_copy_disambig=bool(left['rival'] or right['rival']))
                                 if distance is None:
                                     reason = 'refill_ambiguous_rival_locus'
                         else:
@@ -959,14 +972,14 @@ def build_candidates(
                         stats[reason] = stats.get(reason, 0)+1
                         overrides.append((i, reason if table.compact else evidence.suffix(right, reason)))
                         trim_blocked = reason == 'refill_unverified_flank_loss' or (
-                            reason == 'refill_overlap_weak_anchor' and overlap and max(left['trim'], right['trim']) > 1000
+                            reason == 'refill_overlap_weak_anchor' and overlap
                             and min(left['paired'], right['paired']) >= 5000
                             and min(left['identity'], right['identity']) >= .97)
                         if not (trim_blocked and rescue and 100 < max(left['trim'], right['trim']) <= 5000):
                             continue
                         # Dense arrays were vetoed above, before _refill_pair.
                         stats['needs_flank_assay'] = True
-                        # A pair may need BOTH an exact tip trim and a same-axis
+                        # A pair may need BOTH a supported tip trim and a same-axis
                         # proof. Ask policy for the physical splice now, but keep
                         # the rejection. Only a successful replay can add a pair.
                         if pair_ranges is None or not hasattr(assignment_policy, 'reads_assay'):

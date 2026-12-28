@@ -310,7 +310,7 @@ def _guide_witness(ql, qr, donor, start, stop, strand):
     if strand == '-':
         z = reverse_complement(z)
         before, after = reverse_complement(after), reverse_complement(before)
-    if ql[-10:] != z[-10:] or qr[:10] != z[:10] or repetitive(z):
+    if repetitive(z):
         return None
     spans = overlap_spans(ql, qr, z)
     if not spans:
@@ -354,21 +354,30 @@ def _sparse_guide_variants(z, copy):
             i += 1
             j += 1
             continue
-        if min(i, j, len(z)-i, len(copy)-j) < 21 or len(edits) >= min(32, len(z)//1000):
+        if (min(i, j) < 20 or z[i-20:i] != copy[j-20:j] or
+                min(len(z)-i, len(copy)-j) < 20 or len(edits) >= min(32, max(4, len(z)//1000))):
             return None
-        if z[i+1:i+21] == copy[j+1:j+21]:
-            edits.append((i, 1, copy[j-20:j+21]))
+        if len(z)-i >= 21 and z[i+1:i+21] == copy[j+1:j+21]:
+            edits.append((i, 1, True))
             i, j = i+1, j+1
             continue
         # Refuse uncertain or clustered edits; never align through an SV.
-        shifts = [(a,b) for n in range(1,11) for a,b in ((0,n),(n,0))
+        shifts = [(a,b) for n in range(1,51) for a,b in ((0,n),(n,0))
                   if len(z)-i-a >= 20 and z[i+a:i+a+20] == copy[j+b:j+b+20]]
         if len(shifts) != 1:
             return None
         a,b = shifts[0]
-        edits.append((i,a,None))
+        edits.append((i, a, False))
         i, j = i+a, j+b
     return edits if i == len(z) and j == len(copy) else None
+
+
+def _tip_indel(z, copy):
+    # At a broken end there cannot be 20 bases beyond the edit. Only allow
+    # a single tiny gap when the other Q copy matches the entire guide.
+    short, long = sorted((z, copy), key=len)
+    n = len(long) - len(short)
+    return 1 <= n <= 6 and any(long[:i] + long[i+n:] == short for i in range(10))
 
 
 def guided_overlap_proofs(gap, path, working, lefts, rights, donors, members, diagnostics, assignment=None):
@@ -421,31 +430,51 @@ def guided_overlap_proofs(gap, path, working, lefts, rights, donors, members, di
     diagnostics['guide_intersections'] = len(witnesses)
     valid = {key: w for key, w in witnesses.items() if w}
     diagnostics['guide_continuous_unique'] = len(valid)
-    if not valid or len({w[0] for w in valid.values()}) != 1:
+    if not valid:
         return {}
-    spans, _, x, y = next(iter(valid.values()))
+    # Choose an observed pair, never a synthetic cut between two witnesses.
+    groups = defaultdict(list)
+    for (target, *_), (pair, z, x, y) in valid.items():
+        groups[pair].append((members[target]['dataset_name'], (z == x) + (z == y)))
+    if any(max(axis)-min(axis) > 20 for axis in zip(*groups)):
+        return {}
+
+    def rank(pair):
+        votes = groups[pair]
+        distance = sum(abs(pair[0]-p[0]) + abs(pair[1]-p[1]) for p, *_ in valid.values())
+        return (-len(votes), -len({ds for ds, _ in votes}), distance,
+                -sum(exact for _, exact in votes), pair)
+
+    spans = min(groups, key=rank)
     # No private guide allele: at each discrepancy a local word must be
     # carried by the other Q copy. SNP votes are by dataset, not PAF line.
     result = {}
-    for key, (_, z, _, _) in valid.items():
+    for key, (pair, z, x, y) in valid.items():
+        if pair != spans:
+            continue
         changes = [_sparse_guide_variants(z, q) for q in (x, y)]
         if None in changes:
-            continue
-        edits = [(i, n, opposite, other) for group, other in zip(changes, (y, x))
-                 for i, n, opposite in group]
+            if not ((z == y and _tip_indel(z[::-1], x[::-1])) or (z == x and _tip_indel(z, y))):
+                continue
+            changes = [[], []]
+        edits = [(i, n, snp, other, source['dataset_name'])
+                 for group, other, source in zip(changes, (y, x), reversed(adjacent))
+                 for i, n, snp in group]
         votes = []
-        for i, n, opposite, other in edits:
+        for i, n, snp, other, agreeing_ds in edits:
             allele = z[i-20:i+n+20]
             if other.count(allele) != 1:
                 break
-            if opposite is None:
+            if not snp:
                 continue
-            support, dissent = set(), set()
+            # A third base in the same context is dissent too, not an abstention.
+            rivals = [allele[:20] + base + allele[21:] for base in 'ACGT' if base != z[i]]
+            support, dissent = {agreeing_ds}, set()
             for (t, *_), (_, witness, _, _) in valid.items():
                 ds = members[t]['dataset_name']
                 if witness.count(allele) == 1:
                     support.add(ds)
-                if opposite in witness:
+                if any(word in witness for word in rivals):
                     dissent.add(ds)
             if len(support) < 2 or dissent:
                 break

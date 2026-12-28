@@ -27,10 +27,12 @@ class TestLgzV24Integration(unittest.TestCase):
         left = {"ds_targets": {"t1", "t2"}, "offsets": {("t1", "+", 1000), ("t1", "+", 20000)}, "trim": 0}
         right = {"ds_targets": {"t1", "t3"}, "offsets": {("t1", "+", 70000), ("t1", "+", 90000)}, "trim": 0}
         self.assertTrue(_copy_disambig_allowed(left, right, overlap=False, reference=True, legacy=False))
-        self.assertFalse(_copy_disambig_allowed(left, right, overlap=True, reference=True, legacy=False))
+        self.assertTrue(_copy_disambig_allowed(left, right, overlap=True, reference=True, legacy=False))
+        self.assertFalse(_copy_disambig_allowed(left, right, overlap=True, reference=True, legacy=True))
         self.assertFalse(_copy_disambig_allowed(left, right, overlap=False, reference=False, legacy=False))
         # Non-flush trimmed anchors must not use local copy disambiguation
-        self.assertFalse(_copy_disambig_allowed({**left, "trim": 50}, right, overlap=False, reference=True, legacy=False))
+        self.assertTrue(_copy_disambig_allowed({**left, "trim": 100}, right, overlap=False, reference=True, legacy=False))
+        self.assertFalse(_copy_disambig_allowed({**left, "trim": 101}, right, overlap=True, reference=True, legacy=False))
         # Boundary: 15 paired targets OK, 16 blocked
         t15 = {f"t{i}" for i in range(15)}
         self.assertTrue(_copy_disambig_allowed({"ds_targets": t15, "offsets": left["offsets"], "trim": 0},
@@ -209,7 +211,7 @@ class TestLgzV24Integration(unittest.TestCase):
                 flank, = kwargs['gap_flanks']
                 oid = flank['object_id']
                 n = len(flank['L'])
-                lines = [hit(i, f'flank:{oid}:L', n, 0, n-190, clip_r=500) for i in range(5)]
+                lines = [hit(i, f'flank:{oid}:L', n, 0, n-188, clip_r=500) for i in range(5)]
                 return assist.run_lgz_reads_assay(server_dir, _paf_stream=lines, **kwargs)
 
             with patch.object(s2, 'collect_mummer', return_value=([], {}, [])), \
@@ -223,7 +225,7 @@ class TestLgzV24Integration(unittest.TestCase):
             sealed = 'grt/evidence/step2/reads_assay.json'
             checkpoint = json.loads((root / 'grt/checkpoints/step2.json').read_bytes())
             self.assertEqual(checkpoint['output_hashes'][sealed], s2.sha256_file(root / sealed))
-            self.assertEqual(next(iter(json.loads((root / sealed).read_bytes())['reads_flank_trims'].values()))['L'], 190)
+            self.assertEqual(next(iter(json.loads((root / sealed).read_bytes())['reads_flank_trims'].values()))['L'], 188)
             lgz_step3.execute(args)
             lgz_evidence_package.execute(args)
             summary = validate_contract(root, publication=True)

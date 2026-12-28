@@ -48,7 +48,7 @@ class AnchorTests(unittest.TestCase):
             c = n-a-k if reverse else a
             self.lines.append(paf(name,len(seq),0,k,t,n,c,c+k,m,f'{k}M','-' if reverse else '+'))
 
-    def build(self, assay=None, *, compact=True, guided=True):
+    def build(self, assay=None, *, compact=True, guided=True, assignment=None):
         self.base = self.root/'refill/round1'
         if self.width != 10000:
             self.base /= f'wide_{self.width}'
@@ -60,7 +60,7 @@ class AnchorTests(unittest.TestCase):
         self.stats = {}
         rows, _ = aln.build_candidates('step2', aln.iter_paf(self.raw, self.mapping, {t: len(s) for t,s in self.donors.items()}),
             self.gaps, self.members, self.donors, refill_queries=dict(self.flanks), working_records=self.work,
-            working_paths=self.paths if guided else None, flank_width=self.width, reads_assay=assay,
+            working_paths=self.paths if guided else None, assignment_policy=assignment, flank_width=self.width, reads_assay=assay,
             rejection_table=table, paf_bindings={'C':{}}, diagnostics=self.stats)
         self.failures = [r['reason'] for r in table]
         self.assertEqual(len(table), len(self.failures))
@@ -68,7 +68,7 @@ class AnchorTests(unittest.TestCase):
             engine._initialize_refill(row, 'round1', set())
         return rows
 
-    def replay(self, c, *, assay=None, tamper=None):
+    def replay(self, c, *, assay=None, tamper=None, assignment=None):
         c = dict(c, outcome='accepted', validation_passed=True, evidence_id='eid')
         _, outputs, events, _, _ = stage_replay.apply_round('run','step2','q1','q2',['C'],self.paths,self.work,
             self.gaps,[c],{},'0'*64,self.sources,action='refill')
@@ -90,16 +90,22 @@ class AnchorTests(unittest.TestCase):
                       raw_artifact_relpath=str(self.raw),parameters_json=json.dumps(params))
         _validate_v3_refills(dict(refill_parameters=recipe,reads_flank_trims=aln.assay_trims(assay)),
             {'e':event},{'eid':record},{('D',t):m for t,m in self.members.items()},
-            {'D':self.donors},self.sources,lambda stage,p:Path(p),self.assertTrue,publication=True)
+            {'D':self.donors},self.sources,lambda stage,p:Path(p),self.assertTrue,publication=True,
+            assignment=assignment, step2_reads_assay=assay)
         return outputs['C']
 
     def test_long_snp_requires_independent_votes_and_replays_right_copy(self):
         a, z, b = dna(4000,1), dna(74104,2), dna(4000,3)
-        self.locus(a+change(z,60006), z+b)
+        x = change(z,60006)
+        self.locus(a+x, z+b)
+        self.paths['C'][0]['dataset_name'] = 'Q-left'
+        self.sources['Q-left', 'x'] = self.sources.pop(('Q', 'x'))
         self.pair('ds', a+z+b, len(a+z), len(a), reverse=True)
-        self.assertFalse(self.build())
+        c, = self.build()
+        self.assertEqual(c['guide_overlap']['snp_votes'], [[60006, z[60006], ['Q', 'ds']]])
+        self.assertEqual(self.replay(c), a+z+b)
         self.pair('ds', a+z+b, len(a+z), len(a))
-        self.assertFalse(self.build())
+        self.assertEqual(len(self.build()), 2)
         self.pair('other', a+z+b, len(a+z), len(a))
         self.assertFalse(self.build(guided=False))
         rows = self.build()
@@ -109,7 +115,10 @@ class AnchorTests(unittest.TestCase):
         self.assertEqual(self.replay(rows[0]), a+z+b)
         with self.assertRaisesRegex(AssertionError, 'unsafe refill'):
             self.replay(rows[0], tamper={'guide_overlap': None})
-        self.pair('dissent', a+change(z,60006)+b, len(a+z), len(a))
+        self.pair('dissent', a+x+b, len(a+z), len(a))
+        self.assertFalse(self.build())
+        third = next(base for base in 'ACGT' if base not in (z[60006], x[60006]))
+        self.sources['dissent', 't3'] = self.donors['t3'] = a+z[:60006]+third+z[60007:]+b
         self.assertFalse(self.build())
 
     def test_exact_guide_discriminates_distant_offset_and_respects_occupancy(self):
@@ -155,15 +164,22 @@ class AnchorTests(unittest.TestCase):
         return dict(schema='lgz_reads_assay_v1', reads_present=True,
                     flank_trims={self.obj:dict(L=n,R=0,evidence={'spans':3})})
 
-    def test_reads_exemption_is_exact_side_and_object_and_replayed(self):
+    def test_reads_exemption_is_bounded_to_side_object_and_peak(self):
         a,b = dna(8000,15), dna(8000,16)
         self.locus(a+dna(190,17), b)
         self.pair('ds',a+'T'*100+b,len(a),len(a)+100,trim=190)
-        for override in (None,self.assay(191),dict(self.assay(190), reads_present=False)):
+        for override in (None,self.assay(160),self.assay(211),dict(self.assay(190), reads_present=False)):
             self.assertFalse(self.build(override))
             self.assertIn('refill_unverified_flank_loss',self.failures)
-        c, = self.build(self.assay(190))
-        self.assertEqual(self.replay(c,assay=self.assay(190)),a+'T'*100+b)
+        for peak in (170, 188, 190, 210):
+            c, = self.build(self.assay(peak))
+            proof = c['trim_proof']['L']
+            self.assertEqual((proof['trim'], proof.get('reads_peak', 190)), (190, peak))
+            self.assertEqual(self.replay(c,assay=self.assay(peak)),a+'T'*100+b)
+        with self.assertRaisesRegex(AssertionError,'unsafe refill'):
+            self.replay(c, assay=self.assay(160))
+        with self.assertRaisesRegex(AssertionError,'inconsistent Step2 reads trims'):
+            self.replay(c, assay=dict(self.assay(160), reads_flank_trims=aln.assay_trims(self.assay(210))))
         with self.assertRaisesRegex(AssertionError,'unsafe refill'):
             self.replay(c)
 

@@ -376,10 +376,10 @@ def _trim(t, terminal, other):
     spanning = sum(any(near <= cut - 100 and far >= cut + 100 for near, far in intervals)
                    for intervals in t.extents.values())
     if t.side == 'L':
-        shoulder, tip = t.seq[-cut-ANCHOR:-cut], t.seq[-cut:]
+        shoulder = t.seq[-cut-ANCHOR:-cut]
     else:
-        shoulder, tip = t.seq[cut:cut+ANCHOR], t.seq[:cut]
-    if not _unique(t.seq + 'N' + other, shoulder) or repetitive(tip):
+        shoulder = t.seq[cut:cut+ANCHOR]
+    if not _unique(t.seq + 'N' + other, shoulder):
         reason = 'repetitive_flank'
     elif spanning > (0 if terminal else 1):
         reason = 'spanning_reads'
