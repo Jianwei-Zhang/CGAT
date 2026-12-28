@@ -66,11 +66,11 @@ def discover_workspace_reads(server_dir: Path) -> list[dict]:
             low = path.name.lower()
             if not any(low.endswith(ext) for ext in ('.fastq', '.fq', '.fastq.gz', '.fq.gz', '.fa', '.fasta', '.fa.gz', '.fasta.gz', '.bam', '.cram')):
                 continue
-            if 'hifi' in low or 'ccs' in low:
+            if re.search(r'(?:^|[^a-z])(hifi|ccs)(?:[^a-z]|$)', low):
                 preset = 'map-hifi'
-            elif 'ont' in low or 'nanopore' in low or 'ul' in low:
+            elif 'nanopore' in low or re.search(r'(?:^|[^a-z])(ont|ul)(?:[^a-z]|$)', low):
                 preset = 'map-ont'
-            elif 'clr' in low or 'pacbio' in low or 'pb' in low:
+            elif 'pacbio' in low or re.search(r'(?:^|[^a-z])(clr|pb)(?:[^a-z]|$)', low):
                 preset = 'map-pb'
             else:
                 continue
@@ -80,6 +80,19 @@ def discover_workspace_reads(server_dir: Path) -> list[dict]:
 
 def has_raw_reads(server_dir: Path) -> bool:
     return bool(discover_workspace_reads(server_dir))
+
+
+def reads_sources_fingerprint(server_dir: Path) -> list[dict[str, object]]:
+    """Stable file-identity summary for stage cache invalidation when raw reads change."""
+    rows: list[dict[str, object]] = []
+    for lib in discover_workspace_reads(server_dir):
+        p = lib['path']
+        try:
+            st = p.stat()
+            rows.append({'name': p.name, 'preset': lib['preset'], 'size': st.st_size, 'mtime_ns': st.st_mtime_ns})
+        except OSError:
+            continue
+    return rows
 
 
 def _peak(offsets, minimum, tol):
@@ -384,8 +397,19 @@ def _align(library, fasta, targets, threads, minimap2_bin, vote, *, collect_line
                 reads.close()  # let the decoder see EPIPE if the mapper exits early
                 try:
                     if collect_lines:
+                        per_target: Counter[str] = Counter()
                         for line in mapper.stdout:
-                            collected.append(line)
+                            parts = line.split('\t', 6)
+                            if len(parts) < 6:
+                                if line.strip():
+                                    collected.append(line)
+                                continue
+                            tname = parts[5]
+                            if tname not in targets:
+                                continue
+                            per_target[tname] += 1
+                            if per_target[tname] <= MAX_HITS + 1:
+                                collected.append(line)
                     else:
                         _consume(mapper.stdout, targets)
                 except BaseException:

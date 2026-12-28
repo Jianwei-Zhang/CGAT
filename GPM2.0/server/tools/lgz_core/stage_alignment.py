@@ -328,8 +328,9 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
         # Conflicting donor reference projections are a hard reject; never fall back to span-only.
         if distances and max(distances) > tol:
             return None
-        targets = policy.profiles.get((member['dataset_name'], member['contig_name']), {}).get('targets', ())
-        if chrom not in targets:
+        raw_targets = policy.profiles.get((member['dataset_name'], member['contig_name']), {}).get('targets', ())
+        target_names = {t['target'] if isinstance(t, dict) else t for t in raw_targets}
+        if chrom not in target_names:
             return None
         # Always require strict span separation from every alternative feasible copy
         # on this target (blocks equal-length shifted tandem phases).
@@ -444,11 +445,9 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
     # false-rejecting a unique pair where one flank hits a dispersed TE/LINE-1.
     if not legacy and len(left.get('ds_targets', set()) & right.get('ds_targets', set())) >= 16:
         return 'refill_ambiguous_rival_locus'
-    local_copy_disambig = False
     if left['rival'] or right['rival']:
         if not _copy_disambig_allowed(left, right, overlap, reference, legacy):
             return 'refill_ambiguous_rival_locus'
-        local_copy_disambig = True
     l, r = left['trim'], right['trim']
     ql, qr = queries[left['query']], queries[right['query']]
     if max(l, r) > REFILL_ADMISSION['max_trim_bp']:

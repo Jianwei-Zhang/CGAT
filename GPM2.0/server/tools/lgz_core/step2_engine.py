@@ -46,22 +46,10 @@ from .repair_structural import (
 from .lgz_reads_assist import (
     SCHEMA as READS_ASSAY_SCHEMA,
     WINDOW as READS_ASSAY_WINDOW,
-    discover_workspace_reads,
     has_raw_reads,
+    reads_sources_fingerprint,
     run_lgz_reads_assay,
 )
-
-
-def _reads_sources_fingerprint(server_dir: Path) -> list[dict[str, object]]:
-    rows = []
-    for lib in discover_workspace_reads(server_dir):
-        p = lib["path"]
-        try:
-            st = p.stat()
-            rows.append({"name": p.name, "preset": lib["preset"], "size": st.st_size, "mtime_ns": st.st_mtime_ns})
-        except OSError:
-            continue
-    return rows
 
 
 def _auto_step2_flank_assay(
@@ -70,7 +58,7 @@ def _auto_step2_flank_assay(
     chromosome_order: list[str],
     records: dict[str, str],
     q_version: str,
-    minimap: str,
+    minimap: dict[str, str] | str,
     threads: int,
 ) -> dict | None:
     if not has_raw_reads(server_dir):
@@ -86,13 +74,14 @@ def _auto_step2_flank_assay(
     # Bound total panel safely below MAX_PANEL_BP (5 Mb; 20 kb per gap -> <= 240 gaps).
     if len(gap_flanks) > 240:
         gap_flanks = gap_flanks[:240]
+    minimap_bin = minimap["resolved"] if isinstance(minimap, dict) else str(minimap)
     try:
         assay = run_lgz_reads_assay(
             server_dir,
             gap_flanks=gap_flanks,
             threads=max(1, execution_threads(threads)),
             work_dir=temporary / "reads_assist",
-            minimap2_bin=minimap,
+            minimap2_bin=minimap_bin,
         )
     except Exception as exc:
         print(f"LGZ step2 reads_assist flank assay skipped ({exc})", flush=True)
@@ -110,7 +99,7 @@ def _resolve_same_axis_with_reads(
     working_records: dict[str, str],
     donor_records: dict[str, str],
     policy,
-    minimap: str,
+    minimap: dict[str, str] | str,
     threads: int,
     reads_bundle: dict,
     *,
@@ -122,7 +111,7 @@ def _resolve_same_axis_with_reads(
     gap_by_id = {str(g["object_id"]): g for g in gaps}
     probes = []
     probe_rows = []
-    if injected_assay and injected_assay.get("splice_support"):
+    if injected_assay and injected_assay.get("reads_present") is True and injected_assay.get("splice_support"):
         assay = injected_assay
     elif has_raw_reads(server_dir):
         for row in pending:
@@ -159,20 +148,22 @@ def _resolve_same_axis_with_reads(
         if len(probes) > 100:
             probes = probes[:100]
             probe_rows = probe_rows[:100]
+        minimap_bin = minimap["resolved"] if isinstance(minimap, dict) else str(minimap)
         try:
             assay = run_lgz_reads_assay(
                 server_dir,
                 splice_probes=probes,
                 threads=max(1, execution_threads(threads)),
                 work_dir=temporary / "reads_assist",
-                minimap2_bin=minimap,
+                minimap2_bin=minimap_bin,
             )
         except Exception as exc:
             print(f"LGZ step2 reads_assist splice assay skipped ({exc})", flush=True)
             return
     else:
         return
-    reads_bundle["reads_present"] = True
+    if assay.get("reads_present") is True:
+        reads_bundle["reads_present"] = True
     reads_bundle.setdefault("splice_support", {}).update(assay.get("splice_support", {}))
     prev_assay = getattr(policy, "reads_assay", None)
     policy.reads_assay = reads_bundle
@@ -1502,7 +1493,7 @@ def run_step2(
         },
         "refill_storage": "indexed_alternatives_v1",
         "reads_flank_trims": assay_trims(reads_assay),
-        **({"reads_sources": _reads_sources_fingerprint(server_dir)} if reads_assay is None and has_raw_reads(server_dir) else {}),
+        **({"reads_sources": reads_sources_fingerprint(server_dir)} if reads_assay is None and has_raw_reads(server_dir) else {}),
         "flank_policy": "clip_adjacent_n100_v1",
         "refill_parameters": {
             "preset": MINIMAP_PRESET,
@@ -1736,16 +1727,10 @@ def run_step2(
             authorization.assignment_policy, minimap, threads, reads_bundle, injected_assay=reads_assay,
         )
         annotate_gap_path_origins(corrected_paths, corrected_gaps)
-        if reads_bundle["splice_support"] and authorization.assignment_policy is not None:
-            authorization.assignment_policy.reads_assay = reads_bundle
-        try:
-            refill_candidates, refill_evidence = _compact_round(
-                first_spool, corrected_gaps, guard, rejection_table, temporary, "round1", run_id,
-                donor_records, refill_artifacts, fingerprint_payload["refill_parameters"], donor_set, minimap, q_input_sha256,
-            )
-        finally:
-            if authorization.assignment_policy is not None:
-                authorization.assignment_policy.reads_assay = None
+        refill_candidates, refill_evidence = _compact_round(
+            first_spool, corrected_gaps, guard, rejection_table, temporary, "round1", run_id,
+            donor_records, refill_artifacts, fingerprint_payload["refill_parameters"], donor_set, minimap, q_input_sha256,
+        )
         round1_paths, round1_records, refill_events, refill_usage, refill_attempts = apply_round(
             run_id,
             "step2",
@@ -1879,16 +1864,10 @@ def run_step2(
             server_dir, temporary, second_spool, round2_gaps, pre_round2_records, donor_records,
             authorization.assignment_policy, minimap, threads, reads_bundle, injected_assay=reads_assay,
         )
-        if reads_bundle["splice_support"] and authorization.assignment_policy is not None:
-            authorization.assignment_policy.reads_assay = reads_bundle
-        try:
-            round2_candidates, round2_evidence = _compact_round(
-                second_spool, round2_gaps, guard, rejection_table, temporary, "round2", run_id,
-                donor_records, round2_artifacts, fingerprint_payload["refill_parameters"], donor_set, minimap, q_input_sha256,
-            )
-        finally:
-            if authorization.assignment_policy is not None:
-                authorization.assignment_policy.reads_assay = None
+        round2_candidates, round2_evidence = _compact_round(
+            second_spool, round2_gaps, guard, rejection_table, temporary, "round2", run_id,
+            donor_records, round2_artifacts, fingerprint_payload["refill_parameters"], donor_set, minimap, q_input_sha256,
+        )
         if reads_bundle["reads_flank_trims"] or reads_bundle["splice_support"]:
             (temporary / "reads_assay.json").write_text(
                 canonical_json(reads_bundle) + "\n", encoding="utf-8", newline=""
@@ -2853,7 +2832,6 @@ class RefillSpool:
 
     def promote(self, row):
         clean = dict(row)
-        clean.pop('_fill_slice', None)
         if not clean.get('assignment_anchor_proof'):
             clean.pop('anchor_lines', None)
         rank = refill_rank_key(clean)

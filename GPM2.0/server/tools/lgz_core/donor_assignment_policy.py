@@ -414,8 +414,13 @@ class LocusAssignmentPolicy(AssignmentPolicy):
             local = self.locality().authorize_donor_interval(ds, q, interval[0], interval[1], target, role)
         if isinstance(proof, ReadsSpliceProof) and proof.probe_id != candidate.get('candidate_id'):
             proof = None
-        if proof is None and not preliminary and role == 'addition' and self.reads_assay:
+        if (proof is None and not preliminary and role == 'addition' and self.reads_assay
+                and local.status == 'needs_proof' and local.reason == 'same_axis_overlap_without_proof'):
             proof = reads_splice_proof(self.reads_assay, probe_id=candidate.get('candidate_id'), target_chr=target)
+        if (isinstance(proof, ReadsSpliceProof) and not preliminary and self.locus
+                and screen_proof_free_addition(Decision('allowed', 1, 'reads_splice_proof'),
+                                               self.locus, candidate, role).status != 'allowed'):
+            proof = None
         decision = assess_donor_v2(profile, local, target_chr=target, role=role, anchor_proof=proof)
         if not preliminary and self.locus and decision.reason in PROOF_REASONS_V2:
             proof = self.locus.prove(candidate, role, self.paths)

@@ -1866,13 +1866,13 @@ def _replay_anchor_proof(locus, candidate, role, working, bound, require, *, his
 
 
 def _replay_donor_decision(row, profile, local, proof, locus, require, *, historical=False):
-    from ..donor_assignment_policy import assess_donor, assess_donor_v2, screen_proof_free_addition
+    from ..donor_assignment_policy import ReadsSpliceProof, assess_donor, assess_donor_v2, screen_proof_free_addition
 
     recorded = row['assignment_decision']
     role, chrom = recorded['role'], row['chr']
     decision = (assess_donor_v2(profile, local, target_chr=chrom, role=role, anchor_proof=proof)
                 if local is not None else assess_donor(profile, target_chr=chrom, role=role, anchor_proof=proof))
-    if not historical and proof is None:
+    if not historical and (proof is None or isinstance(proof, ReadsSpliceProof)):
         decision = screen_proof_free_addition(decision, locus, row, role)
     require(decision.status == recorded['status'] and decision.tier == recorded['tier']
             and decision.reason == recorded['reason'], 'invalid recorded donor policy decision')

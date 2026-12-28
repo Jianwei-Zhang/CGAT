@@ -81,8 +81,8 @@ try:
     from lgz_core.stage_alignment import MAX_REF_CONSISTENCY_BP, UNKNOWN_REF_DISTANCE
     from lgz_core.lgz_reads_assist import (
         WINDOW as READS_ASSAY_WINDOW,
-        discover_workspace_reads,
         has_raw_reads,
+        reads_sources_fingerprint,
         run_lgz_reads_assay,
     )
     from lgz_core.contract.step1_ledger import current_decision_policy
@@ -111,8 +111,8 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
     from .lgz_core.stage_alignment import MAX_REF_CONSISTENCY_BP, UNKNOWN_REF_DISTANCE
     from .lgz_core.lgz_reads_assist import (
         WINDOW as READS_ASSAY_WINDOW,
-        discover_workspace_reads,
         has_raw_reads,
+        reads_sources_fingerprint,
         run_lgz_reads_assay,
     )
     from .lgz_core.contract.step1_ledger import current_decision_policy
@@ -2301,44 +2301,24 @@ def common_evidence_row(
     }
 
 
-def _step3_reads_sources(server_dir: Path) -> list[dict[str, object]]:
-    rows = []
-    for lib in discover_workspace_reads(server_dir):
-        p = lib["path"]
-        try:
-            st = p.stat()
-            rows.append({"name": p.name, "preset": lib["preset"], "size": st.st_size, "mtime_ns": st.st_mtime_ns})
-        except OSError:
-            continue
-    return rows
-
-
 def _auto_step3_reads_assay(
     server_dir: Path,
     temporary: Path,
     terminal_rows: list[dict[str, object]],
     aligned_items: list[tuple],
     input_records: dict[str, str],
-    minimap: str,
+    minimap: dict[str, str] | str,
     threads: int,
 ) -> dict | None:
     if not has_raw_reads(server_dir):
         return None
-    gap_flanks = []
-    seen_flanks = set()
-    for row in terminal_rows:
-        if row.get("initial_telomere_present"):
-            continue
-        oid = str(row["object_id"])
-        if oid in seen_flanks:
-            continue
-        seen_flanks.add(oid)
-        seq = input_records[str(row["chr"])]
-        side = "R" if row["terminal"] == "5prime" else "L"
-        chunk = seq[:READS_ASSAY_WINDOW] if side == "R" else seq[-READS_ASSAY_WINDOW:]
-        gap_flanks.append({"object_id": oid, "terminal": True, side: chunk})
     terminal_probes = []
     seen_probes = set()
+    needed_flanks = {
+        str(row["object_id"])
+        for row in terminal_rows
+        if row["initial_status"] != "present" and row.get("internal_telomere") is not None
+    }
     for candidate, _cache_dir, _cache_hit, paf_rows, _candidate_key in aligned_items:
         left = candidate["terminal"] == "5prime"
         chrom = str(candidate["chr"])
@@ -2351,11 +2331,18 @@ def _auto_step3_reads_assay(
             displaced = start if left else chrom_len - end
             if not (100 < displaced <= MAX_TERMINAL_DISPLACEMENT):
                 continue
+            qa, qb = int(row["query_start0"]), int(row["query_end0"])
+            used = query[:qa] if left else query[qb:]
+            if len(used) <= displaced:
+                continue
+            tip_q2 = q2_seq[:displaced][::-1] if left else q2_seq[-displaced:]
+            tip_used = used[-2 * displaced:][::-1] if left else used[:2 * displaced]
+            if homologous(tip_q2, tip_used):
+                continue
             probe_id = f'{candidate["candidate_id"]}:{row["line_number"]}' if len(valid) > 1 else str(candidate["candidate_id"])
             if probe_id in seen_probes:
                 continue
             seen_probes.add(probe_id)
-            qa, qb = int(row["query_start0"]), int(row["query_end0"])
             if left:
                 ext_part = query[max(0, qa - READS_ASSAY_WINDOW):qa]
                 ret_part = q2_seq[start:min(chrom_len, start + READS_ASSAY_WINDOW)]
@@ -2368,17 +2355,43 @@ def _auto_step3_reads_assay(
                 seam = len(ret_part)
             if seam < 1500 or len(spliced) - seam < 1500:
                 continue
+            oid = str(candidate["object_id"])
+            needed_flanks.add(oid)
             terminal_probes.append({
                 "probe_id": probe_id,
                 "sequence": spliced,
                 "seam": seam,
-                "object_id": str(candidate["object_id"]),
+                "object_id": oid,
                 "side": "R" if left else "L",
             })
+    gap_flanks = []
+    seen_flanks = set()
+    panel_bp = 0
+    max_budget_bp = 4_800_000
+    for row in terminal_rows:
+        if row["initial_status"] == "present":
+            continue
+        oid = str(row["object_id"])
+        if oid not in needed_flanks or oid in seen_flanks:
+            continue
+        seq = input_records[str(row["chr"])]
+        side = "R" if row["terminal"] == "5prime" else "L"
+        chunk = seq[:READS_ASSAY_WINDOW] if side == "R" else seq[-READS_ASSAY_WINDOW:]
+        if panel_bp + len(chunk) > max_budget_bp:
+            continue
+        seen_flanks.add(oid)
+        panel_bp += len(chunk)
+        gap_flanks.append({"object_id": oid, "terminal": True, side: chunk})
+    bounded_probes = []
+    for probe in terminal_probes:
+        if len(bounded_probes) >= 150 or panel_bp + len(probe["sequence"]) > max_budget_bp:
+            break
+        panel_bp += len(probe["sequence"])
+        bounded_probes.append(probe)
+    terminal_probes = bounded_probes
     if not gap_flanks and not terminal_probes:
         return None
-    if len(terminal_probes) > 150:
-        terminal_probes = terminal_probes[:150]
+    minimap_bin = minimap["resolved"] if isinstance(minimap, dict) else str(minimap)
     try:
         assay = run_lgz_reads_assay(
             server_dir,
@@ -2386,7 +2399,7 @@ def _auto_step3_reads_assay(
             terminal_probes=terminal_probes,
             threads=max(1, execution_threads(threads)),
             work_dir=temporary / "reads_assist",
-            minimap2_bin=minimap,
+            minimap2_bin=minimap_bin,
         )
     except Exception as exc:
         print(f"LGZ step3 reads_assist assay skipped ({exc})", flush=True)
@@ -2442,7 +2455,7 @@ def run_step3(
         **({'suppression_sha256':authorization.mask_sha256} if authorization.assignment_policy else {}),
         "q2_sha256": q2_sha256,
         "reads_assay_sha256": json_hash(reads_assay) if reads_assay is not None else None,
-        **({"reads_sources": _step3_reads_sources(server_dir)} if reads_assay is None and has_raw_reads(server_dir) else {}),
+        **({"reads_sources": reads_sources_fingerprint(server_dir)} if reads_assay is None and has_raw_reads(server_dir) else {}),
         "q_segments_sha256": json_hash(q2_rows),
         "tel_donor_set_id": donor_set["donor_set_id"],
         "tel_donor_sha256": donor_set["fasta_sha256"],
@@ -2660,7 +2673,7 @@ def run_step3(
                     canonical_json(active_reads_assay) + "\n", encoding="utf-8", newline=""
                 )
                 for row in terminal_rows:
-                    if not row["initial_telomere_present"]:
+                    if row["initial_status"] != "present":
                         row["internal_telomere"] = internal_telomere_tail(
                             input_records[str(row["chr"])], str(row["terminal"]), rules, str(row["object_id"]),
                             protected=protected.get(str(row["chr"]), ()), reads_assay=active_reads_assay,
