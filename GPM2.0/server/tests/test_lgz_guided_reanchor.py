@@ -109,3 +109,45 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(aln, "_refill_pair", side_effect=AssertionError("high copy reached splice")):
             self.assertFalse(f.build(assignment=policy))
         self.assertFalse(f.stats[f.obj].get("needs_flank_assay"))
+
+    def test_negative_strand_signed_overlap_disambiguation_and_replay(self):
+        f = self.f
+        a, z, b = dna(8000, 62), dna(18322, 63), dna(8000, 64)
+        lcut, rcut = len(a + z), len(a)
+        f.locus(a + z, z + b)
+        name, query = f.flanks[1]
+        start, n = rcut + 48000, int(.86 * len(query))
+        fwd_donor = a + z + b + dna(start - len(a + z + b), 65) + fixtures.change(query[:n], 0)
+        rc_donor = aln.reverse_complement(fwd_donor)
+        f.pair("ds", fwd_donor, lcut, rcut, reverse=True)
+        c_rc = len(rc_donor) - start - n
+        f.lines.append(paf(name, len(query), 0, n, "t0", len(rc_donor), c_rc, c_rc + n, n - 1, f"{n}M", "-"))
+
+        def alignments(ds, cname):
+            length = len(f.sources[ds, cname])
+            if cname == "t0":
+                return [dict(t="C", strand="-", mq=60, secondary=False, window=False, a=0, b=length,
+                             c=50000, ops=[(length, "M")])]
+            return [dict(t="C", strand="+", mq=60, secondary=False, window=False, a=0, b=length,
+                         c=50000 + (rcut if cname == "y" else 0), ops=[(length, "M")])]
+
+        policy = SimpleNamespace(axes={"C"}, paths=f.paths, locus=SimpleNamespace(alignments=alignments),
+                                 profiles={("ds", "t0"): {"targets": ["C"]}})
+        c, = f.build(assignment=policy)
+        self.assertEqual(c["orientation"], "-")
+        self.assertEqual(c["reference_distance"], 0)
+        self.assertEqual(c["overlap_bp"], 18322)
+        self.assertEqual(f.replay(c, assignment=policy), a + z + b)
+
+    def test_same_dataset_q_arms_count_agreeing_q_side_and_guide(self):
+        f = self.f
+        a, z, b = dna(4000, 72), dna(14000, 73), dna(4000, 74)
+        x = fixtures.change(z, 7000)
+        # Both adjacent Q segments belong to the same dataset 'Q'; one non-incident guide 'ds'
+        # breaks the tie 2:1 with distinct datasets ['Q', 'ds'].
+        f.locus(a + x, z + b)
+        self.assertEqual(f.paths["C"][0]["dataset_name"], f.paths["C"][2]["dataset_name"])
+        f.pair("ds", a + z + b, len(a + z), len(a))
+        c, = f.build()
+        self.assertEqual(c["guide_overlap"]["snp_votes"], [[7000, z[7000], ["Q", "ds"]]])
+        self.assertEqual(f.replay(c), a + z + b)

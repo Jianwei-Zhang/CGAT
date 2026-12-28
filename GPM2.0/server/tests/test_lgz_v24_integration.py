@@ -234,6 +234,78 @@ class TestLgzV24Integration(unittest.TestCase):
             with self.assertRaises(ContractError):
                 validate_contract(root, publication=True)
 
+    @unittest.skipUnless(shutil.which("minimap2"), "tiny synthetic alignment")
+    def test_step3_verified_long_terminal_trim_passes_publication_contract_and_blocks_tamper(self):
+        from types import SimpleNamespace
+        from server.tests.test_q0_admission import EvidenceFixture, dna
+        from server.tests.test_q0_publication import complete_workspace, run_prepare
+        from server.tests.test_lgz_reads_assist import hit
+        from server.tools.lgz_core import step1_engine as s1, step2_engine as s2, lgz_reads_assist as assist
+        from server.tools.lgz_core.contract.validator import validate_contract
+        from server.tools.lgz_core.contract.errors import ContractError
+        from server.tools import lgz_step3, lgz_evidence_package
+
+        retained = dna(22000, 201)
+        # 9,988 bp repetitive false tip on 3' end of Q2; donor shares 15 kb anchor and adds real telomere.
+        false_tip = ('C' * 4994) + ('A' * 4994)
+        telomere_ext = dna(11000, 202) + 'TTTAGGG' * 60
+        fixture = EvidenceFixture({'chr1': len(retained) + len(false_tip)})
+        fixture.reference_sequences = {'chr1': retained + false_tip}
+        bb = fixture.source('bb', retained + false_tip, dataset='backbone')
+        fixture.ref(bb, (0, len(retained) + len(false_tip)), (0, len(retained) + len(false_tip)))
+        donor = fixture.source('tel_donor', retained[-15000:] + telomere_ext, dataset='tel_ds')
+        fixture.ref(donor, (0, 15000), (len(retained) - 15000, len(retained)))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = complete_workspace(fixture, Path(tmp) / 'ws')
+            prepared = run_prepare(root)
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+            args = SimpleNamespace(server_dir=root, threads=1, repair_mode='aggressive',
+                step1_mummer_scope='full', step2_mummer_scope='full', refill_max_length=200000,
+                execution_profile='optimized', minimap2=shutil.which('minimap2'),
+                nucmer='/bin/true', delta_filter='/bin/true', show_coords='/bin/true')
+            with patch.object(s1, 'collect_mummer', return_value=([], {}, [])):
+                s1.execute_step1(args)
+            with patch.object(s2, 'collect_mummer', return_value=([], {}, [])):
+                s2.execute_step2(args)
+
+            def step3_assay(server_dir, **kwargs):
+                flank, = kwargs['gap_flanks']
+                probe, = kwargs['terminal_probes']
+                oid = flank['object_id']
+                n = len(flank['L'])
+                # Clip peak within ±20 bp slop (9,982 vs 9,988) and 3 seam-spanning reads.
+                lines = [hit(f'c{i}', f'flank:{oid}:L', n, 0, n - 9982, clip_r=500) for i in range(5)]
+                lines += [hit(f's{i}', f'terminal:{probe["probe_id"]}', len(probe['sequence']),
+                              probe['seam'] - 2000, probe['seam'] + 2000) for i in range(3)]
+                return assist.run_lgz_reads_assay(server_dir, _paf_stream=lines, **kwargs)
+
+            with patch.object(lgz_step3, 'has_raw_reads', return_value=True), \
+                    patch.object(lgz_step3, 'run_lgz_reads_assay', side_effect=step3_assay) as stream:
+                lgz_step3.execute(args)
+            self.assertEqual(stream.call_count, 1)
+            self.assertEqual(dict(s2.read_fasta(root / 'grt/q/q3.fa'))['chr1'], retained + telomere_ext)
+            sealed = 'grt/evidence/step3/reads_assay.json'
+            step3_cp = json.loads((root / 'grt/checkpoints/step3.json').read_bytes())
+            self.assertEqual(step3_cp['output_hashes'][sealed], s2.sha256_file(root / sealed))
+            lgz_evidence_package.execute(args)
+            summary = validate_contract(root, publication=True)
+            self.assertEqual(summary['q4_sha256'], s2.sha256_file(root / 'grt/q/q3.fa'))
+
+            # Tampering reads_assay.json fails publication validation.
+            orig_assay = (root / sealed).read_bytes()
+            (root / sealed).write_text('{}\n')
+            with self.assertRaises(ContractError):
+                validate_contract(root, publication=True)
+            (root / sealed).write_bytes(orig_assay)
+
+            # Tampering terminal_read_proof in evidence registry fails replay check.
+            reg = root / 'metadata/grt_evidence_registry.tsv'
+            orig_reg = reg.read_text(encoding='utf-8')
+            self.assertIn('""tip_trim_bp"":9982', orig_reg)
+            reg.write_text(orig_reg.replace('""tip_trim_bp"":9982', '""tip_trim_bp"":9988', 1), encoding='utf-8')
+            with self.assertRaisesRegex(ContractError, 'unverified terminal read proof'):
+                validate_contract(root, publication=True)
+
     def test_step2_flush_skips_and_combined_panel_reuses_round_one_evidence(self):
         from server.tests.test_lgz_overlap_anchor_v24 import AnchorTests, dna, aln, engine
 

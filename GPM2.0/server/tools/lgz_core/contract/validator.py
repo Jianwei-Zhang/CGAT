@@ -1652,7 +1652,7 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
             reference = not legacy and assignment is not None and chrom in assignment.axes
             consensus, guides, trim_proof = {}, {}, {}
             stats = dict(dense_array=enhanced and dense_array(*axes))
-            if enhanced and not params['flush_required']:
+            if enhanced and not params['flush_required'] and (k or max(left['trim'], right['trim']) > 100):
                 # Rebuild all voters from this same sealed PAF, including
                 # competitors which did not themselves make the final cut.
                 arms = []
@@ -1802,12 +1802,12 @@ def _validate_v4_terminals(payload, events, evidence, members, donors, records, 
         trial = trials[0]
         rows = tel.parse_candidate_paf(artifact('step3', mapping['raw_artifact_relpath']), c, name+'__q2',
                                        len(target), offset, len(original))
-        if isinstance(params.get('terminal_read_proof'), dict) and params['terminal_read_proof'].get('probe_id'):
-            c['probe_id'] = params['terminal_read_proof']['probe_id']
         tel.validate_candidate_alignment(c, [r for r in rows if r['line_number'] == trial['minimap_line']],
                                          member_map[hit['ref_record']], lengths[hit['ref_record']], len(original),
                                          q2_sequence=original, rules=rules, reads_assay=step3_reads_assay)
         require(c['outcome'] == 'candidate', 'unsafe terminal splice: '+c['reason'])
+        require(params.get('terminal_read_proof') == c.get('terminal_read_proof'),
+                'unverified terminal read proof')
         for record, prefix, axis in ((screen, 'extract_', 'mummer_'), (mapping, 'used_', '')):
             require(all(record[k] == c[k] for k in ('source_dataset', 'source_contig', 'orientation')) and
                     all(int(record[k]) == c[prefix+k] for k in ('source_start', 'source_end')) and

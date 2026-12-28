@@ -207,7 +207,9 @@ def _panel(flanks, splices, terminals):
                 continue
             seq = (raw[-win:] if side == 'L' else raw[:win]).upper()
             t = _Target(seq, side=side, max_trim=trim_limit)
-            if _blocked(row) or repetitive(seq) or len(seq) <= ANCHOR + 100:
+            inner_len = max(ANCHOR, len(seq) - trim_limit)
+            inner = seq[:inner_len] if side == 'L' else seq[-inner_len:]
+            if _blocked(row) or len(seq) <= ANCHOR + 100 or (repetitive(seq) and repetitive(inner)):
                 t.reason = 'repetitive_or_short_flank'
             add(f'flank:{oid}:{side}', t)
 

@@ -154,6 +154,33 @@ class ReadsTests(unittest.TestCase):
                 hit(f'q{i}', 'flank:t:L', length=10000, start=0, end=4000, clip_r=500) for i in range(5)])
         self.assertEqual(out_gap['flank_trims']['t']['L'], 0)
 
+    def test_long_repetitive_terminal_tip_is_not_disabled_before_alignment(self):
+        # A 9,988 bp repetitive/telomeric false tip on a 12,988 bp terminal flank leaves
+        # a 3,000 bp unique retained shoulder; _panel must not kill it as repetitive_or_short_flank.
+        rep_tip = ('TTTAGGG' * 1427)[:9988]
+        shoulder = dna(3000, 61)
+        for side, seq, start, end, clip_kw in (
+            ('L', shoulder + rep_tip, 0, 3000, dict(clip_r=500)),
+            ('R', rep_tip + shoulder, 9988, 12988, dict(clip_l=500)),
+        ):
+            lines = [hit(f'q{i}', f'flank:t:{side}', length=len(seq), start=start, end=end, **clip_kw)
+                     for i in range(5)]
+            out = assay.run_lgz_reads_assay(
+                Path('.'), gap_flanks=[dict(object_id='t', terminal=True, **{side: seq})], _paf_stream=lines)
+            self.assertEqual(out['flank_trims']['t'][side], 9988)
+            self.assertEqual(out['flank_trims']['t']['evidence'][side]['reason'], 'supported')
+        # A repetitive shoulder directly behind the cut is still rejected, as is a pure-repeat flank.
+        bad_shoulder = dna(1500, 62) + 'G' * 1500 + rep_tip
+        out_bad = assay.run_lgz_reads_assay(
+            Path('.'), gap_flanks=[dict(object_id='t', terminal=True, L=bad_shoulder)],
+            _paf_stream=[hit(f'q{i}', 'flank:t:L', length=len(bad_shoulder), start=0, end=3000, clip_r=500)
+                         for i in range(5)])
+        self.assertEqual(out_bad['flank_trims']['t']['L'], 0)
+        self.assertEqual(out_bad['flank_trims']['t']['evidence']['L']['reason'], 'repetitive_flank')
+        out_pure = assay.run_lgz_reads_assay(
+            Path('.'), gap_flanks=[dict(object_id='t', terminal=True, L='ACGT' * 3247)], _paf_stream=[])
+        self.assertEqual(out_pure['flank_trims']['t']['evidence']['L']['reason'], 'repetitive_or_short_flank')
+
 
 class StreamTests(unittest.TestCase):
     def setUp(self):
