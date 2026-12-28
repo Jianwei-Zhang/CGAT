@@ -24,7 +24,7 @@ def _projection_ops(row, lo, hi):
     return ops
 
 
-def _placement(locus, chrom, seg, seq):
+def _placement(locus, chrom, seg, seq, percent):
     ds, name = seg['dataset_name'], seg['contig_name']
     rows = locus.alignments(ds, name)
     limit = locus.secondary_limit(ds)
@@ -49,7 +49,7 @@ def _placement(locus, chrom, seg, seq):
         target = ref[chrom][start:stop]
         gaps = [size for size, op in ops if op in 'ID']
         m, cols = matches(seq, target, ops), sum(size for size, _ in ops)
-        if (max(gaps, default=0) > 10 or sum(gaps) > 30 or set(target)-set('ACGT') or 100*m < 99*cols):
+        if (max(gaps, default=0) > 10 or sum(gaps) > 30 or set(target)-set('ACGT') or 100*m < percent*cols):
             continue
         for other in rows:
             if 10*(min(hi, other['b'])-max(lo, other['a'])) < 9*n:
@@ -208,10 +208,14 @@ def witnesses(locus, c, path, terminal):
             return None
         seqs = [source_bases(seg, locus.sources, 0, seg['length']) for seg in segments]
         q, target = (s[::-1] if reverse else s for s in seqs)
-        if not clean_window(q, target, ops) or any(repetitive(s) for s in seqs):
+        # Only a replayed refill has the additional paired-CIGAR seam gate.
+        # Two disjoint, globally unique reference words per side are still
+        # mandatory, as are unsaturated independent placements of both copies.
+        percent = 98 if swap else 99
+        if not clean_window(q, target, ops, percent=percent) or any(repetitive(s) for s in seqs):
             return None
         locus._load_reference()
-        placements = [_placement(locus, c['chr'], seg, s) for seg,s in zip(segments, seqs)]
+        placements = [_placement(locus, c['chr'], seg, s, percent) for seg,s in zip(segments, seqs)]
         if not all(placements) or any(abs(a-b)>1000 for a,b in zip(*(p['projected'] for p,_ in placements))):
             return None
         seeds = _words(locus, c['chr'], placements, seqs, ops[::-1] if reverse else ops)

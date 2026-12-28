@@ -621,18 +621,13 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
             dup = dna(12_000, 4111)
             junk_l = dna(50, 4114)
             junk_r = dna(50, 4115)
-            # After Type-5 correction trims junk_r (50) + dup (12,000) + CORRECTION_MARGIN (100) = 12,150 bp
-            # off the left of `mid`, EXACTLY 28 bp of `mid_tail` remain stranded between gap1' and gap2!
+            # The nonflush guide cannot authorize a deletion. Check the whole
+            # original middle component, including its unique 28-bp tip.
             mid_tail = dna(128, 4102)
             body_b = dna(40_000, 4103)
             bridge_insert = dna(500, 4104)
             # Q0 mounts 4 primary contigs:
             #   head, seqA=(body_a + dup + junk_l), mid=(junk_r + dup + mid_tail), seqB=(body_b)
-            # Step1 patches gap0 (head -> seqA) with patch0 -> partial_success_no_fixer, leaving gap1 & gap2 in Q1.
-            # In Step2, guide_trim=(body_a[-20kb:] + dup) detects Type-5 overlap across gap1 (with non-exact
-            # junk_l/junk_r ends), trimming 12,150 bp off the left of `mid` and leaving the 28 bp Q0-protected
-            # stub stranded between normalized gap1' and untouched gap2!
-            # Neither length-only filter nor micro-pruning may authorize that loss.
             ref_seq = (
                 head
                 + patch0_insert
@@ -681,8 +676,10 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
                 if e["action"] == "filter_component" and e["reason"] == "pruned_isolated_micro_fragment"
             ]
             self.assertEqual(prune_events, [])
+            skipped = json.loads((root / 'grt/evidence/step2/refill/round2/status.json').read_bytes())
+            self.assertEqual(skipped['reason'], 'unchanged_after_round1')
             q2_records = dict(read_fasta(root / "grt/q/q2.fa"))
-            self.assertIn("N" * 100 + mid_tail[-28:] + "N" * 100, q2_records["chr1"])
+            self.assertIn("N" * 100 + junk_r + dup + mid_tail + "N" * 100, q2_records["chr1"])
             self.assertEqual(len(gap_objects("chr1", "q2", q2_records["chr1"])), 2)
 
             # Verify Step2 checkpoint fingerprint contains isolated_micro_fragment_prune policy!
@@ -739,7 +736,7 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
             self._run_tool(root, "lgz_evidence_package.py")
 
             q2_records = dict(read_fasta(root / "grt/q/q2.fa"))
-            self.assertIn("N" * 100 + mid_tail[-28:] + "N" * 100, q2_records["chr1"])
+            self.assertIn("N" * 100 + junk_r + dup + mid_tail + "N" * 100, q2_records["chr1"])
             self.assertEqual(len(gap_objects("chr1", "q2", q2_records["chr1"])), 2)
             validate_contract(root, publication=True)
 
@@ -909,7 +906,7 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
             fixture = EvidenceFixture({"chr1": len(ref_seq)})
             fixture.reference_sequences = {"chr1": ref_seq}
             s_head = fixture.source("head", head, dataset="backbone")
-            left = fixture.source("left", pad_l + before + ov, dataset="backbone")
+            left = fixture.source("left", pad_l + before + ov + dna(50, 6107), dataset="backbone")
             right = fixture.source("right", ov + after + pad_r, dataset="backbone")
             off = 0
             fixture.ref(s_head, (0, len(head)), (off, off + len(head)))
@@ -917,8 +914,8 @@ class RealPipelineMicroPruneAndScreenParityTests(unittest.TestCase):
             fixture.ref(left, (0, len(pad_l) + len(before)), (off, off + len(pad_l) + len(before)))
             off += len(pad_l) + len(before) + len(ov)
             fixture.ref(right, (len(ov), len(ov) + len(after) + len(pad_r)), (off, off + len(after) + len(pad_r)))
-            # Step1 closes gap0 (head -> left) with patch0, so Step1 uses partial_success_no_fixer and
-            # leaves the overlap gap between left & right for Step2 to fix with guide_bridge!
+            # The unaligned 50-bp tip prevents the per-gap Step1 fixer from
+            # consuming this join. Both Step2 screens must still report evidence.
             fixture.source("patch0", head[-25_000:] + patch0_ins + (pad_l + before)[:25_000], dataset="guide")
             fixture.source("guide_bridge", before + ov + after, dataset="guide")
             root = complete_workspace(fixture, root)

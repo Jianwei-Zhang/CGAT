@@ -1558,19 +1558,21 @@ def validate_reference_locality(root, cps, prepare, lengths, refs, frozen, artif
     return locality
 
 
-def _validate_v3_refills(payload, events, evidence, members, donors, sources, artifact, require, *, publication=False):
+def _validate_v3_refills(payload, events, evidence, members, donors, sources, artifact, require, *,
+                         publication=False, assignment=None):
     """Replay emitting pairs on the sealed working axis, once per chromosome/round."""
     from ..common import sha256_ascii, reverse_complement
     from ..stage_io import path_sequence, slice_path
     from ..stage_alignment import (REFILL_ADMISSION, REFILL_RANKING, build_flanks, iter_paf,
-                                   refill_flank_rejection, _competition, _refill_pair,
+                                   refill_flank_rejection, _competition, _refill_pair, refill_consistency,
                                    member_source_interval, compose_orientation)
     policy = payload.get('refill_parameters', {})
     if policy.get('admission', {}).get('policy') != 'paired_cigar_v3':
         return
     require(policy['admission'] == REFILL_ADMISSION and policy['ranking'] == REFILL_RANKING,
             'invalid paired CIGAR v3 recipe')
-    historical = not publication and previous_decision_policy('step2', payload)
+    legacy = not publication and previous_decision_policy('step2', payload)
+    historical = legacy and payload['correction_parameters']['source_structural_support']['decision_policy'] != 'repair_decisions_v22'
     from .fast import emitting_refills, refill_projection_path, check_refill_removal
     from ..source_intervals import retained_context, context_conflict, overlaps
     groups = defaultdict(list)
@@ -1626,23 +1628,30 @@ def _validate_v3_refills(payload, events, evidence, members, donors, sources, ar
                         and hit['object_id'] == event['corrected_object_id'] and
                         not refill_flank_rejection(hit, queries[hit['query']], donor, strict=params['flush_required']),
                         'invalid refill cut transcript')
-                _competition([hit], observations[hit['query']], dataset_by_target)
+                _competition([hit], observations[hit['query']], dataset_by_target, legacy=legacy)
             lower, upper = (left,right) if left['strand'] == '+' else (right,left)
             span = upper['tstart'] - lower['tend']
             start, stop = sorted([lower['tend'], upper['tstart']])
             k = max(0,-span)
+            spans = [k, k]
+            reference = not legacy and assignment is not None and chrom in assignment.axes
             require(span and -50000 <= span <= policy['max_fill_length'] and k == params['overlap_bp'] and
                     not (k and params['flush_required']) and
-                    not _refill_pair(left,right,gap,queries,donor,start,stop,k,work,historical=historical),
+                    not _refill_pair(left,right,gap,queries,donor,start,stop,k,work,historical=historical, legacy=legacy,
+                                     reference=reference, spans=spans),
                     'unsafe refill splice')
             member = members[ds,target]
+            if not legacy:
+                require(refill_consistency(left, right, gap, member, start, stop, spans,
+                                           assignment if reference else None, path, policy['max_fill_length']) is not None,
+                        'ambiguous refill reference locus')
             src = event['source']
             require((src['dataset'],src['contig'],src['orientation']) ==
                     (member['dataset_name'],member['contig_name'],compose_orientation(member['orientation'],left['strand']))
                     and (src['start'],src['end']) == member_source_interval(member,start+1,stop),
                     'refill donor slice differs from alignment')
             edit = event['edit']
-            l,r = left['trim']+k,right['trim']+k
+            l,r = left['trim']+spans[0],right['trim']+spans[1]
             a,b = gap['start0']-l,gap['end0']+r
             seq = donor[start:stop]
             if left['strand'] == '-':
@@ -1758,7 +1767,9 @@ def _validate_v4_terminals(payload, events, evidence, members, donors, records, 
                     'terminal evidence differs from replay')
         cut = c['q2_cut_after']
         require(all(trial[k] == c[k] for k in ('q2_cut_after','used_source_start','used_source_end')) and
-                params['max_terminal_displacement'] == tel.MAX_TERMINAL_DISPLACEMENT and
+                params['max_terminal_displacement'] == payload.get('parameters', {}).get('max_terminal_displacement', 500) and
+                params['max_terminal_displacement'] in (500, tel.MAX_TERMINAL_DISPLACEMENT) and
+                c['q2_displaced_bp'] <= params['max_terminal_displacement'] and
                 params['q2_displaced_bp'] == c['q2_displaced_bp'] and params['q2_cut_after'] == cut and
                 edit['q2_cut_after'] == cut and edit['alignment_target_start'] == c['target_start'] and
                 edit['alignment_target_end'] == c['target_end'] and
@@ -1868,8 +1879,9 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
         return p
 
     members = {(m['donor_set_id'],m['fasta_record_name']):m for m in tables['metadata/grt_donor_members.tsv']}
-    _validate_v3_refills(cps['step2']['fingerprint_payload'], events, evidence, members, donors, sources, artifact, require,
-                         publication=publication)
+    def replay_refills(assignment=None):
+        _validate_v3_refills(cps['step2']['fingerprint_payload'], events, evidence, members, donors, sources,
+                             artifact, require, publication=publication, assignment=assignment)
     def replay_terminals(policy=None):
         _validate_v4_terminals(cps['step3']['fingerprint_payload'], events, evidence, members, donors,
                                q_records, artifact, require, frozen, policy)
@@ -1877,6 +1889,7 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
     prepare = cps["donor_freeze"].get("fingerprint_payload", {})
     binding = prepare.get("assignment_policy")
     if binding is None and not cps["step1"].get("fingerprint_payload", {}).get("assignment_policy"):
+        replay_refills()
         replay_terminals()
         validate_step1_ledger(root, cps["step1"], events.values(), require_current=publication)
         require(
@@ -1909,6 +1922,8 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
     locus = LocusEvidence(root, sources, prepare["inputs"])
     locus.reference = refs
     locus.receipt_v2 = cls is LocusAssignmentPolicy
+    policy.locus = locus
+    replay_refills(policy)
     from ..stage_io import gap_objects, suppression_digest, STAGE0_BEFORE_MUMMER, stable_id
     from ..stage_replay import Stage0Cuts, boundary_after_edits, replay_round_records
 

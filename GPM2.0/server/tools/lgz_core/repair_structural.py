@@ -2131,27 +2131,6 @@ def _dovetail_batches(plans):
         yield batch
 
 
-def _has_dovetail_rival(ds, q, t, base, mapped, local, incident, placements, chrom):
-    """Observed alternate offsets, incident sources or overlapping placements."""
-    from .structural_support import paf_fields
-
-    endpoints = {(ds, q), (ds, t)}
-    if any(a not in endpoints or b not in endpoints
-           for ep in endpoints for a, b, _ in incident[chrom, ep]):
-        return True
-    offsets = set()
-    for raw in (*base, *mapped):
-        h = paf_fields(raw)
-        a, b = (h["a"], h["b"]), (h["c"], h["d"])
-        offsets.add((a, b, h["strand"]) if h["q"] == q else (b, a, h["strand"]))
-        if len(offsets) > 1:
-            return True
-    return any(key not in endpoints and h["c"] < a["d"] and b["c"] < h["d"]
-               for a in local[q] for b in local[t]
-               if a["t"] == b["t"] == chrom and a["c"] < b["c"] < a["d"] < b["d"]
-               for key, h in placements)
-
-
 def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, sources,
                    minimap, authorization, *, stage, threads=None):
     """Apply verified cuts right-to-left. Only the late adapter consults prior edits."""
@@ -2440,15 +2419,11 @@ def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, 
                     stats["saturated" if mapped else "no_mapping"] += 1
                     continue
                 proof = verify_dovetail(
-                    l, r, pair_hits=[*base, *mapped], ref_hits=local, sources=sources, reference=refs, chromosome=chrom,
+                    l, r, pair_hits=[*base, *mapped], diagnostics=stats, ref_hits=local, sources=sources, reference=refs, chromosome=chrom,
                     secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds), rival_hits=rivals[chrom],
                     incident_hits=(*incident[chrom, (ds, q)], *incident[chrom, (ds, t)]),
                 )
             if not proof:
-                # The verifier returns no reason. Count observed competing evidence
-                # on abstentions, not every unsuccessful projection as a rival veto.
-                if _has_dovetail_rival(ds, q, t, base, mapped, local, incident, rivals[chrom], chrom):
-                    stats["rival"] += 1
                 stats["unverified"] += 1
                 continue
             for seg in (l, r):

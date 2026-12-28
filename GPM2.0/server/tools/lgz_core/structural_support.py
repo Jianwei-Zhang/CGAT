@@ -16,14 +16,9 @@ from .q0_sources import Interval, SourceKey
 from .source_intervals import source_spans
 from .reference_rows import ReferenceRows
 
-try:
-    from lgz_compat import REPAIR_DECISION_VERSION
-except ModuleNotFoundError:
-    from ..lgz_compat import REPAIR_DECISION_VERSION
-
 POLICY = {
     "version": "source_structural_support_v2", "flank_bp": 100,
-    "decision_policy": REPAIR_DECISION_VERSION,
+    "decision_policy": "repair_decisions_v23",
     "crossing": "observation_only_always_search_pairs_v1",
     "structural_edit": "flush_independent_exact_junction_only_v1",
     "max_trim_to_n_bp": 0,
@@ -856,7 +851,56 @@ def competing_placement(selected, placements, sources, reference, lo, hi, outer_
     return False
 
 
-def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chromosome, secondary_limit=0, rival_hits=None, incident_hits=()):
+def _spanning_support(placements, incident, endpoints, hits, sources, reference, lo, hi):
+    """A third source corroborates this join only at the same projected copy.
+
+    Require one unbroken reference placement through BOTH independent arms,
+    and incident evidence on that very diagonal. One-sided copies, unplaced
+    hits and alternative tandem offsets remain competitors.
+    """
+    from .splice import repetitive
+    related = defaultdict(list)
+    for index, endpoint in enumerate(endpoints):
+        for owner, pair in _incident_rivals(incident, endpoint, endpoints[1-index]):
+            related[owner].append((hits[index], pair))
+    rows = defaultdict(list)
+    for owner, row in placements:
+        if owner in related and row['t'] == hits[0]['t'] and row['c'] < hi and row['d'] > lo:
+            rows[owner].append(row)
+    support = set()
+    for owner, group in rows.items():
+        if len(group) != 1:
+            continue
+        h = group[0]
+        if (h['secondary'] or h['window'] or not 30 <= h['mq'] <= 254 or
+                h['c'] > lo-2000 or h['d'] < hi+2000 or not h['ops']):
+            continue
+        aligned = False
+        for endpoint_hit, pair in related[owner]:
+            # Both paths from this source to the reference must agree.
+            bases = pair['a'], pair['b']-1
+            points = [project_edge(pair, x) for x in bases]
+            expected = [project_edge(h, x) for x in bases]
+            if (None in points or None in expected or
+                    [project_edge(endpoint_hit, x) for x in points] != expected):
+                break
+            aligned |= min(expected) <= lo and max(expected) >= hi-1
+        else:
+            if not aligned or repetitive(reference[lo-2000:hi+2000]):
+                continue
+            for start, end in ((lo-2000, lo), (lo, hi), (hi, hi+2000)):
+                matches = columns = 0
+                for _, match in _rival_columns(h, sources[owner], reference, start, end, False):
+                    matches += match
+                    columns += 1
+                if columns < end-start or 100*matches < 99*columns:
+                    break
+            else:
+                support.add(owner)
+    return support
+
+
+def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chromosome, secondary_limit=0, rival_hits=None, incident_hits=(), diagnostics=None):
     """Pair hits use absolute forward source coordinates, irrespective of input windows."""
     if left["dataset_name"] != right["dataset_name"] or left["contig_name"] == right["contig_name"]:
         return None
@@ -912,14 +956,12 @@ def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chr
             candidates.append((counts["matches"], key, nl, nr, counts, text))
     for m, key, nl, nr, counts, text in sorted(candidates, key=lambda z: (-z[0], z[1])):
         B = counts["columns"]
-        if any(k != key and 10 * x >= 9 * m and 200 * x * B >= (200 * m - B) * y for k, x, y in competitors):
+        # Both source intervals must be remote to exclude another pair hit.
+        if any(k != key and any(k[i] <= key[i+1]+200000 and key[i] <= k[i+1]+200000 for i in (0, 2))
+               and 10*x >= 9*m and 200*x*B >= (200*m-B)*y for k, x, y in competitors):
+            if diagnostics is not None:
+                diagnostics['rival'] += 1
             return None
-        for index, endpoint in enumerate(sources_lr):
-            lo, hi = key[:2] if index == 0 else key[2:4]
-            nearby = _incident_rivals(distinct, endpoint, sources_lr[1-index])
-            for qkey, hit in _rival_chains(nearby, lo, hi, sources, sources[endpoint]):
-                if hit is None or _competitive_subchain(hit, sources[qkey], sources[endpoint], lo, hi, (m, B)):
-                    return None
         proofs = []
         for seg, outer, edges in (
             (left, (ln - nl - 2000, ln - nl), (ln - nl, ln - 1)),
@@ -937,13 +979,26 @@ def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chr
         if all(
             abs(a - b) <= 1000 for a, b in zip(proofs[0]["projected"], proofs[1]["projected"])
         ):
-            selected_keys = [(seg['dataset_name'], seg['contig_name']) for seg in (left, right)]
             placements = (rival_hits if rival_hits is not None else
                           [((left['dataset_name'], name), h) for name, hits in ref_hits.items() for h in hits])
-            for key_id, hit, outer_left, proof in zip(selected_keys, (lh, rh), (True, False), proofs):
+            lo, hi = min(proofs[0]['projected']), max(proofs[0]['projected'])+1
+            support = _spanning_support(placements, distinct, sources_lr, (lh, rh), sources,
+                                        reference[chromosome], lo, hi)
+            for index, endpoint in enumerate(sources_lr):
+                lo, hi = key[:2] if index == 0 else key[2:4]
+                nearby = ((k, h) for k, h in _incident_rivals(distinct, endpoint, sources_lr[1-index])
+                          if k not in support)
+                for qkey, hit in _rival_chains(nearby, lo, hi, sources, sources[endpoint]):
+                    if hit is None or _competitive_subchain(hit, sources[qkey], sources[endpoint], lo, hi, (m, B)):
+                        if diagnostics is not None:
+                            diagnostics['rival'] += 1
+                        return None
+            for key_id, hit, outer_left, proof in zip(sources_lr, (lh, rh), (True, False), proofs):
                 lo, last = sorted(proof['projected'])
                 if competing_placement((key_id, hit), placements, sources, reference[chromosome],
-                                       lo, last + 1, outer_left, selected_keys):
+                                       lo, last + 1, outer_left, set(sources_lr) | support):
+                    if diagnostics is not None:
+                        diagnostics['rival'] += 1
                     return None
             return dict(
                 schema=DOVETAIL,
@@ -954,5 +1009,6 @@ def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chr
                 counts=counts,
                 outer_flanks=proofs,
                 competitors=competitors,
+                **({"spanning_support": sorted(support)} if support else {}),
             )
     return None

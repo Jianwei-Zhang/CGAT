@@ -162,30 +162,93 @@ def repetitive(seq):
     return False
 
 
-def continuous_overlap(left, right, replacement):
-    """All three equal-length copies must agree globally and at every seam.
+def _edit_block(a, b, prefix):
+    """Unit-cost wavefront between exact seeds. One error per aligned edit column."""
+    # Each diagonal retains the furthest reachable point. Prefer substitutions
+    # on ties, and diagonal zero for an equally good free outer endpoint.
+    front = {0: (0, b'')}
+    for _ in range(51):
+        following = {}
+        for diagonal in sorted(front, key=abs):
+            i, errors = front[diagonal]
+            j = i - diagonal
+            start = i
+            while i < len(a) and j < len(b) and a[i] == b[j]:
+                i += 1
+                j += 1
+            errors += bytes(i-start)
+            if i == len(a) and (prefix or j == len(b)):
+                return errors, j
+            for x, y in ((i+1, j+1), (i+1, j), (i, j+1)):
+                if x <= len(a) and y <= len(b) and x > following.get(x-y, (-1,))[0]:
+                    following[x-y] = x, errors + b'\x01'
+        front = following
+    return None
 
-    The splice removes exactly k positions on each axis. Charge a shifted
-    diagonal as unsupported rather than assuming an unobserved indel rescue.
-    """
-    n = len(left)
-    if not n or len(right) != n or len(replacement) != n:
+
+def _concordant_span(a, b, *, prefix=False):
+    """Align from the fixed cut, optionally discovering the far end in b."""
+    if not a or not b:
+        return 0
+    if b.startswith(a) and (prefix or len(a) == len(b)):
+        return len(a)
+    errors = bytearray()
+    i = j = 0
+    while len(a)-i > 500:
+        # Seek an unambiguous 15-mer near the current diagonal. At most
+        # 50 edits are legal per 500 columns; never jump a private tract.
+        for offset in range(200, 401, 5):
+            seed = a[i+offset:i+offset+15]
+            end = j+offset+51+15
+            pos = b.find(seed, j+offset-50, end)
+            if pos >= 0 and b.find(seed, pos+1, end) < 0:
+                break
+        else:
+            return 0
+        block = _edit_block(a[i:i+offset], b[j:pos], False)
+        if not block:
+            return 0
+        errors.extend(block[0])
+        errors.extend(bytes(15))
+        i, j = i+offset+15, pos+15
+    block = _edit_block(a[i:], b[j:j+len(a)-i+50] if prefix else b[j:], prefix)
+    if not block:
+        return 0
+    errors.extend(block[0])
+    return j + block[1] if _continuous(errors) else 0
+
+
+def _continuous(errors):
+    n = len(errors)
+    if 20 * sum(errors) > n or b'\x01' * 101 in errors:
         return False
     width = min(500, n)
-    for a, b in ((left, right), (left, replacement), (right, replacement)):
-        if a == b:
-            continue
-        errors = bytes(x != y for x, y in zip(a, b))
-        if 20 * sum(errors) > n or b'\x01' * 101 in errors:
-            return False
-        count = sum(errors[:width])
+    count = sum(errors[:width])
+    if 10 * count > width:
+        return False
+    for k in range(width, n):
+        count += errors[k] - errors[k-width]
         if 10 * count > width:
             return False
-        for i in range(width, n):
-            count += errors[i] - errors[i-width]
-            if 10 * count > width:
-                return False
     return True
+
+
+def continuous_overlap(left, right, replacement, *, legacy=False):
+    """Require global and sliding-window agreement on all three gapped axes."""
+    pairs = (left, right), (left, replacement), (right, replacement)
+    if legacy:  # Read-only replay of pre-v23 fixed diagonals.
+        return bool(left) and all(len(a) == len(b) and _continuous(bytes(x != y for x, y in zip(a, b)))
+                                  for a, b in pairs)
+    return all(_concordant_span(a, b) for a, b in pairs)
+
+
+def overlap_spans(left, right, replacement):
+    """Measure each removed copy independently, walking away from the gap."""
+    l = _concordant_span(replacement[::-1], left[::-1], prefix=True)
+    r = _concordant_span(replacement, right, prefix=True)
+    if l and r and _concordant_span(left[-l:], right[:r]):
+        return l, r
+    return None
 
 
 def extra_copy(anchor, sequence, expected=()):
