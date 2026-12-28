@@ -185,7 +185,9 @@ class ReadsAndDiagnosticsTests(unittest.TestCase):
 
     def test_reads_alternative_is_bounded_and_specific_to_splice(self):
         support = dict(supported=True, seam_span=3, tip_trim_bp=1811, reason="supported")
-        for tail in (100, 101, 2612, 5000):
+        for flush_tail in (28, 100):
+            self.assertEqual(self.displaced(flush_tail)["outcome"], "candidate")
+        for tail in (101, 2612, 5000):
             self.assertEqual(self.displaced(tail, conserved=True)["outcome"], "candidate")
             self.assertEqual(self.displaced(tail)["reason"], "terminal_displaced_tip_not_conserved")
         for peak in (1791, 1805, 1811, 1831):

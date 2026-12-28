@@ -1597,7 +1597,7 @@ def _terminal_splice(candidate, row, chromosome_length, target, rules, *, reads_
     displaced = start if left else chromosome_length - end
     if not 0 <= displaced <= MAX_VERIFIED_TERMINAL_DISPLACEMENT:
         return "terminal_overlap_too_internal"
-    proof = _terminal_read_proof(candidate, row, reads_assay, displaced) if displaced else None
+    proof = _terminal_read_proof(candidate, row, reads_assay, displaced) if displaced > 100 else None
     if displaced > MAX_TERMINAL_DISPLACEMENT and not proof:
         return "terminal_overlap_too_internal"
     query = str(candidate["extract_sequence"])
@@ -1631,7 +1631,7 @@ def _terminal_splice(candidate, row, chromosome_length, target, rules, *, reads_
         return "terminal_addition_duplicates_retained_q2"
     if not _discriminating_anchor(h, query, target, left):
         return "terminal_anchor_not_discriminating"
-    if displaced and not _tip_conserved(target, used, left, displaced):
+    if displaced > 100 and not _tip_conserved(target, used, left, displaced):
         if not proof:
             return "terminal_displaced_tip_not_conserved"
         # A clip peak for this splice cannot justify crossing a different
