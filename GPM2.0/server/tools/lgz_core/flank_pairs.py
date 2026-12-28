@@ -51,9 +51,17 @@ class DonorNonACGT:
         if target not in self.runs:
             seq = self.records[target]
             starts, ends = [], []
-            for m in _NON_ACGT_RE.finditer(seq):
-                starts.append(m.start())
-                ends.append(m.end())
+            chunks = seq.iter_chunks() if hasattr(seq, "iter_chunks") else (seq,)
+            offset = 0
+            for chunk in chunks:
+                for m in _NON_ACGT_RE.finditer(chunk):
+                    s, e = offset + m.start(), offset + m.end()
+                    if ends and ends[-1] == s:
+                        ends[-1] = e
+                    else:
+                        starts.append(s)
+                        ends.append(e)
+                offset += len(chunk)
             self.runs[target] = starts, ends
         starts, ends = self.runs[target]
         i = bisect_left(ends, start + 1)

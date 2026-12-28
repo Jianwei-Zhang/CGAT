@@ -298,10 +298,15 @@ class Recovery(unittest.TestCase):
 
     def test_donor_non_acgt_matches_regex_semantics(self):
         from server.tools.lgz_core.flank_pairs import DonorNonACGT
-        idx = DonorNonACGT({'t': 'ACGTacgtNNACGTyACGT'})
-        self.assertFalse(idx.has('t', 0, 8))
-        self.assertTrue(idx.has('t', 0, 9))
-        self.assertTrue(idx.has('t', 9, 10))
-        self.assertFalse(idx.has('t', 10, 14))
-        self.assertTrue(idx.has('t', 14, 15))
-        self.assertFalse(idx.has('t', 15, 19))
+        class ChunkedSeq:
+            def iter_chunks(self):
+                yield 'ACGTacgtN'
+                yield 'NACGTyACGT'
+        for rec in ('ACGTacgtNNACGTyACGT', ChunkedSeq()):
+            idx = DonorNonACGT({'t': rec})
+            self.assertFalse(idx.has('t', 0, 8))
+            self.assertTrue(idx.has('t', 0, 9))
+            self.assertTrue(idx.has('t', 9, 10))
+            self.assertFalse(idx.has('t', 10, 14))
+            self.assertTrue(idx.has('t', 14, 15))
+            self.assertFalse(idx.has('t', 15, 19))
