@@ -74,15 +74,46 @@ class HighCopy(unittest.TestCase):
             self.assertIn('N'*100, self.seq)
 
     def test_gates_and_surviving_origin(self):
-        self.assertEqual(len(self.collect()['candidates']), 1)
+        cands = self.collect()['candidates']
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0]['rival_tier'], 'high_copy_dense_array')
         self.assertIsNone(aln.highcopy_refill_axes([], [], {}))
+        # Medium-copy rival gaps unresolved by strict LGZ also emit provisional fallback,
+        # while non-rival hits on non-dense loci are excluded.
         self.hits[0][0]['copies'] = 1
-        self.hits[1][0]['copies'] = 1001
+        self.hits[1][0]['copies'] = 50
+        self.hits[0][0]['rival'] = False
+        self.hits[1][0]['rival'] = False
         self.assertFalse(self.collect(dense=False)['candidates'])
+        self.hits[1][0]['rival'] = True
+        med = self.collect(dense=False)['candidates']
+        self.assertEqual(len(med), 1)
+        self.assertEqual(med[0]['rival_tier'], 'medium_copy_rival')
         self.hits[1][0]['copies'] = 1002
-        self.assertTrue(self.collect(dense=False)['candidates'])
+        hi = self.collect(dense=False)['candidates']
+        self.assertEqual(len(hi), 1)
+        self.assertEqual(hi[0]['rival_tier'], 'high_copy_rival')
         self.path[1].pop('origin_object_ids')
         self.assertFalse(self.collect()['candidates'])
+
+    def test_near_cut_projection_and_wider_copy_tolerance(self):
+        # Boundary 50 bp outside the reference alignment (<=200 bp) projects cleanly,
+        # whereas 250 bp outside does not.
+        p50 = dict(projection(1150, 3250), a=50, b=1200)
+        self.refs['r'] = [p50]
+        self.assertEqual(len(self.collect()['candidates']), 1)
+        p250 = dict(projection(950, 3450), a=250, b=1200)
+        self.refs['r'] = [p250]
+        self.assertFalse(self.collect()['candidates'])
+        # Tandem copy number differing by ~40% from ref_delta (<=50%) is still captured
+        # as the closest provisional bridge.
+        self.donors['t'] = 'C'*1500 + 'A'*15000 + 'G'*1500
+        self.members['t']['source_end'] = len(self.donors['t'])
+        self.arm['length'] = len(self.donors['t'])
+        self.refs['r'] = [projection(1200, 26200)]  # ref_delta = 25000 -> 50% tol = 12500
+        self.hits[1][0]['tstart'] = 16500  # fill = 15000 (err = 10000 < 12500)
+        self.hits[1][0]['tend'] = 17500
+        self.assertEqual(len(self.collect(limit=50000)['candidates']), 1)
 
     def test_target_ownership_foreign_core_and_junction(self):
         for targets in ([], ['X'], [{'target':'X'}]):

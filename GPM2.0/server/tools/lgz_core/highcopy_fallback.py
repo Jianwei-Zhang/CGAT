@@ -29,26 +29,37 @@ ANCHOR = 500
 
 
 def _project(hits, chrom, base, strand, near=None):
-    """Actual paired bases only. Never extrapolate across a missing boundary."""
+    """Actual paired bases only (up to near_cut_bp inward). Never extrapolate."""
+    max_delta = REANCHOR_POLICY['near_cut_bp']
     points = defaultdict(set)
     for h in hits:
-        if (h['t'] == chrom and h['strand'] == strand and h['ops'] and not h['secondary']
-                and not h['window'] and 0 <= h['mq'] <= 254 and h['a'] <= base < h['b']):
-            pos = project_edge(h, base)
-            if pos is not None:
-                points[h['mq'] < 30].add(pos)
+        if (h['t'] != chrom or h['strand'] != strand or not h['ops'] or h['secondary']
+                or h['window'] or not 0 <= h['mq'] <= 254):
+            continue
+        edge = min(max(base, h['a']), h['b'] - 1)
+        delta = abs(edge - base)
+        if delta > max_delta:
+            continue
+        pos = project_edge(h, edge)
+        if pos is not None:
+            points[delta, h['mq'] < 30].add(pos)
     if points:
-        choices = points[min(points)]
+        rank = min(points)
+        choices = points[rank]
         if len(choices) == 1:
             return next(iter(choices))
-        if near is not None:
+        if near is not None and not rank[0]:
             return min(choices, key=lambda p: (abs(p-near), p))
     return None
 
 
+def _span_tolerance(delta):
+    return max(5000, int(.50 * delta))
+
+
 def _nearest(coords, pos, delta, limit, allowed):
     """At fixed left cut, clean/local inserts form a prefix of increasing spans."""
-    tol = max(5000, int(.15 * delta))
+    tol = _span_tolerance(delta)
     goal = pos + delta
     lo = bisect_left(coords, max(pos + 1, goal - tol))
     hi = bisect_right(coords, min(pos + limit, goal + tol))
@@ -79,10 +90,8 @@ def _right_index(rows, left, dense, width, distance, tolerance):
     """Filter before bisect, including projection conflicts and duplicate cuts."""
     index = {}
     for right, stop, dist in rows:
-        if not dense:
-            rivals = left['copies'] * right['copies'] - 1
-            if not (left['rival'] or right['rival']) or rivals <= REANCHOR_POLICY['max_copy_disambig_rivals']:
-                continue
+        if not dense and not (left['rival'] or right['rival']):
+            continue
         if not wide_anchor_ok(left, right, width):
             continue
         if dist is not None and distance is not None and max(dist, distance) > tolerance:
@@ -193,10 +202,17 @@ def _best_bridge(attempts, chrom, path, a, b, policy, members, donors, limit, di
                         err = abs(hi-lo-delta)
                         rank = (err, -identity, -aligned, ds, contig, start, end, orientation, lt, rt)
                         if best is None or rank < best[0]:
+                            rivals = left['copies'] * right['copies'] - 1
+                            rival_tier = (
+                                'high_copy_dense_array' if dense else
+                                'high_copy_rival' if rivals > REANCHOR_POLICY['max_copy_disambig_rivals'] else
+                                'medium_copy_rival'
+                            )
                             best = rank, target, lo, hi, strand, dict(
                                 source_dataset=ds, source_contig=contig, source_start=start, source_end=end,
                                 orientation=orientation, trim_left=lt, trim_right=rt, fill_length=hi-lo,
-                                ref_delta=delta, span_err=err, identity=identity, aligned_length=aligned)
+                                ref_delta=delta, span_err=err, identity=identity, aligned_length=aligned,
+                                dense_array=bool(dense), rivals=rivals, rival_tier=rival_tier)
     if best:
         _, target, lo, hi, strand, row = best
         fill = donors[target][lo:hi].upper()
@@ -279,7 +295,7 @@ def _verified_fill(row, sources):
     start, end = row['source_start']-1, row['source_end']
     delta = row['ref_delta']
     if (not 0 <= start < end or end-start != row['fill_length'] or delta <= 0
-            or row['span_err'] != abs(end-start-delta) or row['span_err'] > max(5000, int(.15*delta))
+            or row['span_err'] != abs(end-start-delta) or row['span_err'] > _span_tolerance(delta)
             or row['orientation'] not in ('+', '-') or row['tier'] != TIER or row['evidence_note'] != NOTE):
         raise ValueError('invalid high-copy fallback interval')
     fill = sources[row['source_dataset'], row['source_contig']][start:end].upper()

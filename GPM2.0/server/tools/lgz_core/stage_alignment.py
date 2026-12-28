@@ -788,12 +788,8 @@ def _refill_competition(hits, observed, members):
 
 def highcopy_refill_axes(lefts, rights, stats):
     """Export only the linear axes, never the Cartesian rejection matrix."""
-    if not stats.get('refill_ambiguous_rival_locus'):
+    if not stats.get('refill_ambiguous_rival_locus') or not lefts or not rights:
         return None
-    if not stats['dense_array']:
-        upper = max(len(h['offsets']) for h in lefts) * max(len(h['offsets']) for h in rights) - 1
-        if upper <= REANCHOR_POLICY['max_copy_disambig_rivals']:
-            return None
     keys = ('target', 'strand', 'trim', 'tstart', 'tend', 'identity', 'block_length',
             'qlen', 'qstart', 'qend', 'rival')
     return tuple([dict({k: h[k] for k in keys}, copies=len(h['offsets']))
