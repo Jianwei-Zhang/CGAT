@@ -5365,7 +5365,10 @@ def cached_qc_read_hashes(path: Path, reads: Sequence[Path]) -> dict[Path, str]:
     known = _assay_cache(path).get("qc_reads", {})
     result = {}
     for read in reads:
-        stamp = _read_stamp(read)
+        try:
+            stamp = _read_stamp(read)
+        except OSError:
+            continue
         item = known.get(stamp[0])
         if (isinstance(item, dict) and item.get("stamp") == stamp and isinstance(item.get("digest"), str)
                 and re.fullmatch(r"[a-f0-9]{64}", item["digest"])):

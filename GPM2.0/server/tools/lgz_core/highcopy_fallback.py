@@ -8,6 +8,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
 
 from .common import compose_orientation, iter_n_runs, reverse_complement, sha256_ascii, sha256_file
@@ -350,12 +351,14 @@ def load_sidecar(layout):
     data = path.read_bytes()
     digest = sha256(data).hexdigest()
     doc = json.loads(data)
+    q2 = hashes.get('grt/q/q2.fa', hashes.get(layout.relative('grt/q/q2.fa')))
+    q3 = step3['output_hashes'].get('grt/q/q3.fa', step3['output_hashes'].get(layout.relative('grt/q/q3.fa')))
     if (path.is_symlink() or step2['status'] != 'success' or step3['status'] != 'success'
             or hashes.get(logical, hashes.get(layout.relative(logical))) != digest
-            or doc['schema'] != SCHEMA or hashes['grt/q/q2.fa'] != doc['q2_sha256']
+            or doc['schema'] != SCHEMA or q2 != doc['q2_sha256'] or not q3
             or step3['fingerprint_payload']['q2_sha256'] != doc['q2_sha256']):
         raise ValueError('unsealed or stale high-copy fallback sidecar')
-    return doc, digest, step3['output_hashes']['grt/q/q3.fa']
+    return doc, digest, q3
 
 
 def fallback_summary(layout, batch):
@@ -450,7 +453,19 @@ def publish_fallbacks(layout, batch, inputs):
                     result['versions'][name] = version
                     del records
             atomic_write_json(Path(stage) / 'resolution.json', result)
-            Path(stage).rename(target)
+            backup = None
+            if target.exists():
+                backup = Path(tempfile.mkdtemp(prefix='.old-', dir=target.parent))
+                backup.rmdir()
+                target.rename(backup)
+            try:
+                Path(stage).rename(target)
+            except BaseException:
+                if backup is not None and backup.exists() and not target.exists():
+                    backup.rename(target)
+                raise
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
     finally:
         if hasattr(sources, 'close'):
             sources.close()

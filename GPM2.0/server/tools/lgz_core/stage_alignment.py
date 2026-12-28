@@ -958,8 +958,11 @@ def build_candidates(
                     if reason:
                         stats[reason] = stats.get(reason, 0)+1
                         overrides.append((i, reason if table.compact else evidence.suffix(right, reason)))
-                        if not (reason == 'refill_unverified_flank_loss' and rescue
-                                and 100 < max(left['trim'], right['trim']) <= 5000):
+                        trim_blocked = reason == 'refill_unverified_flank_loss' or (
+                            reason == 'refill_overlap_weak_anchor' and overlap and max(left['trim'], right['trim']) > 1000
+                            and min(left['paired'], right['paired']) >= 5000
+                            and min(left['identity'], right['identity']) >= .97)
+                        if not (trim_blocked and rescue and 100 < max(left['trim'], right['trim']) <= 5000):
                             continue
                         # Dense arrays were vetoed above, before _refill_pair.
                         stats['needs_flank_assay'] = True

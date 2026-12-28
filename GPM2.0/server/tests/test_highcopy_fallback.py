@@ -208,6 +208,9 @@ class HighCopy(unittest.TestCase):
                 batch['highcopy_fallback'] = hc.publish_fallbacks(layout, batch, {})
                 version = batch['highcopy_fallback']['versions']['lgz']
                 self.assertEqual(sha256_file(layout.path(version['fasta'])), version['sha256'])
+                # Re-running the same batch_id must cleanly replace the previous directory.
+                batch['highcopy_fallback'] = hc.publish_fallbacks(layout, batch, {})
+                self.assertEqual(batch['highcopy_fallback']['versions']['lgz']['sha256'], version['sha256'])
                 self.assertIn('N', q3.read_text())
                 self.assertEqual(hc.fallback_summary(layout, batch)[hc.ACCEPTED], 1)
                 refined = layout.path('05_final/refined.fa')

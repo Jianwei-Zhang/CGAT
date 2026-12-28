@@ -313,6 +313,40 @@ class TestLgzV24Integration(unittest.TestCase):
             score('round2', verified=False)
             self.assertEqual(stream.call_count, 2)  # negative trim results are reusable too
 
+    def test_step2_demand_rescues_overlap_trim_over_1000bp(self):
+        from server.tests.test_lgz_overlap_anchor_v24 import AnchorTests, dna, aln, engine
+
+        fixture = AnchorTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        a, shared, b, broken = dna(7000, 41), dna(500, 42), dna(7000, 43), dna(1200, 44)
+        fixture.locus(a + shared + broken, shared + b)
+        fixture.pair('ds', a + shared + b, len(a) + len(shared), len(a), trim=len(broken))
+        members = list(fixture.members.values())
+        fragments = [dict(member_id=t, fragment_id=t, fragment_start=1, fragment_end=len(seq))
+                     for t, seq in fixture.donors.items()]
+        _, gaps, mapping = aln.build_flanks('q1_corrected_round1', ['C'], fixture.work)
+        obj = gaps[0]['object_id']
+        raw = fixture.root / 'overlap_trim.paf'
+        raw.write_text('\n'.join(fixture.lines).replace(fixture.obj, obj) + '\n')
+        hits = aln.iter_paf(raw, mapping, {k: len(v) for k, v in fixture.donors.items()})
+        bundle = dict(schema=READS_SCHEMA, reads_present=False, flank_trims={}, reads_flank_trims={}, splice_support={})
+        spool = engine.RefillSpool(fixture.root, members, fragments)
+        try:
+            with patch.object(engine, 'has_raw_reads', return_value=True), \
+                    patch.object(engine, 'run_lgz_reads_assay', side_effect=lambda *a, **kw: fixture.assay(len(broken))) as stream, \
+                    patch.object(engine, '_map_refill_pass', return_value=(hits, {'C': {}})):
+                engine.run_refill_alignment(fixture.root, fixture.root, 'stage', 'sha', ['C'],
+                    fixture.work, [], {}, members, {'resolved': 'synthetic-mm2'}, 1, round_name='round1',
+                    candidate_sink=spool, reads_bundle=bundle, assay_cache={}, loaded_donor_records=fixture.donors)
+            stream.assert_called_once()
+            rows = list(spool._ranked(obj))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['overlap_bp'], len(shared))
+            self.assertEqual(bundle['reads_flank_trims'][obj]['L'], len(broken))
+        finally:
+            spool.close()
+
     def test_second_panel_contains_only_physically_changed_targets(self):
         from types import SimpleNamespace
         from lgz_core import step2_engine as s2
