@@ -117,9 +117,11 @@ def _competition(rows, observations, dataset_by_target=None, *, legacy=False):
             best = max(hits, key=lambda r: (r['block_length'], r['identity']))
             return {_offset(r) for r in hits if 100*r['block_length'] >= 85*best['block_length']
                     and r['identity'] >= best['identity'] - .02}
-        # When the best hit is flush (trim <= 100), a deeply clipped partial
-        # hit (trim > 500, e.g. nested LTR) is not a competitive cut-site rival.
-        best = max(hits, key=lambda r: (_trim(r) <= 100, r['block_length'], r['identity']))
+        # Pick the strongest hit by alignment length/identity first so a short
+        # flush fragment never outranks a long clipped anchor. When that best
+        # hit is flush (trim <= 100), deeply clipped partial hits (trim > 500,
+        # e.g. nested LTRs) are not competitive cut-site rivals.
+        best = max(hits, key=lambda r: (r['block_length'], r['identity']))
         flush_best = _trim(best) <= 100
         return {_offset(r) for r in hits
                 if 100*r['block_length'] >= 85*best['block_length']

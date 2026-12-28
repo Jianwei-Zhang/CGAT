@@ -295,13 +295,29 @@ class Recovery(unittest.TestCase):
         tandem_r = make_hit(0, 10000, 12000, 22000)
         aln._competition([flush_r], [flush_r, tandem_r], {'d0': 'DS1'})
         self.assertTrue(flush_r['rival'])
+        # Short flush fragment (1.5 kb) must NOT outrank a long clipped anchor (8.7 kb)
+        long_clipped = make_hit(1288, 10000, 2000, 10712)
+        short_flush = make_hit(0, 1500, 5000, 6500)
+        aln._competition([long_clipped], [long_clipped, short_flush], {'d0': 'DS1'})
+        self.assertFalse(long_clipped['rival'])
 
     def test_donor_non_acgt_matches_regex_semantics(self):
-        from server.tools.lgz_core.flank_pairs import DonorNonACGT
+        from server.tools.lgz_core.flank_pairs import DonorGaps, DonorNonACGT
         class ChunkedSeq:
             def iter_chunks(self):
                 yield 'ACGTacgtN'
                 yield 'NACGTyACGT'
+        class SparseSeq:
+            def __init__(self, text):
+                self.text = text
+                self.full_scans = 0
+            def __len__(self):
+                return len(self.text)
+            def __getitem__(self, item):
+                return self.text[item]
+            def iter_chunks(self):
+                self.full_scans += 1
+                yield self.text
         for rec in ('ACGTacgtNNACGTyACGT', ChunkedSeq()):
             idx = DonorNonACGT({'t': rec})
             self.assertFalse(idx.has('t', 0, 8))
@@ -310,3 +326,18 @@ class Recovery(unittest.TestCase):
             self.assertFalse(idx.has('t', 10, 14))
             self.assertTrue(idx.has('t', 14, 15))
             self.assertFalse(idx.has('t', 15, 19))
+        # Sparse queries on a large contig must avoid full-contig iter_chunks scans;
+        # hot targets automatically promote to the O(log N) interval index.
+        big = SparseSeq('A' * 5000 + 'N' * 120 + 'C' * 5000)
+        gaps_idx = DonorGaps({'t': big})
+        acgt_idx = DonorNonACGT({'t': big})
+        self.assertFalse(gaps_idx.crosses('t', 0, 500))
+        self.assertFalse(acgt_idx.has('t', 0, 500))
+        self.assertTrue(gaps_idx.crosses('t', 4950, 5200))
+        self.assertTrue(acgt_idx.has('t', 4950, 5050))
+        self.assertEqual(big.full_scans, 0)
+        # Repeated large queries trigger promotion to O(log N) index (1 scan each).
+        for _ in range(4):
+            self.assertTrue(gaps_idx.crosses('t', 2000, 6000))
+            self.assertTrue(acgt_idx.has('t', 2000, 6000))
+        self.assertEqual(big.full_scans, 2)

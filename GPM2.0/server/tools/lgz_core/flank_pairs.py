@@ -13,22 +13,29 @@ from pathlib import Path
 from tempfile import TemporaryFile
 from weakref import finalize
 
-from .common import iter_n_runs
+from .common import has_n_run, iter_n_runs
 
 _NON_ACGT_RE = re.compile(r"[^ACGTacgt]+")
+_ACGT_DELETE = str.maketrans("", "", "ACGTacgt")
 
 
 class DonorGaps:
-    """Index maximal N runs once per queried record; match N{100,} *inside* the slice."""
+    """Adaptive N{100,} slice check: slice-first for sparse targets, O(log N) index for hot targets."""
     def __init__(self, records):
         self.records = records
         self.runs = {}
+        self._queried = {}
 
     def crosses(self, target, start, end):  # zero-based half-open
         if end - start < 100:
             return False
         if target not in self.runs:
             seq = self.records[target]
+            if hasattr(seq, "__getitem__") and hasattr(seq, "__len__"):
+                queried = self._queried.get(target, 0) + (end - start)
+                self._queried[target] = queried
+                if queried < len(seq) // 2:
+                    return has_n_run(seq[start:end], 100)
             starts, ends = [], []
             for pos, stop in iter_n_runs(seq, 100):
                 starts.append(pos)
@@ -40,27 +47,34 @@ class DonorGaps:
 
 
 class DonorNonACGT:
-    """Index non-ACGT runs once per queried record; O(log N) lookup per slice."""
+    """Adaptive non-ACGT slice check: slice-first for sparse targets, O(log N) index for hot targets."""
     def __init__(self, records):
         self.records = records
         self.runs = {}
+        self._queried = {}
 
     def has(self, target, start, end):  # zero-based half-open
         if start >= end:
             return False
         if target not in self.runs:
             seq = self.records[target]
+            if hasattr(seq, "__getitem__") and hasattr(seq, "__len__"):
+                queried = self._queried.get(target, 0) + (end - start)
+                self._queried[target] = queried
+                if queried < len(seq) // 2:
+                    return bool(seq[start:end].translate(_ACGT_DELETE))
             starts, ends = [], []
             chunks = seq.iter_chunks() if hasattr(seq, "iter_chunks") else (seq,)
             offset = 0
             for chunk in chunks:
-                for m in _NON_ACGT_RE.finditer(chunk):
-                    s, e = offset + m.start(), offset + m.end()
-                    if ends and ends[-1] == s:
-                        ends[-1] = e
-                    else:
-                        starts.append(s)
-                        ends.append(e)
+                if chunk.translate(_ACGT_DELETE):
+                    for m in _NON_ACGT_RE.finditer(chunk):
+                        s, e = offset + m.start(), offset + m.end()
+                        if ends and ends[-1] == s:
+                            ends[-1] = e
+                        else:
+                            starts.append(s)
+                            ends.append(e)
                 offset += len(chunk)
             self.runs[target] = starts, ends
         starts, ends = self.runs[target]
