@@ -32,9 +32,11 @@ SCHEMA = 'lgz_reads_assay_v1'
 MIN_SPANS = 3
 ANCHOR = 1500
 WINDOW = 10_000
+TERMINAL_WINDOW = 15_000
 MAX_PANEL_BP = 5_000_000
 MAX_HITS = 2000
 MAX_TRIM = 5000
+TERMINAL_MAX_TRIM = 12_000
 
 
 def discover_workspace_reads(server_dir: Path) -> list[dict]:
@@ -157,7 +159,7 @@ def _unique(seq, shoulder):
         return False
     words = [shoulder[i:i+31] for i in range(0, len(shoulder) - 30, 100)]
     unique = sum(seq.count(w) == 1 and reverse_complement(w) not in seq for w in words)
-    return unique >= .9 * len(words)
+    return unique >= .75 * len(words)
 
 
 @dataclass
@@ -165,6 +167,7 @@ class _Target:
     seq: str
     sites: dict = field(default_factory=dict)
     side: str = ''
+    max_trim: int = MAX_TRIM
     reason: str = ''
     hits: int = 0
     clips: dict = field(default_factory=dict)
@@ -195,12 +198,15 @@ def _panel(flanks, splices, terminals):
 
     for row in flanks:
         oid = row['object_id']
+        terminal = bool(row.get('terminal', False))
+        win = TERMINAL_WINDOW if terminal else WINDOW
+        trim_limit = TERMINAL_MAX_TRIM if terminal else MAX_TRIM
         for side in ('L', 'R'):
             raw = row.get(side, '')
             if not raw:
                 continue
-            seq = (raw[-WINDOW:] if side == 'L' else raw[:WINDOW]).upper()
-            t = _Target(seq, side=side)
+            seq = (raw[-win:] if side == 'L' else raw[:win]).upper()
+            t = _Target(seq, side=side, max_trim=trim_limit)
             if _blocked(row) or repetitive(seq) or len(seq) <= ANCHOR + 100:
                 t.reason = 'repetitive_or_short_flank'
             add(f'flank:{oid}:{side}', t)
@@ -351,7 +357,7 @@ def _consume(lines, targets, *, injected=False):
             clip = h['qn'] - h['b'] if left == (h['strand'] == '+') else h['a']
             if 100 * h['m'] >= 92 * h['k']:
                 t.extents.setdefault(read, []).append((near, far))
-            if good and clip >= 100 and far - near >= ANCHOR and 100 < near <= MAX_TRIM:
+            if good and clip >= 100 and far - near >= ANCHOR and 100 < near <= t.max_trim:
                 if t.clips.setdefault(read, near) != near:
                     t.clips[read] = None
         elif good:

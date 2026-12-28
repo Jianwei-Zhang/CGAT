@@ -131,6 +131,29 @@ class ReadsTests(unittest.TestCase):
                       row('c', 500, paired=2999), row('c', 500, rival=True)):
             self.assertEqual(consensus(row('a', 500), other), {'L': 0, 'R': 0})
 
+    def test_unique_shoulder_tolerates_minor_local_repeat_and_terminal_trim_reaches_12kb(self):
+        # 12/15 (80%) unique non-repetitive 1.5 kb shoulder passes (>=75%), matching 02_ZS11 C06 R_inner.
+        base = dna(10000, 41)
+        shoulder = base[1000:2500]
+        # Duplicate 250 bp inside the window so 3/15 spaced 31-mers are non-unique (12/15 = 80%).
+        seq_80 = base[:6000] + shoulder[100:350] + base[6250:]
+        self.assertTrue(assay._unique(seq_80, shoulder))
+        # Duplicating 600 bp drops uniqueness below 75% and is rejected.
+        seq_50 = base[:6000] + shoulder[100:700] + base[6600:]
+        self.assertFalse(assay._unique(seq_50, shoulder))
+
+        # Terminal flanks support up to 15 kb window and 12 kb verified tip trim (e.g. 9,988 bp),
+        # while internal gap flanks stay capped at 10 kb window / 5 kb trim.
+        tip_seq = dna(15000, 53)
+        long_clips = [hit(f'q{i}', 'flank:t:L', length=15000, start=0, end=5012, clip_r=500) for i in range(5)]
+        out_term = assay.run_lgz_reads_assay(
+            Path('.'), gap_flanks=[dict(object_id='t', L=tip_seq, terminal=True)], _paf_stream=long_clips)
+        self.assertEqual(out_term['flank_trims']['t']['L'], 9988)
+        out_gap = assay.run_lgz_reads_assay(
+            Path('.'), gap_flanks=[dict(object_id='t', L=tip_seq, terminal=False)], _paf_stream=[
+                hit(f'q{i}', 'flank:t:L', length=10000, start=0, end=4000, clip_r=500) for i in range(5)])
+        self.assertEqual(out_gap['flank_trims']['t']['L'], 0)
+
 
 class StreamTests(unittest.TestCase):
     def setUp(self):

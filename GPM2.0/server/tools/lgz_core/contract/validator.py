@@ -1814,10 +1814,12 @@ def _validate_v4_terminals(payload, events, evidence, members, donors, records, 
                     all(int(record[k]) == c[axis+k] for k in ('target_start', 'target_end')),
                     'terminal evidence differs from replay')
         cut = c['q2_cut_after']
+        max_disp = (tel.MAX_VERIFIED_TERMINAL_DISPLACEMENT
+                    if c.get('terminal_read_proof') else params['max_terminal_displacement'])
         require(all(trial[k] == c[k] for k in ('q2_cut_after','used_source_start','used_source_end')) and
                 params['max_terminal_displacement'] == payload.get('parameters', {}).get('max_terminal_displacement', 500) and
                 params['max_terminal_displacement'] in (500, tel.MAX_TERMINAL_DISPLACEMENT) and
-                c['q2_displaced_bp'] <= params['max_terminal_displacement'] and
+                c['q2_displaced_bp'] <= max_disp and
                 params['q2_displaced_bp'] == c['q2_displaced_bp'] and params['q2_cut_after'] == cut and
                 edit['q2_cut_after'] == cut and edit['alignment_target_start'] == c['target_start'] and
                 edit['alignment_target_end'] == c['target_end'] and
