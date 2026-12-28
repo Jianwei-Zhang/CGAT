@@ -623,6 +623,7 @@ def build_overview_view_model(root, batch=None, *, mode=None, verify_content=Fal
             None,
         )
     from lgz_core.highcopy_fallback import fallback_summary
+    from lgz_core.telomere_fallback import telomere_fallback_summary
     from report_final_story import final_versions
     pickups = pickup(layout, batch, manual, verify_content)
     finals = final_versions(layout, lgz, ref, batch, pickups, mode, verify_content, recover_gap_positions)
@@ -669,6 +670,7 @@ def build_overview_view_model(root, batch=None, *, mode=None, verify_content=Fal
         **_entry_blocks(layout, lgz, mode, batch),
         lgz_summary=lgz,
         highcopy_fallback_summary=fallback_summary(layout, batch),
+        telomere_fallback_summary=telomere_fallback_summary(layout, batch),
         refinement_summary=ref,
         manual_summary=dict(batches=manual),
         final_versions=finals,
