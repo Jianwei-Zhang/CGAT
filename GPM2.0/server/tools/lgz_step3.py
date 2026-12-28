@@ -77,7 +77,7 @@ try:
     from lgz_core.stage_io import cached_or_sha256, copytree_hardlink, read_cache_output_hashes
     from lgz_core.source_intervals import SourceAuthorization, attach_authorizations
     from lgz_core.structural_support import project_edge
-    from lgz_core.splice import clean_window, consumed, homologous, inward_ops
+    from lgz_core.splice import clean_window, consumed, homologous, inward_ops, matches
     from lgz_core.stage_alignment import MAX_REF_CONSISTENCY_BP, UNKNOWN_REF_DISTANCE
     from lgz_core.lgz_reads_assist import (
         WINDOW as READS_ASSAY_WINDOW,
@@ -107,7 +107,7 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
     from .lgz_core.stage_io import cached_or_sha256, copytree_hardlink, read_cache_output_hashes
     from .lgz_core.source_intervals import SourceAuthorization, attach_authorizations
     from .lgz_core.structural_support import project_edge
-    from .lgz_core.splice import clean_window, consumed, homologous, inward_ops
+    from .lgz_core.splice import clean_window, consumed, homologous, inward_ops, matches
     from .lgz_core.stage_alignment import MAX_REF_CONSISTENCY_BP, UNKNOWN_REF_DISTANCE
     from .lgz_core.lgz_reads_assist import (
         WINDOW as READS_ASSAY_WINDOW,
@@ -136,7 +136,9 @@ TERMINAL_REFERENCE_BATCH = mummer_parameters(1)["nucmer"]["batch"]
 MAX_EXTRACT_LENGTH = 5_000_000
 OVERLAP_ANCHOR_MAX_BP = 500_000
 MAX_SCREEN_DIAGONAL = 100
-MAX_TERMINAL_DISPLACEMENT = 5000
+MAX_TERMINAL_DISPLACEMENT = 5_000
+MAX_VERIFIED_TERMINAL_DISPLACEMENT = 12_000
+TIP_TRIM_SLOP = 20
 INWARD_ANCHOR_LIMIT = 25_000
 INTERNAL_TIP_WINDOW = 15_000
 MUMMER_MIN_CLUSTER = 1_000
@@ -314,7 +316,7 @@ def terminal_motif_profile(
 
 
 def _interrupted_clusters(sequence, rules, *, from_right=False):
-    """Closest interrupted cluster per rule, with at least 75% motif bases."""
+    """Closest compact cluster per rule, with at least 75% motif bases."""
     for rule in rules:
         motif = str(rule["motif"])
         minimum = int(rule["chromosome_min_repeat"])
@@ -324,7 +326,7 @@ def _interrupted_clusters(sequence, rules, *, from_right=False):
         for i in (reversed(offsets) if from_right else offsets):
             start = positions[i]
             end = positions[i + minimum - 1] + len(motif)
-            if end - start > bases and 4 * bases >= 3 * (end - start):
+            if 4 * bases >= 3 * (end - start):
                 yield dict(rule_id=rule["rule_id"], start0=start, end0=end,
                            length=bases, repeat_count=minimum)
                 break
@@ -346,13 +348,13 @@ def terminal_signal(
                   and int(r["donor_min_repeat"]) < int(r["chromosome_min_repeat"])]
         matches = tandem_matches(window, strict, "donor_min_repeat", True)
     if not matches:
-        # Interrupted tracts: require the same number of exact motif copies
+        # Perfect or interrupted: require the same number of exact motif copies
         # within a compact cluster (>=75% motif bases). Never count scattered
         # interstitial hits across the full extract as a terminal signal.
         outer_length = min(INTERRUPTED_WINDOW, len(sequence))
         outer_offset = 0 if terminal == '5prime' else len(sequence)-outer_length
         outer = sequence[outer_offset:outer_offset+outer_length].upper()
-        matches = list(_interrupted_clusters(outer, rules))
+        matches = list(_interrupted_clusters(outer, rules, from_right=terminal == "3prime"))
         if matches:
             offset, window_length = outer_offset, outer_length
     return {
@@ -1413,8 +1415,16 @@ def _discriminating_anchor(h, query, target, left):
 
     def clean_prefix(pairs):
         ops = inward_ops(h["ops"], pairs, reverse=not left)
+        if not ops:
+            return False
         nq, nt = consumed(ops)
-        return bool(ops) and clean_window(q0[:nq], t0[:nt], ops, percent=95)
+        qseq, tseq = q0[:nq], t0[:nt]
+        if pairs == MINIMAP_MIN_OVERLAP:
+            return clean_window(qseq, tseq, ops, percent=95)
+        # Beyond the clean seam, charge tandem-copy noise against the entire
+        # walked transcript, not the seam's 30 bp cumulative gap budget.
+        return (not set(qseq + tseq) - set("ACGT")
+                and 100 * matches(qseq, tseq, ops) >= 95 * sum(n for n, _ in ops))
 
     if not clean_prefix(MINIMAP_MIN_OVERLAP):
         return False
@@ -1426,14 +1436,15 @@ def _discriminating_anchor(h, query, target, left):
         return False
     # Count overlapping occurrences on the full extract and Q2 search window,
     # not just the walked prefix. An inverted copy also disqualifies a word.
-    q = t = paired = gaps = 0
+    q = t = paired = 0
     seen = set()
     first = None
     for n, op in (h["ops"] if left else reversed(h["ops"])):
         if op in "ID":
-            gaps += n
-            if n > 10 or gaps > 30:
+            if n > 50:
                 return False
+        elif op not in "M=X":
+            return False
         else:
             size = min(n, limit - max(q, t))
             for i in range(0, size - 30, 97):
@@ -1469,6 +1480,39 @@ def _assay_entry(reads_assay, section, key):
     return entry if isinstance(entry, dict) else {}
 
 
+def _flank_trim_proof(trim, side, cut, *, slop=0):
+    evidence = trim.get("evidence")
+    proof = evidence.get(side) if isinstance(evidence, dict) else None
+    peak = trim.get(side)
+    if (type(peak) is int and peak > 0 and abs(peak - cut) <= slop and isinstance(proof, dict)
+            and proof.get("reason") == "supported" and proof.get("peak_bp", peak) == peak
+            and type(proof.get("spanning_reads")) is int and proof["spanning_reads"] == 0):
+        return proof
+    return None
+
+
+def _terminal_read_proof(candidate, row, reads_assay, displaced):
+    probe_id = row.get("probe_id", candidate.get("probe_id", candidate["candidate_id"]))
+    support = _assay_entry(reads_assay, "terminal_support", probe_id)
+    spans, trim = support.get("seam_span"), support.get("tip_trim_bp", 0)
+    spanning = support.get("spanning_reads", 0)
+    if (support.get("supported") is not True or type(spans) is not int or spans < 3
+            or type(trim) is not int or type(spanning) is not int or spanning != 0):
+        return None
+    proof = {**support, "probe_id": probe_id}
+    flank = _assay_entry(reads_assay, "flank_trims", candidate.get("object_id"))
+    if flank:
+        side = "R" if candidate["terminal"] == "5prime" else "L"
+        evidence = _flank_trim_proof(flank, side, displaced, slop=TIP_TRIM_SLOP)
+        if not evidence or trim not in (0, flank[side]):
+            return None
+        proof["flank_trim"] = evidence
+    # v1 emits a positive tip_trim_bp only for zero-spanning-read trims.
+    elif trim <= 0 or abs(trim - displaced) > TIP_TRIM_SLOP:
+        return None
+    return proof
+
+
 def internal_telomere_tail(sequence, terminal, rules, object_id, *, protected=(),
                             reads_assay: dict | None = None):
     """Describe an internal signal and the exact, independently supported tail cut.
@@ -1494,12 +1538,8 @@ def internal_telomere_tail(sequence, terminal, rules, object_id, *, protected=()
     side = "R" if left else "L"
     info = dict(rule_id=hit["rule_id"], q2_start=start+1, q2_end=stop, tail_bp=tail,
                 side=side, trim_authorized=False, reason="internal_telomere_outer_tail_unverified")
-    trim = _assay_entry(reads_assay, "flank_trims", object_id)
-    evidence = trim.get("evidence")
-    proof = evidence.get(side) if isinstance(evidence, dict) else None
-    if (type(trim.get(side)) is not int or trim[side] != tail or not isinstance(proof, dict)
-            or proof.get("reason") != "supported" or type(proof.get("spanning_reads")) is not int
-            or proof["spanning_reads"] != 0 or proof.get("peak_bp", tail) != tail):
+    proof = _flank_trim_proof(_assay_entry(reads_assay, "flank_trims", object_id), side, tail)
+    if not proof:
         return info
     a, b = (start, len(sequence)) if left else (0, stop)
     if any(lo <= a or hi > b for lo, hi in protected):  # 1-based inclusive placements
@@ -1527,11 +1567,38 @@ def trim_internal_telomere_tail(path, sequence, terminal, rules, object_id, *, p
     return slice_path(path, *info["retained_interval0"])
 
 
+def _screen_rejection(candidate, row, left, start, end, offset):
+    # Compare the same oriented donor and Q2 diagonals at the outward edge.
+    # The screen can cover much more of the interior than the extract.
+    if "screen_record_start" not in candidate or "screen_record_end" not in candidate:
+        return "terminal_screen_locus_missing"
+    q0 = int(candidate["extract_record_start"]) - 1
+    qa, qb = q0 + row["query_start0"], q0 + row["query_end0"]
+    sa, sb = int(candidate["screen_record_start"]) - 1, int(candidate["screen_record_end"])
+    ta = int(candidate.get("mummer_target_start", candidate.get("mummer_query_start", 0) + offset)) - 1
+    tb = int(candidate.get("mummer_target_end", candidate.get("mummer_query_end", 0) + offset))
+    diagonal = (qa - sa) - (start - ta) if left else (qb - sb) - (end - tb)
+    if (min(qb, sb) - max(qa, sa) < MINIMAP_MIN_OVERLAP
+            or min(end, tb) - max(start, ta) < MINIMAP_MIN_OVERLAP
+            or abs(diagonal) > MAX_SCREEN_DIAGONAL):
+        return "terminal_screen_locus_disagrees"
+    return None
+
+
+def _tip_conserved(target, used, left, displaced):
+    return displaced <= MAX_TERMINAL_DISPLACEMENT and homologous(
+        target[:displaced][::-1] if left else target[-displaced:],
+        used[-2*displaced:][::-1] if left else used[:2*displaced])
+
+
 def _terminal_splice(candidate, row, chromosome_length, target, rules, *, reads_assay: dict | None = None):
     left = candidate["terminal"] == "5prime"
     start, end = int(row["target_start"]) - 1, int(row["target_end"])
     displaced = start if left else chromosome_length - end
-    if not 0 <= displaced <= MAX_TERMINAL_DISPLACEMENT:
+    if not 0 <= displaced <= MAX_VERIFIED_TERMINAL_DISPLACEMENT:
+        return "terminal_overlap_too_internal"
+    proof = _terminal_read_proof(candidate, row, reads_assay, displaced) if displaced else None
+    if displaced > MAX_TERMINAL_DISPLACEMENT and not proof:
         return "terminal_overlap_too_internal"
     query = str(candidate["extract_sequence"])
     try:
@@ -1555,20 +1622,8 @@ def _terminal_splice(candidate, row, chromosome_length, target, rules, *, reads_
         return "terminal_splice_evidence_missing"
     if query[edge] not in "ACGT" or query[edge] != target[projected]:
         return "terminal_boundary_mismatch"
-    # Compare the same oriented donor and Q2 diagonals at the outward edge.
-    # The screen can cover much more of the interior than the extract.
-    q0 = int(candidate["extract_record_start"]) - 1
-    qa, qb = q0 + h["a"], q0 + h["b"]
-    if "screen_record_start" not in candidate or "screen_record_end" not in candidate:
-        return "terminal_screen_locus_missing"
-    sa, sb = int(candidate["screen_record_start"]) - 1, int(candidate["screen_record_end"])
-    ta = int(candidate.get("mummer_target_start", candidate.get("mummer_query_start", 0) + offset)) - 1
-    tb = int(candidate.get("mummer_target_end", candidate.get("mummer_query_end", 0) + offset))
-    diagonal = (qa - sa) - (start - ta) if left else (qb - sb) - (end - tb)
-    if (min(qb, sb) - max(qa, sa) < MINIMAP_MIN_OVERLAP
-            or min(end, tb) - max(start, ta) < MINIMAP_MIN_OVERLAP
-            or abs(diagonal) > MAX_SCREEN_DIAGONAL):
-        return "terminal_screen_locus_disagrees"
+    if reason := _screen_rejection(candidate, row, left, start, end, offset):
+        return reason
     used = query[:h["a"]] if left else query[h["b"]:]
     if len(used) <= displaced:
         return "validated_overlap_does_not_extend_terminal"
@@ -1576,23 +1631,14 @@ def _terminal_splice(candidate, row, chromosome_length, target, rules, *, reads_
         return "terminal_addition_duplicates_retained_q2"
     if not _discriminating_anchor(h, query, target, left):
         return "terminal_anchor_not_discriminating"
-    if displaced > 100 and not homologous(target[:displaced][::-1] if left else target[-displaced:],
-                                          used[-2*displaced:][::-1] if left else used[:2*displaced]):
-        probe_id = row.get("probe_id", candidate.get("probe_id", candidate["candidate_id"]))
-        support = _assay_entry(reads_assay, "terminal_support", probe_id)
-        spans, trim = support.get("seam_span"), support.get("tip_trim_bp")
-        seam = support.get("supported") is True and type(spans) is int and spans >= 3
-        if not seam and not (type(trim) is int and trim == displaced):
+    if displaced and not _tip_conserved(target, used, left, displaced):
+        if not proof:
             return "terminal_displaced_tip_not_conserved"
-        proof = {**support, "probe_id": probe_id}
-        # Seam support is not permission to discard an unknown non-repeat
-        # tail in front of an existing Q2 tract.
-        internal = internal_telomere_tail(target, candidate["terminal"], rules, candidate.get("object_id"),
-                                           reads_assay=reads_assay)
-        if internal:
-            if not internal["trim_authorized"] or displaced != internal["tail_bp"]:
-                return "internal_telomere_outer_tail_unverified"
-            proof["flank_trim"] = internal["proof"]
+        # A clip peak for this splice cannot justify crossing a different
+        # internal telomere boundary. Standalone Q2 trims remain exact.
+        internal = internal_telomere_tail(target, candidate["terminal"], rules, candidate.get("object_id"))
+        if internal and abs(displaced - internal["tail_bp"]) > TIP_TRIM_SLOP:
+            return "internal_telomere_outer_tail_unverified"
         candidate["terminal_read_proof"] = proof
     tip = candidate_terminal_signal(used, candidate["terminal"], rules)
     if not tip["present"]:
@@ -2313,8 +2359,11 @@ def _auto_step3_reads_assay(
     if not aligned_items or not has_raw_reads(server_dir):
         return None
     terminal_probes = []
+    flank_windows = {}
     seen_probes = set()
     for candidate, _cache_dir, _cache_hit, paf_rows, _candidate_key in aligned_items:
+        if candidate.get("outcome", "candidate") != "candidate":
+            continue
         left = candidate["terminal"] == "5prime"
         chrom = str(candidate["chr"])
         q2_seq = input_records[chrom]
@@ -2324,15 +2373,14 @@ def _auto_step3_reads_assay(
         for row in valid:
             start, end = int(row["target_start"]) - 1, int(row["target_end"])
             displaced = start if left else chrom_len - end
-            if not (100 < displaced <= MAX_TERMINAL_DISPLACEMENT):
+            if not (100 < displaced <= MAX_VERIFIED_TERMINAL_DISPLACEMENT) or row.get("duplicate_line"):
+                continue
+            offset = 0 if left else max(0, chrom_len - ALIGNMENT_QUERY_WINDOW)
+            if "screen_record_start" in candidate and _screen_rejection(candidate, row, left, start, end, offset):
                 continue
             qa, qb = int(row["query_start0"]), int(row["query_end0"])
             used = query[:qa] if left else query[qb:]
-            if len(used) <= displaced:
-                continue
-            tip_q2 = q2_seq[:displaced][::-1] if left else q2_seq[-displaced:]
-            tip_used = used[-2 * displaced:][::-1] if left else used[:2 * displaced]
-            if homologous(tip_q2, tip_used):
+            if len(used) <= displaced or _tip_conserved(q2_seq, used, left, displaced):
                 continue
             probe_id = f'{candidate["candidate_id"]}:{row["line_number"]}' if len(valid) > 1 else str(candidate["candidate_id"])
             if probe_id in seen_probes:
@@ -2351,6 +2399,9 @@ def _auto_step3_reads_assay(
             if seam < 1500 or len(spliced) - seam < 1500:
                 continue
             oid = str(candidate["object_id"])
+            # Keep offsets relative to the physical tip, including for long
+            # displacements. The assay may further cap the supplied flank.
+            flank_windows[oid] = max(flank_windows.get(oid, READS_ASSAY_WINDOW), displaced + MINIMAP_MIN_OVERLAP)
             terminal_probes.append({
                 "probe_id": probe_id,
                 "sequence": spliced,
@@ -2372,7 +2423,8 @@ def _auto_step3_reads_assay(
             continue
         seq = input_records[str(tips[oid]["chr"])]
         side = probe["side"]
-        chunk = seq[:READS_ASSAY_WINDOW] if side == "R" else seq[-READS_ASSAY_WINDOW:]
+        window = flank_windows[oid]
+        chunk = seq[:window] if side == "R" else seq[-window:]
         cost = len(probe["sequence"]) + (0 if oid in flanks else len(chunk))
         if len(bounded_probes) >= 150 or panel_bp + cost > 4_800_000:
             break
@@ -2467,6 +2519,8 @@ def run_step3(
             "max_extract_length": MAX_EXTRACT_LENGTH,
             "overlap_anchor_max_bp": OVERLAP_ANCHOR_MAX_BP,
             "max_terminal_displacement": MAX_TERMINAL_DISPLACEMENT,
+            "max_verified_terminal_displacement": MAX_VERIFIED_TERMINAL_DISPLACEMENT,
+            "tip_trim_slop": TIP_TRIM_SLOP,
             "candidate_min_alignment": CANDIDATE_MIN_ALIGNMENT,
             "candidate_min_identity": CANDIDATE_MIN_IDENTITY,
             "mummer": mummer_parameters(threads),
@@ -2890,6 +2944,7 @@ def run_step3(
                         "min_overlap": MINIMAP_MIN_OVERLAP,
                         "min_mapq": MINIMAP_MIN_MAPQ,
                         "max_terminal_displacement": MAX_TERMINAL_DISPLACEMENT,
+                        "max_verified_terminal_displacement": MAX_VERIFIED_TERMINAL_DISPLACEMENT,
                         "q2_cut_after": candidate.get("q2_cut_after"),
                         "q2_displaced_bp": candidate.get("q2_displaced_bp"),
                         "splice_trials": candidate["splice_trials"],
