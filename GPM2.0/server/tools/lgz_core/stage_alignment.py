@@ -114,7 +114,7 @@ def paired_cigar(line):
     return h
 
 
-def refill_flank_rejection(row, query, donor, *, strict=False):
+def refill_flank_rejection(row, query, donor, *, strict=False, retrims=None):
     """Replay a flank in increasing donor coordinates, checking the actual cut base."""
     try:
         h = paired_cigar(row.get("raw", ""))
@@ -127,6 +127,13 @@ def refill_flank_rejection(row, query, donor, *, strict=False):
     left = row["side"] == "L"
     trim = len(query) - h["b"] if left else h["a"]
     if trim > 5000 or trim * (4 if trim <= 500 else 2) > len(query):
+        # Observe only: never mutate this rejected row or return it to strict pairing.
+        if (retrims is not None and not strict and 5000 < trim <= 50000
+                and h['k'] == row['block_length'] and 100*h['m'] >= 97*h['k']):
+            paired, m, clean = anchor_stats(h, query, donor, left == (h['strand'] == '+'))
+            if clean and paired >= 5000 and m == h['m']:
+                retrims.append(dict({k: row[k] for k in _AXIS_FIELDS}, trim=trim, paired=paired,
+                                    identity=m/h['k'], mapq=h['mq']))
         return "refill_excessive_flank_trim"
     if strict and trim:
         return "refill_nonflush_crossing_gap"
@@ -786,14 +793,28 @@ def _refill_competition(hits, observed, members):
     return _competition(hits, observed, datasets)
 
 
+_AXIS_FIELDS = ('target', 'strand', 'tstart', 'tend', 'block_length', 'qlen', 'qstart', 'qend', 'side')
+
+
 def highcopy_refill_axes(lefts, rights, stats):
     """Export only the linear axes, never the Cartesian rejection matrix."""
-    if not stats.get('refill_ambiguous_rival_locus') or not lefts or not rights:
-        return None
-    keys = ('target', 'strand', 'trim', 'tstart', 'tend', 'identity', 'block_length',
-            'qlen', 'qstart', 'qend', 'rival')
-    return tuple([dict({k: h[k] for k in keys}, copies=len(h['offsets']))
-                  for h in hits if h['trim'] <= 100] for hits in (lefts, rights))
+    def export(hits):
+        keys = _AXIS_FIELDS + ('trim', 'identity', 'rival')
+        for h in hits:
+            repeat = stats.get('refill_ambiguous_rival_locus') and h['trim'] <= 100
+            unique = (not stats.get('dense_array') and not h['rival']
+                      and h['paired'] >= 3000 and h['identity'] >= .95)
+            if not (repeat or unique):
+                continue
+            axis = dict({k: h[k] for k in keys}, copies=len(h['offsets']))
+            if unique:
+                axis.update(paired=h['paired'], mapq=h['mapq'])
+            if unique and h['trim'] <= 1000 and h['paired'] >= 5000 and h['identity'] >= .97:
+                axis['cg'] = next(v[5:] for v in h['raw'].split('\t')[12:] if v.startswith('cg:Z:'))
+            yield axis
+
+    if lefts and rights:
+        return list(export(lefts)), list(export(rights))
 
 
 def build_candidates(
@@ -826,6 +847,7 @@ def build_candidates(
         flank_trim_overrides = assay_trims(reads_assay)
     with table.open("ab") as out:
         groups = defaultdict(list) if candidate_sink is None else candidate_sink
+        retrims = defaultdict(list) if highcopy_axes is not None and flank_width > FLANK_LENGTH else None
         blocked = {g['object_id'] for g in gaps if flush_only_gap(g)}
         for row in paf_rows:
             if refill_queries is not None:
@@ -845,6 +867,7 @@ def build_candidates(
                 reason = refill_flank_rejection(
                     row, refill_queries[row["query"]], donor_records[row["target"]],
                     strict=row["object_id"] in blocked,
+                    retrims=retrims[row['object_id'], row['side']] if retrims is not None else None,
                 )
             else:
                 reason = ""
@@ -872,11 +895,20 @@ def build_candidates(
             rights = groups.get((object_id, "R"), [])
             lefts = groups.get((object_id, "L"), [])
             if refill_queries is not None:
+                # Annotate extra axes against the same full competition. Strict hits,
+                # pair evidence, admission and diagnostics still exclude them.
+                observed = (lefts, rights)
+                if retrims is not None:
+                    observed = (lefts + retrims.pop((object_id, 'L'), []), rights + retrims.pop((object_id, 'R'), []))
                 axes = [_refill_competition(hits, groups.get((object_id, side+'_all'), []), members_by_record)
-                        for side, hits in [('L', lefts), ('R', rights)]]
+                        for side, hits in zip('LR', observed)]
                 stats.update(dense_array=dense_array(*axes), paired_hits=[len(lefts), len(rights)],
                              local_rivals=[sum(h['rival'] for h in hits) for hits in (lefts, rights)])
             if not rights or not lefts:
+                if retrims is not None and refill_queries is not None:
+                    axes = highcopy_refill_axes(*observed, stats)
+                    if axes and all(axes):
+                        highcopy_axes[object_id] = axes
                 continue
             reference = assignment_policy is not None and gap['chr'] in assignment_policy.axes
             rescue = refill_queries is not None and object_id not in blocked
@@ -1068,7 +1100,7 @@ def build_candidates(
             if pair_ranges is not None:
                 pair_ranges[object_id] = (pair_start, out.tell(), table.count-count_before, single_stats)
             if highcopy_axes is not None and refill_queries is not None:
-                axes = highcopy_refill_axes(lefts, rights, stats)
+                axes = highcopy_refill_axes(*observed, stats)
                 if axes and all(axes):
                     highcopy_axes[object_id] = axes
     return candidates, table

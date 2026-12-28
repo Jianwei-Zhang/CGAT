@@ -1,5 +1,6 @@
-"""Small synthetic repeat arrays only. No aligner or native gap tool required."""
+"""Small synthetic bridges only. No aligner or native gap tool required."""
 import json
+import random
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -23,6 +24,8 @@ def hit(pos, left, **kw):
 
 
 class HighCopy(unittest.TestCase):
+    width = 10000
+
     def setUp(self):
         self.left, self.right = 'ACGT'*300, 'CATT'*300
         self.seq = self.left + 'N'*100 + self.right
@@ -41,7 +44,7 @@ class HighCopy(unittest.TestCase):
         self.path = [flank('l'), dict(segment_kind='gap', length=100, origin_object_ids=['g'], evidence_ids=[]), flank('r')]
 
     def collect(self, *, dense=True, limit=10000):
-        attempts = {'g': [(self.left[-600:], self.right[:600], dense, 10000, self.hits)]}
+        attempts = {'g': [(self.left[-600:], self.right[:600], dense, self.width, self.hits)]}
         return hc.collect_highcopy_fallbacks(attempts, {'C': self.path}, {'C': self.seq}, self.members,
                                              self.donors, self.policy, limit, '0'*64)
 
@@ -222,12 +225,14 @@ class HighCopy(unittest.TestCase):
         self.assertEqual((records['C'], log[0]['outcome']), (closed_and_other, hc.SUPERSEDED))
 
     def test_sealed_derivative_and_summary(self):
+        self.check_publication(self.collect(), self.left+'A'*2000+self.right)
+
+    def check_publication(self, doc, expected):
         with tempfile.TemporaryDirectory() as tmp:
             layout = initialize_workspace(Path(tmp)/'workspace')
             q3 = layout.path('grt/q/q3.fa')
             write_fasta(q3, [('C', self.seq)])
             sidecar = layout.path('grt/evidence/step2/'+hc.SIDECAR)
-            doc = self.collect()
             atomic_write_json(sidecar, doc)
             atomic_write_json(layout.path('grt/checkpoints/step2.json'), dict(status='success', output_hashes={
                 layout.relative('grt/evidence/step2/'+hc.SIDECAR): sha256_file(sidecar), 'grt/q/q2.fa': '0'*64}))
@@ -239,6 +244,7 @@ class HighCopy(unittest.TestCase):
                 batch['highcopy_fallback'] = hc.publish_fallbacks(layout, batch, {})
                 version = batch['highcopy_fallback']['versions']['lgz']
                 self.assertEqual(sha256_file(layout.path(version['fasta'])), version['sha256'])
+                self.assertEqual(''.join(layout.path(version['fasta']).read_text().splitlines()[1:]), expected)
                 # Re-running the same batch_id must cleanly replace the previous directory.
                 batch['highcopy_fallback'] = hc.publish_fallbacks(layout, batch, {})
                 self.assertEqual(batch['highcopy_fallback']['versions']['lgz']['sha256'], version['sha256'])
@@ -248,7 +254,8 @@ class HighCopy(unittest.TestCase):
                 write_fasta(refined, [('C', self.left+'TT'+self.right)])
                 batch = dict(batch_id='b'*32, tools={'degap': {}})
                 final = refined.with_name('final_path.json')
-                atomic_write_json(final, dict(original_gaps=[dict(gap_id='x', chromosome='C', start=1200, end=1300)],
+                original = dict(gap_id='x', chromosome='C', start=len(self.left), end=len(self.left)+100)
+                atomic_write_json(final, dict(original_gaps=[original],
                                               chromosomes=[dict(chr='C')], edits=[dict(gap_ids=['x'])]))
                 proof = dict(baseline={'assembly_sha256': sha256_file(q3)}, artifacts={
                     'assembly.fa': sha256_file(refined), 'final_path.json': sha256_file(final)})
@@ -259,3 +266,226 @@ class HighCopy(unittest.TestCase):
             self.assertEqual(hc.fallback_summary(layout, batch)['available'], 0)
             with self.assertRaisesRegex(ValueError, 'unsealed'):
                 hc.load_sidecar(layout)
+
+    def prepare_bridge(self, trim=190, *, overlap=False, reverse=False, indel=False, mapq=60):
+        """Replay small PAFs through the same strict scoring with and without observation."""
+        rng = random.Random(42)
+        def dna(n):
+            return ''.join(rng.choices('ACGT', k=n))
+
+        self.width = 25000 if trim > 5000 else 10000
+        if overlap:
+            before, z, after = dna(700), dna(8691), dna(700)
+            divergent = ''.join(('A' if c != 'A' else 'G') if i % 100 == 50 else c for i, c in enumerate(z))
+            left = before + divergent
+            self.right = z + after
+            aligned = len(left)
+            if indel:
+                left = left[:2300] + 'ACT' + left[2300:]
+        else:
+            before, z, after = dna(13000 if trim > 5000 else 6000), dna(50000 if trim > 5000 else 2000), dna(6000)
+            left, self.right = before, after
+            aligned = len(left)
+        self.left = left + 'T'*trim
+        self.seq = self.left + 'N'*100 + self.right
+        self.expected = before + z + after
+        donor = reverse_complement(self.expected) if reverse else self.expected
+        size = len(donor)
+        self.donors['t'] = donor
+        self.members['t']['source_end'] = self.arm['length'] = size
+        for segment, arm in zip(self.path[::2], (self.left, self.right)):
+            segment.update(source_end=len(arm), length=len(arm))
+        self.refs = {'l': [projection(len(self.left), 0)], 'r': [projection(len(self.right), size-len(self.right))]}
+        flanks, gaps, queries = aln.build_flanks('q1', ['C'], {'C': self.seq}, width=self.width, paths={'C': self.path})
+        lines = []
+        for i, (name, query) in enumerate(flanks):
+            n = len(query) if i else len(left)
+            lo, hi = (size-n, size) if i else (0, aligned)
+            matches = sum(x == y for x, y in zip(query[:2300]+query[2303:] if indel and not i else query,
+                                                   self.expected[lo:hi]))
+            ops = [f'{n}M'] if i or not indel else ['2300M', '3I', f'{aligned-2300}M']
+            if reverse:
+                lo, hi = size-hi, size-lo
+                ops.reverse()
+            fields = (name, len(query), 0, n, '-' if reverse else '+', 't', size, lo, hi, matches, n, mapq,
+                      'cg:Z:'+''.join(ops))
+            lines.append('\t'.join(map(str, fields)))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'fixture.paf'
+            path.write_text('\n'.join(lines)+'\n')
+            def build(sink):
+                stats = {}
+                strict, rejects = aln.build_candidates('step2', aln.iter_paf(path, queries, {'t': size}),
+                    gaps, self.members, self.donors, refill_queries=dict(flanks), working_records={'C': self.seq},
+                    flank_width=self.width, diagnostics=stats, highcopy_axes=sink)
+                return strict, list(rejects), stats
+            axes = {}
+            strict, rejects, stats = build(None)
+            self.assertEqual((strict, rejects, stats), build(axes))
+            self.assertFalse(strict)
+            if trim > 5000:
+                self.assertEqual(rejects[0]['reason'], 'refill_excessive_flank_trim')
+            self.hits = axes[gaps[0]['object_id']]
+
+    def bridges(self):
+        return self.collect(dense=False, limit=100000)['candidates']
+
+    def test_local_divergence_publication_and_missing_reference(self):
+        self.prepare_bridge()
+        doc = self.collect(dense=False)
+        row, = doc['candidates']
+        self.assertEqual((row['fallback_tier'], row['trim_left'], row['span_err']), (hc.LOCAL, 190, 0))
+        self.check_publication(doc, self.expected)
+        self.refs['r'] = [projection(6000, 6000)]
+        self.assertFalse(self.bridges())  # zero is not missing
+        self.refs['r'] = [projection(6000, 90000)]
+        self.assertFalse(self.bridges())
+        self.refs['r'] = [projection(6000, 8000), projection(6000, 8500)]
+        self.assertFalse(self.bridges())  # ambiguous is not absent either
+        self.refs['r'] = []
+        doc = self.collect(dense=False)
+        self.assertIsNone(doc['candidates'][0]['ref_delta'])
+        self.assertEqual(self.resolve(self.seq, doc, 'lgz_only')[0]['C'], self.expected)
+        self.refs['d'] = [projection(len(self.expected), 100000)]
+        self.assertFalse(self.bridges())
+        self.refs['d'] = []
+        self.hits[0][0]['mapq'] = 19
+        self.assertFalse(self.bridges())
+        self.add_support()
+        self.assertTrue(self.bridges())
+
+    def test_overlap_both_strands_exact_cigar_cuts_and_publication(self):
+        for reverse in (False, True):
+            for indel in (False, True):
+                with self.subTest(reverse=reverse, indel=indel):
+                    self.prepare_bridge(538, overlap=True, reverse=reverse, indel=indel)
+                    doc = self.collect(dense=False)
+                    row, = doc['candidates']
+                    self.assertEqual((row['fallback_tier'], row['overlap_bp'], row['trim_left'], row['trim_right']),
+                                     (hc.LOCAL, 8691, 538+8691+3*indel, 8691))
+                    self.assertEqual(self.resolve(self.seq, doc, 'lgz_only')[0]['C'], self.expected)
+                    if reverse and indel:
+                        self.check_publication(doc, self.expected)
+                    self.hits[0][0].pop('cg')
+                    self.assertEqual(bool(self.bridges()), not indel)
+                    self.seq = self.seq[:200]+'A'*500+self.seq[700:]
+                    self.assertFalse(self.bridges())
+
+    def test_wide_retrim_projection_and_locks(self):
+        self.prepare_bridge(12000, mapq=20)
+        doc = self.collect(dense=False, limit=100000)
+        row, = doc['candidates']
+        self.assertEqual((row['fallback_tier'], row['trim_left'], row['ref_delta']), (hc.RETRIM, 12000, 50000))
+        self.assertEqual(self.resolve(self.seq, doc, 'lgz_only')[0]['C'], self.expected)
+        for pos in (12900, 18000, 25100):
+            changed = self.seq[:pos]+'N'+self.seq[pos+1:]
+            self.assertEqual(self.resolve(changed, doc, 'lgz_only')[1][0]['outcome'], hc.CHANGED)
+        self.refs['d'] = [projection(len(self.expected), 5001)]
+        self.assertFalse(self.bridges())
+        self.refs['d'] = []
+        for p in ([], [projection(6000, 13000)], [projection(6000, 1000)], [projection(6000, 60000)]):
+            self.refs['r'] = p
+            self.assertFalse(self.bridges())
+        self.refs['r'] = [projection(6000, 63000)]
+        self.seq = self.seq[:18000]+'N'+self.seq[18001:]
+        self.assertFalse(self.bridges())
+
+    def add_support(self):
+        self.members['u'] = dict(self.members['t'], dataset_name='E')
+        self.donors['u'] = self.donors['t']
+        self.policy.profiles['E', 'd'] = {'targets': ['C']}
+        for side in self.hits:
+            side.append(dict(side[0], target='u'))
+
+    def test_retrim_independent_support_requires_same_cuts_and_close_span(self):
+        self.prepare_bridge(12000, mapq=0)
+        self.assertFalse(self.bridges())
+        self.add_support()
+        doc = self.collect(dense=False, limit=100000)
+        self.assertEqual(doc['candidates'][0]['support_datasets'], ['D', 'E'])
+        self.assertEqual(self.resolve(self.seq, doc, 'lgz_only')[0]['C'], self.expected)
+        doc['candidates'][0]['support_datasets'] = ['D', 'D']
+        with self.assertRaises(ValueError):
+            self.resolve(self.seq, doc, 'lgz_only')
+        self.members['u']['dataset_name'] = 'D'
+        self.assertFalse(self.bridges())
+        self.members['u']['dataset_name'] = 'E'
+        self.hits[0][1]['trim'] += 1
+        self.assertFalse(self.bridges())
+        self.hits[0][1]['trim'] -= 1
+        self.hits[1][1]['tstart'] -= 1001
+        self.assertFalse(self.bridges())
+        self.hits[1][1]['tstart'] += 1
+        self.assertTrue(self.bridges())
+
+    def test_nonrival_red_lines(self):
+        for trim in (190, 538, 12000):
+            with self.subTest(trim=trim):
+                self.prepare_bridge(trim, overlap=trim == 538)
+                self.assertTrue(self.bridges())
+                left = self.hits[0][0]
+                for field, weak in (('paired', 2999 if trim == 190 else 4999),
+                                    ('identity', .949 if trim == 190 else .969)):
+                    original, left[field] = left[field], weak
+                    self.assertFalse(self.bridges())
+                    left[field] = original
+                self.assertFalse(self.collect(dense=True, limit=100000)['candidates'])
+                self.hits[0][0]['rival'] = True
+                self.assertFalse(self.bridges())
+                self.hits[0][0]['rival'] = False
+                self.policy.profiles['D','d']['targets'] = ['X']
+                self.assertFalse(self.bridges())
+                self.policy.profiles['D','d']['targets'] = ['C']
+                mid = len(self.expected)//2
+                self.arm['junctions'] = [[mid, mid]]
+                self.assertFalse(self.bridges())
+                self.arm['junctions'] = []
+                self.arm['loci'] = [dict(kind='exclusive', chrs=['X'], cores=[[mid,mid+1]])]
+                self.assertFalse(self.bridges())
+                self.arm['loci'] = []
+                for base in 'NR':
+                    self.donors['t'] = self.expected[:mid]+base+self.expected[mid+1:]
+                    self.assertFalse(self.bridges())
+
+    def test_priority_across_passes_and_indexed_rival_tiers(self):
+        self.prepare_bridge(12000)
+        left, right = self.hits[0][0], self.hits[1][0]
+        # The medium-copy option is 10 bp off; the high-copy option is exact.
+        repeat = ([hit(25000, True, copies=2)],
+                  [hit(63000, False, copies=501), hit(62990, False, copies=500)])
+        local = ([dict(left, trim=190, tend=24800, identity=.97)], [right])
+        attempts = []
+        for dense, width, hits, expected in (
+                (True, 10000, repeat, 'high_copy_dense_array'),
+                (False, 10000, repeat, 'medium_copy_rival'),
+                (False, 25000, self.hits, hc.RETRIM),
+                (False, 25000, local, hc.LOCAL)):
+            attempts.append((self.left[-600:], self.right[:600], dense, width, hits))
+            for order in (attempts, attempts[::-1]):
+                doc = hc.collect_highcopy_fallbacks({'g': order}, {'C': self.path}, {'C': self.seq}, self.members,
+                                                    self.donors, self.policy, 100000, '0'*64)
+                self.assertEqual(doc['candidates'][0]['fallback_tier'], expected)
+
+    def test_wide_lift_rechecks_distant_bases_and_round_binding(self):
+        self.prepare_bridge(12000)
+        self.hits[0][0]['query_sha256'] = sha256_ascii(self.left)
+        original = dict(gap_id='x', chromosome='C', start=25000, end=25100)
+        lift = dict(kind='retained', baseline_start=0, baseline_end=len(self.seq), output_start=3)
+        final = dict(original_gaps=[original], chromosomes=[dict(chr='C', coordinate_lift=[lift])], edits=[])
+        doc = self.collect(dense=False, limit=100000)
+        bound = hc._lift_candidates(doc, {('q3','C'): self.seq}, final)
+        self.assertEqual(self.resolve('AAA'+self.seq, bound)[0]['C'], 'AAA'+self.expected)
+        for pos in (12900, 18000, 25100):
+            changed = self.seq[:pos]+('G' if self.seq[pos] != 'G' else 'C')+self.seq[pos+1:]
+            self.assertEqual(self.resolve('AAA'+changed, bound)[1][0]['outcome'], hc.CHANGED)
+            self.assertEqual(hc._lift_candidates(doc, {('q3','C'): changed}, final)['candidates'][0]['_lift'], hc.CHANGED)
+        self.seq = self.seq[:18000]+'A'*20+self.seq[18020:]
+        self.assertFalse(self.bridges())
+
+    def test_legacy_repeat_row_keeps_100bp_limit(self):
+        doc = self.collect()
+        row, = doc['candidates']
+        row.pop('fallback_tier')
+        self.assertEqual(self.resolve(self.seq, doc, 'lgz_only')[1][0]['outcome'], hc.ACCEPTED)
+        row['trim_left'] = 101
+        self.assertEqual(self.resolve(self.seq, doc, 'lgz_only')[1][0]['outcome'], hc.CHANGED)

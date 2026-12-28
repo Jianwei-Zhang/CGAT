@@ -706,6 +706,15 @@ def run_refill_alignment(
             gap = active[obj]
             seq = records[gap['chr']]
             a, b = gap['start0'], gap['end0']
+            # Keep the 600 bp gap identity check for every tier. A deep cut also
+            # relies on more distant query bases, which may change in round two.
+            if not stats[obj]['dense_array']:
+                for side, arm in enumerate(hits):
+                    n = arm[0]['qlen']
+                    digest = sha256_ascii(seq[b:b+n] if side else seq[a-n:a])
+                    for hit in arm:
+                        if not hit['rival']:
+                            hit['query_sha256'] = digest
             highcopy[gap['origin']['object_id']].append((
                 seq[max(0, a-600):a], seq[b:b+600], stats[obj]['dense_array'], width, hits))
         demand.update(obj for obj, info in stats.items() if info.get('needs_flank_assay'))

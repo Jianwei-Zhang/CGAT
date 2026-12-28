@@ -1,4 +1,4 @@
-"""Provisional repeat bridges. Never an LGZ edit, proof, or refinement admission."""
+"""Provisional Step 2 bridges. Never an LGZ edit, proof, or refinement admission."""
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
@@ -16,7 +16,7 @@ from .flank_pairs import DonorNonACGT
 from .stage_alignment import REANCHOR_POLICY, member_source_interval, wide_anchor_ok
 from .source_store import IndexedSourceCatalog
 from .stage_io import slice_path
-from .structural_support import project_edge
+from .structural_support import cigar_ops, project_edge
 
 SIDECAR = 'highcopy_fallback_candidates.json'
 SCHEMA = 'lgz_highcopy_fallback_v1'
@@ -26,9 +26,13 @@ ACCEPTED = 'accepted_highcopy_fallback'
 SUPERSEDED = 'superseded_by_refinement'
 CHANGED = 'skipped_flank_changed'
 ANCHOR = 500
+LOCAL = 'local_divergence_fallback'
+RETRIM = 'distant_anchor_retrim_fallback'
+PRIORITY = (LOCAL, RETRIM, 'medium_copy_rival', 'high_copy_rival', 'high_copy_dense_array')
+_AMBIGUOUS = object()
 
 
-def _project(hits, chrom, base, strand, near=None):
+def _project(hits, chrom, base, strand, near=None, *, ambiguous=None):
     """Actual paired bases only (up to near_cut_bp inward). Never extrapolate."""
     max_delta = REANCHOR_POLICY['near_cut_bp']
     points = defaultdict(set)
@@ -50,6 +54,7 @@ def _project(hits, chrom, base, strand, near=None):
             return next(iter(choices))
         if near is not None and not rank[0]:
             return min(choices, key=lambda p: (abs(p-near), p))
+        return ambiguous
     return None
 
 
@@ -88,7 +93,10 @@ def _nearest(coords, pos, delta, limit, allowed):
 
 def _right_index(rows, left, dense, width, distance, tolerance):
     """Filter before bisect, including projection conflicts and duplicate cuts."""
-    index = {}
+    def quality(hit):
+        return hit['identity'], hit['block_length'], -hit['copies']
+
+    tiers = defaultdict(dict)
     for right, stop, dist in rows:
         if not dense and not (left['rival'] or right['rival']):
             continue
@@ -96,13 +104,131 @@ def _right_index(rows, left, dense, width, distance, tolerance):
             continue
         if dist is not None and distance is not None and max(dist, distance) > tolerance:
             continue
+        rivals = left['copies'] * right['copies'] - 1
+        tier = ('high_copy_dense_array' if dense else
+                'high_copy_rival' if rivals > REANCHOR_POLICY['max_copy_disambig_rivals'] else 'medium_copy_rival')
+        index = tiers[tier]
         old = index.get(stop)
-        if old is None or (right['identity'], right['block_length']) > (old['identity'], old['block_length']):
+        if old is None or quality(right) > quality(old):
             index[stop] = right
-    return sorted(index), index
+    return [(tier, sorted(index), index) for tier, index in tiers.items()]
 
 
-def _best_bridge(attempts, chrom, path, a, b, policy, members, donors, limit, dirty):
+def _overlap_cut(hit, length, at_end):
+    """Walk k donor bases inward from the gap, counting query bases independently."""
+    if not hit.get('cg'):
+        return hit['trim'] + length  # symmetric estimate still needs both outer seams
+    ops = cigar_ops(hit['cg'])
+    cut = hit['trim']
+    for n, op in reversed(ops) if at_end else ops:
+        if op != 'D':
+            cut += n if op == 'I' else min(n, length)
+        if op != 'I':
+            length -= n
+            if length <= 0:
+                return cut if op != 'D' else None
+    return None
+
+
+def _outer_seams(seq, x, y, donor, lo, hi, plus):
+    before, after = donor[lo-ANCHOR:lo], donor[hi:hi+ANCHOR]
+    if not plus:
+        before, after = reverse_complement(after), reverse_complement(before)
+    return all(sum(p == q for p, q in zip(arm, flank)) >= .95 * ANCHOR
+               for arm, flank in ((before, seq[x-ANCHOR:x]), (after, seq[y:y+ANCHOR])))
+
+
+def _unique_pair(left, right, width, limit, seq, a, b, donor, local, dirty):
+    """Normalize a non-rival pair into one donor slice and two retained Q2 cuts."""
+    if not wide_anchor_ok(left, right, width):
+        return
+    plus = left['strand'] == '+'
+    lower, upper = (left, right) if plus else (right, left)
+    # PAF endpoints are half-open: negative span means two copies of [lo, hi).
+    length = upper['tstart'] - lower['tend']
+    lt, rt = left['trim'], right['trim']
+    trim = max(lt, rt)
+    distant = trim > 5000
+    if (not length or length > limit or length < -50000
+            or (length > 0 and trim <= 100) or (length < 0 and trim > 1000)
+            or (distant and width not in REANCHOR_POLICY['flank_bp'])):
+        return
+    if (distant or length < 0) and any(h['paired'] < 5000 or h['identity'] < .97
+                                      for h in (left, right)):
+        return
+    lo, hi = sorted((lower['tend'], upper['tstart']))
+    mq = min(h.get('mapq', 0) if h.get('mapq') != 255 else 0 for h in (left, right))
+    extra = dict(flank_width=width, min_mapq=mq)
+    if length < 0:
+        extra.update(overlap_bp=-length, raw_trim_left=lt, raw_trim_right=rt)
+        lt = _overlap_cut(left, -length, plus)
+        rt = _overlap_cut(right, -length, not plus)
+        if (lt is None or rt is None or max(lt, rt) > 55000
+                or lo < ANCHOR or hi+ANCHOR > len(donor)):
+            return
+    x, y = a-lt, b+rt
+    if (x < ANCHOR or y+ANCHOR > len(seq) or 'N' in seq[x-ANCHOR:a] or 'N' in seq[b:y+ANCHOR]):
+        return
+    pad = ANCHOR if length < 0 else 0
+    target = left['target']
+    if (not local(lo, hi) or not local(min(lower['tstart'], lo-pad), max(upper['tend'], hi+pad))
+            or dirty.has(target, lo-pad, hi+pad)):
+        return
+    if length < 0 and not _outer_seams(seq, x, y, donor, lo, hi, plus):
+        return
+    return (RETRIM if distant else LOCAL), lo, hi, lt, rt, extra
+
+
+def _consistent_projection(points, bases, project, delta, tier):
+    """Missing evidence can be rescued for a sample insertion; contradictions cannot."""
+    if _AMBIGUOUS in points:
+        return False
+    tolerance = max(5000, int(.05 * (delta or 0))) if tier == RETRIM else _span_tolerance(delta or 0)
+    actual = [project(base, p, _AMBIGUOUS) for base, p in zip(bases, points)]
+    if _AMBIGUOUS in actual or (None not in actual and actual[1] <= actual[0]):
+        return False
+    return all(p is None or v is None or abs(v-p) <= tolerance for p, v in zip(points, actual))
+
+
+def _valid_span(row):
+    tier = row.get('fallback_tier', row.get('rival_tier'))
+    delta, err, length = row['ref_delta'], row['span_err'], row['fill_length']
+    trim = max(row['trim_left'], row['trim_right'])
+    if (tier not in PRIORITY or tier != row['rival_tier'] or length <= 0
+            or err != (None if delta is None else abs(length-delta))):
+        return False
+    if tier == LOCAL and row.get('overlap_bp'):
+        return (length == row['overlap_bp'] <= 50000
+                and all(0 <= row['raw_trim_'+side] <= 1000 and row['raw_trim_'+side] < row['trim_'+side]
+                        for side in ('left', 'right')))
+    if tier == LOCAL and not 100 < trim <= 5000:
+        return False
+    if delta is None:
+        return tier == LOCAL
+    if delta <= 0:
+        return False
+    if tier == RETRIM:
+        return (row['flank_width'] in REANCHOR_POLICY['flank_bp'] and 5000 < trim <= 50000
+                and err <= max(2000, int(.05 * delta)))
+    return err <= _span_tolerance(delta)
+
+
+def _supported(row, peers=None):
+    """Count independent libraries only after all per-pair vetoes, across passes."""
+    tier = row['fallback_tier']
+    if row['dense_array'] or row['rivals']:
+        return False
+    if row.get('overlap_bp') or (tier == LOCAL and row['ref_delta'] is not None) or 20 <= row['min_mapq'] < 255:
+        return True
+    if peers is not None:
+        tol = max(1000, int(.02 * (row['ref_delta'] or row['fill_length'])))
+        row['support_datasets'] = sorted({other['source_dataset'] for other in peers
+                                          if abs(row['fill_length'] - other['fill_length']) <= tol})
+    support = set(row.get('support_datasets', ()))
+    return row['source_dataset'] in support and len(support) >= 2
+
+
+def _best_bridge(attempts, chrom, path, seq, a, b, policy, members, donors, limit, dirty):
     locality = policy.locality()
     alignments = lru_cache(None)(policy.locus.alignments)
 
@@ -112,12 +238,12 @@ def _best_bridge(attempts, chrom, path, a, b, policy, members, donors, limit, di
         seg, = slice_path(path, cut, cut+1)
         if seg['segment_kind'] == 'source':
             hits = alignments(seg['dataset_name'], seg['contig_name'])
-            return _project(hits, chrom, seg['source_start']-1, seg['orientation'])
+            return _project(hits, chrom, seg['source_start']-1, seg['orientation'], ambiguous=_AMBIGUOUS)
 
     @lru_cache(None)
     def span(lt, rt):
         x, y = expected(True, lt), expected(False, rt)
-        return 0 if x is None or y is None else y-x-1
+        return None if None in (x, y) or _AMBIGUOUS in (x, y) else y-x-1
 
     @lru_cache(None)
     def owned(target):
@@ -126,20 +252,48 @@ def _best_bridge(attempts, chrom, path, a, b, policy, members, donors, limit, di
         return any((t.get('target') if isinstance(t, dict) else t) == chrom
                    for t in profile.get('targets', ()))
 
+    @lru_cache(None)
+    def query_digest(side, n):
+        return sha256_ascii(seq[b:b+n] if side else seq[max(0, a-n):a])
+
+    def unique_hits(hits, side):
+        return [h for h in hits if not h['rival'] and h.get('paired', 0) >= 3000 and h['identity'] >= .95
+                and ('query_sha256' not in h or h['query_sha256'] == query_digest(side, h['qlen']))]
+
+    def offer(tier, left, right, lo, hi, lt, rt, delta, **extra):
+        nonlocal best
+        start, end = member_source_interval(m, lo+1, hi)
+        identity = (left['identity'] + right['identity']) / 2
+        aligned = left['block_length'] + right['block_length']
+        err = None if delta is None else abs(hi-lo-delta)
+        unique = tier in (LOCAL, RETRIM)
+        rivals = 0 if unique else left['copies'] * right['copies'] - 1
+        rank = (PRIORITY.index(tier), float('inf') if err is None else err, -identity, -aligned,
+                ds, contig, start, end, orientation, lt, rt, -extra.get('min_mapq', 0), width, rivals,
+                left['trim'], right['trim'])
+        if best and rank >= best[0]:
+            return
+        row = dict(source_dataset=ds, source_contig=contig, source_start=start, source_end=end,
+                   orientation=orientation, trim_left=lt, trim_right=rt, fill_length=hi-lo,
+                   ref_delta=delta, span_err=err, identity=identity, aligned_length=aligned,
+                   dense_array=bool(dense), rivals=rivals,
+                   rival_tier=tier, fallback_tier=tier, evidence_note=tier if unique else NOTE, **extra)
+        candidate = rank, target, lo, hi, strand, row
+        if not unique:
+            best = candidate
+        elif _valid_span(row):
+            pending[tier, lt, rt, bool(row.get('overlap_bp'))].append(candidate)
+
     best = None
+    pending = defaultdict(list)
     for dense, width, axes in attempts:
         groups = defaultdict(lambda: ([], []))
         for side, hits in enumerate(axes):
             for h in hits:
-                if 0 <= h['trim'] <= 100 and owned(h['target']):
+                if 0 <= h['trim'] <= 50000 and owned(h['target']):
                     groups[h['target'], h['strand']][side].append(h)
         for (target, strand), (lefts, rights) in groups.items():
             if not lefts or not rights:
-                continue
-            # Missing or non-positive boundaries cannot be repaired by donor evidence.
-            left_trims = {h['trim'] for h in lefts}
-            right_trims = {h['trim'] for h in rights}
-            if not any(span(lt, rt) > 0 for lt in left_trims for rt in right_trims):
                 continue
             m = members[target]
             ds, contig = m['dataset_name'], m['contig_name']
@@ -152,11 +306,42 @@ def _best_bridge(attempts, chrom, path, a, b, policy, members, donors, limit, di
                 decision = locality.authorize_donor_interval(ds, contig, start-1, end, chrom, 'addition')
                 return decision.status != 'rejected'
 
+            def donor_point(base, near, ambiguous=None):
+                src = member_source_interval(m, base, base)[0]-1
+                return _project(alignments(ds, contig), chrom, src, orientation, near, ambiguous=ambiguous)
+
+            if not dense:
+                clean_rights = unique_hits(rights, 1)
+                for left in unique_hits(lefts, 0):
+                    for right in clean_rights:
+                        pair = _unique_pair(left, right, width, limit, seq, a, b, donors[target], local, dirty)
+                        if not pair:
+                            continue
+                        tier, lo, hi, lt, rt, extra = pair
+                        delta = span(lt, rt)
+                        if not extra.get('overlap_bp'):
+                            points = expected(True, lt), expected(False, rt)
+                            bases = (lo, hi+1) if plus else (hi+1, lo)
+                            if not _consistent_projection(points, bases, donor_point, delta, tier):
+                                continue
+                        offer(tier, left, right, lo, hi, lt, rt, delta, **extra)
+
+            # The repeat index sees only the original <=100 bp axes. Never
+            # enumerate pairs of rival or dense-array hits.
+            lefts, rights = ([h for h in hits if h['trim'] <= 100] for hits in (lefts, rights))
+            if not lefts or not rights or not (dense or any(h['rival'] for h in lefts + rights)):
+                continue
+
+            left_trims = {h['trim'] for h in lefts}
+            right_trims = {h['trim'] for h in rights}
+            if not any((span(lt, rt) or 0) > 0 for lt in left_trims for rt in right_trims):
+                continue
+
             def edges(hits, left):
                 # Signed donor axis increases in working-chromosome direction on both strands.
                 for h in hits:
                     point = expected(left, h['trim'])
-                    if point is None:
+                    if point is None or point is _AMBIGUOUS:
                         continue
                     at_end = left == plus
                     pos = h['tend'] if at_end else h['tstart']
@@ -166,8 +351,7 @@ def _best_bridge(attempts, chrom, path, a, b, policy, members, donors, limit, di
                     if not local(h['tstart'] - int(not at_end), h['tend'] + int(at_end)):
                         continue
                     base = pos if at_end else pos+1
-                    src = member_source_interval(m, base, base)[0]-1
-                    actual = _project(alignments(ds, contig), chrom, src, orientation, point)
+                    actual = donor_point(base, point)
                     yield h, pos if plus else -pos, None if actual is None else abs(actual-point)
 
             by_trim = defaultdict(list)
@@ -178,7 +362,7 @@ def _best_bridge(attempts, chrom, path, a, b, policy, members, donors, limit, di
                 lt = left['trim']
                 for rt, rows in by_trim.items():
                     delta = span(lt, rt)
-                    if delta <= 0:
+                    if delta is None or delta <= 0:
                         continue
                     tolerance = max(50000, delta//2)
                     # At most 101 trims per side. Copies per target have just two
@@ -187,32 +371,19 @@ def _best_bridge(attempts, chrom, path, a, b, policy, members, donors, limit, di
                            left['copies'], left['rival'], wide_anchor_ok(left, {'qend': 0}, width))
                     if key not in indexes:
                         indexes[key] = _right_index(rows, left, dense, width, distance, tolerance)
-                    coords, index = indexes[key]
 
                     def allowed(stop):
                         lo, hi = (pos, stop) if plus else (-stop, -pos)
                         return local(lo, hi) and not dirty.has(target, lo, hi)
 
-                    for stop in _nearest(coords, pos, delta, limit, allowed):
-                        right = index[stop]
-                        lo, hi = (pos, stop) if plus else (-stop, -pos)
-                        start, end = member_source_interval(m, lo+1, hi)
-                        identity = (left['identity'] + right['identity']) / 2
-                        aligned = left['block_length'] + right['block_length']
-                        err = abs(hi-lo-delta)
-                        rank = (err, -identity, -aligned, ds, contig, start, end, orientation, lt, rt)
-                        if best is None or rank < best[0]:
-                            rivals = left['copies'] * right['copies'] - 1
-                            rival_tier = (
-                                'high_copy_dense_array' if dense else
-                                'high_copy_rival' if rivals > REANCHOR_POLICY['max_copy_disambig_rivals'] else
-                                'medium_copy_rival'
-                            )
-                            best = rank, target, lo, hi, strand, dict(
-                                source_dataset=ds, source_contig=contig, source_start=start, source_end=end,
-                                orientation=orientation, trim_left=lt, trim_right=rt, fill_length=hi-lo,
-                                ref_delta=delta, span_err=err, identity=identity, aligned_length=aligned,
-                                dense_array=bool(dense), rivals=rivals, rival_tier=rival_tier)
+                    for tier, coords, index in indexes[key]:
+                        for stop in _nearest(coords, pos, delta, limit, allowed):
+                            lo, hi = (pos, stop) if plus else (-stop, -pos)
+                            offer(tier, left, index[stop], lo, hi, lt, rt, delta)
+    for peers in pending.values():
+        for candidate in peers:
+            if (not best or candidate[0] < best[0]) and _supported(candidate[-1], (p[-1] for p in peers)):
+                best = candidate
     if best:
         _, target, lo, hi, strand, row = best
         fill = donors[target][lo:hi].upper()
@@ -248,14 +419,14 @@ def collect_highcopy_fallbacks(observations, paths, records, members, donors, po
                         if seq[max(0, a-600):a] == left and seq[b:b+600] == right]
             if not attempts:
                 continue
-            row = _best_bridge(attempts, chrom, path, a, b, policy, members, donors, max_fill_length, dirty)
+            row = _best_bridge(attempts, chrom, path, seq, a, b, policy, members, donors, max_fill_length, dirty)
             if not row:
                 continue
             x, y = a-row['trim_left'], b+row['trim_right']
             left, right = seq[max(0, x-ANCHOR):x], seq[y:y+ANCHOR]
             if min(len(left), len(right)) < ANCHOR or 'N' in left or 'N' in right:
                 continue
-            row.update(object_id=obj, chr=chrom, q2_start0=a, q2_end0=b, tier=TIER, evidence_note=NOTE,
+            row.update(object_id=obj, chr=chrom, q2_start0=a, q2_end0=b, tier=TIER,
                        left_anchor_len=len(left), right_anchor_len=len(right),
                        left_anchor_sha256=sha256_ascii(left), right_anchor_sha256=sha256_ascii(right),
                        trimmed_sha256=sha256_ascii(seq[x:a]+seq[b:y]),
@@ -267,7 +438,8 @@ def collect_highcopy_fallbacks(observations, paths, records, members, donors, po
 def _locate(seq, runs, row, mode):
     lt, rt = row['trim_left'], row['trim_right']
     nl, nr = row['left_anchor_len'], row['right_anchor_len']
-    if not (0 <= lt <= 100 and 0 <= rt <= 100 and nl == nr == ANCHOR):
+    limit = 55000 if row.get('fallback_tier') in (LOCAL, RETRIM) else 100
+    if not (0 <= lt <= limit and 0 <= rt <= limit and nl == nr == ANCHOR):
         return CHANGED
     matches = []
     for a, b in runs:
@@ -293,10 +465,11 @@ def _locate(seq, runs, row, mode):
 
 def _verified_fill(row, sources):
     start, end = row['source_start']-1, row['source_end']
-    delta = row['ref_delta']
-    if (not 0 <= start < end or end-start != row['fill_length'] or delta <= 0
-            or row['span_err'] != abs(end-start-delta) or row['span_err'] > _span_tolerance(delta)
-            or row['orientation'] not in ('+', '-') or row['tier'] != TIER or row['evidence_note'] != NOTE):
+    tier = row.get('fallback_tier')
+    note = tier if tier in (LOCAL, RETRIM) else NOTE
+    if (not 0 <= start < end or end-start != row['fill_length'] or not _valid_span(row)
+            or (tier in (LOCAL, RETRIM) and not _supported(row))
+            or row['orientation'] not in ('+', '-') or row['tier'] != TIER or row['evidence_note'] != note):
         raise ValueError('invalid high-copy fallback interval')
     fill = sources[row['source_dataset'], row['source_contig']][start:end].upper()
     if row['orientation'] == '-':
