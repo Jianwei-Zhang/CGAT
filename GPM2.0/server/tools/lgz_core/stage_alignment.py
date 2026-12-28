@@ -117,11 +117,15 @@ def _competition(rows, observations, dataset_by_target=None, *, legacy=False):
             best = max(hits, key=lambda r: (r['block_length'], r['identity']))
             return {_offset(r) for r in hits if 100*r['block_length'] >= 85*best['block_length']
                     and r['identity'] >= best['identity'] - .02}
-        # Pick the strongest hit by alignment length/identity first so a short
-        # flush fragment never outranks a long clipped anchor. When that best
-        # hit is flush (trim <= 100), deeply clipped partial hits (trim > 500,
-        # e.g. nested LTRs) are not competitive cut-site rivals.
-        best = max(hits, key=lambda r: (r['block_length'], r['identity']))
+        # Prefer a substantive flush anchor (>=70% of max length, trim <= 100)
+        # over a deeply clipped nested-TE hit (trim > 500), while preventing a
+        # short flush junk fragment from outranking a long clipped anchor.
+        max_len = max(r['block_length'] for r in hits)
+        best = max(hits, key=lambda r: (
+            _trim(r) <= 100 and 100 * r['block_length'] >= 70 * max_len,
+            r['block_length'],
+            r['identity'],
+        ))
         flush_best = _trim(best) <= 100
         return {_offset(r) for r in hits
                 if 100*r['block_length'] >= 85*best['block_length']
@@ -225,13 +229,21 @@ def refill_consistency(left, right, gap, member, start, stop, spans, policy, pat
     return max(distances) if len(distances) == 2 else unknown
 
 
-def _reused_working_anchor(hit, gap, query, working, *, check_copy=True):
+def _reused_working_anchor(hit, gap, query, working, *, check_copy=True, anchor_cache=None):
     """A unique donor diagonal need not identify a unique local Q copy.
 
     A neighboring component can contain the same long tract (and the
     donor can skip the only unique tip). Check the aligned tract, excluding
-    the unaligned tip, in bounded context on both strands, once per hit.
+    the unaligned tip, in bounded context on both strands, once per unique
+    (side, qstart, qend) slice per gap.
     """
+    key = (hit['side'], hit['qstart'], hit['qend'])
+    rep_cache = anchor_cache.setdefault('repeat', {}) if anchor_cache is not None else None
+    wrk_cache = anchor_cache.setdefault('working_rival', {}) if anchor_cache is not None else None
+    if 'repeat' not in hit and rep_cache is not None and key in rep_cache:
+        hit['repeat'] = rep_cache[key]
+    if 'working_rival' not in hit and wrk_cache is not None and key in wrk_cache:
+        hit['working_rival'] = wrk_cache[key]
     if 'repeat' in hit and (hit['repeat'] or not check_copy):
         return hit['repeat']
     if 'repeat' in hit and 'working_rival' in hit:
@@ -239,6 +251,8 @@ def _reused_working_anchor(hit, gap, query, working, *, check_copy=True):
     anchor = query[hit['qstart']:hit['qend']].upper()
     if 'repeat' not in hit:
         hit['repeat'] = repetitive(anchor)
+        if rep_cache is not None:
+            rep_cache[key] = hit['repeat']
     if hit['repeat'] or not check_copy:
         return hit['repeat']
     if working is None:
@@ -249,6 +263,8 @@ def _reused_working_anchor(hit, gap, query, working, *, check_copy=True):
     lo = max(0, position-radius)
     seq = working[gap['chr']][lo:position+len(anchor)+radius].upper()
     hit['working_rival'] = extra_copy(anchor, seq, (position-lo,))
+    if wrk_cache is not None:
+        wrk_cache[key] = hit['working_rival']
     return hit['working_rival']
 
 
@@ -292,7 +308,7 @@ def _overlap_rival(ql, qr, donor, start, stop, left, right, spans, *, historical
 
 
 def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working, *,
-                 historical=False, legacy=False, reference=False, spans=None):
+                 historical=False, legacy=False, reference=False, spans=None, anchor_cache=None):
     if left['rival'] or right['rival']:
         return 'refill_ambiguous_rival_locus'
     # Block high-copy repeat arrays (e.g. 45S rDNA / centromeric satellites)
@@ -310,7 +326,7 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
         else:
             check_copy = l or r or left['qstart'] or right['qend'] < len(qr)
         if (check_copy or not legacy) and any(
-                _reused_working_anchor(h, gap, q, working, check_copy=check_copy)
+                _reused_working_anchor(h, gap, q, working, check_copy=check_copy, anchor_cache=anchor_cache)
                 for h, q in ((left, ql), (right, qr))):
             return 'refill_ambiguous_rival_locus'
         if not (l or r):
@@ -321,6 +337,16 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
         if left['strand'] == '-':
             fill = reverse_complement(fill)
         return '' if conserved_ends(ql[len(ql)-l:], qr[:r], fill) else 'refill_unverified_flank_loss'
+    k = stop-start
+    # For an overlap of length k, an alternative cut on the same donor within
+    # k + 50 kb is a repeat copy at the overlap's own scale.
+    if not legacy:
+        scale = max(50000, k + 50000)
+        for hit in (left, right):
+            where = _offset(hit)
+            if any(other != where and other[0] == where[0] and abs(other[2] - where[2]) <= scale
+                   for other in hit['offsets']):
+                return 'refill_ambiguous_rival_locus'
     rival_key = 'global_rival' if legacy else 'other_target'
     if not reference and any(h[rival_key] for h in (left, right)):
         return 'refill_ambiguous_rival_locus'
@@ -333,7 +359,6 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
                 (hit['side'] == 'L') == (hit['strand'] == '+'), exact=10)[2]
         if not hit['_overlap_anchor_ok']:
             return 'refill_overlap_weak_anchor'
-    k = stop-start
     if k < (l if l > 100 else 0)+(r if r > 100 else 0):
         return 'refill_unverified_flank_loss'
     # For an overlap, displaced tips > 100 bp correspond to the opposite
@@ -345,6 +370,27 @@ def _refill_pair(left, right, gap, queries, donor, start, stop, overlap, working
         if ((l > 100 and not homologous(ql[-l:], after)) or
                 (r > 100 and not homologous(qr[:r][::-1], before[::-1]))):
             return 'refill_unverified_flank_loss'
+    # Sound 450 bp cut-side pre-screen before slicing up to 2.5 MB of working/donor
+    # sequence: any valid overlap has <=50 edits in its first 500 columns, so
+    # its first 450 bases must align within 50 edits to the 500 bp working edge.
+    if not legacy and k > 2000:
+        from .splice import _edit_block
+        if working is not None:
+            wseq = working[gap['chr']]
+            wa, wb = gap['start0']-l, gap['end0']+r
+            ql_head = wseq[max(0, wa-500):wa].upper()
+            qr_head = wseq[wb:wb+500].upper()
+        else:
+            ql_head = ql[max(0, len(ql)-l-500):len(ql)-l].upper()
+            qr_head = qr[r:r+500].upper()
+        if left['strand'] == '+':
+            z_head = donor[start:start+450].upper()
+            z_tail = donor[stop-450:stop].upper()
+        else:
+            z_head = reverse_complement(donor[stop-450:stop].upper())
+            z_tail = reverse_complement(donor[start:start+450].upper())
+        if not _edit_block(z_head, qr_head, True) or not _edit_block(z_tail[::-1], ql_head[::-1], True):
+            return 'refill_overlap_discordant'
     # The mapping queries are capped at 10 kb. Read larger witnesses from
     # the SAME working chromosome; the frame checks actual component bounds.
     if working is not None:
@@ -565,6 +611,7 @@ def build_candidates(
                     by_target[right["target"]].append((i, right))
                 evidence = RightEvidence(rights)
             ref_cache = {}
+            anchor_cache = {}
             for left in lefts:
                 overrides = []
                 limit = REFILL_ADMISSION['max_overlap_bp'] if rescue else 0
@@ -602,7 +649,7 @@ def build_candidates(
                         elif refill_queries is not None:
                             reason = _refill_pair(left, right, gap, refill_queries, donor_records[target],
                                                   local_start-1, local_end, overlap, working_records,
-                                                  reference=reference, spans=spans)
+                                                  reference=reference, spans=spans, anchor_cache=anchor_cache)
                             if not reason and (reference or len(left['offsets']) + len(right['offsets']) > 2):
                                 distance = refill_consistency(
                                     left, right, gap, members_by_record[target], local_start-1, local_end, spans,

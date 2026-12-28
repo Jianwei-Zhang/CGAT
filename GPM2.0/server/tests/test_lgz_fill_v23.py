@@ -300,6 +300,20 @@ class Recovery(unittest.TestCase):
         short_flush = make_hit(0, 1500, 5000, 6500)
         aln._competition([long_clipped], [long_clipped, short_flush], {'d0': 'DS1'})
         self.assertFalse(long_clipped['rival'])
+        # Substantive flush anchor (8.5 kb, >=70% max) beats slightly longer clipped LTR (8.6 kb, trim=1400)
+        flush_8500 = make_hit(0, 8500, 2000, 10500)
+        clipped_8600 = make_hit(1400, 10000, 5200, 13800)
+        aln._competition([flush_8500], [flush_8500, clipped_8600], {'d0': 'DS1'})
+        self.assertFalse(flush_8500['rival'])
+
+    def test_extra_copy_long_witness_fast_path(self):
+        from server.tools.lgz_core.splice import extra_copy
+        w = dna(20000, 955)
+        pad = dna(3000, 956)
+        seq_dup = pad + w + dna(2000, 957) + w + pad
+        self.assertTrue(extra_copy(w, seq_dup, (len(pad),)))
+        seq_uniq = pad + w + dna(25000, 958)
+        self.assertFalse(extra_copy(w, seq_uniq, (len(pad),)))
 
     def test_donor_non_acgt_matches_regex_semantics(self):
         from server.tools.lgz_core.flank_pairs import DonorGaps, DonorNonACGT

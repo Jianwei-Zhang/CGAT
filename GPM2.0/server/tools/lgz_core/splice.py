@@ -309,6 +309,17 @@ def extra_copy(anchor, sequence, expected=()):
             # start just inside a gap. Start from the first available base.
             start = max(0, offset)
             region = sequence[start:start + n + n // 10].lstrip('N')
+            if n > 12000:
+                # Avoid O(n^2/64) BigInt Myers DP on >12 kb overlap witnesses:
+                # check O(n) gapped wavefront first, then high-vote end homology.
+                if _concordant_span(word, region, prefix=True):
+                    return True
+                if count >= 32 and (
+                    homologous(word[:4000], region[:4400], rival=True)
+                    or homologous(word[-4000:][::-1], region[max(0, len(region) - 4400):][::-1], rival=True)
+                ):
+                    return True
+                continue
             if homologous(word, region, rival=True):
                 return True
     return False
