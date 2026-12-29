@@ -96,7 +96,10 @@ def stage(layout, batch_id, inputs, directory, *, tel_parent=None):
             elif name != 'lgz':
                 expected, doc = _gap_input(doc, base, path, proof, q3)
             with ExitStack() as version:
-                genome = base if path == baseline else version.enter_context(IndexedSourceCatalog([('input', path, None)]))
+                same_as_base = path == baseline or (
+                    expected == q3 and not additions and path.exists() and os.path.samefile(path, baseline)
+                )
+                genome = base if same_as_base else version.enter_context(IndexedSourceCatalog([('input', path, None)]))
                 records = {c: genome[ds, c] for ds, c in genome}
                 edits, accepted = [], []
                 if doc:

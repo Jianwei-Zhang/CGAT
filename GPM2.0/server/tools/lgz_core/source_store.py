@@ -6,6 +6,7 @@ import hashlib
 import re
 import operator
 import os
+import stat
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -25,8 +26,33 @@ except ModuleNotFoundError:
     from ..runtime_verification import stat_identity, strict_verify
 
 
+def _entry(st):
+    return stat_identity(st), st.st_nlink, st.st_mode
+
+
 def _stamp(path):
-    return stat_identity(path.lstat()), stat_identity(path.stat())
+    return _entry(path.lstat()), _entry(path.stat())
+
+
+def _same_entry(before, after):
+    if before == after:
+        return True
+    # Parallel hardlink/unlink (os.link/os.unlink) on an immutable sealed FASTA
+    # updates st_ctime_ns and st_nlink on the shared inode without altering bytes.
+    # An in-place overwrite with restored mtime on an unshared file keeps st_nlink==1
+    # unchanged, and a symlink swap changes lstat mode/inode; both remain rejected.
+    b_id, b_nlink, b_mode = before
+    a_id, a_nlink, a_mode = after
+    return (
+        stat.S_ISREG(b_mode)
+        and b_mode == a_mode
+        and b_id[:4] == a_id[:4]
+        and (b_nlink != a_nlink or b_nlink > 1)
+    )
+
+
+def _same_stamp(before, after):
+    return _same_entry(before[0], after[0]) and _same_entry(before[1], after[1])
 
 
 @dataclass(frozen=True)
@@ -43,7 +69,7 @@ class FaiRecord:
 
     def check(self):
         try:
-            if _stamp(self.fasta_path) == self.file_stat:
+            if _same_stamp(self.file_stat, _stamp(self.fasta_path)):
                 return
         except OSError:
             pass
@@ -183,7 +209,7 @@ def _index(path, fai):
     stamp = _stamp(path)
     with path.open("rb") as handle:
         opened = os.fstat(handle.fileno())
-        if stat_identity(opened) != stamp[1]:
+        if not _same_entry(stamp[1], _entry(opened)):
             fail(f"source FASTA changed on open: {path}")
         if fai.is_file():
             records = []
@@ -235,7 +261,7 @@ def _index(path, fai):
                         return
             handle.seek(0)
         yield from _scan(path, handle, stamp)
-        if _stamp(path) != stamp:
+        if not _same_stamp(stamp, _stamp(path)):
             fail(f"source FASTA changed while indexing: {path}")
 
 
@@ -272,7 +298,7 @@ class _Reader:
                     self.files.popitem(last=False)
             handle = self.files[path]  # strong reference pins fd across eviction
             self.files.move_to_end(path)
-        if stat_identity(os.fstat(handle.fd)) != record.file_stat[1]:
+        if not _same_entry(record.file_stat[1], _entry(os.fstat(handle.fd))):
             fail(f"source FASTA changed on open: {path}")
         whole = start == 0 and end == record.length
         chunks = []

@@ -187,6 +187,24 @@ class SourceStoreTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "source FASTA changed"):
                     read()
 
+    def test_concurrent_hardlink_ctime_bump_does_not_fail_immutable_read(self):
+        p = self.root / "immutable.fa"
+        p.write_bytes(b">x\nACGTACGT\n")
+        # Shared hardlinked assembly (nlink >= 2) tolerates sibling link/unlink ctime bumps.
+        peer = self.root / "peer.fa"
+        os.link(p, peer)
+        seq = self.store(p)["immutable", "x"]
+        self.assertEqual(seq[:], "ACGTACGT")
+        alias = self.root / "alias.fa"
+        os.link(p, alias)
+        try:
+            self.assertEqual(seq[:], "ACGTACGT")
+            self.assertEqual("".join(seq.iter_chunks(4)), "ACGTACGT")
+        finally:
+            alias.unlink()
+        self.assertEqual(seq[:], "ACGTACGT")
+        peer.unlink()
+
     def test_strict_stream_verifies_digest_bound_at_indexing(self):
         p = self.root / "a.fa"
         p.write_bytes(b">x\nacgt\n")
