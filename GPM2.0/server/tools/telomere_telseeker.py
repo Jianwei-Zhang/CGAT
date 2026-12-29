@@ -83,7 +83,7 @@ def _tandem_certificate(conn, seed, linker, side):
     retained = len(seed) - trim
     # Alignment endpoints are 1-based inclusive on the seed axis.
     coord, expected = ("s1", trim + 1) if side == "L" else ("e1", retained)
-    if alignment.get(coord, expected) != expected:
+    if alignment.get(coord) != expected or alignment.get("ref_len", len(seed)) != len(seed):
         raise ValueError("TelSeeker tandem trim contradicts alignment")
     core, graft = ((linker[-retained:], linker[:-retained]) if side == "L"
                    else (linker[:retained], linker[retained:]))

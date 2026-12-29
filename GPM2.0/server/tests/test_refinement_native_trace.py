@@ -237,7 +237,7 @@ class NativeTraceTests(unittest.TestCase):
         rng = random.Random(77)
         outer = self.flank_anchor + 'TACCGT'
         right = ''.join(rng.choices('ACGT', k=96))
-        for span in (2500, 3000, 3001, 5000):
+        for span in (2142, 2568, 3000, 3001, 5000):
             with self.subTest(span=span):
                 old = outer + 'A' + ''.join(rng.choices('ACGT', k=span - 1)) + 'NNNN' + right
                 new = outer + 'CGA' + ('A' if right[9] != 'A' else 'G') + right[10:]
@@ -251,6 +251,31 @@ class NativeTraceTests(unittest.TestCase):
                     self.assertEqual((edit.start, edit.end), (len(outer), len(outer) + span + 14))
                     self.assertEqual([d['flank_replaced_bp'] for d in edit.evidence['flank_decisions']], [span, 10])
                     self.assertEqual(filter_tandem_repeat_collapses(edits, data[3], data[0]), (edits, []))
+
+    def test_distant_outer_mismatch_still_rescues_small_inner_walkback_and_blocks_quartet_degap(self):
+        rng = random.Random(99)
+        left = ''.join(rng.choices('ACGT', k=4500))
+        right = self.flank_anchor + 'GTTA'
+        old = left + 'NNNN' + right
+        # Distant SNP 4,000 bp from gap (>3,000 bp) + tiny 10 bp polish next to gap.
+        mut_far = 'A' if left[500] != 'A' else 'C'
+        mut_near = 'A' if left[-10] != 'A' else 'C'
+        want = left[:-10] + mut_near + left[-9:] + 'TCGA' + right
+        new = left[:500] + mut_far + left[501:-10] + mut_near + left[-9:] + 'TCGA' + right
+        data = self.setup_case(old, new)
+        trace = self.replacement_trace(old, new, 20, 20)
+        edits, final = self.project(*data, trace, tool='tgsgapcloser', expected=want)
+        edit, = edits
+        self.assertEqual((edit.start, edit.end), (4490, 4504))
+        walk, kept_flank = edit.evidence['flank_decisions']
+        self.assertEqual((walk['decision'], walk['flank_replaced_bp']), ('bounded_flank_walkback', 10))
+        self.assertEqual((kept_flank['decision'], kept_flank['baseline_interval']), ('retained_lgz', [500, 4490]))
+        self.assertEqual(final['chromosomes'][0]['segments'][0]['source'], source('old', 'original', 1, 4490))
+        for disallowed in ('quartet', 'degap'):
+            with self.subTest(tool=disallowed):
+                edits_bad, _ = self.project(*data, trace, tool=disallowed, expected=old,
+                                            rejection='gap_and_flank_cannot_be_separated')
+                self.assertFalse(edits_bad)
 
     def test_walkback_does_not_bypass_closure_or_repeat_screen(self):
         left = self.flank_anchor + 'GCGATACGAT'

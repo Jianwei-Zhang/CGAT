@@ -32,7 +32,7 @@ class Admission(Case):
         base = self.genome("base", body)
         for side in "LR":
             for t, related, ok in [(100, False, True), (101, False, False), (2000, True, True),
-                                   (2001, True, False), (5000, True, False), (5001, True, False)]:
+                                   (5000, True, True), (5001, True, False)]:
                 with self.subTest(side=side, trim=t, related=related):
                     tip = body[:t] if side == "L" else body[-t:]
                     changed = tip.translate(bytes.maketrans(b"ACGT", b"TGCA"))
@@ -40,7 +40,7 @@ class Admission(Case):
                     seq = TRACT + graft + body[t:] if side == "L" else body[:-t] + graft + TRACT
                     key = "chr." + side
                     native = self.genome(key + str(t), seq)
-                    cert = {key: dict(net=len(TRACT), trim=t, **SUPPORT)}
+                    cert = {key: dict(net=len(TRACT), trim=t, proximal_clip_bp=t if ok else 0, **SUPPORT)}
                     rows, adds = admit(base, native, cert, [key], RULES)
                     self.assertEqual(adds, {key: TRACT} if ok else {})
                     if not ok:

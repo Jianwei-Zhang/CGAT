@@ -236,6 +236,8 @@ def _walkback(baseline, native, chromosome, side, adjacent, span, old_bounds, ne
         word = flank[anchor - start:anchor - start + width]
         if not word.strip(b"ACGT") and len(set(word)) > 1:
             candidates[word] = anchor
+    if not candidates:
+        raise FlankAnchorError(side, "native_anchor_absent")
     old = _anchor_positions(baseline, chromosome, old_bounds, candidates)
     new = _anchor_positions(native, chromosome, new_bounds, candidates)
     for word, anchor in candidates.items():  # insertion order: nearest first
@@ -282,9 +284,10 @@ def gap_only_projection(baseline, native, chromosome, interval, affected, *, all
                 or unique_occurrence(baseline, chromosome, *old_bounds, pattern) != anchor_start):
             raise TraceError(UNSEPARABLE_FLANK)
         place = unique_occurrence(native, chromosome, *new_bounds, pattern)
-        if place is None and allow_walkback and base_end - base_start <= MAX_WALKBACK_FLANK_BP:
+        if place is None and allow_walkback:
             anchor_start, place = _walkback(baseline, native, chromosome, side, anchor_start,
-                                            base_end - base_start, old_bounds, new_bounds, x, y)
+                                            min(base_end - base_start, MAX_WALKBACK_FLANK_BP),
+                                            old_bounds, new_bounds, x, y)
             if side == "left":
                 lcut = anchor_start + width
                 replaced = [lcut, base_end]

@@ -25,9 +25,15 @@ class TelSeekerAssembledSupportTests(Case):
     def test_left_tandem_plan_binds_one_based_cut_and_retained_suffix(self):
         trim, core = 10329, b'GTAC' * 4000
         seed, linker = b'C' * trim + core, TRACT + core
-        conn = dict(tandem_plan=dict(tip_trim_bp=trim), alignment=dict(s1=trim+1))
+        conn = dict(tandem_plan=dict(tip_trim_bp=trim), alignment=dict(s1=trim+1, ref_len=len(seed)))
         self.assertEqual(_tandem_certificate(conn, seed, linker, 'L')['extension'], TRACT)
         conn['alignment']['s1'] = trim
+        with self.assertRaisesRegex(ValueError, 'contradicts alignment'):
+            _tandem_certificate(conn, seed, linker, 'L')
+        del conn['alignment']['s1']
+        with self.assertRaisesRegex(ValueError, 'contradicts alignment'):
+            _tandem_certificate(conn, seed, linker, 'L')
+        conn['alignment'] = dict(s1=trim + 1, ref_len=len(seed) - 1)
         with self.assertRaisesRegex(ValueError, 'contradicts alignment'):
             _tandem_certificate(conn, seed, linker, 'L')
         del conn['tandem_plan']['tip_trim_bp']
@@ -49,12 +55,12 @@ class TelSeekerAssembledSupportTests(Case):
             'chr.R,yes,r1,0,isolated_tandem_replacement,multi_molecule\n')
         conn = dict(method='isolated_tandem_replacement', read_id='r1', supporting_read_ids=['r1', 'r2'],
                     support_tier='multi_molecule', linker_file=str(linker), tip_trim_bp=trim,
-                    alignment=dict(e1=len(core), len1=13100, len2=13000, identity=99.3),
+                    alignment=dict(e1=len(core), ref_len=len(core) + trim, len1=13100, len2=13000, identity=99.3),
                     tandem_plan=dict(tip_trim_bp=trim, unique_probes=[f'probe{i}' for i in range(11)]))
 
         def collect():
             (end / 'direct.check/telomere-check.json').write_text(json.dumps(_sign(
-                dict(schema='telomere-check-v1', connection=conn, files={}))))
+                dict(schema='telomere-check-v1', connection=conn, connection_info=conn, files={}))))
             path, _, evidence = collect_evidence(native, parent, ['chr.R'])
             c = evidence['chr.R']
             c['bindings'] = [dict(original_id=r, input_sha256='a' * 64) for r in c['reads']]
@@ -65,6 +71,7 @@ class TelSeekerAssembledSupportTests(Case):
         self.assertEqual((cert['trim'], cert['tip_trim_bp'], cert['unique_probe_count']), (trim, trim, 11))
         self.assertEqual((cert['anchor_aligned_bp'], cert['anchor_identity']), (13000, 0.993))
         self.assertEqual(cert['net'], len(graft) - trim)
+        self.assertLess(cert['net'], 0)
         self.assertEqual(adds, {'chr.R': graft})
         output = self.dir / 'output'
         lineage = dict(parent_id='lgz', assembly_sha256=_sha256_bytes(parent.path.read_bytes()))
@@ -72,6 +79,17 @@ class TelSeekerAssembledSupportTests(Case):
                            adds, rows, RULES, [], {}, '1' * 32)
         self.assertEqual(desc['chr.R']['length'], len(graft))
         self.assertEqual(b''.join((output / 'assembly.fa').read_bytes().splitlines()[1:]), BODY + core + tail + graft)
+        # Positive-growth tandem replacement (graft > tip_trim_bp) also preserves parent and grafts full novel tail.
+        long_graft = b'AGTC' * 2700 + b'TTAGGG' * 367
+        linker.write_bytes(b'>linker\n' + core + long_graft + b'\n')
+        (part3 / 'final.genome.fa').write_bytes(b'>chr\n' + BODY + core + long_graft + b'\n')
+        cert_pos, (rows_pos, adds_pos) = collect()
+        self.assertEqual(cert_pos['net'], len(long_graft) - trim)
+        self.assertGreater(cert_pos['net'], 0)
+        self.assertEqual(adds_pos, {'chr.R': long_graft})
+        self.assertEqual(rows_pos['chr.R']['accepted_delta_bp'], len(long_graft))
+        linker.write_bytes(b'>linker\n' + core + graft + b'\n')
+        (part3 / 'final.genome.fa').write_bytes(b'>chr\n' + BODY + core + graft + b'\n')
         conn['supporting_read_ids'] = ['r2']
         self.assertFalse(collect()[1][1])
         conn['supporting_read_ids'] = ['r1', 'r2']

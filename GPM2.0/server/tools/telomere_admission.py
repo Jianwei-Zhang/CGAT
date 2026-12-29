@@ -7,8 +7,6 @@ from lgz_step3 import terminal_signal, END_SEARCH_WINDOW as W
 ADMISSION_POLICY_VERSION = "cgat.telomere-admission.v4"
 MIN_ANCHOR_MAPQ = 20
 MAX_PROXIMAL_CLIP_BP = MAX_FLANK_REPLACEMENT_BP
-# The shared DEGAP flank policy also covers non-terminal repairs (5 kb).
-MAX_ORDINARY_TIP_TRIM_BP = min(2000, MAX_FLANK_REPLACEMENT_BP)
 MAX_TANDEM_TIP_TRIM_BP = 25000
 TANDEM_METHOD = "isolated_tandem_replacement"
 
@@ -37,8 +35,7 @@ def _valid_clip(cert):
     t = cert.get("trim", 0)
     if cert.get("method") == TANDEM_METHOD:
         return clip <= MAX_TANDEM_TIP_TRIM_BP and certified_tandem(cert, t)
-    # A proximal read clip without a parent trim is still the legacy case.
-    return clip <= (MAX_ORDINARY_TIP_TRIM_BP if t else MAX_PROXIMAL_CLIP_BP)
+    return clip <= MAX_PROXIMAL_CLIP_BP
 
 
 def conserved_tip(parent, chrom, n, side, t, ext, cert=None):
@@ -53,12 +50,12 @@ def conserved_tip(parent, chrom, n, side, t, ext, cert=None):
     else:
         tip, donor = parent.seq(chrom, n - t, n), ext[:t]
     if tip.upper() == donor.upper() or (
-        t <= MAX_ORDINARY_TIP_TRIM_BP and homologous(tip.decode(), donor.decode())
+        t <= MAX_FLANK_REPLACEMENT_BP and homologous(tip.decode(), donor.decode())
     ):
         return True
     return (
         isinstance(cert, dict)
-        and t <= MAX_ORDINARY_TIP_TRIM_BP
+        and t <= MAX_FLANK_REPLACEMENT_BP
         and cert.get("tip_trim_bp") == t
         and cert.get("support_tier") == "multi_molecule"
         and molecule_count(cert.get("bindings") or ()) >= 2
