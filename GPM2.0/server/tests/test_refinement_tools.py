@@ -490,6 +490,7 @@ class NativeRecipeTests(unittest.TestCase):
             self.assertEqual(ns["readFastaSubset"](str(gapped_gz), {"c1"})["c1"], "ACGT" + "N" * 120 + "TGCA")
 
     def test_degap_multi_gap_splits_workers_without_oversubscribing(self):
+        self.enterContext(mock.patch("server.tools.refinement_recipes._available_memory_bytes", return_value=440 << 30))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             one_gap = root / "one.fa"
@@ -506,6 +507,7 @@ class NativeRecipeTests(unittest.TestCase):
                 (one_gap, 32, "1", "32"),
                 (two_gaps, 32, "2", "16"),
                 (many_gaps, 32, "4", "8"),
+                (many_gaps, 72, "9", "8"),
             ):
                 res = inv(fa, threads)
                 self.assertEqual(res.command[res.command.index("--work") + 1], exp_w)

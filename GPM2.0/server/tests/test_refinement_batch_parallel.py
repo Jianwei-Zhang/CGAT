@@ -315,7 +315,10 @@ class ParallelTests(unittest.TestCase):
             self.assertEqual(batch.parallel_width(4, 4, None), 1)
             with patch.dict(os.environ, CGAT_REFINE_PARALLEL_TOOLS="1"):
                 self.assertEqual(batch.parallel_width(64, 4, None), 1)
-            self.assertEqual(degap_worker_budget(self.genome, 64)[0], 4)
+            with patch("refinement_recipes._available_memory_bytes", return_value=None):
+                self.assertEqual(degap_worker_budget(self.genome, 64)[0], 4)
+            self.enterContext(patch("refinement_recipes._available_memory_bytes", return_value=440 << 30))
+            self.assertEqual(degap_worker_budget(self.genome, 64), (8, 8))
             with patch.dict(os.environ, CGAT_DEGAP_MAX_WORKERS="7", CGAT_TELSEEKER_MAX_WORKERS="6"):
                 self.assertEqual(degap_worker_budget(self.genome, 64), (7, 9))
                 self.assertEqual(worker_limit("TELSEEKER", 64), 6)

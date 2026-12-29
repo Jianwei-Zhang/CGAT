@@ -175,12 +175,135 @@ def worker_limit(name, threads, requested=None):
             print(f"[REFINEMENT] resource broker unavailable ({exc}); falling back to safe local cap", file=sys.stderr)
             return min(4, threads, 4 if requested is None else requested)
         raise ToolError("broker-configured native work requires an attempt lease")
-    if os.environ.get("CGAT_REFINE_GRANTED_CPU"):
-        granted = int(os.environ["CGAT_REFINE_GRANTED_CPU"])
+    if "CGAT_REFINE_GRANTED_CPU" in os.environ:
+        try:
+            granted = int(os.environ["CGAT_REFINE_GRANTED_CPU"])
+        except ValueError as exc:
+            raise ToolError("invalid attempt CPU grant") from exc
         if not 0 < threads <= granted:
             raise ToolError("requested threads exceed attempt lease")
         return min(threads, requested) if requested is not None else threads
     return 4 if requested is None else requested
+
+
+# Launch-time planning envelope including bursts, not a live reservation.
+DEGAP_WORKER_RAM_BYTES = 24 * 1024**3
+DEGAP_DEFAULT_MAX_WORKERS = 12
+
+
+def _host_available_bytes(proc):
+    try:
+        for row in (proc / "meminfo").read_text().splitlines():
+            if row.startswith("MemAvailable:"):
+                return int(row.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        pages, size = os.sysconf("SC_AVPHYS_PAGES"), os.sysconf("SC_PAGE_SIZE")
+        if pages >= 0 and size > 0:
+            return pages * size
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def _memory_groups(proc, root):
+    """Include the visible root even with a namespace-relative /../ membership."""
+    if __package__:
+        from .lgz_core.memory_scope import mount_scope
+    else:
+        from lgz_core.memory_scope import mount_scope
+
+    try:
+        rows = (proc / "self/cgroup").read_text().splitlines()
+    except FileNotFoundError:
+        return
+    for row in rows:
+        _, controllers, member = row.split(":", 2)
+        v2 = not controllers
+        if not v2 and "memory" not in controllers.split(","):
+            continue
+        if not member.startswith("/"):
+            raise ValueError("invalid cgroup path")
+        # Retain any visible prefix, but never traverse above a mount.
+        member = re.split(r"/\.\.(?:/|$)", member, maxsplit=1)[0] or "/"
+        try:
+            mounts = list(mount_scope(proc, v2, member))
+        except (PermissionError, FileNotFoundError):
+            mounts = []
+        if not mounts:
+            roots = [root if v2 else root / "memory"]
+            if "," in controllers and "/" not in controllers:
+                roots.append(root / controllers)
+            mounts = [(base, base / member.lstrip("/"), None) for base in roots]
+        for base, leaf, _ in mounts:
+            for group in (leaf, *leaf.parents):
+                yield group, v2
+                if group == base:
+                    break
+
+
+def _declared_memory_bytes():
+    """Use DirectBridge's allocation ceilings plus unit-bearing PBS/SGE exports."""
+    if __package__:
+        from .degap_core.bin.DirectBridge import _declared_memory_cap_bytes
+    else:
+        from degap_core.bin.DirectBridge import _declared_memory_cap_bytes
+
+    declared = _declared_memory_cap_bytes()
+    if declared == 0:
+        raise ToolError("invalid explicit memory limit or LSF unit")
+    bounds = [] if declared is None else [declared]
+    for key in ("PBS_RESC_MEM", "SGE_H_VMEM"):
+        if key in os.environ:
+            value = os.environ[key].strip().upper()
+            if value in ("UNLIMITED", "INFINITY"):
+                continue
+            match = re.fullmatch(r"([0-9]{1,20})([KMGTPE]?)(?:I?B)?", value)
+            if not match or not int(match[1]):
+                raise ToolError(f"invalid {key} memory limit")
+            power = ("", "K", "M", "G", "T", "P", "E").index(match[2])
+            bounds.append(int(match[1]) << (10 * power))
+    return min(bounds, default=None)
+
+
+def _available_memory_bytes(*, proc=Path("/proc"), cgroup_root=Path("/sys/fs/cgroup")):
+    """Launch estimate only: unlike broker admission this needs no job ID or owner probe."""
+    if __package__:
+        from .degap_core.bin.DirectBridge import _cgroup_reclaimable_bytes
+    else:
+        from degap_core.bin.DirectBridge import _cgroup_reclaimable_bytes
+
+    bounds = [n for n in (_declared_memory_bytes(), _host_available_bytes(proc)) if n is not None]
+    try:
+        for group, v2 in _memory_groups(proc, cgroup_root):
+            limit = group / ("memory.max" if v2 else "memory.limit_in_bytes")
+            try:
+                value = limit.read_text().strip()
+            except (PermissionError, FileNotFoundError):
+                continue  # A hidden ancestor must not mask a readable root or leaf.
+            if value == "max":
+                continue
+            if not value.isascii() or not value.isdecimal():
+                raise ValueError(f"invalid limit: {limit}")
+            maximum = int(value)
+            if maximum >= 1 << 60:
+                continue
+            # Once a finite limit is known, missing usage is not an unlimited layer.
+            usage = group / ("memory.current" if v2 else "memory.usage_in_bytes")
+            value = usage.read_text().strip()
+            if not value.isascii() or not value.isdecimal():
+                raise ValueError(f"invalid usage: {usage}")
+            used = int(value)
+            reclaimable = _cgroup_reclaimable_bytes(group / "memory.stat", v2=v2)
+            headroom = maximum - max(0, used - reclaimable)
+            if headroom <= 0:
+                # An exhausted finite controller is not missing visibility.
+                raise ValueError(f"no memory remaining: {limit}")
+            bounds.append(headroom)
+    except (OSError, ValueError, IndexError) as exc:
+        raise ToolError(f"cannot determine cgroup memory headroom: {exc}") from exc
+    return min(bounds, default=None)
 
 
 def degap_worker_budget(
@@ -191,10 +314,24 @@ def degap_worker_budget(
     min_threads_per_worker: int = 8,
 ) -> tuple[int, int]:
     """Split DEGAP thread budget across parallel gap workers without oversubscribing."""
-    limit = worker_limit("DEGAP", threads, max_workers)
-    if threads < min_threads_per_worker * 2:
-        return 1, threads
-    cap = min(limit, threads // min_threads_per_worker)
+    if type(threads) is not int or threads < 1:
+        raise ToolError("invalid DEGAP thread budget")
+    if type(min_threads_per_worker) is not int or min_threads_per_worker < 1:
+        raise ToolError("invalid minimum threads per DEGAP worker")
+    if max_workers is not None and (type(max_workers) is not int or max_workers < 1):
+        raise ToolError("invalid DEGAP worker limit")
+    cpu_cap = max(1, threads // min_threads_per_worker)
+    requested = min(DEGAP_DEFAULT_MAX_WORKERS, cpu_cap)
+    if max_workers is not None:
+        requested = min(requested, max_workers)
+    cap = worker_limit("DEGAP", threads, requested)
+    available = _available_memory_bytes()
+    if available is None or available <= 0:
+        mem_cap = 4
+    else:
+        usable = available * 4 // 5  # keep 20% free for other processes and estimation error
+        mem_cap = max(1, usable // DEGAP_WORKER_RAM_BYTES)
+    cap = min(cap, mem_cap)
     if cap <= 1:
         return 1, threads
     gap_count = _count_baseline_gaps(baseline, cap)
