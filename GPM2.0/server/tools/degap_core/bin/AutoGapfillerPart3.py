@@ -1104,6 +1104,10 @@ class JobExecutor:
     def _worker_env(self):
         env = os.environ.copy()
         if getattr(self, 'runtime_dir', None):
+            if not env.get('CGAT_RESOURCE_BROKER'):
+                # Private to this OwnedJobs run, including fallback jobs and
+                # executors without an elastic CPU budget.
+                env['DEGAP_ASSEMBLY_RUNTIME'] = str(self.runtime_dir)
             if self.workers > 1:
                 env['DEGAP_SCAN_RUNTIME'] = self.runtime_dir
             if self.total_cpu:

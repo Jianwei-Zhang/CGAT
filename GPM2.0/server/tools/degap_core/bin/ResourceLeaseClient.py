@@ -64,7 +64,7 @@ _assembly_reserve = ContextVar('assembly_reserve', default=0)
 
 @contextlib.contextmanager
 def assembly_headroom(reads):
-    """Reserve assembler working space before lending to a standalone launch."""
+    """Limit CPU lending before read preparation; not a cross-worker lease."""
     if not os.environ.get('DEGAP_GAP_BUDGET') or os.environ.get('CGAT_RESOURCE_BROKER'):
         # The broker gets a peak estimate from the actual prepared inputs.
         yield
@@ -78,6 +78,80 @@ def assembly_headroom(reads):
         yield
     finally:
         _assembly_reserve.reset(token)
+
+
+class AssemblyAdmissionError(RuntimeError):
+    """A broken or cancelled standalone run must not launch unguarded."""
+
+
+def _assembly_slots(directory):
+    """Under the admission gate, total live peaks and find a reusable file."""
+    import fcntl
+    reserved = 0
+    free = None
+    paths = list(directory.iterdir())
+    for path in paths:
+        with path.open('r+b') as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                reserved += positive(int(probe.read()))
+            else:
+                free = path
+    if free is None:
+        names = {path.name for path in paths}
+        idx = len(paths)
+        while str(idx) in names:
+            idx += 1
+        free = directory / str(idx)
+    return reserved, free
+
+
+@contextlib.contextmanager
+def standalone_assembly(peak_bytes, cpu):
+    """Reserve a prepared assembler's peak in the JobExecutor runtime.
+
+    The gate serializes only the check and publication. Each live slot has
+    its own exclusive flock; stale contents are ignored and reused. Pass its
+    fd to the child and release by close, NOT LOCK_UN: even if the launcher
+    dies, a surviving child still owns the same locked open file description.
+    """
+    runtime = os.environ.get('DEGAP_ASSEMBLY_RUNTIME')
+    if not runtime or os.environ.get('CGAT_RESOURCE_BROKER'):
+        yield ()
+        return
+
+    import fcntl
+    from DirectBridge import _available_memory_bytes
+
+    root = Path(runtime)
+    slots = root / 'assembly-slots'
+    with contextlib.ExitStack() as lease:
+        try:
+            # Include the same allowance for extra elastic threads as a broker request.
+            peak = request('hifiasm', 'standalone', cpu, positive(peak_bytes))['peak_bytes']
+            slots.mkdir(mode=0o700, exist_ok=True)
+            while True:
+                with (root / 'assembly.lock').open('a+b') as gate:
+                    fcntl.flock(gate, fcntl.LOCK_EX)
+                    if (root / 'cancel').exists():
+                        raise AssemblyAdmissionError('Gap jobs cancelled while waiting for assembler RAM')
+                    reserved, path = _assembly_slots(slots)
+
+                    # Missing telemetry or an oversized input permits one
+                    # isolated launch for progress, never a second one.
+                    limit = _available_memory_bytes() * 4 // 5
+                    if not reserved or reserved + peak <= limit:
+                        slot = lease.enter_context(path.open('a+b'))
+                        fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        slot.truncate(0)
+                        slot.write(str(peak).encode('ascii'))
+                        slot.flush()
+                        break
+                time.sleep(.1)
+        except (OSError, ValueError) as exc:
+            raise AssemblyAdmissionError('Cannot reserve standalone assembler RAM') from exc
+        yield (slot.fileno(),)
 
 
 def lone_gap_worker():

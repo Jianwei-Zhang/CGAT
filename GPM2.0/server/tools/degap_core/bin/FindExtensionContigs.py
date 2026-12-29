@@ -1247,8 +1247,9 @@ class FindExtensionContigs(object):
 						out.seek(0); err.seek(0)
 						result = subprocess.CompletedProcess(self.hifiasmCommand, code, out.read(), err.read())
 				else:
-					result = subprocess.run(self.hifiasmCommand, shell=True, capture_output=True, text=True,
-						timeout=3600, preexec_fn=set_limits)
+					with ResourceLeaseClient.standalone_assembly(hifiasm_peak_bytes(inputs), threads) as lease_fds:
+						result = subprocess.run(self.hifiasmCommand, shell=True, capture_output=True, text=True,
+							timeout=3600, preexec_fn=set_limits, pass_fds=lease_fds)
 
 				self.assembly_launch = dict(policy=assembly_policy(), argv=shlex.split(self.hifiasmCommand),
 					executed_argv=grant["argv"] if client else shlex.split(self.hifiasmCommand),
@@ -1373,7 +1374,7 @@ class FindExtensionContigs(object):
 					except Exception:
 						pass
 
-			except (HifiasmExecutionError, BrokerUnavailableError):
+			except (HifiasmExecutionError, BrokerUnavailableError, ResourceLeaseClient.AssemblyAdmissionError):
 				raise
 			except Exception as e:
 				if getattr(self, "strict_tools", False):

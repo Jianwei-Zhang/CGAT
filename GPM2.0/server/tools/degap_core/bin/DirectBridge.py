@@ -49,6 +49,9 @@ QUERY_CHUNK_READ_MIN_MEAN_BP = 50_000
 QUERY_CHUNK_READ_MAX_CHUNKS = 8
 QUERY_CHUNK_MAX_CHUNKS = 36
 _CHUNK_WORKER_RAM = 4 * 1024**3
+# Pass-1 dual-flank nominations per (gap, strand) per read library. External
+# contigs are uncapped; independent one-sided HOR nominations remain additive.
+MAX_DUAL_CANDIDATES_PER_GAP_STRAND = 512
 # Per-(gap, side) deterministic Top-N cap on single-sided near-gap overhang reads.
 MAX_ONE_SIDE_STRONG_PER_WING = 128
 EDGE_RESCUE = "gap_edge_segdup_rescue"
@@ -3561,7 +3564,7 @@ def _filter_repeat_tail_rows(found, alternatives):
 
 def _has_same_side_overlap(read_hits, idx, ratio_num):
     """Return True if another same-side hit overlaps read_hits[idx] by >=50% with nmatch2 >= ratio_num/100 * nmatch."""
-    qs1, qe1, nm1, _mq1, gap1, side1, _strand1, _ng1, _ov1, _sp1, _ql1, ts1, te1 = read_hits[idx]
+    qs1, qe1, nm1, _mq1, gap1, side1, _strand1, _ng1, _ov1, _sp1, _ql1, ts1, te1, _ident = read_hits[idx]
     qspan1 = qe1 - qs1
     if qspan1 <= 0:
         return False
@@ -3706,6 +3709,7 @@ def scan(
     _cancel=None,
     _polish_candidates=None,
     _edge_pending=None,
+    _thread_pool=None,
 ):
     """Combined-LR Pass-1 screen + side-independent Pass-2 mapping + HOR & negative-gap resolution."""
     found = defaultdict(list)
@@ -3715,7 +3719,12 @@ def scan(
     # Validate broker configuration upfront (fail closed on blank/invalid config).
     broker = _BrokerClient.from_env()
     preset = {"external": "asm20", "ont": "map-ont", "hifi": "map-hifi"}[platform]
-    thread_budget = max(1, int(threads))
+
+    # scan_libraries binds this budget reader to a library index (platforms
+    # and even input paths need not be unique). Standalone scans stay fixed.
+    def current_budget():
+        return _thread_pool() if _thread_pool is not None else max(1, int(threads))
+
     with TemporaryDirectory(dir=work) as tmp:
         tmp_dir = Path(tmp)
         targets = {
@@ -3771,6 +3780,7 @@ def scan(
         # before Pass 2 evaluates wings_L.fa and wings_R.fa independently for exact L/R MAPQ semantics.
         p1_extra = ("--secondary=yes", "-N", "10", "-p", "0.2")
         pass1_chunks = None
+        thread_budget = current_budget()
         if parallel and base_single_part_ok and thread_budget >= QUERY_CHUNK_MIN_THREADS:
             pool_bytes = _stat_file_bytes(pool)
             p1_eligible = pool_bytes >= QUERY_CHUNK_MIN_BASES and (
@@ -3842,7 +3852,7 @@ def scan(
         try:
             p1_wave_res = _run_minimap2_wave(
                 p1_jobs,
-                thread_budget,
+                current_budget(),
                 parallel=parallel,
                 is_chunked=pass1_chunks is not None,
                 cancel=_cancel,
@@ -3885,9 +3895,10 @@ def scan(
                             if tlen >= 3500
                             else (max(500, int(0.45 * tlen)) if tlen >= 1000 else 1800)
                         )
+                        ident = (nmatch * 10000) // max(1, int(f[10]))
                         if span >= p1_min_span:
                             p1_hits_by_read[qname].append(
-                                (qs, qe, nmatch, mq, gap, side, strand, near_gap, overhang, span, qlen, ts, te)
+                                (qs, qe, nmatch, mq, gap, side, strand, near_gap, overhang, span, qlen, ts, te, ident)
                             )
                         if (
                             platform != "external"
@@ -3896,8 +3907,7 @@ def scan(
                             and overhang >= 2800
                         ):
                             edge_clip = (tlen - te) if side == "L" else ts
-                            edge_ident = (nmatch * 10000) // max(1, int(f[10]))
-                            side_score = (min(span, EDGE_WINDOW), edge_ident, -edge_clip, span, mq)
+                            side_score = (min(span, EDGE_WINDOW), ident, -edge_clip, span, mq)
                             gs_bucket = edge_near_by_read[qname][(gap, strand)]
                             prev = gs_bucket.get(side)
                             if prev is None or side_score > prev:
@@ -3966,16 +3976,20 @@ def scan(
         edge_buckets.clear()
 
         dual_side_hits = set()
+        dual_buckets = defaultdict(dict)
+        dual_cap = MAX_DUAL_CANDIDATES_PER_GAP_STRAND
         for qname, read_hits in p1_hits_by_read.items():
-            gap_strand_flags = defaultdict(lambda: {"L": [False, False], "R": [False, False]})
+            best_flanks = defaultdict(dict)
             for idx, h in enumerate(read_hits):
-                _qs, _qe, _nm, mq, gap, side, strand, near_gap, overhang, span, qlen, _ts, _te = h
-                unamb_85 = mq >= 20 or not _has_same_side_overlap(read_hits, idx, 85)
-                if mq >= 10 or unamb_85:
-                    flags = gap_strand_flags[(gap, strand)][side]
-                    flags[0] = True
-                    if mq >= 20 or unamb_85:
-                        flags[1] = True
+                _qs, _qe, _nm, mq, gap, side, strand, near_gap, overhang, span, qlen, _ts, _te, ident = h
+                strong = mq >= 20 or not _has_same_side_overlap(read_hits, idx, 85)
+                if mq >= 10 or strong:
+                    # Strong beats merely qualified, even at lower MAPQ. Thus
+                    # keeping one hit per side preserves the original OR test.
+                    sides = best_flanks[gap, strand]
+                    flank = (strong, mq, span, ident)
+                    if flank > sides.get(side, ()):
+                        sides[side] = flank
                 if (
                     platform != "external"
                     and one_side_cap > 0
@@ -3984,20 +3998,36 @@ def scan(
                     and near_gap
                     and overhang >= 4500
                 ):
-                    if mq >= 45 or (unamb_85 and not _has_same_side_overlap(read_hits, idx, 70)):
+                    if mq >= 45 or (strong and not _has_same_side_overlap(read_hits, idx, 70)):
                         _record_top_k(
                             one_side_by_wing[(gap, side)],
                             qname,
                             (mq, overhang, span, qlen),
                             one_side_cap,
                         )
-            for sides in gap_strand_flags.values():
-                l_qual, l_strong = sides["L"]
-                r_qual, r_strong = sides["R"]
-                if l_qual and r_qual and (l_strong or r_strong):
+            for key, sides in best_flanks.items():
+                left, right = sides.get("L"), sides.get("R")
+                if not left or not right or not (left[0] or right[0]):
+                    continue
+                if platform == "external":
                     dual_side_hits.add(qname)
-                    break
+                    continue
+                # Rank every supported locus independently, without query
+                # length, overhang or distance between query intervals.
+                l_strong, l_mq, l_span, l_ident = left
+                r_strong, r_mq, r_span, r_ident = right
+                score = (
+                    l_strong and r_strong,
+                    min(l_mq, r_mq), max(l_mq, r_mq),
+                    min(l_span, r_span), l_span + r_span,
+                    l_ident + r_ident,
+                )
+                _record_top_k(dual_buckets[key], qname, score, dual_cap)
         p1_hits_by_read.clear()
+        for bucket in dual_buckets.values():
+            _prune_top_k_dict(bucket, dual_cap)
+            dual_side_hits.update(bucket)
+        dual_buckets.clear()
 
         one_side_strong = set()
         for bucket in one_side_by_wing.values():
@@ -4036,7 +4066,7 @@ def scan(
         def finish():
             if _edge_pending is not None or not edge_batch:
                 return found
-            return _rescue_edges(found, [(platform, edge_batch)], wings, edge, budget, threads, work, parallel)
+            return _rescue_edges(found, [(platform, edge_batch)], wings, edge, budget, current_budget(), work, parallel)
 
         if not dual_ids:
             return finish()
@@ -4075,6 +4105,7 @@ def scan(
                 for name, (seq, _offset) in dual_records.items():
                     out.write(f">{name}\n{seq}\n")
 
+            thread_budget = current_budget()
             if parallel and base_single_part_ok and thread_budget >= QUERY_CHUNK_MIN_THREADS and len(dual_records) >= 2:
                 total_dual_bases = sum(len(seq) for seq, _ in dual_records.values())
                 if total_dual_bases >= QUERY_CHUNK_MIN_BASES and all(
@@ -4114,7 +4145,7 @@ def scan(
 
             _run_minimap2_wave(
                 p2_jobs,
-                thread_budget,
+                current_budget(),
                 parallel=parallel,
                 is_chunked=pass2_chunks is not None,
                 cancel=_cancel,
@@ -4269,7 +4300,7 @@ def scan(
         try:
             hor_res = _run_minimap2_wave(
                 hor_jobs,
-                thread_budget,
+                current_budget(),
                 parallel=parallel,
                 cancel=_cancel,
                 return_reservation=True,
@@ -4777,6 +4808,32 @@ def _weighted_library_threads(pools, total_threads):
     return shares
 
 
+class _DynamicThreadPool:
+    """Distribute only *retired* library shares, never resize a running wave.
+
+    A live library's budget can only increase. Thus even concurrent waves
+    using snapshots taken at different times fit the original partition:
+    each snapshot is at most its library's current share. No wave has to
+    wait for another library or hold a lock during RAM/scratch admission.
+    """
+
+    def __init__(self, shares):
+        self._shares = dict(enumerate(shares))
+        self._lock = threading.Lock()
+
+    def current_budget(self, idx):
+        with self._lock:
+            return self._shares[idx]
+
+    def done(self, idx):
+        with self._lock:
+            released = self._shares.pop(idx)
+            if self._shares:
+                extra, remainder = divmod(released, len(self._shares))
+                for rank, active in enumerate(self._shares):
+                    self._shares[active] += extra + (rank < remainder)
+
+
 def scan_libraries(
     pools,
     wings,
@@ -4808,6 +4865,8 @@ def scan_libraries(
     edge_pending = [{} for _ in pools]
 
     def finish():
+        # Deferred edge rescue and subsequent polishing run after the join,
+        # so they already have the full budget, not a per-library share.
         if not _allow_edge:
             return found
         libraries = [(p, batch) for (p, _), batch in zip(pools, edge_pending) if batch]
@@ -4868,25 +4927,39 @@ def scan_libraries(
         return finish()
 
     shares = _weighted_library_threads(pools, total_threads)
+    thread_pool = _DynamicThreadPool(shares)
+    can_reclaim = _accepts_kwarg(scan, "_thread_pool")
     per_lib_results = [None] * len(pools)
     per_lib_alts = [({} if alternatives is not None else None) for _ in pools]
     per_lib_polish = [({} if can_polish else None) for _ in pools]
     lib_cancel = _CancelToken()
 
     def run_one(idx):
-        if lib_cancel.is_set():
-            raise _CancelledError("Library scan cancelled before start")
-        platform, pool = pools[idx]
-        kwargs = {"baseline": baseline, "alternatives": per_lib_alts[idx]}
-        if can_rescue:
-            kwargs["_edge_pending"] = edge_pending[idx]
-        if defer_filter:
-            kwargs["_defer_repeat_tail_filter"] = True
-        if can_cancel:
-            kwargs["_cancel"] = lib_cancel
-        if can_polish:
-            kwargs["_polish_candidates"] = per_lib_polish[idx]
-        return scan(pool, wings, platform, edge, budget, shares[idx], work, **kwargs)
+        try:
+            if lib_cancel.is_set():
+                raise _CancelledError("Library scan cancelled before start")
+            platform, pool = pools[idx]
+            kwargs = {"baseline": baseline, "alternatives": per_lib_alts[idx]}
+            if can_rescue:
+                kwargs["_edge_pending"] = edge_pending[idx]
+            if defer_filter:
+                kwargs["_defer_repeat_tail_filter"] = True
+            if can_cancel:
+                kwargs["_cancel"] = lib_cancel
+            if can_polish:
+                kwargs["_polish_candidates"] = per_lib_polish[idx]
+            if can_reclaim:
+                kwargs["_thread_pool"] = lambda: thread_pool.current_budget(idx)
+            return scan(pool, wings, platform, edge, budget, shares[idx], work, **kwargs)
+        except _CancelledError:
+            raise
+        except BaseException:
+            # Queued workers observe cancellation before scanning and still
+            # run their finally block, unlike futures cancelled before start.
+            lib_cancel.cancel()
+            raise
+        finally:
+            thread_pool.done(idx)
 
     with ThreadPoolExecutor(max_workers=len(pools)) as executor:
         fut_to_idx = {executor.submit(run_one, i): i for i in range(len(pools))}
@@ -4900,9 +4973,6 @@ def scan_libraries(
             except BaseException as exc:
                 if first_err is None:
                     first_err = exc
-                    lib_cancel.cancel()
-                    for pending in fut_to_idx:
-                        pending.cancel()
         if first_err is not None:
             raise first_err
 
