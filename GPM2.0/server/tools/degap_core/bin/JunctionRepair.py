@@ -545,7 +545,7 @@ def plan_sequence(plan):
     return "".join(sequence(p["path"])[p["start"]:p["end"]] for p in plan["pieces"])
 
 
-def exact_seam_witnesses(ref, records, cut, *, excluded, probes=None):
+def exact_seam_witnesses(ref, records, cut, *, excluded, probes=None, min_mapq=20):
     if min(cut, len(ref) - cut) < 500:
         return set()
     seen = set()
@@ -558,7 +558,7 @@ def exact_seam_witnesses(ref, records, cut, *, excluded, probes=None):
         if name in seen:
             bad.add(name)
         seen.add(name)
-        if r["mapq"] < 20 or r["identity"] < 0.92 or r["ts"] > cut - 500 or r["te"] < cut + 500:
+        if r["mapq"] < min_mapq or r["identity"] < 0.92 or r["ts"] > cut - 500 or r["te"] < cut + 500:
             continue
         if probes is not None:
             observed = [
@@ -615,6 +615,26 @@ class BoundaryVerifier:
         if path.endswith(".py"):
             return [sys.executable, path]
         return [path]
+
+    def _independent_witnesses(self, ids, records, maps):
+        # Two normalized captures can name the same molecule, including a
+        # molecule already used by either assembly. Retain one auditable ID.
+        from DirectBridge import original_read_ids
+        votes = {(p, r["name"]) for p, r in records if r["name"] in ids and r["primary"]}
+        used = {(p, name) for p, (prefix, _) in maps.items() for name in self.assembly_reads
+                if name.startswith(prefix + "_")}
+        originals = original_read_ids(votes | used, maps, strict=False)
+        if any(key not in originals for key in votes if key[0] in maps):
+            raise ValueError("Selected seam witness reads absent from original ID map")
+        if used and ({name for _, name in used} - {name for key, name in ((k, k[1]) for k in originals) if key in used}):
+            raise ValueError("Selected assembly reads absent from original ID map")
+        excluded = set(self.assembly_reads) | {originals[key] for key in used if key in originals}
+        witnesses = {}
+        for key in sorted(votes):
+            original = originals.get(key, key[1])
+            if original not in excluded:
+                witnesses.setdefault(original, key[1])
+        return set(witnesses.values())
 
     def _verify_tandem_seam(self, root, draft, cut, probes):
         path = root / "tandem-seam.fa"
@@ -870,10 +890,21 @@ class BoundaryVerifier:
         from FamilyOverlap import joined_sequence
         a, b = self.origins[left.family], self.origins[right.family]
         a.verify(); b.verify()
-        identity = fingerprint(["junction-v6", self.MAX_SCREEN_CANDIDATES, WING_MINIMIZER_BOUNDS,
+        evidence = candidate.evidence or {}
+        requires_seam = bool(evidence.get("requires_seam_read_support"))
+        # The new rescue paths require continuous, independent evidence on
+        # the delivered sequence, not just PAF endpoints straddling the cut.
+        rescue = requires_seam and candidate.overlap >= 5000 and not evidence.get("tandem_cuts")
+        bindings = {}
+        if rescue:
+            from DirectBridge import normalized_read_maps
+            from FamilyTools import full_stat_fingerprint
+            maps = normalized_read_maps(self.base)
+            bindings = {p: (prefix, full_stat_fingerprint(path)) for p, (prefix, path) in maps.items()}
+        identity = fingerprint(["junction-v7", self.MAX_SCREEN_CANDIDATES, WING_MINIMIZER_BOUNDS,
                                 self.WINDOW_SCREEN_THRESHOLD_BYTES, self.WINDOW_SCREEN_PAD_BP,
                                 candidate.__dict__, left.__dict__, right.__dict__, a.__dict__, b.__dict__, self.policy,
-                                self.sources, self.tool_hash, sorted(self.assembly_reads)])
+                                self.sources, self.tool_hash, sorted(self.assembly_reads), bindings])
         root = self.directory/identity
         root.mkdir(parents=True, exist_ok=True)
         plan_path = root/"composition.json"
@@ -972,7 +1003,6 @@ class BoundaryVerifier:
                 path.write_text(f">{kind}\n{text}\n")
                 pieces.append({"kind": kind, "path": str(path.resolve()), "sha256": digest(path),
                                "start": 0, "end": len(text)})
-        requires_seam = bool((candidate.evidence or {}).get("requires_seam_read_support"))
         if left_cut > right_cut:
             # Shared aligned target span, possibly with clipped originals.
             # Never patch either tip here: project into the R alignment and
@@ -981,18 +1011,22 @@ class BoundaryVerifier:
                 return None, "unresolved_clipped_original_boundaries"
             try:
                 trim = target_boundary(anchors["R"], left_cut)
+                left_overlap = len(original["L"]) - target_boundary(anchors["L"], right_cut)
             except ValueError:
                 return None, "unresolved_original_overlap_cut"
-            if not 0 < trim < len(original["R"]):
+            if not (0 < trim < len(original["R"]) and 0 < left_overlap <= len(original["L"])):
                 return None, "unresolved_original_overlap_cut"
             if (candidate.evidence or {}).get("tandem_cuts"):
                 return None,"tandem_overhang_not_original_overlap_dedup"
             from DirectBridge import verified_original_overlap
-            if not verified_original_overlap(original["L"], original["R"], trim):
+            if not verified_original_overlap(original["L"], original["R"], trim, left_overlap=left_overlap):
                 return None, "unproven_original_overlap"
             if getattr(self.base, "internal_islands", False):
                 return None, "overlap_cannot_preserve_internal_island"
-            if requires_seam:
+            if rescue:
+                seam_pos = len(original["L"])
+                protected = None  # No gap-mode support alignment to reuse.
+            elif requires_seam:
                 if not self.sources:
                     return None, "insufficient_spanning_reads_for_medium_overlap"
                 seam_draft = original["L"] + original["R"][trim:]
@@ -1021,7 +1055,7 @@ class BoundaryVerifier:
                                 break
                 if len(seam_hits) < 2:
                     return None, "insufficient_spanning_reads_for_medium_overlap"
-            summary.update(mode="overlap", gap_length=-trim, overlap_trim=trim)
+            summary.update(mode="overlap", gap_length=-trim, overlap_trim=trim, left_overlap=left_overlap)
             summary["warnings"].append("Original overlap deduplicated; left original copy retained, not polished")
             origin_piece("L", 0, len(original["L"])); origin_piece("R", trim, len(original["R"]))
             for side in ("L", "R"):
@@ -1051,6 +1085,16 @@ class BoundaryVerifier:
             if requires_seam and not tcuts:
                 # A medium-overlap join can be deep inside the recovered gap.
                 seam_pos = min(max(left_pos, left_pos + candidate.left_end - left_cut), right_pos)
+                if rescue:
+                    # A join inside a restored original is not the gap boundary.
+                    # Map it through that flank's cs path instead of clamping.
+                    try:
+                        if candidate.left_end < left_cut:
+                            seam_pos = target_boundary(anchors["L"], candidate.left_end)
+                        elif candidate.left_end > right_cut:
+                            seam_pos = right_pos + target_boundary(anchors["R"], candidate.left_end)
+                    except ValueError:
+                        return None, "unresolved_overlap_seam"
             if self.sources and (requires_seam or tcuts or preserve or projected or any(
                     len(original[side]) >= 1000 + self.policy["anchor"] for side in ("L", "R"))):
                 reference = root/"protected.fa"
@@ -1116,8 +1160,8 @@ class BoundaryVerifier:
                 ):
                     return None, "insufficient_original_preserving_seam_support"
                 proposals[side] = []
-            if requires_seam and not tcuts:
-                # Medium (2-10 kb) overlap requires >=2 primary reads continuously spanning the stitched overlap seam.
+            if requires_seam and not tcuts and not rescue:
+                # Legacy short overlaps use primary spanning reads.
                 seam_reads = {
                     (plat, r["name"])
                     for plat, r in support_records
@@ -1201,6 +1245,27 @@ class BoundaryVerifier:
                 integration_slice = delivered_gap[left_keep : len(delivered_gap) - right_keep]
                 if not islands_uniquely_retained_in_order(integration_slice, islands):
                     return None, "merged_gap_does_not_preserve_internal_islands"
+        if rescue:
+            delivered = plan_sequence(plan)
+            cut = seam_pos
+            for edit in accepted:
+                offset = 0 if edit["side"] == "L" else len(original["L"]) + summary["gap_length"]
+                if offset + edit["start0"] < seam_pos:
+                    if offset + edit["end0"] > seam_pos:
+                        return None, "unresolved_overlap_seam"
+                    cut += len(edit["proposed"]) - len(edit["original"])
+            if delivered != protected:
+                reference = root / "delivered-seam.fa"
+                reference.write_text(">delivered\n" + delivered + "\n")
+                support_records = self._align_sources(root, "delivered-seam-", reference,
+                                                      window=_seam_window(len(delivered), cut))
+            ids = exact_seam_witnesses(delivered, support_records, cut, excluded=self.assembly_reads,
+                                       min_mapq=self.policy["min_mapq"])
+            if len(ids) >= 2 and maps:
+                ids = self._independent_witnesses(ids, support_records, maps)
+            if len(ids) < 2:
+                return None, "insufficient_spanning_reads_for_medium_overlap"
+            summary["overlap_seam"] = {"cut": cut, "reads": sorted(ids)}
         if (candidate.evidence or {}).get("tandem_cuts"):
             # Verify the delivered allele, not a clamped gap coordinate or an
             # intermediate draft that did not retain the original flanks.

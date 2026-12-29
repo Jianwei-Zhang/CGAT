@@ -67,7 +67,7 @@ def read_sequence(path):
 
 def parse_coords(path, left, right, *, left_offset, left_tail_length,
                  right_tail_length, edge, min_overlap=10000, allow_containment=False, diagnostics=None,
-                 block_sink=None):
+                 block_sink=None, allow_read_rescue=False):
     """Reference is right prefix; query is left suffix, as in old linkgap.
 
     Reject inverted overlaps. Return full sequence, zero-based half-open
@@ -124,9 +124,6 @@ def parse_coords(path, left, right, *, left_offset, left_tail_length,
             if initial and identity < 80:
                 continue
             blocks.append((c - 1 + left_offset, d + left_offset, a - 1, b, identity))
-            if ref_span < min_overlap:
-                stats["short"] += 1
-                continue
             left_start, left_end = c - 1 + left_offset, d + left_offset
             right_start, right_end = a - 1, b
             # Old direct connection used zero-based endpoint distance; linkgap
@@ -136,14 +133,24 @@ def parse_coords(path, left, right, *, left_offset, left_tail_length,
             contained = allow_containment and (
                 (left_start <= edge and left.length-left_end <= edge) or
                 (right_start <= edge and right.length-right_end <= edge))
-            if not terminal and not contained:
-                stats["nonterminal"] += 1
-                continue
+            span = min(ref_span, qry_span)
+            evidence = {"alignment_type": "containment"} if contained and not terminal else None
+            if ref_span < min_overlap:
+                if not (allow_read_rescue and terminal and 5000 <= span < 10000 and identity >= 98.5):
+                    stats["short"] += 1
+                    continue
+                evidence = {"alignment_type": "medium_overlap", "requires_seam_read_support": True}
+            elif not terminal and not contained:
+                overhang = max(left.length - left_end, right_start)
+                if not (allow_read_rescue and span >= 15000 and identity >= 98.5
+                        and overhang <= 3000):
+                    stats["nonterminal"] += 1
+                    continue
+                evidence = {"alignment_type": "near_terminal_overlap", "requires_seam_read_support": True}
             matches.append(Connection(
                 left.family, left.number, right.family, right.number,
                 identity, ref_span, left.length - left_end + right_start,
-                left_start, left_end, right_start, right_end,
-                {"alignment_type": "containment"} if contained and not terminal else None))
+                left_start, left_end, right_start, right_end, evidence))
     # Chains must be monotone and nonoverlapping in BOTH sequences. Missing
     # intervals never count as aligned support. Bound small interruptions instead
     # of joining arbitrary repeat blocks into an invented bridge.
@@ -163,7 +170,9 @@ def parse_coords(path, left, right, *, left_offset, left_tail_length,
         best = max(options, key=lambda item: (item[1], item[2] / item[1]))
         chains.append(best)
         chain, covered, score = best
-        if len(chain) < 2 or covered < min_overlap:
+        medium = covered < min_overlap
+        if len(chain) < 2 or (medium and not (
+                allow_read_rescue and 5000 <= covered < 10000 and score / covered >= 98.5)):
             continue
         first, last = chain[0], chain[-1]
         allowed = edge if initial else edge - 1
@@ -173,6 +182,7 @@ def parse_coords(path, left, right, *, left_offset, left_tail_length,
                                   score / covered, covered, left.length - last[1] + first[2],
                                   first[0], last[1], first[2], last[3],
                                   {"alignment_type": "collinear_chain", "blocks": len(chain),
+                                   **({"requires_seam_read_support": True} if medium else {}),
                                    "unresolved_bases": sum(max(b[0]-a[1], b[2]-a[3])
                                                            for a, b in zip(chain, chain[1:])),
                                    "chain_blocks": [
@@ -252,7 +262,7 @@ class MummerOverlap:
                 raise FileNotFoundError(f"Required overlap tool is unavailable: {name}")
             self.tools[name] = str(Path(executable).resolve())
         self.contract = {
-            "adapter": "family-mummer-v3-tandem", "chaining": "bounded-collinear-v1", "fallback": "full-forward-seed-v1", "edge": edge, "min_overlap": 10000,
+            "adapter": "family-mummer-v4-read-rescue", "chaining": "bounded-collinear-v1", "fallback": "full-forward-seed-v1", "edge": edge, "min_overlap": 10000,
             "min_match": NUCMER_MIN_MATCH,
             "tail_length": self.tail_length,
             "tools": {name: {"path": path, "sha256": _stat_fp(path)}
@@ -430,11 +440,14 @@ class MummerOverlap:
         stats = {}
         raw_blocks = []
         allow_contain = (full or (offset == 0 and len(right_tail) == right.length))
+        read_rescue = bool(getattr(self.validator, "sources", None))
         matches = parse_coords(coords, left, right, left_offset=offset,
                                left_tail_length=len(left_tail), right_tail_length=len(right_tail),
                                edge=self.edge, allow_containment=allow_contain,
-                               diagnostics=stats, block_sink=raw_blocks)
-        if not matches and self.validator is not None and getattr(self.validator, "sources", None):
+                               diagnostics=stats, block_sink=raw_blocks, allow_read_rescue=read_rescue)
+        if not matches and read_rescue:
+            # Preserve the legacy short-overlap fallback, but never let its
+            # lower identity floor bypass the medium-overlap gate.
             med_matches = parse_coords(
                 coords, left, right, left_offset=offset,
                 left_tail_length=len(left_tail), right_tail_length=len(right_tail),
@@ -443,7 +456,7 @@ class MummerOverlap:
             matches = [
                 replace(m, evidence={**(m.evidence or {}), "requires_seam_read_support": True})
                 for m in med_matches
-                if m.identity >= 97.0
+                if m.overlap < 5000 and m.identity >= 97.0
             ]
         if (
             self.validator
