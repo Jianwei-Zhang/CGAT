@@ -608,6 +608,24 @@ def _prewarm_read_subtraction(root: Path, layout: WorkspaceLayout, final: dict, 
         print(f"[REFINEMENT] ReadSubtraction prewarm skipped ({exc}); tools will proceed normally.", flush=True)
 
 
+def baseline_has_gap(layout, final):
+    """Share the worker's skip predicate with the launcher's scheduling hint."""
+    with layout.path(final['q4_relpath']).open('rb') as fasta:
+        if final.get('backbone_mode') == 'user_supplied':
+            from backbone_refinement import has_gap as has_structural_gap
+            return has_structural_gap(fasta)
+        # Bound memory even for unwrapped chromosome records. A long header
+        # remains a header across readline chunks; its name is not sequence.
+        at_start = True
+        while chunk := fasta.readline(1 << 20):
+            if at_start:
+                header = chunk.startswith(b'>')
+            if not header and (b'N' in chunk or b'n' in chunk):
+                return True
+            at_start = chunk.endswith(b'\n')
+    return False
+
+
 def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_parallel_tools=None, defer_outcomes=False):
     root = Path(root).resolve()
     if WorkspaceLayout.detect(root).version != 2:
@@ -635,14 +653,7 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
         select_reads(tool, groups)
     layout = WorkspaceLayout.detect(root)
     final = json.loads(layout.path('metadata/grt_final_path.json').read_text())
-    with layout.path(final['q4_relpath']).open('rb') as fasta:
-        # LGZ has already validated this FASTA. Headers are not sequence.
-        if final.get('backbone_mode') == 'user_supplied':
-            from backbone_refinement import has_gap as has_structural_gap
-            has_gap = has_structural_gap(fasta)
-        else:
-            has_gap = any(not line.startswith(b'>') and (b'N' in line or b'n' in line) for line in fasta)
-    if not has_gap:
+    if not baseline_has_gap(layout, final):
         if telemetry:
             for tool in selected:
                 telemetry.end(telemetry.begin("gap." + tool, batch=batch_id), "skipped", "not_run")
@@ -716,21 +727,16 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
         if supervised:
             if width > 1:
                 _prewarm_read_subtraction(root, layout, final, selected, groups, threads)
-            two_phase_degap = (
-                width > 1
-                and "degap" in selected
-                and len(selected) > 1
-                and "CGAT_RESOURCE_BROKER" not in os.environ
-            )
-            if two_phase_degap:
-                fast_tools = [t for t in selected if t != "degap"]
-                supervise(target.parent, fast_tools, threads, min(width, len(fast_tools)),
-                          prepare, finish, verify, family="gap", batch=batch_id, intervals=intervals)
-                supervise(target.parent, ["degap"], threads, 1,
-                          prepare, finish, verify, family="gap", batch=batch_id, intervals=intervals)
-            else:
-                supervise(target.parent, selected, threads, width, prepare, finish, verify,
-                          family="gap", batch=batch_id, intervals=intervals)
+            # Fill independent lanes immediately. Only change native launch order;
+            # admission, reporting and publication still fold in selected order.
+            launch = list(selected)
+            if width > 1 and "degap" in launch and "lrgapcloser" in launch:
+                launch.remove("lrgapcloser")
+                launch.insert(1, "lrgapcloser")
+            # A no-op quartet has no native lease and must not reserve a CPU lane.
+            lanes = min(width, max(1, len(launch) - int(quartet_noop)))
+            supervise(target.parent, launch, threads, lanes, prepare, finish, verify,
+                      family="gap", batch=batch_id, intervals=intervals)
         for tool in selected:
             record = batch["tools"][tool]
             attempt = record.get("request_attempt") or uuid.uuid4().hex

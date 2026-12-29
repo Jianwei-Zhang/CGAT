@@ -82,6 +82,31 @@ REF_RSS_MULTIPLIER = 10
 REF_HEADROOM_FRACTION = 0.80
 
 
+def _idle_refinement_family(layout):
+    """Best-effort hints only. Both workers still validate and publish normally."""
+    from refinement_batch import baseline_has_gap
+    from lgz_step3 import load_locked_telomere_rules, read_tsv
+    from post_lgz_telseeker import plan
+
+    try:
+        final = json.loads(layout.path("metadata/grt_final_path.json").read_text())
+        if not baseline_has_gap(layout, final):
+            return "gap"
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        # census() only targets unresolved ends. A complete, locked Step 3
+        # table with none cannot gain targets in the LGZ-only pairing.
+        rows = read_tsv(layout.path("grt/evidence/step3/terminal_status.tsv"))
+        _, unresolved, _, _ = plan(rows, load_locked_telomere_rules(layout.root))
+        if not unresolved:
+            return "telomere"
+    except (OSError, ValueError, KeyError, TypeError, csv.Error, SystemExit):
+        # LGZ table readers use SystemExit for missing or invalid evidence.
+        pass
+    return None
+
+
 def _reference_fasta_size_bytes(server_dir: Path) -> int | None:
     ref_tsv = workspace_join(server_dir, "metadata/reference.tsv")
     if not ref_tsv.is_file():
@@ -889,7 +914,8 @@ class Runner:
         from telomere_config import load_record
         from refinement_config import load_request
         try:
-            request = load_record(WorkspaceLayout.detect(self.server_dir), self.run_id)
+            layout = WorkspaceLayout.detect(self.server_dir)
+            request = load_record(layout, self.run_id)
             gap, tel, _ = refinement_plan(request["baseline"])
             if (gap.dependencies != tel.dependencies or not request["selected"]
                     or not load_request(self.server_dir, self.run_id)["selected"]):
@@ -908,16 +934,21 @@ class Runner:
         peak = int(os.environ.get("CGAT_REFINE_ATTEMPT_PEAK_BYTES", "0"))
         if peak > 0 and room is not None and 2 * peak > room:
             return None
-        # Split thread budgets (~3:1) without CPU affinity pinning so idle cores
-        # stay available to the surviving worker when the other finishes early.
+        # A native tool's -t is fixed at launch: unused affinity alone cannot
+        # return idle threads. Leave one thread for skip receipts and the join.
+        idle = _idle_refinement_family(layout)
         tel_threads = max(1, total_threads // 4)
-        gap_threads = total_threads - tel_threads
-        # Pass soft memory shares solely as concurrency hints for parallel_width.
         gap_mem = (3 * room) // 4 if room else None
         tel_mem = room // 4 if room else None
-        if peak > 0 and tel_mem is not None and tel_mem < peak:
-            tel_mem = peak
-            gap_mem = max(peak, room - tel_mem)
+        if idle:
+            tel_threads = total_threads - 1 if idle == "gap" else 1
+            if room:
+                tel_mem = room * tel_threads // total_threads
+                gap_mem = room - tel_mem
+        gap_threads = total_threads - tel_threads
+        if peak > 0 and room and min(gap_mem, tel_mem) < peak:
+            tel_mem = min(room - peak, max(peak, tel_mem))
+            gap_mem = room - tel_mem
         return [(gap_threads, gap_mem), (tel_threads, tel_mem)]
 
     def _run_refinement_pair(self, index, grants):

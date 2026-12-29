@@ -966,9 +966,12 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                     )
                 if prewarm_info.get("warmed") and prewarm_info.get("threads"):
                     prewarmed_cache_threads = prewarm_info["threads"]
+                    pools = ",".join(
+                        f"{kind}:{info.get('pool', 'unknown')}" for kind, info in sorted(prewarm_info["platforms"].items())
+                    )
                     print(
                         f"[TELOMERE] Shared alignment cache prewarmed "
-                        f"(threads={prewarmed_cache_threads}, platforms={','.join(sorted(prewarm_info['platforms']))}).",
+                        f"(threads={prewarmed_cache_threads}, platforms={pools}).",
                         flush=True,
                     )
             except Exception as exc:

@@ -34,6 +34,7 @@ import uuid
 from project_minimap import project_policy, mapping_flags
 from refinement_presets import effective_telomere as effective_degap, needs_degap_parts
 from refinement_read_subtraction import (
+    _resolve_baseline_sha256,
     find_verified_terminal_safe_pool,
     prepare_read_subtraction_for_conversions,
 )
@@ -79,6 +80,34 @@ def _write_targets_bed(bed_path: Path, parent, targets) -> None:
             n = parent.records[c][1]
             a, b = (0, min(n, 50000)) if s == "L" else (max(0, n - 50000), n)
             out.write(f"{c}\t{a}\t{b}\n")
+
+
+def _alignment_pool(layout, parent_path, conversion, platform, policy, threads):
+    """Find the same verified terminal IDs for prewarm and both consumers."""
+    spec = find_verified_terminal_safe_pool(
+        conversion, parent_path, platform, policy=policy, allow_step3_reuse=True, threads=threads
+    )
+    if spec is not None:
+        return spec
+    # publish_baseline copies q4_relpath to assembly.fa. A subtraction reused
+    # by TelSeeker can still be bound to the original path: read_sub.verify
+    # checks that path even on an exact digest match. Verify against the real
+    # source, never substitute a path inside a receipt or trust a name alone.
+    try:
+        if parent_path != layout.path("05_final/00_lgz/assembly.fa"):
+            return None
+        if not (Path(conversion["fasta"]).parent / "subtracted").is_dir():
+            return None
+        final = json.loads(layout.path("metadata/grt_final_path.json").read_bytes())
+        source = layout.path(final["q4_relpath"])
+        if (source.is_symlink() or not source.is_file() or source == parent_path
+                or _resolve_baseline_sha256(source) != _resolve_baseline_sha256(parent_path)):
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return find_verified_terminal_safe_pool(
+        conversion, source, platform, policy=policy, allow_step3_reuse=False, threads=threads
+    )
 
 
 def prewarm_alignment_cache(
@@ -159,14 +188,7 @@ def prewarm_alignment_cache(
 
         platforms = {}
         for kind, conv in conversions.items():
-            subset_spec = find_verified_terminal_safe_pool(
-                conv,
-                parent_path,
-                kind,
-                policy=policy,
-                allow_step3_reuse=True,
-                threads=cache_threads,
-            )
+            subset_spec = _alignment_pool(layout, parent_path, conv, kind, policy, cache_threads)
             cached = active_cache.get_or_produce(
                 ref_fasta=ref_fa,
                 ref_fai=ref_fai,
@@ -185,7 +207,9 @@ def prewarm_alignment_cache(
                 env=proc_env,
                 subset_spec=subset_spec,
             )
-            platforms[kind] = {"key": cached.key, "reused": cached.reused}
+            binding = validate_producer_receipt(cached.producer_receipt_path, cached.producer_receipt_sha256)["binding"]
+            pool = binding.get("subset_pool", {}).get("pool_kind", "full")
+            platforms[kind] = {"key": cached.key, "reused": cached.reused, "pool": pool}
         return {"warmed": True, "threads": cache_threads, "platforms": platforms}
     finally:
         shutil.rmtree(prewarm_dir, ignore_errors=True)
@@ -743,14 +767,7 @@ def execute(
                 )
                 mapper_resolved = Path(mapper).resolve()
                 sam_resolved = Path(sam).resolve()
-                subset_spec = find_verified_terminal_safe_pool(
-                    conv,
-                    Path(parent.path),
-                    kind,
-                    policy=policy,
-                    allow_step3_reuse=True,
-                    threads=cache_threads,
-                )
+                subset_spec = _alignment_pool(layout, Path(parent.path), conv, kind, policy, cache_threads)
                 pre_sigs = {
                     "ref_fasta": _source_signature(job / "ref.fa"),
                     "ref_fai": _source_signature(job / "ref.fa.fai"),

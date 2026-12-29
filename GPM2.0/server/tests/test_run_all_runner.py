@@ -24,6 +24,55 @@ def read_status(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(handle, delimiter="\t"))
 
 
+def repair_payloads():
+    # Match the compact checkpoint fixtures used by the terminal validator.
+    from test_run_outer_checkpoints import OuterCheckpointTests
+    return {stage: OuterCheckpointTests._current_repair_payload(stage, include_backlink=False)
+            for stage in ("step1", "step2")}
+
+
+class RefinementPairTests(unittest.TestCase):
+    def setUp(self):
+        from run_all_runner import Runner, PlanUnit
+        from test_refinement_native import workspace
+        from workspace_layout import WorkspaceLayout
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "job"
+        _, self.genome, self.metadata = workspace(root)
+        self.table = WorkspaceLayout.detect(root).path("grt/evidence/step3/terminal_status.tsv")
+        self.table.parent.mkdir(parents=True)
+        units = [PlanUnit(name, "run.sh", "log") for name in ("refinement", "telomere_refinement")]
+        self.runner = Runner(root, units, "paired", color="never")
+        self.enterContext(verify_env("telomere_config.load_record", return_value={"baseline": "lgz", "selected": ["teloclip"]}))
+        self.enterContext(verify_env("refinement_config.load_request", return_value={"selected": ["degap"]}))
+        self.enterContext(verify_env("run_all_runner._discover_memory_headroom_bytes", return_value=4800))
+        self.enterContext(verify_env("os.sched_getaffinity", return_value=set(range(48))))
+        self.enterContext(verify_env.dict(os.environ, CGAT_REFINE_ATTEMPT_PEAK_BYTES="0"))
+
+    def test_no_gaps_gives_telomeres_spare_budget_with_peak_floor(self):
+        self.genome.write_text(">NameN\nACGT\n")
+        self.assertEqual(self.runner._refinement_pair(0, 48), [(1, 100), (47, 4700)])
+        with verify_env.dict(os.environ, CGAT_REFINE_ATTEMPT_PEAK_BYTES="400"):
+            self.assertEqual(self.runner._refinement_pair(0, 48), [(1, 400), (47, 4400)])
+        with verify_env.dict(os.environ, CGAT_REFINE_ATTEMPT_PEAK_BYTES="2500"):
+            self.assertIsNone(self.runner._refinement_pair(0, 48))
+        self.genome.write_text(">chr1\nAAnT\n")
+        self.assertEqual(self.runner._refinement_pair(0, 48), [(36, 3600), (12, 1200)])
+        self.metadata.write_text(json.dumps(dict(json.loads(self.metadata.read_text()), backbone_mode="user_supplied")))
+        self.assertEqual(self.runner._refinement_pair(0, 48), [(1, 100), (47, 4700)])
+        self.genome.write_text(">chr1\n" + "n" * 50 + "\n" + "N" * 50 + "\n")
+        self.assertEqual(self.runner._refinement_pair(0, 48), [(36, 3600), (12, 1200)])
+
+    def test_only_complete_resolved_census_favors_gap_tools(self):
+        rows = 'chr\tterminal\tfinal_status\tmatched_rule_ids_json\nchr1\t5prime\trecovered\t["r"]\n'
+        with verify_env("lgz_step3.load_locked_telomere_rules", return_value=[dict(rule_id="r", motif="TTAGGG")]):
+            for extra in ("", "chr1\t3prime\tunresolved\t[]\n"):
+                self.table.write_text(rows + extra)
+                self.assertEqual(self.runner._refinement_pair(0, 48), [(36, 3600), (12, 1200)])
+            self.table.write_text(rows + 'chr1\t3prime\talready_present\t["r"]\n')
+            self.assertEqual(self.runner._refinement_pair(0, 48), [(47, 4700), (1, 100)])
+
+
 class RunAllRunnerTests(unittest.TestCase):
     def test_mixed_prepare_spellings_cannot_run_the_same_stage_twice(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -579,6 +628,7 @@ def write_stage(stage):
         "stage": stage,
         "status": "success",
         "input_fingerprint": "input-" + stage,
+        "fingerprint_payload": {repair_payloads()!r}[stage],
         "output_hashes": {{output_relpath: sha(output)}},
     }}, sort_keys=True) + "\\n", encoding="utf-8")
 
@@ -775,6 +825,7 @@ write_status(stages)
                             "stage": stage,
                             "status": "success",
                             "input_fingerprint": f"input-{stage}",
+                            "fingerprint_payload": repair_payloads()[stage],
                             "output_hashes": {
                                 output_relpath: hashlib.sha256(output.read_bytes()).hexdigest()
                             },

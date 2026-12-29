@@ -1335,6 +1335,48 @@ class CachedSamResult:
         )
 
 
+def _terminal_pool_covers(spec, fai, bed, reads, platform, mapper_sha, policy):
+    """Use only terminal-safe evidence wide enough for every requested BED interval.
+
+    The gap residual can discard an interior primary with a weak *secondary*
+    terminal hit. ReadSubtraction records those hits (and unmapped/ambiguous
+    reads) independently in terminal_safe_ids. Its distance is receipt-bound,
+    not the primary-only seed_len + edge protection of filtered_*.fa.
+    """
+    receipt_path = Path(spec["ids_gz_path"]).parent / "read-subtraction.json"
+    raw = _read_regular_bytes_once(receipt_path, "read-subtraction receipt")
+    if hashlib.sha256(raw).hexdigest() != spec["read_subtraction_receipt_sha256"]:
+        raise AlignmentCacheError("read-subtraction receipt SHA-256 mismatch")
+    receipt = json.loads(raw)
+    terminal = receipt.get("terminal_safe") or {}
+    if terminal.get("sha256") != spec.get("ids_gz_sha256"):
+        raise AlignmentCacheError("terminal IDs do not match read-subtraction receipt")
+    distance = terminal.get("distance_bp")
+    if (
+        type(distance) is not int or distance <= 0
+        or receipt.get("platform") != platform
+        or receipt.get("mode") != "auto"
+        or receipt.get("index_parts") != 1
+        or receipt.get("fail_closed_reason") is not None
+        or (receipt.get("parent_fasta") or {}).get("path") != str(reads.resolve())
+        or (receipt.get("minimap2") or {}).get("sha256") != mapper_sha
+        or spec["read_subtraction_policy"] != policy
+    ):
+        return False
+    try:
+        with fai.open("rb") as src:
+            lengths = {name: int(n) for name, n, *_ in (line.split(b"\t") for line in src)}
+        with bed.open("rb") as src:
+            for line in src:
+                chrom, start, end, *_ = line.split(b"\t")
+                lo, hi, n = int(start), int(end), lengths[chrom]
+                if not 0 <= lo < hi <= n or (hi > distance and n - lo > distance):
+                    return False
+    except (KeyError, ValueError):
+        return False
+    return True
+
+
 def _stream_subset_fasta(parent_fasta: Path, parent_fai: Path, ids_gz_path: Path, dst_pipe: BinaryIO) -> int:
     """Stream raw FASTA records for IDs in ``ids_gz_path`` from ``parent_fasta``+``.fai`` into ``dst_pipe``."""
     with gzip.open(ids_gz_path, "rb") as gz:
@@ -2422,6 +2464,11 @@ class TelomereAlignmentCache:
             rs_policy = subset_spec.get("read_subtraction_policy")
             if not _is_hex64(rs_receipt_sha) or not isinstance(rs_policy, dict):
                 raise AlignmentCacheError("subset_spec missing valid read_subtraction provenance")
+            if not _terminal_pool_covers(
+                subset_spec, actual_fai, actual_bed, actual_reads, platform, digests["mapper"], mapper_policy
+            ):
+                subset_spec = None  # No compatible coverage proof: use the full-library key and operand.
+        if subset_spec is not None:
             identities["subset_ids_gz"] = (ids_gz_path, ids_ident)
             digests["subset_ids_gz"] = ids_sha
             parent_fai_path = Path(subset_spec["parent_fai_path"])

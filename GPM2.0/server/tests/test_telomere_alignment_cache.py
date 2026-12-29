@@ -28,6 +28,7 @@ for _p in (_TESTS_DIR, _TOOLS_DIR):
         sys.path.insert(0, _p)
 
 from refinement_reads import prepare_fasta
+from refinement_read_subtraction import _load_degap_modules, prepare_read_subtraction
 from telomere_admission import admit
 from telomere_alignment_cache import (
     AlignmentCacheError,
@@ -112,6 +113,13 @@ def _samtools_pysam_shim(samtools_bin: Path):
 
 
 class TestTelomereAlignmentCache(Case):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # Consumer overlays restore sys.modules. Import the real read store
+        # before those overlays so NumPy extensions are never reinitialized.
+        _load_degap_modules()
+
     def setUp(self):
         super().setUp()
         self.minimap2 = _managed_bin("minimap2")
@@ -2160,6 +2168,80 @@ class TestTelomereAlignmentCache(Case):
         with handle.open_stream() as s:
             self.assertTrue(s.read().startswith(b"@HD"))
 
+    def test_prewarm_reuses_verified_original_lgz_pool_for_published_copy(self):
+        from refinement_reads import shared_cache
+
+        # Tiny fixture just long enough for a unique hit outside both 200 kb margins.
+        seq = _make_dna(927, 430_000)
+        source = self.layout.path("grt/q/q3.fa")
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(f">chr1\n{seq}\n")
+        metadata = self.layout.path("metadata/grt_final_path.json")
+        metadata.parent.mkdir(parents=True, exist_ok=True)
+        metadata.write_text(json.dumps({"q4_relpath": "grt/q/q3.fa"}))
+        published = self.layout.path("05_final/00_lgz/assembly.fa")
+        published.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, published)
+        reads = self.dir / "pool.fa"
+        reads.write_text(f">left\n{'TTAGGG' * 30}{seq[:3000]}\n>interior\n{seq[210000:215000]}\n"
+                         f">right\n{seq[-3000:]}{'CCCTAA' * 30}\n>unmapped\n{'A' * 2000}\n")
+        cache = TelomereAlignmentCache(self.dir / "pool-cache")
+        parent = self.stack.enter_context(Genome(published, self.dir))
+
+        def warm():
+            info = prewarm_alignment_cache(
+                self.layout, parent, {"targets": ["chr1.L", "chr1.R"]},
+                {"hifi": [str(reads)], "ont": []}, 3, work_dir=self.dir, alignment_cache=cache,
+            )["platforms"]["hifi"]
+            path = cache.cache_root / info["key"]
+            receipt = json.loads((path / "producer.json").read_bytes())
+            artifact = receipt["artifact"]
+            opener = gzip.open if artifact["compressed"] else open
+            with opener(path / artifact["filename"], "rb") as stream:
+                records = [line for line in stream if not line.startswith(b"@")]
+            return info, receipt["binding"], records
+
+        full, full_binding, full_records = warm()
+        self.assertEqual(full["pool"], "full")
+        self.assertNotIn("subset_pool", full_binding)
+        self.assertEqual(len(full_records), 2)
+        conv = prepare_fasta([str(reads)], shared_cache(self.layout))
+        sub = prepare_read_subtraction(conv, source, "hifi", mode="auto")
+        self.assertEqual(sub["terminal_safe"]["reads"], 3)  # overhangs + unmapped; no interior
+        reduced, binding, records = warm()
+        self.assertNotEqual(reduced["key"], full["key"])
+        self.assertEqual(reduced["pool"], "terminal_safe")
+        self.assertEqual(binding["minimap2_argv"][-1], "-")
+        self.assertEqual(binding["subset_pool"]["ids_gz_sha256"], sub["terminal_safe"]["sha256"])
+        self.assertEqual(binding["subset_pool"]["read_subtraction_receipt_sha256"], sub["receipt_sha256"])
+        self.assertEqual(records, full_records)
+        self.assertEqual(warm()[0], dict(reduced, reused=True))
+        # Equal path labels and lengths are not proof of equal assemblies.
+        source.write_text(f">chr1\n{seq[::-1]}\n")
+        self.assertEqual(warm()[0], dict(full, reused=True))
+
+    def test_terminal_pool_must_cover_bed_and_match_mapper(self):
+
+        job, ref, fai, bed = self._prepare_job("coverage")
+        cache = TelomereAlignmentCache(self.dir / "coverage-cache")
+        prepare_read_subtraction(self.conv, ref, "hifi", mode="auto")
+        args = dict(ref_fasta=ref, ref_fai=fai, targets_bed=bed, converted_fasta=self.converted_fasta,
+                    conversion_binding=self.conv["binding"], platform="hifi", mapper=self.minimap2,
+                    samtools=self.samtools, mapper_policy={}, threads=1, parent_lineage=self.lineage,
+                    target_ends=self.targets, cwd=job, log_path=job / "cache.log")
+        # Narrow the engine's recorded margin for this fixture, not the production window.
+        import ReadSubtraction
+        with patch.object(ReadSubtraction, "TERMINAL_SAFE_DIST", 100):
+            other = prepare_fasta([str(self.raw_reads)], self.dir / "narrow")
+            prepare_read_subtraction(other, ref, "hifi", mode="auto")
+        narrow = dict(args, converted_fasta=Path(other["fasta"]), conversion_binding=other["binding"])
+        for request in (narrow, dict(args, mapper=_write_executable(job / "other-mm", f'#!/bin/sh\nexec {self.minimap2} "$@"\n'))):
+            raw = cache.get_or_produce(**request)
+            auto = cache.get_or_produce(**request, reuse_read_subtraction=True)
+            self.assertEqual(auto.key, raw.key)
+            self.assertTrue(auto.reused)
+            self.assertNotIn("subset_pool", json.loads(auto.producer_receipt_path.read_bytes())["binding"])
+
     def test_prewarm_alignment_cache_key_exact_match_for_teloclip_and_telocomp(self):
         self.assertEqual(alignment_cache_producer_threads(1), 1)
         self.assertEqual(alignment_cache_producer_threads(2), 1)
@@ -2199,8 +2281,10 @@ class TestTelomereAlignmentCache(Case):
                 parent = self.stack.enter_context(Genome(parent_fa, self.dir))
 
                 invocations_log = self.dir / f"mm2_calls_{strict_mode}.log"
+                bin_dir = self.dir / f"counting_{strict_mode}"
+                bin_dir.mkdir()
                 counting_mm2 = _write_executable(
-                    self.dir / f"counting_minimap2_{strict_mode}.sh",
+                    bin_dir / "minimap2",
                     "#!/bin/sh\n"
                     f"if [ \"$1\" != \"--version\" ]; then echo \"$*\" >> {invocations_log}; fi\n"
                     f"exec {self.minimap2} \"$@\"\n",
@@ -2210,7 +2294,7 @@ class TestTelomereAlignmentCache(Case):
                 work_dir.mkdir()
 
                 with (
-                    patch.dict(os.environ, CGAT_STRICT_VERIFY=strict_mode),
+                    patch.dict(os.environ, CGAT_STRICT_VERIFY=strict_mode, PATH=f"{bin_dir}:{os.environ['PATH']}"),
                     patch("telomere_recipes._resolve_mapping_binaries", return_value=(str(self.samtools), str(counting_mm2))),
                     patch("telomere_recipes.resolve", side_effect=lambda t: {"tool": t, "schema": "cgat.telomere-runtime.v1"}),
                     patch("telomere_recipes.load_lock", return_value=fake_lock),
@@ -2219,6 +2303,9 @@ class TestTelomereAlignmentCache(Case):
                     patch("telomere_recipes.subprocess.run", side_effect=intercept_telocomp_driver),
                     patch.dict(sys.modules, {"pysam": pysam_mod}),
                 ):
+                    if strict_mode == "1":
+                        prepare_read_subtraction(self.conv, parent_fa, "hifi", mode="auto")
+                        invocations_log.unlink()  # count alignment cache producers only
                     info = prewarm_alignment_cache(
                         self.layout,
                         parent,
@@ -2232,6 +2319,7 @@ class TestTelomereAlignmentCache(Case):
                     self.assertTrue(info["warmed"])
                     self.assertEqual(info["threads"], 6)
                     self.assertFalse(info["platforms"]["hifi"]["reused"])
+                    self.assertEqual(info["platforms"]["hifi"]["pool"], "terminal_safe" if strict_mode == "1" else "full")
                     # Prewarm temp dir must be cleaned up completely.
                     self.assertEqual(list(work_dir.iterdir()), [])
                     calls_after_prewarm = invocations_log.read_text(encoding="utf-8").splitlines()
