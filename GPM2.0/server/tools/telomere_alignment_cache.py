@@ -56,6 +56,7 @@ RECEIPT_SCHEMA = "cgat.telomere-alignment-producer.v1"
 PIN_SCHEMA = "cgat.telomere-alignment-pin.v1"
 DURABLE_SCHEMA = "cgat.telomere-alignment-durable.v1"
 SUPPORTED_PLATFORMS = frozenset({"hifi", "ont"})
+_VERSION_PROBE_TIMEOUTS = (15, 60)
 
 
 def single_part_index_size_arg(genome_bp: int) -> str:
@@ -241,21 +242,30 @@ def _resolve_executable(binary: Path, cwd: Path, env: dict[str, str], label: str
 
 
 def _probe_tool_version(actual_binary: Path, args: list[str], env: dict[str, str], cwd: Path, label: str) -> str:
-    try:
-        proc = subprocess.run(
-            [str(actual_binary), *args],
-            executable=str(actual_binary),
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            check=False,
-            env=env,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise AlignmentCacheError(f"failed to probe verified {label} version: {exc}") from exc
+    # Shared filesystem startup can stall even after prewarm. Retry only a
+    # timed-out probe; a cache hit still needs a fresh, verified version.
+    for attempt, timeout in enumerate(_VERSION_PROBE_TIMEOUTS, 1):
+        try:
+            proc = subprocess.run(
+                [str(actual_binary), *args],
+                executable=str(actual_binary),
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+                env=env,
+            )
+            break
+        except subprocess.TimeoutExpired as exc:
+            if attempt == len(_VERSION_PROBE_TIMEOUTS):
+                raise AlignmentCacheError(
+                    f"failed to probe verified {label} version: timed out after {attempt} attempts; {exc}"
+                ) from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise AlignmentCacheError(f"failed to probe verified {label} version: {exc}") from exc
     text = (proc.stdout or proc.stderr or "").strip()
     if proc.returncode != 0 or not text:
         raise AlignmentCacheError(

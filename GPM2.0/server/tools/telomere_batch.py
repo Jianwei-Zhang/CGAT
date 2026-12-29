@@ -747,6 +747,20 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
         def job_path(tool, attempt):
             return layout.path(f"04_refinement/automatic/telomere/{base}/{tool}/02_jobs/{attempt}")
 
+        def record_failure(record, error):
+            attempt = record["attempt"]
+            kind = type(error).__name__
+            message = str(error).strip() or kind
+            durable_json(layout.path(f"{HOME}/errors/{attempt}.json"), dict(type=kind, message=message))
+            # Supervised workers wrap the exception in ToolError. Only publish
+            # fixed labels, never arbitrary commands, input paths or read IDs.
+            probe = re.match(r"(?:AlignmentCacheError: )?failed to probe verified (samtools|minimap2) version:", message)
+            summary = "telomere task failed"
+            if probe:
+                reason = "timed out" if "timed out" in message else "failed"
+                summary = f"{probe[1]} version probe {reason}"
+            record.update(error_type=kind, error=f"{kind}: {summary} (attempt {attempt})")
+
         def _validate_reusable_completion(tool, origin, *, require_input_sha=False, require_strict_recipe=False):
             if not isinstance(origin, str) or not re.fullmatch(r"[a-f0-9]{32}", origin):
                 raise ValueError("invalid interrupted origin")
@@ -878,7 +892,10 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
             origin = record.get("reused_from") or record["attempt"]
             job = job_path(tool, origin)
             record["native_executed"] = not reused and (job/"native-started").is_file()
-            if not error and not reused:
+            if error:
+                # Persist before waiting for other tools (potentially hours).
+                record_failure(record, error)
+            elif not reused:
                 proposal = Path(result[0])
                 if proposal != parent.path and not proposal.resolve(strict=True).is_relative_to(job):
                     raise ValueError("proposal outside native attempt")
@@ -1152,23 +1169,25 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                     variant_meta[key] = (tool, attempt, decisions, desc, recipe, native_status, patch)
                     record.update(status="published", accepted=len(accepted))
             except Exception as e:
-                # No raw path, molecule ID or native command in the portable failure reason.
-                durable_json(
-                    layout.path(f"{HOME}/errors/{attempt}.json"), dict(type=type(e).__name__, message=str(e))
-                )
+                if "error" not in record:
+                    record_failure(record, e)
                 record.update(
                     status="failed",
                     native_executed=bool(
                         not record.get("reused_from") and job and (job / "native-started").is_file()
                     ),
-                    error_type=type(e).__name__,
                 )
                 native_status = "failed"
                 decisions = {}
             finally:
                 if telemetry and not supervised:
                     telemetry.outcome(phase, record)
-            all_rows.extend(end_rows(batch, lineage, tool, counts, native_status, decisions))
+            rows = end_rows(batch, lineage, tool, counts, native_status, decisions)
+            if native_status == "failed" and record.get("error"):
+                for row in rows:
+                    if row["target"]:
+                        row["reason"] = record["error"]
+            all_rows.extend(rows)
         code = int(any(r["status"] == "failed" for r in tools.values()))
         # Resolve against staged strict variants, never against a public parent.
         # The same journal commits their ledgers, direct links and catalog.

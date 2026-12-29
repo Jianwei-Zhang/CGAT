@@ -225,6 +225,37 @@ class TestTelomereAlignmentCache(Case):
             expected_receipt_sha256=expected_receipt_sha256,
         )
 
+    def test_warm_cache_retries_slow_version_probe_but_never_skips_verification(self):
+        cache = TelomereAlignmentCache(self.dir / "cache")
+        job = self._prepare_job("consumer")
+        cold = self._call_cache(cache, *job)
+        run = subprocess.run
+        timeouts = []
+        failures = 1
+
+        def slow_samtools(cmd, **kwargs):
+            if cmd == [str(self.samtools.resolve()), "--version"]:
+                timeouts.append(kwargs["timeout"])
+                if len(timeouts) <= failures:
+                    raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return run(cmd, **kwargs)
+
+        with patch("telomere_alignment_cache.subprocess.run", side_effect=slow_samtools):
+            warm = self._call_cache(cache, *job)
+        self.assertTrue(warm.reused)
+        self.assertEqual(warm.sam_path, cold.sam_path)
+        self.assertEqual(len(timeouts), 2)
+        self.assertGreater(timeouts[0], 5)
+        self.assertGreater(timeouts[1], timeouts[0])
+
+        timeouts.clear()
+        failures = 2
+        with patch("telomere_alignment_cache.subprocess.run", side_effect=slow_samtools):
+            with self.assertRaisesRegex(AlignmentCacheError, "samtools version: timed out after 2 attempts"):
+                self._call_cache(cache, *job)
+        self.assertEqual(len(timeouts), 2)
+        self.assertTrue(self._call_cache(cache, *job).reused)
+
     def test_fast_stream_uses_linked_scratch_without_spooling_or_directory_census(self):
         with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": "0"}):
             physical = self.dir / "real-scratch"

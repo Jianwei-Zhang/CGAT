@@ -12,7 +12,7 @@ from telomere_admission import ADMISSION_POLICY_VERSION
 from telomere_report import overlay
 from post_lgz_telomere_refinement import validate_completion
 from refinement_commit import inventory
-from refinement_tools import fingerprint
+from refinement_tools import ToolError, fingerprint
 from run_orchestration import sha256_file
 from workspace_layout import initialize_workspace
 from workspace_migration import durable_json
@@ -742,6 +742,49 @@ class Batch(Case):
         self.assertEqual(phases[1]["width"], 1)
         self.assertEqual(phases[1]["tasks"]["degap"]["effective_threads"], 8)
         self.assertNotIn("alignment_cache_threads", phases[1]["tasks"]["degap"]["task"])
+
+    def test_worker_failures_persist_immediately_and_report_only_safe_details(self):
+        parent_dir, lineage, seal, req, census = self._setup_batch_fixture("teloclip,telocomp")
+        errors = {
+            "teloclip": ToolError("AlignmentCacheError: failed to probe verified samtools version: "
+                                  "timed out after 2 attempts; Command ['/private/bin/samtools', '--version'] timed out"),
+            "telocomp": ToolError("/private/reads.fa molecule-123"),
+        }
+
+        def fail_workers(temp, tool_list, threads, width, prepare, finish, verify, **kwargs):
+            for tool in tool_list:
+                attempt = hashlib.md5(tool.encode()).hexdigest()
+                task, _ = prepare(tool, attempt)
+                Path(task["job"], "native-started").touch()
+                finish(tool, None, errors[tool], reused=False)
+                private = self.layout.path(f"{HOME}/errors/{attempt}.json")
+                self.assertEqual(json.loads(private.read_bytes())["message"], str(errors[tool]))
+
+        with (
+            patch("telomere_batch.resolve", return_value=(parent_dir, lineage, seal)),
+            patch("telomere_batch.census", side_effect=census),
+            patch(
+                "telomere_batch.prewarm_alignment_cache",
+                return_value={"warmed": True, "threads": 6, "platforms": {"hifi": {}}},
+            ),
+            patch("telomere_batch.supervise", side_effect=fail_workers),
+        ):
+            self.assertEqual(run(self.layout, self.lock, req, 8, max_parallel_tools=2), 1)
+
+        batch = json.loads(next(self.layout.path(f"{HOME}/batches").glob("*.json")).read_bytes())
+        report = self.layout.path(f"06_report/04_telomere/{batch['batch']}")
+        comparison = json.loads((report / "comparison.json").read_bytes())
+        for tool in errors:
+            record = batch["tools"][tool]
+            self.assertEqual(record["error_type"], "ToolError")
+            self.assertIn(record["attempt"], record["error"])
+            self.assertEqual(comparison["tools"][tool]["error"], record["error"])
+            self.assertIn(record["error"], (report / tool / "report.html").read_text())
+        self.assertIn("samtools version probe timed out", batch["tools"]["teloclip"]["error"])
+        for path in report.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"/private/", path.read_bytes())
+                self.assertNotIn(b"molecule-123", path.read_bytes())
 
     def test_prewarm_quota_error_falls_back_gracefully_without_cache_key_mismatch(self):
         parent_dir, lineage, base_seal, req, fake_census = self._setup_batch_fixture("all")
