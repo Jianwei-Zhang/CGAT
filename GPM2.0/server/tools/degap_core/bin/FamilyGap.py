@@ -213,7 +213,8 @@ def run_gap(base):
         "max_length": getattr(local, "MaximunExtensionLength", None),
         "edge": getattr(local, "edge", None),
     }
-    search.run(SingleRound(local, context=context), overlap)
+    adapter = SingleRound(local, context=context)
+    search.run(adapter, overlap, parallel_sides=getattr(adapter, "parallel_sides", None))
     if search.winner:
         bridge = None
     elif not bridge and not (Path(local.out) / "family-result.json").is_file():

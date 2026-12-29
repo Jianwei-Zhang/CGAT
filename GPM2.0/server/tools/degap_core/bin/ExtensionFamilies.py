@@ -3,6 +3,7 @@
 Adapters supply one extension attempt and eligible overlap candidates; the
 scheduler owns budgets, history, deterministic selection and recovery.
 """
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import fcntl
@@ -308,15 +309,21 @@ class FamilySearch:
                 raise ValueError("Invalid scheduling cursor")
             self.pending = state["pending"]
             self.completed_attempts = state["completed_attempts"]
-            if self.total_rounds != self.completed_attempts + (self.pending is not None):
+            attempts = self._pending_items()
+            if isinstance(self.pending, list) and (
+                    self.schedule != ["L", "R"] or self.cursor != 0 or
+                    [item["family"] for item in attempts] != self.schedule):
+                raise ValueError("Invalid pending batch")
+            if (type(self.completed_attempts) is not int or self.completed_attempts < 0 or
+                    self.total_rounds != self.completed_attempts + len(attempts)):
                 raise ValueError("Attempt budget mismatch")
             if self.max_rounds is not None and self.total_rounds > self.max_rounds:
                 raise ValueError("Round budget exceeded")
-            if self.pending:
-                family = self.families[self.pending["family"]]
-                if (self.pending["attempt"] != family.attempts or
-                        self.pending["input"] != asdict(family.current) or self.pending.get("retry_plan") != family.retry_plan or
-                        self.pending.get("backoff") != family.anchor_backoff or family.stop_reason):
+            for item in attempts:
+                family = self.families[item["family"]]
+                if (item["attempt"] != family.attempts or family.attempts < len(family.versions) or
+                        item["input"] != asdict(family.current) or item.get("retry_plan") != family.retry_plan or
+                        item.get("backoff") != family.anchor_backoff or family.stop_reason):
                     raise ValueError("Invalid pending attempt")
             self.checked = state["checked"]
             allowed = {self._pair_key(a, b): (a, b) for a, b in self._pairs()}
@@ -434,12 +441,19 @@ class FamilySearch:
         if expected is None or expected != plan or distance != expected["distance"]:
             raise ValueError("Invalid sealed retry plan")
 
-    def _finish_pending(self, extend):
-        family = self.families[self.pending["family"]]
+    def _pending_items(self):
+        # Keep the original single-attempt shape and receipt fingerprints.
+        if self.pending is None:
+            return []
+        return self.pending if isinstance(self.pending, list) else [self.pending]
+
+    def _attempt(self, item, extend, batch_id=None):
+        """Publish an independent receipt, never mutate the checkpoint here."""
+        family = self.families[item["family"]]
         attempt_dir = self.directory / "attempts" / str(self.order[family.key]) / str(family.attempts)
         attempt_dir.mkdir(parents=True, exist_ok=True)
         receipt_path = attempt_dir / "result.json"
-        receipt_id = fingerprint([self.contract_id, self.pending])
+        receipt_id = fingerprint([self.contract_id, item])
         if receipt_path.exists():
             receipt = read_json(receipt_path)
             if (receipt.get('payload_sha256') != fingerprint({k:v for k,v in receipt.items() if k!='payload_sha256'})
@@ -447,13 +461,12 @@ class FamilySearch:
                 raise ValueError("Attempt receipt does not match pending work")
         else:
             # The adapter cannot mutate scheduler state before receipt publication.
-            view = Family(family.key, family.direction, list(family.versions),
-                          family.attempts, family.added_bases, list(family.used_reads),
-                          list(family.last_reads), family.stop_reason, family.anchor_backoff, family.retry_plan)
+            view = deepcopy(family)
             t0 = time.monotonic()
             started_at = _now_iso()
             result = extend(view, attempt_dir)
-            elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
+            end = time.monotonic()
+            elapsed_s = round(max(0.0, end - t0), 3)
             ended_at = _now_iso()
             peak_rss = _peak_rss_mb()
             if not isinstance(result, AttemptResult):
@@ -488,8 +501,14 @@ class FamilySearch:
                 "elapsed_s": elapsed_s, "started_at": started_at, "ended_at": ended_at,
                 "peak_rss_mb": peak_rss,
             }
+            if batch_id is not None:
+                receipt["batch_clock"] = [batch_id, t0, end]
             receipt["payload_sha256"] = fingerprint(receipt)
             atomic_json(receipt_path, receipt)
+        return receipt
+
+    def _commit(self, item, receipt, overlap_s=0):
+        family = self.families[item["family"]]
         # Verify reused artifacts before accepting their sequence and budget.
         version = Version(**receipt["version"]) if receipt["version"] else None
         if version:
@@ -501,6 +520,11 @@ class FamilySearch:
             raise ValueError("Unexpected terminal objective in a paired search")
         if not version and not receipt["stop_reason"] and not receipt["terminal_reason"] and not receipt.get("retry_reason"):
             raise ValueError("Attempt receipt is missing its stop reason")
+        # A whole attempt may cross the shared bp limit, but its speculative
+        # sibling must not extend past that point. Keep its measured receipt.
+        if self.max_length is not None and self.total_length >= self.max_length:
+            version = None
+            receipt = dict(receipt, stop_reason="length_limit", retry_reason=None)
         prev_len = family.current.length
         if receipt.get("retry_reason"):
             if receipt["retry_reason"] != "terminal_anchor_backoff" or family.anchor_backoff:
@@ -527,45 +551,81 @@ class FamilySearch:
                 "attempt": family.attempts,
                 "version": version.number if version else family.current.number,
                 "delta_bp": delta_bp,
-                "elapsed_s": receipt["elapsed_s"],
+                # FamilyResult sums units as wall time. Split simultaneous
+                # time equally, retaining each full duration for diagnostics.
+                "elapsed_s": round(max(0, receipt["elapsed_s"] - overlap_s / 2), 3),
+                **({"attempt_elapsed_s": receipt["elapsed_s"], "overlap_s": overlap_s}
+                   if "batch_clock" in receipt else {}),
                 "started_at": receipt.get("started_at"),
                 "ended_at": receipt.get("ended_at"),
                 "peak_rss_mb": receipt.get("peak_rss_mb"),
                 "status": r_status,
                 "reason": receipt.get("retry_reason") or receipt.get("stop_reason") or receipt.get("terminal_reason"),
             })
-        self.pending = None
         if receipt["terminal_reason"]:
             self.status = "terminal"
+
+    def _finish_pending(self, extend, run_pair):
+        items = self._pending_items()
+        if run_pair is None:
+            receipts = [self._attempt(item, extend) for item in items]
+        else:
+            receipts = run_pair(self._attempt, items)
+        overlap = 0
+        if len(items) == 2:
+            left, right = (r.get("batch_clock") for r in receipts)
+            # Never compare monotonic clocks across restarts/hosts.
+            if left and right and left[0] == right[0]:
+                overlap = round(max(0, min(left[2], right[2]) - max(left[1], right[1])), 3)
+        for item, receipt in zip(items, receipts, strict=True):
+            self._commit(item, receipt, overlap)
+        # One atomic transition: recovery sees either both reservations (and
+        # reuses every completed receipt), or both committed histories.
+        self.pending = None
         self._save()
 
-    def run(self, extend, compare):
-        """Finish pending attempts before checking budgets; their rounds are charged.
+    def _reserve(self, family):
+        family.attempts += 1
+        return {"family": family.key, "attempt": family.attempts,
+                "input": asdict(family.current), "retry_plan": family.retry_plan,
+                "backoff": family.anchor_backoff}
 
+    def run(self, extend, compare, *, parallel_sides=None):
+        """Finish charged attempts before checking budgets or comparing versions.
+
+        At an L/R boundary the optional policy returns an isolated pair runner
+        (receipts in schedule order), or None to keep the serial schedule.
         After an exception instantiate afresh to reload the last committed state.
         """
         with (self.directory / "families.lock").open("a") as lock:
             self._lock(lock)
             self._restore()
+            if self.pending:
+                runner = parallel_sides() if parallel_sides and isinstance(self.pending, list) else None
+                self._finish_pending(extend, runner)
             while self.status == "running":
-                if self.pending:
-                    self._finish_pending(extend)
-                    if self.status != "running":
-                        break
                 self._check_connections(compare)
                 if self.status != "running":
                     break
+                runner = None
                 if self.max_rounds is not None and self.total_rounds >= self.max_rounds:
                     self.status = "round_limit"
                 elif self.max_length is not None and self.total_length >= self.max_length:
                     self.status = "length_limit"
                 else:
+                    if (parallel_sides and self.schedule == ["L", "R"] and self.cursor == 0
+                            and all(not f.stop_reason for f in self.families.values())
+                            and (self.max_length is None or self.total_length + 2 <= self.max_length)
+                            and (self.max_rounds is None or self.total_rounds + 2 <= self.max_rounds)):
+                        runner = parallel_sides()
                     family = self._next_family()
                     if family is None:
                         self.status = "exhausted"
+                    elif runner is not None:
+                        self.pending = [self._reserve(family), self._reserve(self._next_family())]
                     else:
-                        family.attempts += 1
-                        self.pending = {"family": family.key, "attempt": family.attempts,
-                                        "input": asdict(family.current), "retry_plan": family.retry_plan, "backoff":family.anchor_backoff}
+                        self.pending = self._reserve(family)
                 self._save()
+                if self.pending:
+                    self._finish_pending(extend, runner)
         return self

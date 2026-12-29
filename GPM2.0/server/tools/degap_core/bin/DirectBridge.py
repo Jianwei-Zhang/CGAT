@@ -59,6 +59,9 @@ EDGE_WINDOW = 8000
 MAX_EDGE_READS = 128
 # Per-gap Pass-1 wing-hitting polishing hint cap (collected at zero extra minimap2 cost).
 MAX_POLISH_CANDIDATES_PER_GAP = 120
+# Separate from the bridge/edge and wing hint budgets: this limits only
+# additional polish recruitment, not which reads can win a bridge.
+MAX_POLISH_STAGE1_PER_GAP = 256
 # Minimum recruited polishing reads before falling back from candidate-first to full residual pool.
 MIN_POLISH_RECRUIT_READS = 30
 # Pool binding: full SHA-256 up to 16 MiB (<20 ms); sampled head+mid+tail+stat above 16 MiB (<5 ms).
@@ -3746,6 +3749,42 @@ def _rescue_edges(found, libraries, wings, edge, budget, threads, work, parallel
     return found
 
 
+class _PolishPool(dict):
+    """Per-platform, gap -> read ID -> (anchor score, FASTA record)."""
+
+    def add(self, gap, candidates):
+        bucket = self.setdefault(gap, {})
+        for rid, score, record in candidates:
+            if rid not in bucket or score > bucket[rid][0]:
+                bucket[rid] = (score, record)
+        if len(bucket) > MAX_POLISH_STAGE1_PER_GAP:
+            scores = {rid: row[0] for rid, row in bucket.items()}
+            _prune_top_k_dict(scores, MAX_POLISH_STAGE1_PER_GAP)
+            self[gap] = {rid: bucket[rid] for rid in scores}
+
+    def merge(self, other):
+        for gap, rows in other.items():
+            self.add(gap, ((rid, *row) for rid, row in rows.items()))
+
+
+def _polish_records(pool, active, excluded):
+    if isinstance(pool, _PolishPool):
+        records = {rid: record for gap in active
+                   for rid, (_, record) in pool.get(gap, {}).items()
+                   if rid not in excluded.get(gap, ())}
+        # Restore source order even when nominations arrived from multiple
+        # gaps, strands or parallel PAF chunks.
+        return dict(sorted(records.items(), key=lambda row: (row[1][1], row[0])))
+    # Legacy flat callers provide no locus or scores. Bound their union too,
+    # preferring longer potential spans and stable IDs over arrival order.
+    cap = MAX_POLISH_STAGE1_PER_GAP * len(active)
+    if len(pool) <= cap:
+        return pool
+    eligible = (rid for rid in pool if any(rid not in excluded.get(g, ()) for g in active))
+    top = heapq.nsmallest(cap, eligible, key=lambda rid: (-len(pool[rid][0]), rid))
+    return {rid: pool[rid] for rid in top}
+
+
 def scan(
     pool,
     wings,
@@ -4078,23 +4117,41 @@ def scan(
                 )
                 _record_top_k(dual_buckets[key], qname, score, dual_cap)
         p1_hits_by_read.clear()
-        for bucket in dual_buckets.values():
+        # Keep the locus/score until Pass 2 has identified bridge molecules
+        # (already used separately and ineligible for additional polishing).
+        ranked_polish = collect_polish and isinstance(_polish_candidates, _PolishPool)
+        nominations = defaultdict(dict)
+        for (gap, _strand), bucket in dual_buckets.items():
             _prune_top_k_dict(bucket, dual_cap)
             dual_side_hits.update(bucket)
+            if ranked_polish:
+                for rid, score in bucket.items():
+                    # Compare weaker-flank MAPQ against single-flank MAPQ;
+                    # prefer dual support on ties, then the original rank.
+                    rank_key = (score[1], 2, *score)
+                    nominations[gap][rid] = max(nominations[gap].get(rid, ()), rank_key)
         dual_buckets.clear()
 
         one_side_strong = set()
-        for bucket in one_side_by_wing.values():
+        for (gap, _side), bucket in one_side_by_wing.items():
             _prune_top_k_dict(bucket, one_side_cap)
             one_side_strong.update(bucket)
+            if ranked_polish:
+                for rid, score in bucket.items():
+                    rank_key = (score[0], 1, *score[1:])
+                    nominations[gap][rid] = max(nominations[gap].get(rid, ()), rank_key)
         one_side_by_wing.clear()
 
         dual_ids = dual_side_hits | one_side_strong
         polish_hint_ids = set()
         if polish_hints_by_wing is not None:
-            for bucket in polish_hints_by_wing.values():
+            for (gap, _side), bucket in polish_hints_by_wing.items():
                 _prune_top_k_dict(bucket, polish_side_cap)
                 polish_hint_ids.update(bucket)
+                if ranked_polish:
+                    for rid, (overhang, mq, span) in bucket.items():
+                        score = (mq, 0, overhang, span)
+                        nominations[gap][rid] = max(nominations[gap].get(rid, ()), score)
             polish_hints_by_wing.clear()
 
         edge_batch = {} if _edge_pending is None else _edge_pending
@@ -4108,7 +4165,7 @@ def scan(
         extracted_records = _extract_fasta_records(
             pool, extract_ids, check_duplicate_ids=dual_ids | rescue_ids
         )
-        if _polish_candidates is not None and platform != "external":
+        if collect_polish and not ranked_polish:  # legacy flat scan output
             if rescue_ids - dual_ids - polish_hint_ids:
                 _polish_candidates.update((k, rec) for k, rec in extracted_records.items()
                                           if k in dual_ids or k in polish_hint_ids)
@@ -4118,6 +4175,13 @@ def scan(
             edge_batch[gap] = {name: extracted_records[name] for name in ids}
 
         def finish():
+            if ranked_polish:
+                for gap, scores in nominations.items():
+                    used = {r["id"] for r in found.get(gap, ())}
+                    _polish_candidates.add(gap, (
+                        (rid, score, extracted_records[rid]) for rid, score in scores.items()
+                        if rid not in used and rid in extracted_records
+                    ))
             if _edge_pending is not None or not edge_batch:
                 return found
             return _rescue_edges(found, [(platform, edge_batch)], wings, edge, budget, current_budget(), work, parallel)
@@ -4934,11 +4998,11 @@ def scan_libraries(
             if can_rescue:
                 kwargs["_edge_pending"] = edge_pending[idx]
             if can_polish:
-                lib_pol = {}
+                lib_pol = _PolishPool()
                 kwargs["_polish_candidates"] = lib_pol
             res = scan(pool, wings, platform, edge, budget, total_threads, work, **kwargs)
             if can_polish and lib_pol:
-                _polish_candidates.setdefault(platform, {}).update(lib_pol)
+                _polish_candidates.setdefault(platform, _PolishPool()).merge(lib_pol)
             for g, rows in res.items():
                 found[g].extend(rows)
         return finish()
@@ -4962,7 +5026,7 @@ def scan_libraries(
             if can_rescue:
                 kwargs["_edge_pending"] = edge_pending[idx]
             if can_polish:
-                lib_pol = {}
+                lib_pol = _PolishPool()
                 kwargs["_polish_candidates"] = lib_pol
             res = scan(
                 pool,
@@ -4975,7 +5039,7 @@ def scan_libraries(
                 **kwargs,
             )
             if can_polish and lib_pol:
-                _polish_candidates.setdefault(platform, {}).update(lib_pol)
+                _polish_candidates.setdefault(platform, _PolishPool()).merge(lib_pol)
             for g, rows in res.items():
                 found[g].extend(rows)
         return finish()
@@ -4985,7 +5049,7 @@ def scan_libraries(
     can_reclaim = _accepts_kwarg(scan, "_thread_pool")
     per_lib_results = [None] * len(pools)
     per_lib_alts = [({} if alternatives is not None else None) for _ in pools]
-    per_lib_polish = [({} if can_polish else None) for _ in pools]
+    per_lib_polish = [(_PolishPool() if can_polish else None) for _ in pools]
     lib_cancel = _CancelToken()
 
     def run_one(idx):
@@ -5038,7 +5102,7 @@ def scan_libraries(
         platform, _pool = pools[i]
         res = per_lib_results[i] or {}
         if can_polish and per_lib_polish[i]:
-            _polish_candidates.setdefault(platform, {}).update(per_lib_polish[i])
+            _polish_candidates.setdefault(platform, _PolishPool()).merge(per_lib_polish[i])
         if acc_alts is not None and per_lib_alts[i]:
             for g, plans in per_lib_alts[i].items():
                 acc_alts.setdefault(g, []).extend(plans)
@@ -5730,7 +5794,7 @@ def _recruit_polishing_pointers(
 
     Fast two-stage recruitment:
     1) Candidate-first: map the already-extracted compact Pass-1 candidate records against
-       drafts.fa (<5 s, zero full-pool scan, reusing known byte offsets directly).
+       drafts.fa (active loci only, reusing known byte offsets directly).
     2) Residual fallback: for gaps still below MIN_POLISH_RECRUIT_READS (30) OR with incomplete
        draft coverage (<90% bases at depth >=3 or any uncovered span >1000 bp), map the
        active residual pool (`working_pools` when provided, else `pools`) and extract only
@@ -5762,7 +5826,7 @@ def _recruit_polishing_pointers(
             cand_jobs = []
             cand_entries = []
             for idx, platform in enumerate(ordered_platforms):
-                records = candidate_pools.get(platform)
+                records = _polish_records(candidate_pools.get(platform, {}), active, exclude_ids_by_gap)
                 if not records:
                     continue
                 cand_fa = tmp_dir / f"polish_cand_{idx}_{platform}.fa"
@@ -5820,24 +5884,18 @@ def _recruit_polishing_pointers(
         # Stage 2: Fallback for gaps below MIN_POLISH_RECRUIT_READS OR with incomplete draft coverage.
         min_needed = max(0, int(MIN_POLISH_RECRUIT_READS))
         cov_min_depth = min(3, max(1, min_needed)) if min_needed > 0 else 0
-        needy_gaps = set()
-        low_cov_by_gap = {}
-        for g, seq in active.items():
-            flat_ivls = [iv for ivs in result_intervals[g] for iv in ivs]
-            if len(result[g]) < min_needed:
-                needy_gaps.add(g)
-                if cov_min_depth > 0:
-                    _ok, low_ivls = _draft_coverage_status(len(seq), flat_ivls, min_depth=cov_min_depth)
-                    if low_ivls:
-                        low_cov_by_gap[g] = low_ivls
-            elif cov_min_depth > 0:
-                cov_ok, low_ivls = _draft_coverage_status(len(seq), flat_ivls, min_depth=cov_min_depth)
-                if not cov_ok:
-                    needy_gaps.add(g)
-                    if low_ivls:
-                        low_cov_by_gap[g] = low_ivls
-        if not needy_gaps:
-            return result
+
+        def residual(gaps):
+            needy, low_cov = set(), {}
+            for g in gaps:
+                flat = [iv for ivs in result_intervals[g] for iv in ivs]
+                ok, low = (_draft_coverage_status(len(active[g]), flat, min_depth=cov_min_depth)
+                           if cov_min_depth else (True, []))
+                if len(result[g]) < min_needed or not ok:
+                    needy.add(g)
+                    if low:
+                        low_cov[g] = low
+            return needy, low_cov
 
         # Prefer the read-subtracted residual working_pools (retains 100% of gap/unmapped reads)
         # instead of scanning a 200+ GB raw parent_fasta.
@@ -5845,24 +5903,22 @@ def _recruit_polishing_pointers(
         stage2_from_working = from_working and stage2_pools is working_pools
 
         def _scan_pool_wave(scan_pools, target_gaps, tag_working, tag_prefix):
-            paf_by_idx = []
-            wave_jobs = []
-            for idx, (platform, pool) in enumerate(scan_pools):
+            # Give HiFi the full grant first, then re-evaluate both depth
+            # and uncovered intervals before paying for a residual ONT scan.
+            for idx, (platform, pool) in sorted(enumerate(scan_pools), key=lambda x: x[1][0] != "hifi"):
+                target_gaps, low_cov_by_gap = residual(target_gaps)
+                if not target_gaps:
+                    break
+                needy_ref = tmp_dir / f"{tag_prefix}_{idx}_needy.fa"
+                needy_names = {key: row for key, row in names.items() if row[0] in target_gaps}
+                with needy_ref.open("w") as out:
+                    for key, (g, _) in needy_names.items():
+                        out.write(f">{key}\n{active[g]}\n")
                 preset = "map-hifi" if platform == "hifi" else "map-ont"
                 paf = tmp_dir / f"{tag_prefix}_{idx}_{platform}.paf"
-                paf_by_idx.append((platform, pool, paf))
-                wave_jobs.append(
-                    (
-                        f"directbridge.{tag_prefix}.{platform}",
-                        ref,
-                        pool,
-                        paf,
-                        preset,
-                        ("--secondary=no",),
-                    )
-                )
-            _run_minimap2_wave(wave_jobs, threads, parallel=parallel)
-            for platform, pool, paf in paf_by_idx:
+                job = (f"directbridge.{tag_prefix}.{platform}", needy_ref, pool, paf,
+                       preset, ("--secondary=no",))
+                _run_minimap2_wave([job], threads, parallel=parallel)
                 already_plat = {
                     g: {r for p0, r in rset if p0 == platform}
                     for g, rset in recruited_ids.items()
@@ -5870,7 +5926,7 @@ def _recruit_polishing_pointers(
                 existing_counts = {g: len(rows) for g, rows in result.items()}
                 wanted_ids, chosen_per_gap, chosen_ivls = _select_polish_hits_from_paf(
                     paf,
-                    names,
+                    needy_names,
                     exclude_ids_by_gap,
                     target_gaps,
                     already_plat,
@@ -5923,22 +5979,13 @@ def _recruit_polishing_pointers(
                             result[g].append(entry)
                             result_intervals[g].append(ivs)
                             recruited_ids[g].add((platform, rid))
-                    if g in low_cov_by_gap and cov_min_depth > 0:
-                        flat_ivls = [iv for ivs in result_intervals[g] for iv in ivs]
-                        cov_ok, low_ivls = _draft_coverage_status(
-                            len(active[g]), flat_ivls, min_depth=cov_min_depth
-                        )
-                        if cov_ok or not low_ivls:
-                            low_cov_by_gap.pop(g, None)
-                        else:
-                            low_cov_by_gap[g] = low_ivls
 
-        _scan_pool_wave(stage2_pools, needy_gaps, stage2_from_working, "polish_recruit")
+        _scan_pool_wave(stage2_pools, active, stage2_from_working, "polish_recruit")
 
         # Only if working_pools is NOT a verified read-subtracted residual pool AND a gap still
         # has 0 polishing reads, fall back to `pools` (e.g., synthetic caller passing distinct pools).
         if stage2_from_working:
-            still_empty = {g for g in needy_gaps if not result[g]}
+            still_empty = {g for g in active if min_needed and not result[g]}
             if still_empty and not all(_is_verified_read_subtracted_pool(p) for _, p in stage2_pools):
                 _scan_pool_wave(pools, still_empty, False, "polish_parent")
     return result

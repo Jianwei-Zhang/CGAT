@@ -67,6 +67,43 @@ class SingleRound:
         self._rough_misses = {}
         self.shared_cache = Path(shared_cache) if shared_cache is not None else None
 
+    def parallel_sides(self):
+        """Opt in only for fork-safe read handles and a sufficient CPU grant."""
+        from ReadStore import FaiReadStore
+        from ResourceLeaseClient import parallel_side_threads
+        from functools import partial
+
+        for key in ("readsDict", "ont_readsDict"):
+            store = getattr(self.base, key, None)
+            # FaiReadStore uses pread; a live legacy SeqIO/SQLite index may
+            # share seek offsets after fork and must stay serial.
+            if store is not None and not isinstance(store, (FaiReadStore, str, dict)):
+                return None
+        limit = parallel_side_threads(self.base.thread)
+        if limit is not None:
+            return partial(self._run_pair, limit)
+
+    def _run_pair(self, limit, attempt, items):
+        from ResourceLeaseClient import OwnedJobs, job_runtime
+
+        # Native hifiasm uses preexec_fn: do not launch it from a thread
+        # pool. Forked workers isolate read caches, environment and base;
+        # the existing guardians drain native children before slots return.
+        batch = uuid.uuid4().hex
+        with job_runtime("degap-sides-") as runtime, OwnedJobs(2, runtime) as jobs:
+            futures = [jobs.submit(self._run_side, attempt, item, limit, runtime, batch)
+                       for item in items]
+            for _ in futures:
+                jobs.next_done()
+            return [future.result() for future in futures]
+
+    def _run_side(self, attempt, item, limit, runtime, batch):
+        from ResourceLeaseClient import side_budget
+
+        with side_budget(limit, runtime):
+            self.base.thread = limit  # private worker, including pinned native argv
+            return attempt(item, self, batch)
+
     def _elongation(self, family, directory):
         base = copy.copy(self.base)
         base._rough_misses = self._rough_misses
