@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 from ExtensionFamilies import Version, atomic_json, fingerprint, read_json
 
@@ -486,6 +487,7 @@ class BoundaryVerifier:
         self.policy = dict(POLICY, **(policy or {}))
         from FamilyTools import stat_fingerprint
         self.tool = shutil.which("minimap2")
+        self.native_tool = self.tool
         self.tool_hash = stat_fingerprint(self.tool) if self.tool else None
         self.sources = []
         for platform in ("hifi", "ont"):
@@ -500,6 +502,15 @@ class BoundaryVerifier:
     WINDOW_SCREEN_THRESHOLD_BYTES = 4 * 1024 * 1024
     WINDOW_SCREEN_PAD_BP = 2000
     MAX_SCREEN_CANDIDATES = 2500
+
+    def _tool_command(self):
+        tool = self.tool
+        if isinstance(tool, (list, tuple)):
+            return [str(part) for part in tool]
+        path = str(tool)
+        if path.endswith(".py"):
+            return [sys.executable, path]
+        return [path]
 
     def _verify_tandem_seam(self, root, draft, cut, probes):
         path = root / "tandem-seam.fa"
@@ -559,8 +570,9 @@ class BoundaryVerifier:
         # Keep the existing short-hit screen. Coarse spans are approximate;
         # only exact full-reference hits can supply downstream evidence.
         min_screen_span = max(0, min(self.policy["anchor"] + self.policy["read_margin"], 700) - 50)
-        screen_cmd = [self.tool, "-x", preset, "--secondary=no", "-t", threads, str(screen_target), str(queries)]
-        exact_flags = [self.tool, "-x", preset, "-c", "--cs=long", "--secondary=no", "-t", threads]
+        tool_cmd = self._tool_command()
+        screen_cmd = [*tool_cmd, "-x", preset, "--secondary=no", "-t", threads, str(screen_target), str(queries)]
+        exact_flags = [*tool_cmd, "-x", preset, "-c", "--cs=long", "--secondary=no", "-t", threads]
         from FamilyTools import stat_fingerprint
         current_source = stat_fingerprint(queries) if source_hash else digest(queries)
         if source_hash and current_source != source_hash:
@@ -644,10 +656,17 @@ class BoundaryVerifier:
         if not self.tool:
             raise FileNotFoundError("minimap2 is required for checked junction boundaries")
         path, receipt = root/(name+".paf"), root/(name+".json")
-        command = [self.tool, "-x", preset, "-c"]
+        flags = ["-x", preset, "-c"]
         if include_cs:
-            command.append("--cs=long")
-        command.extend(["--secondary=no", "-t", str(getattr(self.base, "thread", 1)), str(reference), str(queries)])
+            flags.append("--cs=long")
+        flags.extend(["--secondary=no", "-t", str(getattr(self.base, "thread", 1)), str(reference), str(queries)])
+        logical_tool = (
+            self.native_tool
+            if isinstance(self.tool, str) and self.tool.endswith(".py") and getattr(self, "native_tool", None)
+            else self.tool
+        )
+        command = [logical_tool, *flags]
+        exec_cmd = [*self._tool_command(), *flags]
         from FamilyTools import stat_fingerprint
         current_source = stat_fingerprint(queries) if source_hash else digest(queries)
         if source_hash and current_source != source_hash:
@@ -662,7 +681,7 @@ class BoundaryVerifier:
             return path
         pending = path.with_suffix(".paf.pending")
         with pending.open("wb") as output, (root/(name+".stderr.log")).open("wb") as errors:
-            subprocess.run(command, stdout=output, stderr=errors, check=True)
+            subprocess.run(exec_cmd, stdout=output, stderr=errors, check=True)
         if "[ERROR]" in (root/(name+".stderr.log")).read_text(errors="replace"):
             raise RuntimeError("minimap2 reported a junction alignment error")
         # Validate before publishing a completion receipt. Empty PAF is valid absence of evidence.

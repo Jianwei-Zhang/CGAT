@@ -31,6 +31,23 @@ def digest(s):
     return sha256(s.encode()).hexdigest()
 
 
+def exact_repeat_growth(tract, smallest_step):
+    """Prove zero novel 31-mers across contiguous extension steps.
+
+    Demand one unbroken phase, with at least three cycles in *each* step.
+    Thus the preceding step already contains every phase of every new 31-mer,
+    including those crossing the seam. Don't tolerate even a single variant.
+    """
+    limit = min(500, smallest_step // 3)
+    if smallest_step < 512 or len(tract) < 3 * smallest_step:
+        return False
+    text = tract.upper()
+    if text.strip('ACGT'):
+        return False
+    period = text.find(text[:limit], 1, 2 * limit)
+    return period > 0 and text.startswith(text[period:])
+
+
 def seal(d):
     return digest(json.dumps(d, sort_keys=True, separators=(",", ":"), allow_nan=False))
 

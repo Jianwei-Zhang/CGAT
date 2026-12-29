@@ -117,6 +117,7 @@ def run_gap(base):
     job_started_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     overlap = MummerOverlap(Path(local.out) / "family-overlaps", int(local.edge))
     context = prepare_context(local, overlap.contract)
+    context['repeat_loop'] = 'three-exact-steps-reused-reads-v1'
     import DirectBridge as _direct_bridge
     from DirectBridge import windows, scan, external_winners, read_bridge, plan_winner
     extract_baseline_internal_islands = getattr(_direct_bridge, "extract_baseline_internal_islands", None)

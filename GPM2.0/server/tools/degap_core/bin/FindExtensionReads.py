@@ -6,7 +6,7 @@ import re
 import getopt
 import subprocess
 from FamilyTools import mapper_command, rg_extract_script, rg_count_script, mapped_mapper_bam as mapped_bam, run_parallel, batched_rough_inputs, DetachedRoughReplay, RoughScanError, drop_file_cache
-from ResourceLeaseClient import BrokerUnavailableError
+from ResourceLeaseClient import BrokerUnavailableError, lone_gap_worker
 from ReadStore import ReadStoreIntegrityError
 import pysam
 import time
@@ -47,6 +47,14 @@ _EDGE_PREFILTER_DEFAULT_MIN_BYTES = 128 * 1024 * 1024
 _EDGE_PREFILTER_DISABLED_VALUES = {"0", "false", "off", "no"}
 _EDGE_PREFILTER_MIN_ALEN = 300
 _EDGE_PREFILTER_CUSHION_BP = 2000
+
+
+def _rough_signature(parts, kmer_file):
+	"""Exact literal query and ordered file identities, local to one gap worker."""
+	from FamilyTools import full_stat_fingerprint
+	with open(kmer_file, 'rb') as patterns:
+		words = patterns.read()
+	return words, tuple((str(p), os.path.realpath(p), full_stat_fingerprint(p)) for p in parts)
 
 
 def _single_fasta_seq_len(fasta_path):
@@ -1848,6 +1856,18 @@ class FindExtensionReads(object):
 		if not parts:
 			print(f"[{platform.upper()}] 无分片文件，跳过")
 			return None, 0, 0, 0, 0
+		# Only an empty *rough* scan is independent of the expanded/fine
+		# patterns. Never memoize tool failures, a sparse candidate set or a
+		# previous mapper miss. Direct fallback still runs on the current seed.
+		from FamilyTools import strict_hashing
+		misses = getattr(self.roundInput.elongation.base, '_rough_misses', None)
+		cacheable = (self.strict_tools and misses is not None and not strict_hashing()
+		             and not os.environ.get('RIPGREP_CONFIG_PATH'))
+		if cacheable:
+			signature = _rough_signature(parts, kmer_file)
+			if misses.get((platform, flag)) == signature:
+				print(f"[{platform.upper()}] Reusing identical empty rough scan")
+				return None, 0, 0, 0, 0
 		
 		print(f"\n{'='*60}")
 		print(f"[{platform.upper()}] 开始独立 K-mer 过滤（{len(parts)} 个分片）")
@@ -1890,7 +1910,10 @@ class FindExtensionReads(object):
 		start_time = time.time()
 		try:
 			with TemporaryDirectory(dir=output_dir, prefix=".rough-inputs-") as private:
-				plan = self.strict_tools and batched_rough_inputs(platform, parts, kmer_file, private)
+				# No other request can join the final worker. Retain the normal
+				# manifest/pattern checks without the wave collection delay.
+				wave = {'window': 0.0} if self.strict_tools and lone_gap_worker() else {}
+				plan = self.strict_tools and batched_rough_inputs(platform, parts, kmer_file, private, **wave)
 				if isinstance(plan, DetachedRoughReplay):
 					staged = os.path.join(private, 'outputs')
 					os.mkdir(staged)
@@ -1913,6 +1936,10 @@ class FindExtensionReads(object):
 		print(f"[{platform.upper()}] 粗筛完成: {len(valid_stage1_files)} 个有效文件，耗时 {time.time() - start_time:.2f}秒")
 		
 		if not valid_stage1_files:
+			if cacheable:
+				if signature != _rough_signature(parts, kmer_file):
+					raise RoughScanError('Empty rough scan inputs changed during selection')
+				misses[platform, flag] = signature
 			print(f"[{platform.upper()}] 粗筛无结果")
 			return None, 0, 0, 0, 0
 		
@@ -2161,24 +2188,20 @@ class FindExtensionReads(object):
 		# Step 3: 获取reads分片文件列表
 		print("\nStep 2: 获取reads分片文件列表...")
 		
-		hifi_reads_part_dir = os.path.join(base_out_dir, "hifi_reads_part")
-		ont_reads_part_dir = os.path.join(base_out_dir, "ont_reads_part")
-		
-		hifi_parts = sorted(glob.glob(f"{hifi_reads_part_dir}/*.fa*")) if os.path.exists(hifi_reads_part_dir) else []
-		ont_parts = sorted(glob.glob(f"{ont_reads_part_dir}/*.fa*")) if os.path.exists(ont_reads_part_dir) else []
-		
-		print(f"找到HiFi分片: {len(hifi_parts)}个")
-		print(f"找到ONT分片: {len(ont_parts)}个")
-		
 		from GapFillDefaults import enabled
 		base = self.roundInput.elongation.base
 		policy = getattr(base, 'kmer_filter', True)
 		allowed = set(platforms) if platforms is not None else {'hifi', 'ont'}
-		for platform, parts in [('hifi', hifi_parts), ('ont', ont_parts)]:
+
+		def active_parts(platform):
 			if platform not in allowed or base.data_type not in (platform, 'mixed') or not enabled(policy, platform):
-				parts.clear()
-			elif not parts:
+				return []
+			parts = sorted(glob.glob(os.path.join(base_out_dir, platform + '_reads_part', '*.fa*')))
+			if not parts:
 				raise FileNotFoundError('Missing k-mer parts for ' + platform)
+			return parts
+
+		hifi_parts, ont_parts = active_parts('hifi'), active_parts('ont')
 		if not hifi_parts and not ont_parts:
 			raise FileNotFoundError("K-mer filtering requires prepared reads parts")
 		
@@ -2606,10 +2629,7 @@ class FindExtensionReads(object):
 		import threading
 		from ResourceLeaseClient import BrokerClient, cli_threads, round_threads, request
 
-		try:
-			eff_threads = round_threads(cli_threads(threads))
-		except Exception:
-			eff_threads = max(1, int(threads) if str(threads).isdigit() else 1)
+		eff_threads = round_threads(cli_threads(threads))
 
 		client = BrokerClient.from_env()
 		if client is not None:

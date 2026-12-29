@@ -35,6 +35,7 @@ from Bio.SeqIO.QualityIO import FastqGeneralIterator
 
 from ExtensionFamilies import fingerprint as _fingerprint
 from FamilyTools import (
+    _STAT_FINGERPRINT_MIN_BYTES,
     content_hash as true_content_hash,
     drop_file_cache,
     file_stat_identity,
@@ -1546,10 +1547,188 @@ def _build_qblocks_sidecar(
                 wf_filter.close()
 
 
-def _find_legacy_qblocks(dir_fd, identity):
-    """Cold miss only: old schema-5 filenames hashed node-local device numbers."""
+def _ids_covered(connection, ids):
+    """Check every distinct ID per bounded batch against idx_reads_id (not just the selected K)."""
+    batch_size = max(1, int(_SQL_IN_BATCH))
+    try:
+        connection.execute("PRAGMA cache_size = -32768")
+    except sqlite3.DatabaseError:
+        pass
+    full_sql = f"SELECT count(*) FROM reads WHERE id IN ({','.join('?' for _ in range(batch_size))})"
+    batch = set()
+
+    def covered():
+        sql = full_sql if len(batch) == batch_size else (
+            f"SELECT count(*) FROM reads WHERE id IN ({','.join('?' for _ in batch)})"
+        )
+        count, = connection.execute(sql, tuple(batch)).fetchone()
+        return count == len(batch)
+
+    for rid in ids:
+        try:
+            batch.add(rid.decode("utf-8"))
+        except UnicodeDecodeError:
+            return False
+        if len(batch) == batch_size:
+            if not covered():
+                return False
+            batch.clear()
+    return not batch or covered()
+
+
+def _subtraction_fai_coverage(connection, wf, *, saved_reads=None, fai_cache=None):
+    """Use only the paired, sealed subtraction index. A fresh-looking bare .fai can omit interior IDs."""
+    path = Path(wf["path"])
+    receipt = path.parent / "read-subtraction.json"
+    fai = Path(str(path) + ".fai")
+    try:
+        if not receipt.is_file() or receipt.is_symlink() or not fai.is_file() or fai.is_symlink():
+            return None
+        receipt_st = receipt.stat()
+        meta = json.loads(receipt.read_bytes())
+        fa_info, idx = meta["output_fasta"], meta["output_fai"]
+        expected_reads = meta["counts"]["output_reads"]
+        if type(expected_reads) is not int or expected_reads < 0:
+            return None
+        # read_digest may be a stat token for large FASTAs. Only trust the producer's
+        # paired publication if the FASTA hasn't changed since the receipt was written.
+        size = wf["stat"]["size"]
+        exact_digest = _strict_verify() or size < _STAT_FINGERPRINT_MIN_BYTES
+        if (
+            meta["schema"] != "degap.read-subtraction.v1"
+            or meta["mode"] != "auto"
+            or meta["platform"] != "ont"
+            or fa_info["path"] != str(path)
+            or fa_info["size"] != size
+            or not _is_hex64(fa_info["sha256"])
+            or (exact_digest and fa_info["sha256"] != wf["sha256"])
+            or wf["stat"]["mtime_ns"] > receipt_st.st_mtime_ns
+            or wf["stat"]["ctime_ns"] > receipt_st.st_ctime_ns
+            or idx["path"] != str(fai)
+            or not _is_hex64(idx["sha256"])
+        ):
+            return None
+
+        fd = os.open(fai, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size != idx["size"]:
+                return None
+            fai_stat = _fd_stat(fst)
+            cache_key = (str(fai), idx["sha256"], expected_reads, tuple(sorted(fai_stat.items())))
+            cached_ok = fai_cache.get(cache_key) if fai_cache is not None else None
+            if cached_ok is False:
+                return None
+            # A sidecar with fewer unique reads than a verified subtraction index cannot cover it.
+            if saved_reads is not None and saved_reads < expected_reads:
+                if cached_ok is True:
+                    return False
+                digest = hashlib.sha256()
+                count = 0
+                ended_nl = True
+                with os.fdopen(fd, "rb", buffering=0) as raw:
+                    fd = -1
+                    while True:
+                        chunk = raw.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        count += chunk.count(b"\n")
+                        ended_nl = chunk[-1] == 10
+                if not ended_nl:
+                    count += 1
+                ok = digest.hexdigest() == idx["sha256"] and count == expected_reads
+                if fai_cache is not None:
+                    fai_cache[cache_key] = ok
+                return False if ok else None
+
+            digest = hashlib.sha256()
+            count = 0
+            carry = b""
+            ended_nl = True
+            chunk_buf = None
+            chunk_pos = 0
+
+            def ids(raw):
+                nonlocal count, carry, ended_nl, chunk_buf, chunk_pos
+                while True:
+                    chunk = raw.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    ended_nl = chunk[-1] == 10
+                    data = carry + chunk if carry else chunk
+                    last_nl = data.rfind(b"\n")
+                    if last_nl < 0:
+                        carry = data
+                        continue
+                    carry = data[last_nl + 1 :]
+                    lines = data[:last_nl].split(b"\n")
+                    chunk_buf = lines
+                    for i, line in enumerate(lines):
+                        chunk_pos = i + 1
+                        count += 1
+                        yield line.split(b"\t", 1)[0]
+                    chunk_buf = None
+                    chunk_pos = 0
+                if carry:
+                    count += 1
+                    ended_nl = True
+                    line = carry
+                    carry = b""
+                    yield line.split(b"\t", 1)[0]
+
+            with os.fdopen(fd, "rb", buffering=0) as raw:
+                fd = -1
+                rows = ids(raw)
+                covered = _ids_covered(connection, rows)
+                if not covered:
+                    # Finish verifying the index in 4 MiB chunks before trusting even a negative result.
+                    if chunk_buf is not None:
+                        count += len(chunk_buf) - chunk_pos
+                        chunk_buf = None
+                    while True:
+                        chunk = raw.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        count += chunk.count(b"\n")
+                        ended_nl = chunk[-1] == 10
+                    if not ended_nl:
+                        count += 1
+            ok = digest.hexdigest() == idx["sha256"] and count == expected_reads
+            if fai_cache is not None:
+                fai_cache[cache_key] = ok
+            if ok:
+                return covered
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            drop_file_cache(fai)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _qblocks_inputs(saved):
+    inputs = {k: saved[k] for k in ("schema", "mode", "sources", "source_stats")}
+    if saved.get("working_fasta") is not None:
+        inputs["working_fasta"] = saved["working_fasta"]
+    return inputs
+
+
+def _same_qblocks_sources(inputs, request):
+    # Never allow a subset to stand in for an unsubtracted (full) request.
+    return "working_fasta" in request and all(
+        inputs[k] == request[k] for k in ("schema", "mode", "sources", "source_stats")
+    )
+
+
+def _find_legacy_qblocks(dir_fd, identity, request):
+    """Cold miss only. Prefer exact legacy names, then full indexes, then larger subsets."""
     suffix = ".qblocks.json"
-    for name in sorted(os.listdir(dir_fd)):
+    matches = []
+    for name in os.listdir(dir_fd):
         key = name[:-len(suffix)]
         if not name.endswith(suffix) or not _is_hex64(key) or key == identity:
             continue
@@ -1557,51 +1736,123 @@ def _find_legacy_qblocks(dir_fd, identity):
             if not _exists_regular_nofollow(dir_fd, name):
                 continue
             saved = _read_json_nofollow(dir_fd, name)
-            inputs = {k: saved[k] for k in ("schema", "mode", "sources", "source_stats")}
-            if saved.get("working_fasta") is not None:
-                inputs["working_fasta"] = saved["working_fasta"]
-            if _fingerprint(inputs) == key and fingerprint(inputs) == identity:
-                return key
+            raw = _qblocks_inputs(saved)
+            inputs = _portable_metadata(raw)
+            if key not in (_fingerprint(raw), _fingerprint(inputs)):
+                continue
+            if inputs == request:
+                matches.append((0, 0, key))
+            elif _same_qblocks_sources(inputs, request):
+                matches.append((1 if "working_fasta" not in inputs else 2, -int(saved["reads"]), key))
         except (KeyError, TypeError, ValueError):
-            # Unrelated receipts cannot invalidate this lookup. A matching candidate
-            # is re-read under its lock and must pass every ordinary hit check.
             continue
-    return None
+    return [key for _, _, key in sorted(matches)]
 
 
 @contextlib.contextmanager
-def _locked_qblocks(cache_dir, dir_fd, identity, contract):
-    """Yield (artifact key, needs build); never rename/link legacy files (ctime)."""
+def _open_qblocks(cache_dir, dir_fd, key, request, identity, ref, *, fai_cache=None):
+    """Re-read under the artifact lock. Keep the same verified descriptors through coverage and lookup."""
+    db_name, bin_name = key + ".qblocks.sqlite", key + ".qblocks.bin"
+    raw = _read_json_nofollow(dir_fd, key + ".qblocks.json")
+    try:
+        saved = _portable_metadata(raw)
+        inputs = _qblocks_inputs(saved)
+        valid_key = key in (_fingerprint(inputs), _fingerprint(_qblocks_inputs(raw)))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("ONT quality cache changed: " + db_name) from exc
+    exact = inputs == request
+    if (
+        not valid_key
+        or not (exact or _same_qblocks_sources(inputs, request))
+        or not _is_stat_identity(saved.get("bin_stat"))
+        or not _is_stat_identity(saved.get("db_stat"))
+        or not _is_hex64(saved.get("bin_sha256"))
+        or not _is_hex64(saved.get("db_sha256"))
+        or not _exists_regular_nofollow(dir_fd, bin_name)
+        or not _exists_regular_nofollow(dir_fd, db_name)
+    ):
+        raise ValueError("ONT quality cache changed: " + db_name)
+    # Legacy string hints prove only exact hits. Bind a cross-subset proof to BOTH
+    # the requested identity and the complete portable receipt; never follow chains.
+    proof = key if exact else {
+        "target": key,
+        "coverage": _fingerprint({"request": identity, "target": key, "receipt": saved}),
+    }
+    if ref is not None and ref != proof:
+        raise ValueError("ONT quality cache changed: " + identity + ".qblocks.ref")
+    strict = _strict_verify()
+    with _open_regular_ro_pinned(
+        dir_fd, bin_name, expected_stat=saved["bin_stat"], expected_sha256=saved["bin_sha256"] if strict else None,
+    ) as stream, _connect_sqlite_ro_pinned(
+        dir_fd, cache_dir, db_name, expected_stat=saved["db_stat"], expected_sha256=saved["db_sha256"] if strict else None,
+    ) as connection:
+        if stream.read(len(_QBLOCK_MAGIC)) != _QBLOCK_MAGIC:
+            raise ValueError("ONT quality cache changed: " + bin_name)
+        if not exact and ref is None and "working_fasta" in inputs:
+            wf = request["working_fasta"]
+            saved_reads = saved.get("reads") if type(saved.get("reads")) is int else None
+            covered = _subtraction_fai_coverage(connection, wf, saved_reads=saved_reads, fai_cache=fai_cache)
+            if covered is None:
+                covered = _ids_covered(connection, _iter_working_fasta_ids(wf["path"]))
+            if not covered:
+                yield None
+                return
+        yield proof, (connection, stream, cache_dir / bin_name)
+
+
+@contextlib.contextmanager
+def _locked_qblocks(cache_dir, dir_fd, request, threads):
+    """Lock the requested name and any adopted artifact; never link or rename sealed files."""
+    identity = fingerprint(request)
+    contract = request["sources"]
     receipt = identity + ".qblocks.json"
-    ref = identity + ".qblocks.ref"
+    ref_name = identity + ".qblocks.ref"
     with _open_lock_nofollow(dir_fd, identity + ".qblocks.lock") as lock:
         for mode in (fcntl.LOCK_SH, fcntl.LOCK_EX):
             fcntl.flock(lock, mode)
             _verify_sources(contract)
             if _exists_regular_nofollow(dir_fd, receipt):
-                yield identity, False
+                with _open_qblocks(cache_dir, dir_fd, identity, request, identity, None) as (_, handles):
+                    yield handles
                 return
-            has_ref = _exists_regular_nofollow(dir_fd, ref)
+            has_ref = _exists_regular_nofollow(dir_fd, ref_name)
             if has_ref or mode == fcntl.LOCK_EX:
                 break
             fcntl.flock(lock, fcntl.LOCK_UN)
+        ref = None
         if has_ref:
-            legacy = _read_json_nofollow(dir_fd, ref)
-            if not _is_hex64(legacy) or legacy == identity or not _exists_regular_nofollow(dir_fd, legacy + ".qblocks.json"):
-                raise ValueError("ONT quality cache changed: " + ref)
+            ref = _read_json_nofollow(dir_fd, ref_name)
+            key = ref.get("target") if isinstance(ref, dict) else ref
+            if not _is_hex64(key) or key == identity or not _exists_regular_nofollow(dir_fd, key + ".qblocks.json"):
+                raise ValueError("ONT quality cache changed: " + ref_name)
+            candidates = [key]
         else:
-            legacy = _find_legacy_qblocks(dir_fd, identity)
-            if legacy is None:
-                yield identity, True
+            candidates = _find_legacy_qblocks(dir_fd, identity, request)
+        fai_cache = {}
+        for key in candidates:
+            with _open_lock_nofollow(dir_fd, key + ".qblocks.lock") as old_lock:
+                fcntl.flock(old_lock, fcntl.LOCK_SH)
+                _verify_sources(contract)
+                with _open_qblocks(cache_dir, dir_fd, key, request, identity, ref, fai_cache=fai_cache) as candidate:
+                    if candidate is None:
+                        continue
+                    proof, handles = candidate
+                    yield handles
+                if not has_ref:
+                    # Publish only after block authentication and both inode post-checks.
+                    if "working_fasta" in request:
+                        _verify_sources([request["working_fasta"]], label="Working ONT FASTA changed")
+                    _verify_sources(contract)
+                    with _open_staging_dir(dir_fd, cache_dir, identity) as (_, staging_fd):
+                        _atomic_json_via_staging(staging_fd, dir_fd, ref_name, proof)
                 return
-        with _open_lock_nofollow(dir_fd, legacy + ".qblocks.lock") as old_lock:
-            fcntl.flock(old_lock, fcntl.LOCK_SH)
-            _verify_sources(contract)
-            yield legacy, False
-            if not has_ref:
-                # Publish a small O(1) lookup hint only after successful validation.
-                with _open_staging_dir(dir_fd, cache_dir, identity) as (_, staging_fd):
-                    _atomic_json_via_staging(staging_fd, dir_fd, ref, legacy)
+        _build_qblocks_sidecar(
+            contract, request["source_stats"], cache_dir, dir_fd, identity,
+            identity + ".qblocks.bin", identity + ".qblocks.sqlite", receipt,
+            working_fasta_spec=request.get("working_fasta"), threads=threads,
+        )
+        with _open_qblocks(cache_dir, dir_fd, identity, request, identity, None) as (_, handles):
+            yield handles
 
 
 def _qblocks_lookup(selected_ids, contract, directory, *, working_fasta=None, threads=None):
@@ -1609,7 +1860,6 @@ def _qblocks_lookup(selected_ids, contract, directory, *, working_fasta=None, th
     if not contract:
         raise ValueError("ONT-only assembly requires original FASTQ with genuine qualities; "
                          "ONT FASTA alone is not supported. Supply --ont reads.fastq[.gz].")
-    strict = _strict_verify()
     with _open_cache_dir(directory) as (cache_dir, dir_fd):
         contract, source_stats = _cache_sources(contract)
         working_fasta_spec = None
@@ -1625,122 +1875,64 @@ def _qblocks_lookup(selected_ids, contract, directory, *, working_fasta=None, th
         fp_payload = {"schema": 5, "mode": "qblocks", "sources": contract, "source_stats": source_stats}
         if working_fasta_spec is not None:
             fp_payload["working_fasta"] = working_fasta_spec
-        with _locked_qblocks(cache_dir, dir_fd, fingerprint(fp_payload), contract) as (identity, build):
-            bin_name = identity + ".qblocks.bin"
-            db_name = identity + ".qblocks.sqlite"
-            receipt_name = identity + ".qblocks.json"
-            bin_path = cache_dir / bin_name
-            db_path = cache_dir / db_name
-            if build:
-                _build_qblocks_sidecar(
-                    contract,
-                    source_stats,
-                    cache_dir,
-                    dir_fd,
-                    identity,
-                    bin_name,
-                    db_name,
-                    receipt_name,
-                    working_fasta_spec=working_fasta_spec,
-                    threads=threads,
-                )
-            saved = _portable_metadata(_read_json_nofollow(dir_fd, receipt_name))
-            if (
-                saved.get("schema") != 5
-                or saved.get("mode") != "qblocks"
-                or saved.get("sources") != contract
-                or saved.get("source_stats") != source_stats
-                or saved.get("working_fasta") != working_fasta_spec
-                or not _is_stat_identity(saved.get("bin_stat"))
-                or not _is_stat_identity(saved.get("db_stat"))
-                or not _is_hex64(saved.get("bin_sha256"))
-                or not _is_hex64(saved.get("db_sha256"))
-                or not _exists_regular_nofollow(dir_fd, bin_name)
-                or not _exists_regular_nofollow(dir_fd, db_name)
-            ):
-                raise ValueError("ONT quality cache changed: " + str(db_path))
-
+        with _locked_qblocks(cache_dir, dir_fd, fp_payload, threads) as (connection, bin_stream, bin_path):
             blocks = {}
             block_hashes = {}
-            with _connect_sqlite_ro_pinned(
-                dir_fd,
-                cache_dir,
-                db_name,
-                expected_stat=saved["db_stat"],
-                expected_sha256=(saved["db_sha256"] if strict else None),
-            ) as connection:
-                unique_ids = list(dict.fromkeys(selected_ids))
-                for i in range(0, len(unique_ids), _SQL_IN_BATCH):
-                    chunk = unique_ids[i : i + _SQL_IN_BATCH]
-                    placeholders = ",".join("?" for _ in chunk)
-                    rows = connection.execute(
-                        f"SELECT r.id, r.block_offset, r.block_len, r.item_idx, b.block_sha256 "
-                        f"FROM reads r JOIN blocks b ON r.block_offset = b.block_offset AND r.block_len = b.block_len "
-                        f"WHERE r.id IN ({placeholders})",
-                        chunk,
-                    ).fetchall()
-                    for rid, block_offset, block_len, item_idx, block_sha in rows:
-                        key = (block_offset, block_len)
-                        blocks.setdefault(key, []).append((item_idx, rid))
-                        block_hashes[key] = bytes(block_sha)
+            unique_ids = list(dict.fromkeys(selected_ids))
+            for i in range(0, len(unique_ids), _SQL_IN_BATCH):
+                chunk = unique_ids[i : i + _SQL_IN_BATCH]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = connection.execute(
+                    f"SELECT r.id, r.block_offset, r.block_len, r.item_idx, b.block_sha256 "
+                    f"FROM reads r JOIN blocks b ON r.block_offset = b.block_offset AND r.block_len = b.block_len "
+                    f"WHERE r.id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for rid, block_offset, block_len, item_idx, block_sha in rows:
+                    key = (block_offset, block_len)
+                    blocks.setdefault(key, []).append((item_idx, rid))
+                    block_hashes[key] = bytes(block_sha)
 
             resolved = {}
-            if blocks:
-                with _open_regular_ro_pinned(
-                    dir_fd,
-                    bin_name,
-                    expected_stat=saved["bin_stat"],
-                    expected_sha256=(saved["bin_sha256"] if strict else None),
-                ) as bin_stream:
-                    if bin_stream.read(len(_QBLOCK_MAGIC)) != _QBLOCK_MAGIC:
-                        raise ValueError("ONT quality cache changed: " + str(bin_path))
-                    for (block_offset, block_len) in sorted(blocks):
-                        if block_offset < len(_QBLOCK_MAGIC) or block_len <= 0:
-                            raise ValueError("ONT quality cache changed: " + str(bin_path))
-                        bin_stream.seek(block_offset)
-                        compressed = bin_stream.read(block_len)
-                        if len(compressed) != block_len:
-                            raise ValueError("ONT quality cache changed: " + str(bin_path))
-                        expected_sha = block_hashes.get((block_offset, block_len))
-                        if not expected_sha or hashlib.sha256(compressed).digest() != expected_sha:
-                            raise ValueError("ONT quality cache changed: " + str(bin_path))
-                        try:
-                            raw = zlib.decompress(compressed)
-                        except zlib.error as error:
-                            raise ValueError("ONT quality cache changed: " + str(bin_path)) from error
-                        wanted = dict(blocks[(block_offset, block_len)])
-                        max_idx = max(wanted)
-                        pos = 0
-                        raw_len = len(raw)
-                        cur_idx = 0
-                        while cur_idx <= max_idx:
-                            if pos + 8 > raw_len:
-                                raise ValueError("ONT quality cache changed: " + str(bin_path))
-                            rid_len, seq_len = struct.unpack_from("<II", raw, pos)
-                            pos += 8
-                            rec_end = pos + rid_len + 2 * seq_len
-                            if seq_len <= 0 or rec_end > raw_len:
-                                raise ValueError("ONT quality cache changed: " + str(bin_path))
-                            if cur_idx in wanted:
-                                expected_rid = wanted[cur_idx]
-                                rid_b = raw[pos : pos + rid_len]
-                                if rid_b.decode("utf-8", errors="replace") != expected_rid:
-                                    raise ValueError("ONT quality cache changed: " + str(bin_path))
-                                seq_b = raw[pos + rid_len : pos + rid_len + seq_len]
-                                qual_b = raw[pos + rid_len + seq_len : rec_end]
-                                if _BAD_QUAL_BYTES.search(qual_b):
-                                    raise ValueError("ONT quality cache changed: " + str(bin_path))
-                                resolved[expected_rid] = (seq_b.decode("ascii"), qual_b.decode("ascii"))
-                            pos = rec_end
-                            cur_idx += 1
-            else:
-                # Even when all selected IDs miss a subsetted sidecar, still verify bin_stat (and bin_sha256 in strict mode).
-                actual_bin_stat = _fstat_regular_nofollow(dir_fd, bin_name, compute_sha256=strict)
-                if strict:
-                    if actual_bin_stat[0] != saved["bin_stat"] or actual_bin_stat[1] != saved["bin_sha256"]:
-                        raise ValueError("ONT quality cache changed: " + str(bin_path))
-                elif actual_bin_stat != saved["bin_stat"]:
+            for (block_offset, block_len) in sorted(blocks):
+                if block_offset < len(_QBLOCK_MAGIC) or block_len <= 0:
                     raise ValueError("ONT quality cache changed: " + str(bin_path))
+                bin_stream.seek(block_offset)
+                compressed = bin_stream.read(block_len)
+                if len(compressed) != block_len:
+                    raise ValueError("ONT quality cache changed: " + str(bin_path))
+                expected_sha = block_hashes.get((block_offset, block_len))
+                if not expected_sha or hashlib.sha256(compressed).digest() != expected_sha:
+                    raise ValueError("ONT quality cache changed: " + str(bin_path))
+                try:
+                    raw = zlib.decompress(compressed)
+                except zlib.error as error:
+                    raise ValueError("ONT quality cache changed: " + str(bin_path)) from error
+                wanted = dict(blocks[(block_offset, block_len)])
+                max_idx = max(wanted)
+                pos = 0
+                raw_len = len(raw)
+                cur_idx = 0
+                while cur_idx <= max_idx:
+                    if pos + 8 > raw_len:
+                        raise ValueError("ONT quality cache changed: " + str(bin_path))
+                    rid_len, seq_len = struct.unpack_from("<II", raw, pos)
+                    pos += 8
+                    rec_end = pos + rid_len + 2 * seq_len
+                    if seq_len <= 0 or rec_end > raw_len:
+                        raise ValueError("ONT quality cache changed: " + str(bin_path))
+                    if cur_idx in wanted:
+                        expected_rid = wanted[cur_idx]
+                        rid_b = raw[pos : pos + rid_len]
+                        if rid_b.decode("utf-8", errors="replace") != expected_rid:
+                            raise ValueError("ONT quality cache changed: " + str(bin_path))
+                        seq_b = raw[pos + rid_len : pos + rid_len + seq_len]
+                        qual_b = raw[pos + rid_len + seq_len : rec_end]
+                        if _BAD_QUAL_BYTES.search(qual_b):
+                            raise ValueError("ONT quality cache changed: " + str(bin_path))
+                        resolved[expected_rid] = (seq_b.decode("ascii"), qual_b.decode("ascii"))
+                    pos = rec_end
+                    cur_idx += 1
 
     missing = [rid for rid in selected_ids if rid not in resolved]
     if missing:

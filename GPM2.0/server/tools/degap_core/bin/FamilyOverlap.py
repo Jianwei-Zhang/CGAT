@@ -10,6 +10,28 @@ from dataclasses import replace
 from ExtensionFamilies import Connection, atomic_json, fingerprint, read_json
 
 
+NUCMER_MIN_MATCH = 40
+
+
+def _possible_forward_seed(a, b):
+    """One-sided rejection proof for nucmer -l, not a similarity threshold.
+
+    Every forward 40-base exact match contains a 25-mer starting on the
+    16-base grid in a. Probe ALL phases in b. A hit is inconclusive; so are
+    ambiguous alphabets and inputs beyond the temporary set's memory bound.
+    Reverse-only matches cannot supply any accepted block (including tandem).
+    """
+    if max(len(a), len(b)) > 2_000_000:
+        return True
+    a, b = sorted((a.upper(), b.upper()), key=len, reverse=True)
+    if a.strip('ACGT') or b.strip('ACGT'):
+        return True
+    stride = 16
+    k = NUCMER_MIN_MATCH - stride + 1
+    words = {a[i:i+k] for i in range(0, len(a)-k+1, stride)}
+    return any(b[i:i+k] in words for i in range(len(b)-k+1))
+
+
 def _stat_fp(path):
     st = os.stat(path)
     return hashlib.sha256(f"stat-v1:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
@@ -230,7 +252,8 @@ class MummerOverlap:
                 raise FileNotFoundError(f"Required overlap tool is unavailable: {name}")
             self.tools[name] = str(Path(executable).resolve())
         self.contract = {
-            "adapter": "family-mummer-v3-tandem", "chaining": "bounded-collinear-v1", "fallback": "full-sequence", "edge": edge, "min_overlap": 10000,
+            "adapter": "family-mummer-v3-tandem", "chaining": "bounded-collinear-v1", "fallback": "full-forward-seed-v1", "edge": edge, "min_overlap": 10000,
+            "min_match": NUCMER_MIN_MATCH,
             "tail_length": self.tail_length,
             "tools": {name: {"path": path, "sha256": _stat_fp(path)}
                       for name, path in self.tools.items()},
@@ -303,6 +326,11 @@ class MummerOverlap:
     def configure_boundaries(self, base, seeds):
         from JunctionRepair import BoundaryVerifier
         self.validator = BoundaryVerifier(base, seeds, self.directory / "junctions")
+        if self.validator.tool and (os.environ.get('DEGAP_GAP_BUDGET') or os.environ.get('CGAT_RESOURCE_BROKER')):
+            # Keep the native tool hash. The helper is separately bound by
+            # FamilyGap and forwards both screening and exact mapper invocations.
+            import ResourceLeaseClient
+            self.validator.tool = str(Path(ResourceLeaseClient.__file__).resolve())
 
     def diagnostic(self, left, right):
         return self.diagnostics.get((left, right), {})
@@ -311,9 +339,10 @@ class MummerOverlap:
         stages = []
         accepted = []
         last_top_blocks = []
+        sequences = None
         # An empty clipped comparison is not proof of no full-sequence overlap.
         for full in (False, True):
-            matches, directory, stats, raw_blocks = self._compare(left, right, full=full)
+            matches, directory, stats, raw_blocks = self._compare(left, right, sequences=sequences)
             top_blocks = sorted(
                 raw_blocks,
                 key=lambda blk: (
@@ -342,7 +371,17 @@ class MummerOverlap:
                         "non_terminal_alignment" if stats["nonterminal"] else
                         "overlap_below_minimum" if stats["short"] else
                         "inverted_alignment" if stats["inverted"] else "no_alignment"))})
-            if accepted or (left.length <= self.tail_length and right.length <= self.tail_length):
+            if full or accepted or (left.length <= self.tail_length and right.length <= self.tail_length):
+                break
+            left.verify()
+            right.verify()
+            sequences = read_sequence(left.path), read_sequence(right.path)
+            # Overlaps longer than two tips can share *no* clipped bases.
+            # Never infer absence from clipping, or prune a rejected forward
+            # block that could turn terminal, chain, or pass boundary checks.
+            if (not any(b['strand'] == '+' for b in raw_blocks)
+                    and not _possible_forward_seed(*sequences)):
+                stages[-1]['full_skipped'] = 'no_possible_forward_seed'
                 break
         info = {"left_family": left.family, "left_version": left.number,
                 "right_family": right.family, "right_version": right.number,
@@ -353,10 +392,11 @@ class MummerOverlap:
         self.diagnostics[(left, right)] = info
         return accepted
 
-    def _compare(self, left, right, *, full):
+    def _compare(self, left, right, *, sequences):
+        full = sequences is not None
         if full:
-            left.verify(); right.verify()
-            left_tail, right_tail, offset = read_sequence(left.path), read_sequence(right.path), 0
+            left_tail, right_tail = sequences
+            offset = 0
         else:
             left_tail, offset = self._end(left, "left")
             right_tail, _ = self._end(right, "right")
@@ -377,7 +417,7 @@ class MummerOverlap:
         prefix = directory / "nucmer.pending"
         delta = directory / "alignment.delta"
         self._stage(directory, "nucmer",
-                    [self.tools["nucmer"], "-c", "90", "-l", "40", "-p", str(prefix),
+                    [self.tools["nucmer"], "-c", "90", "-l", str(NUCMER_MIN_MATCH), "-p", str(prefix),
                      str(paths["right"]), str(paths["left"])],
                     [paths["right"], paths["left"]], delta,
                     generated=Path(str(prefix) + ".delta"))

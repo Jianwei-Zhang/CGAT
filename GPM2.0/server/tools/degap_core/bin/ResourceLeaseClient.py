@@ -1,8 +1,10 @@
+#!/usr/bin/env python3
 """Standalone client for the per-run CGAT Unix socket. No persisted credentials."""
 import json
 import select
 import shutil
 import contextlib
+from contextvars import ContextVar
 import os
 from pathlib import Path
 import signal
@@ -47,6 +49,42 @@ def cli_threads(value):
     return positive(value if value is not None else 20)
 
 
+def _gap_budget(state):
+    total, slots, remaining = map(int, Path(state).read_text().split())
+    if positive(slots) > positive(total):
+        raise ValueError("more worker slots than total CPUs")
+    return total, slots, min(slots, positive(remaining))
+
+
+# An incremental allowance, not an estimate of the native tool's base RSS.
+# Larger than a shard reader (128 MiB) or CIGAR mapper thread (96 MiB).
+_EXTRA_THREAD_BYTES = 256 << 20
+_assembly_reserve = ContextVar('assembly_reserve', default=0)
+
+
+@contextlib.contextmanager
+def assembly_headroom(reads):
+    """Reserve assembler working space before lending to a standalone launch."""
+    if not os.environ.get('DEGAP_GAP_BUDGET') or os.environ.get('CGAT_RESOURCE_BROKER'):
+        # The broker gets a peak estimate from the actual prepared inputs.
+        yield
+        return
+    from FindExtensionContigs import hifiasm_peak_bytes
+    inputs = [getattr(reads, key, None) for key in ('extensionReads', 'ont_extensionReads')]
+    # Native thread selection precedes FASTQ preparation; allow quality bytes.
+    reserve = hifiasm_peak_bytes([p for p in inputs if p and os.path.isfile(p)] * 2)
+    token = _assembly_reserve.set(reserve)
+    try:
+        yield
+    finally:
+        _assembly_reserve.reset(token)
+
+
+def lone_gap_worker():
+    state = os.environ.get('DEGAP_GAP_BUDGET')
+    return bool(state and _gap_budget(state)[2] == 1)
+
+
 def round_threads(default):
     """The parent publishes only decreasing counts, including queued gaps."""
     positive(default)
@@ -55,13 +93,24 @@ def round_threads(default):
     state = os.environ.get("DEGAP_GAP_BUDGET")
     if not state:
         return int(default)
-    total, slots, remaining = map(int, Path(state).read_text().split())
-    if positive(slots) > positive(total):
-        raise ValueError("more worker slots than total CPUs")
-    return total // min(slots, positive(remaining))
+    total, slots, active = _gap_budget(state)
+    base, desired = total // slots, total // active
+    if desired == base:
+        return base
+    # Split at most half of available host/cgroup headroom among survivors.
+    # Missing telemetry disables lending, not the original allocation. A broker
+    # can still grant fewer CPUs or queue the entire stage on its peak request.
+    from DirectBridge import _available_memory_bytes
+    share = _available_memory_bytes() // active
+    extra = max(0, share - _assembly_reserve.get()) // (2 * _EXTRA_THREAD_BYTES)
+    return min(desired, base + extra)
 
 
 def request(stage, attempt, cpu, peak_bytes=256 << 20):
+    state = os.environ.get('DEGAP_GAP_BUDGET')
+    if state and stage in ('minimap2', 'overlap-mapping', 'hifiasm'):
+        total, slots, _ = _gap_budget(state)
+        peak_bytes += max(0, positive(cpu) - total // slots) * _EXTRA_THREAD_BYTES
     label = str(attempt)
     if len(label) > 512:
         import hashlib
@@ -687,7 +736,53 @@ class OwnedJobs:
             raise RuntimeError(f'Lost job drain proof; retained runtime: {marker.parent}')
 
 
+def _junction_mapper(args):
+    """Executable adapter for BoundaryVerifier's Popen screen and exact runs.
+
+    Keep logical -t in the verifier's command/receipt. Bind the real mapper
+    only at launch; never send grant messages into the streaming PAF pipe.
+    """
+    with contextlib.redirect_stdout(sys.stderr):
+        if '-t' not in args:
+            raise ValueError('junction mapper requires -t <threads>')
+        index = args.index('-t') + 1
+        if index >= len(args) or len(args) < 3:
+            raise ValueError('malformed junction mapper arguments')
+        desired = round_threads(cli_threads(args[index]))
+        tool = shutil.which('minimap2')
+        if not tool:
+            raise FileNotFoundError('minimap2')
+
+        def command(cpu):
+            return [tool, *args[:index], str(cpu), *args[index+1:]]
+
+        client = BrokerClient.from_env()
+        if client is None:
+            if hasattr(signal, 'SIGPIPE'):
+                signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+            os.execv(tool, command(desired))
+        from DirectBridge import _estimate_minimap2_peak_bytes
+        target, queries = args[-2:]
+        peak = _estimate_minimap2_peak_bytes(target, queries, desired, extra_args=args[:-2])
+        terminated = []
+
+        def _on_signal(signum, _frame):
+            if not terminated:
+                terminated.append(signum)
+                raise SystemExit(128 + signum)
+
+        prev = {sig: signal.signal(sig, _on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            code, _ = client.run_supervised(command, req_dict=request('junction-mapping', target, desired, peak))
+        finally:
+            for sig, handler in prev.items():
+                signal.signal(sig, handler)
+        return (128 - code) if code < 0 else code
+
+
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == '-x':
+        sys.exit(_junction_mapper(sys.argv[1:]))
     with socket.socket(fileno=int(sys.argv[2])) as channel, channel.makefile('rb') as stream:
         if sys.argv[1] == 'exec':
             args, cpu = json.loads(stream.readline())

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import uuid
 
 from ExtensionFamilies import AttemptResult, atomic_json, fingerprint, read_json
-from TandemTail import backoff_plan, digest, homologous_tract, terminal
+from TandemTail import backoff_plan, digest, exact_repeat_growth, homologous_tract, terminal
 from FamilyOverlap import file_hash, read_sequence
 
 NORMAL_READ_STOPS = {
@@ -31,6 +31,29 @@ def _state(obj, excluded=()):
     return json.loads(json.dumps(result, allow_nan=False))
 
 
+def _repeat_loop(family, result, new):
+    # Identical molecule support is deliberately stronger than just "no new
+    # reads". Different reads may be advancing through a real satellite tract.
+    if (not new or result.stop_reason or result.terminal_reason or family.anchor_backoff
+            or not family.last_reads or set(result.used_reads) != set(family.last_reads)
+            or len(family.versions) < 3):
+        return False
+    history = family.versions[-3:]
+    lengths = [v.length for v in history] + [len(new)]
+    step = min(b - a for a, b in zip(lengths, lengths[1:]))
+    rightward = family.direction == 'rightward'
+    tract = new[lengths[0]:] if rightward else new[:-lengths[0]]
+    if not exact_repeat_growth(tract, step):
+        return False
+    # A net length delta is not necessarily a pure extension (seed rewrite).
+    for version in history:
+        version.verify()
+        old = read_sequence(version.path)
+        if not (new.startswith(old) if rightward else new.endswith(old)):
+            return False
+    return True
+
+
 class SingleRound:
     def __init__(self, base, *, context, shared_cache=None):
         self.base = base
@@ -41,10 +64,12 @@ class SingleRound:
         if "ont_quality_sources" not in merged_context and getattr(base, "ont_quality_sources", None) is not None:
             merged_context["ont_quality_sources"] = copy.deepcopy(base.ont_quality_sources)
         self.context = merged_context
+        self._rough_misses = {}
         self.shared_cache = Path(shared_cache) if shared_cache is not None else None
 
     def _elongation(self, family, directory):
         base = copy.copy(self.base)
+        base._rough_misses = self._rough_misses
         base.family_mode = True
         base.name = getattr(base, "name", "extension")
         base.family_mapping_dir = str(Path(directory).parent / "mapping")
@@ -105,6 +130,14 @@ class SingleRound:
     def __call__(self, family, directory):
         result = self._call(family, directory)
         enabled = getattr(self.base, "allow_terminal_backoff", False)
+        check_loop = self.context.get('repeat_loop')
+        if not (enabled or check_loop):
+            return result
+        new = read_sequence(result.sequence_path) if result.sequence_path else None
+        if check_loop and _repeat_loop(family, result, new):
+            # Publish the extension first: all opposite versions still get
+            # their normal closure check and the other family keeps running.
+            return AttemptResult(result.sequence_path, result.used_reads, 'tandem_repeat_loop')
         if not enabled:
             return result
         side = "R" if family.direction == "rightward" else "L"
@@ -114,7 +147,6 @@ class SingleRound:
             "shortened_proposal",
             "no_new_extension_reads",
         }
-        new = read_sequence(result.sequence_path) if result.sequence_path else None
         if family.anchor_backoff and new is not None:
             if len(new) <= family.current.length:
                 return AttemptResult(stop_reason="anchor_backoff_no_net_growth")
@@ -203,10 +235,12 @@ class SingleRound:
             reads.roundInput = seed
             def cache_assembler(contigs):
                 def execute(assembler_work):
+                    from ResourceLeaseClient import assembly_headroom
                     previous = elongation.roundDir
                     elongation.roundDir = str(assembler_work)
                     try:
-                        contigs.hifiasm()
+                        with assembly_headroom(reads):
+                            contigs.hifiasm()
                         return _state(contigs, ("extensionReads",))
                     finally:
                         elongation.roundDir = previous

@@ -19,6 +19,17 @@ import shlex
 from GapFillDefaults import add_options, format_options
 
 
+def _dispatch_priority(job):
+    """Scheduling hints only: every plan/checkpoint still goes through run.sh."""
+    if job['direction'] != 'bidirectional':
+        return (0, 0, 0)
+    gap = job.get('gap_info') or {}
+    # Read-bridge plans are *post*-extension fallbacks, not early winners.
+    quick = job.get('external_bridge_planned') or (Path(job['job_dir']) / 'family-result.json').is_file()
+    return (int(bool(quick)), -int(gap.get('gap_len') or 0),
+            -sum(int(gap.get(k) or 0) for k in ('left_len', 'right_len')))
+
+
 class JobManager:
     """管理 gap filling 的工作目录和并行任务"""
 
@@ -111,6 +122,8 @@ class JobManager:
                 self.degap_params.get('MaximumExtensionLength'), setup_threads, self.output_dir,
                 baseline=self.gap_config.get("genome_file"),
             ) or set()
+            for job in jobs:
+                job['external_bridge_planned'] = job['job_name'] in external_closed
         if self._detect_prepared_reads():
             from DirectBridge import batch_read_plan
             pool_options = {}
@@ -1032,6 +1045,8 @@ class JobExecutor:
                         'right_job': None
                     })
 
+        # Stable ties preserve deterministic gap keys and legacy left/right order.
+        self.job_list.sort(key=lambda entry: _dispatch_priority(entry['job']))
         print(f"  Total jobs collected: {len(self.job_list)}")
         print(f"  Maximum parallel workers: {self.workers}")
 
@@ -1093,6 +1108,10 @@ class JobExecutor:
                 env['DEGAP_SCAN_RUNTIME'] = self.runtime_dir
             if self.total_cpu:
                 env['DEGAP_GAP_BUDGET'] = str(Path(self.runtime_dir) / 'budget')
+                if self.workers > 1:
+                    # Keep the logical -t and policy in the checkpoint contract;
+                    # native launch receipts record the actual grant. Honor pinning.
+                    env.setdefault('DEGAP_ELASTIC_HIFIASM', '1')
         cache_dir = (getattr(self, 'job_config', None) or {}).get('degap_params', {}).get('ont_quality_cache')
         if cache_dir:
             from ONTAssemblyReads import validate_quality_cache_path
@@ -1317,7 +1336,7 @@ class JobExecutor:
                 'has_right': False,
                 'right_job': None,
             }
-            for sub_job in sub_jobs
+            for sub_job in sorted(sub_jobs, key=_dispatch_priority)
         ]
         sub_results = []
         with job_runtime('degap-fallback-') as self.runtime_dir, OwnedJobs(self.workers, self.runtime_dir) as executor:
