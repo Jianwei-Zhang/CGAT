@@ -43,6 +43,8 @@ class StandaloneTests(unittest.TestCase):
     def test_skips_before_preparing_reads(self):
         for zero_hits in (False, True):
             with self.subTest(zero_hits=zero_hits), patch.object(telo, 'prepare_native_reads', side_effect=AssertionError):
+                tract = '' if zero_hits else 'TTTAGGG' * 5
+                self.genome.write_text('>chr\n' + tract + 'A' * 3000 + tract + '\n')
                 for row in self.rows:
                     row.update(final_status='unresolved' if zero_hits else 'already_present',
                                matched_rule_ids_json='[]' if zero_hits else '["plant"]')

@@ -511,7 +511,9 @@ class RefinementAdmissionTests(unittest.TestCase):
             rejected = screen(sat[:n], strong, tool="quartet", flanks=(sat, sat))[1]
             self.assertEqual(rejected[0]["reason"], TANDEM_REPEAT_COLLAPSE)
         tandem = "ACGTTAGTGC" * 9202
-        rejected = screen(tandem[:92019], flanks=(tandem[:5000], tandem[:5000]))[1]
+        flanks = (tandem[:5000], tandem[:5000])
+        self.assertEqual(len(screen(tandem[:92019], flanks=flanks)[0]), 1)
+        rejected = screen(tandem[:92019], tool="quartet", flanks=flanks)[1]
         self.assertIn("shared_motif_tandem_flank_slippage", rejected[0]["collapse_metrics"]["triggers"])
 
     def test_macro_satellite_177bp_exact_and_noisy_rejected(self):

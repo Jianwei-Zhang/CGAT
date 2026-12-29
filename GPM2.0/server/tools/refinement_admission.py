@@ -21,6 +21,9 @@ except ModuleNotFoundError:
     from .refinement_path import BLOCK, Edit, Gap, identity, slice_source, source_blocks
 
 TANDEM_REPEAT_COLLAPSE = "suspect_tandem_repeat_collapse"
+# A long native DEGAP assembly has already passed junction verification. This
+# exemption is not a span certificate for an imported contig or another tool.
+DEGAP_LONG_VERIFIED_FILL_MIN_BP = 20_000
 MIN_COLLAPSE_CHECK_BP = 80
 SHORT_COLLAPSE_MIN_FLANK_BP = 400
 SHORT_COLLAPSE_TIP_BP = 2000
@@ -58,35 +61,52 @@ def exact_anchor(left: Genome, name: str, start: int, right: Genome, rname: str,
     return True
 
 
+def _overlap_lengths_ok(left_len: int, right_len: int) -> bool:
+    return (type(left_len) is int and type(right_len) is int and right_len > 0
+            and 95 * right_len <= 100 * left_len <= 105 * right_len)
+
+
 def homologous_overlap(genome: Genome, name: str, lstart: int, rstart: int,
                        left_len: int, right_len: int, *, k: int = 21, min_identity: float = 0.94) -> bool:
-    """Verify biological negative-gap overlap (>=500 bp, >=94% collinear unique-21-mer chain)."""
+    """Prove a forward negative gap using unique seeds, then bounded repeats on long overlaps."""
+    if not _overlap_lengths_ok(left_len, right_len) or min(left_len, right_len) < 500:
+        return False
+    s1 = genome.fetch(name, lstart, lstart + left_len).upper()
+    s2 = genome.fetch(name, rstart, rstart + right_len).upper()
+    if len(s1) != left_len or len(s2) != right_len or b"N" in s1 or b"N" in s2:
+        return False
+
+    left_counts = Counter(s1[i:i + k] for i in range(len(s1) - k + 1))
+    pos2 = {}
+    for j in range(len(s2) - k + 1):
+        hits = pos2.setdefault(s2[j:j + k], [])
+        if len(hits) <= 4:  # Fifth hit disqualifies this seed; stop storing offsets.
+            hits.append(j)
+
+    def anchors(limit):
+        # Descending j on equal i makes the increasing subsequence strict on
+        # BOTH axes. A repeated seed cannot reuse one position four times.
+        pairs = []
+        for i in range(len(s1) - k + 1):
+            km = s1[i:i + k]
+            right = pos2.get(km)
+            if right and len(right) <= limit and left_counts[km] <= limit:
+                pairs.extend((i, j) for j in reversed(right))
+        return pairs
+
+    if _overlap_chain_proven(s1, s2, anchors(1), k, min_identity):
+        return True
+    return min(left_len, right_len) >= 2000 and _overlap_chain_proven(
+        s1, s2, anchors(4), k, max(0.96, min_identity)
+    )
+
+
+def _overlap_chain_proven(s1, s2, anchors, k, min_identity):
     from bisect import bisect_left
 
-    min_len = min(left_len, right_len)
-    if min_len < 500 or abs(left_len - right_len) > max(200, int(max(left_len, right_len) * 0.12)):
-        return False
-    raw_a = genome.fetch(name, lstart, lstart + left_len).upper()
-    raw_b = genome.fetch(name, rstart, rstart + right_len).upper()
-    if len(raw_a) != left_len or len(raw_b) != right_len or b"N" in raw_a or b"N" in raw_b:
-        return False
-    s1 = raw_a.decode("ascii", "replace")
-    s2 = raw_b.decode("ascii", "replace")
-    pos1: dict[str, int | None] = {}
-    for i in range(len(s1) - k + 1):
-        km = s1[i : i + k]
-        pos1[km] = -1 if km in pos1 else i
-    pos2: dict[str, int | None] = {}
-    for j in range(len(s2) - k + 1):
-        km = s2[j : j + k]
-        pos2[km] = -1 if km in pos2 else j
-    anchors = sorted(
-        (i, pos2[km])
-        for km, i in pos1.items()
-        if i is not None and i >= 0 and pos2.get(km, -1) >= 0
-    )
     if len(anchors) < 8:
         return False
+    min_len = min(len(s1), len(s2))
     tails: list[int] = []
     tail_idx: list[int] = []
     prev = [-1] * len(anchors)
@@ -106,7 +126,9 @@ def homologous_overlap(genome: Genome, name: str, lstart: int, rstart: int,
         chain.append(anchors[cur])
         cur = prev[cur]
     chain.reverse()
-    max_end_clip = min(80, max(25, min_len // 10))
+    if len(chain) < 8:
+        return False
+    max_end_clip = min(500, max(80, min_len // 20))
     if chain[0][0] > max_end_clip and chain[0][1] > max_end_clip:
         return False
     if (len(s1) - (chain[-1][0] + k)) > max_end_clip and (len(s2) - (chain[-1][1] + k)) > max_end_clip:
@@ -129,7 +151,7 @@ def homologous_overlap(genome: Genome, name: str, lstart: int, rstart: int,
             if di < 0 or dj < 0:
                 ov = max(-di, -dj)
                 matches -= min(k, ov)
-                total -= min(k, ov)
+                total += abs(di - dj) - min(k, ov)  # count any unpaired bases as gaps
             elif di > 0 or dj > 0:
                 span = max(di, dj)
                 common = min(di, dj)
@@ -144,7 +166,7 @@ def homologous_overlap(genome: Genome, name: str, lstart: int, rstart: int,
         b_seg = s2[chain[-1][1] + k : chain[-1][1] + k + tail]
         matches += sum(x == y for x, y in zip(a_seg, b_seg))
         total += tail
-    return total >= int(min_len * 0.90) and (matches / max(1, total)) >= min_identity
+    return 10 * total >= 9 * min_len and matches / total >= min_identity
 
 
 def degap_proposal(row: dict, baseline: Genome, candidate: Genome, gaps: list[Gap], *,
@@ -288,17 +310,20 @@ def degap_family_proposal(row, baseline, integration, full_candidate, gaps, *, s
     mode, gap_len = junction.get("mode"), junction["gap_length"]
     delta, trim = junction["flank_length_delta"], junction["overlap_trim"]
     if mode == "overlap":
-        l_ov = (row.get("bridge") or {}).get("source", {}).get("left_overlap") or trim
-        overlap_ok = (
-            (trim <= left and exact_anchor(baseline, name, g0 - trim, baseline, name, g1, trim))
-            or (
-                type(l_ov) is int
-                and 500 <= min(l_ov, trim)
-                and l_ov <= left
-                and homologous_overlap(baseline, name, g0 - l_ov, g1, l_ov, trim)
-            )
-        )
-        if lcut != 0 or delta != 0 or not 0 < trim == rcut or gap_len != -trim or not overlap_ok:
+        # Iterative junctions and direct bridges carry the left span in
+        # different records. Legacy equal-span rows may omit it altogether.
+        bridge = row.get("bridge") or {}
+        if not isinstance(bridge, dict) or not isinstance(bridge.get("source") or {}, dict):
+            return None, "unproven_native_overlap"
+        source = bridge.get("source") or {}
+        left_spans = [v for v in (junction.get("left_overlap"), source.get("left_overlap")) if v is not None]
+        l_ov = left_spans[0] if left_spans else trim
+        if (lcut != 0 or delta != 0 or not 0 < trim == rcut or gap_len != -trim
+                or not _overlap_lengths_ok(l_ov, trim) or l_ov > left
+                or any(type(v) is not int or v != l_ov for v in left_spans)):
+            return None, "unproven_native_overlap"
+        exact = l_ov == trim and exact_anchor(baseline, name, g0 - l_ov, baseline, name, g1, trim)
+        if not exact and not homologous_overlap(baseline, name, g0 - l_ov, g1, l_ov, trim):
             return None, "unproven_native_overlap"
     elif (mode != "gap" or trim != 0 or min(gap_len, lcut + rcut + delta) < 0
           or max(lcut, rcut) > min(max_flank_replacement_bp, MAX_FLANK_REPLACEMENT_BP)):
@@ -432,7 +457,7 @@ def preserve_joint_sources(edits, baseline, catalog, gaps, *, island_context=Non
                                     start=start, end=end, replacement=replacement, gap_ids=gap_ids,
                                     evidence={**edit.evidence, "parent_native_edit_id": edit.edit_id,
                                               "unchanged_internal_islands_retained": True}))
-    accepted, collapsed = filter_tandem_repeat_collapses(accepted, baseline, catalog, tool="degap")
+    accepted, collapsed = filter_tandem_repeat_collapses(accepted, baseline, catalog)
     rejected.extend(collapsed)
     return accepted, rejected
 
@@ -1135,6 +1160,7 @@ def assess_tandem_repeat_collapse(
     *,
     tool: str = "",
     certified_span: bool = False,
+    external_contig_bridge: bool = False,
 ) -> dict:
     """Assess whether an inserted gap-fill sequence is an unverified tandem-repeat / STR collapse."""
     clean = fill_seq.upper()
@@ -1143,6 +1169,8 @@ def assess_tandem_repeat_collapse(
         return {"reject": False, "reason": None, "bypass": "certified_multi_read_span", "fill_length_bp": n, "tool": tool}
     if any(ch not in "ACGT" for ch in clean):
         return {"reject": False, "reason": None, "bypass": "contains_non_acgt", "fill_length_bp": n, "tool": tool}
+    if tool == "degap" and not external_contig_bridge and n >= DEGAP_LONG_VERIFIED_FILL_MIN_BP:
+        return {"reject": False, "reason": None, "bypass": "degap_long_verified_fill", "fill_length_bp": n, "tool": tool}
     if n < MIN_COLLAPSE_CHECK_BP:
         return _assess_short_tandem_flank_collapse(clean, left_flank, right_flank, tool=tool)
 
@@ -1288,12 +1316,13 @@ def filter_tandem_repeat_collapses(
         r_end = min(chr_len, edit.end + flank_bp)
         left_flank = baseline.fetch(chrom, l_start, edit.start).upper().decode("ascii", "replace") if edit.start > l_start else ""
         right_flank = baseline.fetch(chrom, edit.end, r_end).upper().decode("ascii", "replace") if r_end > edit.end else ""
+        bridge = (edit.evidence or {}).get("bridge") or {}
         assessment = assess_tandem_repeat_collapse(
             raw_fill.decode("ascii", "replace"),
             left_flank,
             right_flank,
-            tool=tool or edit.tool,
-            certified_span=False,
+            tool=edit.tool if tool in (None, "degap") else tool,
+            external_contig_bridge=not isinstance(bridge, dict) or bridge.get("bridge_method") == "external_contig_bridge",
         )
         if assessment["reject"]:
             assessment["fill_length_bp"] = fill_len

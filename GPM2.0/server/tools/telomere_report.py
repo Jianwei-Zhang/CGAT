@@ -211,6 +211,12 @@ const q3Map={
   unresolved:['精修前未解决','Unresolved Pre-Refine'],
   absent:['精修前未检出','Absent Pre-Refine'],
 };
+function parentLabel(rec){
+  if(!rec)return ['—','—'];
+  if(rec.target)return ['父本未检出 · 待修补','Absent in parent · Target'];
+  if(rec.parent_present)return rec.q3_status==='recovered'?q3Map.recovered:q3Map.already_present;
+  return q3Map.absent;
+}
 const tierMap={
   multi_molecule:['多分子独立佐证','Multi-molecule corroborated'],
   single_molecule_best:['单分子最优候选','Single-molecule best'],
@@ -333,9 +339,7 @@ function renderMatrix(){
       tr.append(node('td','tel-matrix-chr',chrName));
       tr.append(node('td','tel-matrix-side',sc==='L'?"5' (L)":"3' (R)"));
       const firstRec=tools.map(t=>eObj.by_tool&&eObj.by_tool[t.key]).find(Boolean);
-      const q3Code=firstRec&&firstRec.q3_status?firstRec.q3_status:'—';
-      const q3Pair=q3Map[q3Code]||[q3Code,q3Code];
-      const tdB=node('td','tel-matrix-base');tdB.append(bi(q3Pair[0],q3Pair[1]));
+      const tdB=node('td','tel-matrix-base');tdB.append(bi(...parentLabel(firstRec)));
       tr.append(tdB);
       tools.forEach(t=>{
         const td=node('td','is-tool');
@@ -461,7 +465,7 @@ function buildTelSvg(endObj,rec,toolInfo){
   }
 
   // Track 1: Input baseline end (q3 / parent)
-  drawStub(28,'.48',`${endObj.chrom}.${endObj.side} · ${zh?'输入基线端':'Input baseline end'} (${rec.q3_status||'—'})`);
+  drawStub(28,'.48',`${endObj.chrom}.${endObj.side} · ${zh?'输入基线端':'Input baseline end'} (Q3: ${rec.q3_status||'—'})`);
   const capW=42;
   const capX=isLeft?stubX:(stubX+stubW-capW);
   if(rec.parent_present){
@@ -701,10 +705,10 @@ function openTelInspector(panel,chrName,side,preferredTool){
     qc.append(qHead);
     const addChip=(cls,zh,en)=>{const ch=node('span','tel-ov-qc-chip'+(cls?' '+cls:''));ch.append(bi(zh,en));qChips.append(ch);};
     addChip(meta[2],`判定：${meta[0]}`,`Decision: ${meta[1]}`);
-    const q3Code=rec.q3_status||'—', q3Pair=q3Map[q3Code]||[q3Code,q3Code];
+    const parentPair=parentLabel(rec);
     const finZh=rec.final_present===true?'最终阳性 (+)':(rec.final_present===false?'最终阴性 (−)':'未知');
     const finEn=rec.final_present===true?'Final +':(rec.final_present===false?'Final −':'N/A');
-    addChip(rec.final_present===true?'is-ok':'',`端粒状态：${q3Pair[0]} → ${finZh}`,`State: ${q3Pair[1]} → ${finEn}`);
+    addChip(rec.final_present===true?'is-ok':'',`端粒状态：${parentPair[0]} → ${finZh}`,`State: ${parentPair[1]} → ${finEn}`);
     addChip((typeof rec.accepted_delta_bp==='number'&&rec.accepted_delta_bp>0)?'is-ok':'',`变化：原生 ${nTxt} → 采纳 ${aTxt}`,`Delta: Native ${nTxt} → Admitted ${aTxt}`);
     const tierPair=rec.support_tier&&tierMap[rec.support_tier]?tierMap[rec.support_tier]:null;
     if(rec.distinct_molecules!=null||rec.support_tier){
@@ -724,7 +728,8 @@ function openTelInspector(panel,chrName,side,preferredTool){
     const kv=node('div','tel-ov-kv-grid');
     kv.style.margin='0';
     const finMark=rec.final_present===true?'+':(rec.final_present===false?'−':'—');
-    addKv(kv,'端粒状态 (精修前 → 精修后)','Telomere state (Pre-Refine → Final)',bi(`${q3Pair[0]} → ${finMark}`,`${q3Pair[1]} → ${finMark}`));
+    addKv(kv,'端粒状态 (精修前 → 精修后)','Telomere state (Pre-Refine → Final)',bi(`${parentPair[0]} → ${finMark}`,`${parentPair[1]} → ${finMark}`));
+    addKv(kv,'Q3 历史状态','Historical Q3 status',rec.q3_status||'—');
     addKv(kv,'原生 / 采纳变化','Native / Admitted Δbp',`${nTxt}  /  ${aTxt}`);
     if(rec.distinct_molecules!=null||rec.support_tier){
       const supVal=rec.distinct_molecules!=null?`${fmt(rec.distinct_molecules)} (${rec.support_tier||'—'})`:(rec.support_tier||'—');

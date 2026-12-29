@@ -28,7 +28,8 @@ from telomere_anchor import (
     compute_coupled_end_matrix,
 )
 from telomere_config import HOME, canonical_tool, load_record
-from telomere_baseline import resolve, census, scan
+from post_lgz_telseeker import parent_targets
+from telomere_baseline import resolve, census as baseline_census, scan
 from telomere_admission import ADMISSION_POLICY_VERSION, MIN_ANCHOR_MAPQ, admit
 from telomere_catalog import current, valid_key, catalog_rows
 from telomere_commit import Transaction, identity, recover
@@ -43,6 +44,16 @@ from refinement_presets import (
 from telomere_report import end_rows, table, write, overlay, extract_batch
 from telomere_tools import load_lock as load_telomere_lock, resolve as resolve_tool_runtime, _normalize_telomere_receipt
 from refinement_policy import canonical_utf8_json
+
+
+def census(layout, q3, parent):
+    """Retain validated Q3 motif votes and discordances, not Q3's target veto."""
+    rules, counts = baseline_census(layout, q3, parent)
+    counts["targets"] = parent_targets(counts["q3_status"], counts["before"])
+    # Never override a missing or ambiguous canonical motif.
+    if counts["skip"] == "skipped_no_unresolved_ends" and counts["targets"]:
+        counts["skip"] = None
+    return rules, counts
 
 
 def materialize(
@@ -516,6 +527,9 @@ def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
         if not isinstance(prior_tools, dict) or set(prior_tools) != set(selected):
             return False
         expected_status = counts["skip"] or "published"
+        # Skipped tools have no recipe against which to check a stale denominator.
+        if counts["skip"] and state.get("target_ends") != counts["targets"]:
+            return False
         if any((prior_tools.get(t) or {}).get("status") != expected_status for t in selected):
             return False
         prior_seal = state.get("seal")
@@ -1416,6 +1430,7 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
             parent=lineage,
             seal=seal,
             report=report_rel,
+            target_ends=counts["targets"],
             report_files=tx.entries[0]["next"],
             collection=None,
             archive_sha256=None,

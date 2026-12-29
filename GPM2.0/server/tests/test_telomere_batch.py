@@ -640,12 +640,12 @@ class Batch(Case):
         self.assertFalse(resumed["degap"]["reused"])
         self.assertEqual(resumed["degap"]["max_extension_bp"], 1000000)
 
-    def _setup_batch_fixture(self, selected="all", *, run_id="run1", skip=None, layout=None):
+    def _setup_batch_fixture(self, selected="all", *, run_id="run1", skip=None, layout=None, sequence=BODY):
         layout = layout or self.layout
         parent_dir = layout.path("05_final/00_lgz")
         parent_dir.mkdir(parents=True, exist_ok=True)
         genome = parent_dir / "assembly.fa"
-        genome.write_bytes(b">chr1\n" + BODY + b"\n")
+        genome.write_bytes(b">chr1\n" + sequence + b"\n")
         for name in ("provenance.json", "final_path.json", "sources.tsv"):
             (parent_dir / name).write_text("{}", encoding="utf-8")
         sha = sha256_file(genome)

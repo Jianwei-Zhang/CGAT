@@ -59,9 +59,9 @@ SIDES = {'5prime': 'L', '3prime': 'R'}
 ENGINE = Path(__file__).resolve().parent / 'degap_core/bin/DEGAP.py'
 
 
-def plan(rows, rules):
-    motifs = {r['rule_id']: r['motif'] for r in rules}
-    counts, ends, targets = Counter(), {}, []
+def _q3_census(rows, rules):
+    rule_ids = {r['rule_id'] for r in rules}
+    ends, unresolved, hits = {}, [], {}
     for row in rows:
         chrom, terminal, status = row['chr'], row['terminal'], row['final_status']
         if not re.fullmatch(r'[A-Za-z0-9_.-]+', chrom) or terminal not in SIDES:
@@ -71,16 +71,43 @@ def plan(rows, rules):
             raise ValueError(f'Duplicate end or invalid Q3 status: {name} {status}')
         ends[name] = (chrom, terminal)
         ids = json.loads(row['matched_rule_ids_json'])
-        if not isinstance(ids, list) or any(rid not in motifs for rid in ids):
+        if not isinstance(ids, list) or any(rid not in rule_ids for rid in ids):
             raise ValueError(f'Unknown or malformed Q3 rule IDs: {name}')
         if status == 'unresolved':
-            targets.append(name)
+            unresolved.append(name)
         else:
-            counts.update({motifs.get(rid.removesuffix('-rc'), motifs[rid]) for rid in ids})
+            hits[name] = ids
     if not ends or any(f'{chrom}.{side}' not in ends for chrom, _ in ends.values() for side in SIDES.values()):
         raise ValueError('Incomplete Q3 terminal census')
-    top = [m for m, n in counts.items() if n == max(counts.values())]
-    return ends, targets, counts, top[0] if len(top) == 1 else None
+    return ends, unresolved, hits
+
+
+def _motif_votes(rules, matches):
+    # Match the batch census: one vote per end and reverse-complement family,
+    # including frozen rule IDs predating the '-rc' naming convention.
+    families, canonical = {}, {}
+    for rule in sorted(rules, key=lambda r: r['rule_id'].endswith('-rc')):
+        motif = rule['motif']
+        rc = motif.translate(str.maketrans('ACGT', 'TGCA'))[::-1]
+        canonical[rule['rule_id']] = families.setdefault(motif, families.get(rc, motif))
+    counts = Counter()
+    for ids in matches:
+        counts.update(sorted({canonical[rid] for rid in ids}))
+    top = counts.most_common(2)
+    return counts, top[0][0] if top and (len(top) == 1 or top[0][1] > top[1][1]) else None
+
+
+def plan(rows, rules):
+    """Historical Q3 plan for inventory validation and scheduling hints only."""
+    ends, unresolved, hits = _q3_census(rows, rules)
+    return ends, unresolved, *_motif_votes(rules, hits.values())
+
+
+def parent_targets(ends, before):
+    """Keep Q3 order, but only the actual parent can protect an end from extension."""
+    if ends.keys() != before.keys():
+        raise ValueError('parent/Q3 census mismatch')
+    return [name for name in ends if not before[name]['present']]
 
 
 def _read_fai_window(stream, offset: int, length: int, linebases: int, linewidth: int, start: int, count: int, fasta_size: int) -> str:
@@ -329,9 +356,11 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1)
     layout = WorkspaceLayout.detect(run)
     genome = layout.path('05_final/' + (layout.result_prefix or run.name) + '.lgz.fa')
     rules = q3.load_locked_telomere_rules(run)
-    ends, targets, counts, motif = plan(q3.read_tsv(layout.path('grt/evidence/step3/terminal_status.tsv')), rules)
+    ends, unresolved, hits = _q3_census(q3.read_tsv(layout.path('grt/evidence/step3/terminal_status.tsv')), rules)
+    before = after = scan_ends(genome, ends, rules)
+    targets = parent_targets(ends, before)
+    counts, motif = _motif_votes(rules, (before[k]['matched_rule_ids'] for k in hits if before[k]['present']))
     out.mkdir(parents=True, exist_ok=False)
-    before, after = {}, {}
     output, recipe = None, {}
     if not targets:
         status = 'no_unresolved_ends'
@@ -339,7 +368,6 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1)
         status = 'ambiguous_motif' if counts else 'no_canonical_hits'
     else:
         worker_limit("TELSEEKER", threads, work)  # fail before conversion if no owned grant
-        before = after = scan_ends(genome, ends, rules)
         for path in (run, genome, ENGINE, scratch, out):
             native_safe_path(path)
         cache = scratch / ('cgat-refinement-' + fingerprint(str(run))[:24]) / 'converted'
@@ -387,13 +415,13 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1)
         output, status = native_output(out / 'native', targets)
         if output:
             after = scan_ends(output, ends, rules)
-    n_before = sum(s['present'] for s in before.values()) if before else None
-    n_after = sum(s['present'] for s in after.values()) if after else None
+    n_before = sum(s['present'] for s in before.values())
+    n_after = sum(s['present'] for s in after.values())
     summary = dict(schema='cgat.telseeker-evaluation.v1', species=layout.result_prefix or run.name, status=status, run=str(run), baseline=str(genome),
                    final_genome=str(output) if output else None, motif=motif, motif_counts=dict(counts),
-                   target_ends=targets, recipe=recipe, total_ends=len(ends), q3_unresolved=len(targets),
-                   q3_reported_present=len(ends)-len(targets), before_present=n_before, after_present=n_after,
-                   gain=n_after-n_before if after else None,
+                   target_ends=targets, recipe=recipe, total_ends=len(ends), q3_unresolved=len(unresolved),
+                   q3_reported_present=len(ends)-len(unresolved), before_present=n_before, after_present=n_after,
+                   gain=n_after-n_before,
                    ends={k: {'before': before[k], 'after': after[k]} for k in before})
     fields = ('species', 'status', 'motif', 'total_ends', 'q3_reported_present', 'q3_unresolved', 'before_present', 'after_present', 'gain')
     with (out / 'summary.tsv').open('x', newline='') as stream:
