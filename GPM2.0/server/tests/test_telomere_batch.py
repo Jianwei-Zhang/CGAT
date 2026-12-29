@@ -1027,7 +1027,7 @@ class Batch(Case):
         rows, adds = admit(base, cand, evidence, ["chr.R"], RULES)
         self.assertFalse(adds)
         self.assertEqual(rows["chr.R"]["reason"], "unanchored_low_mapq")
-        self.assertEqual(ADMISSION_POLICY_VERSION, "cgat.telomere-admission.v3")
+        self.assertEqual(ADMISSION_POLICY_VERSION, "cgat.telomere-admission.v4")
 
     def test_low_mapq_native_winner_uses_bam_nm_and_aligned_pairs(self):
         from telomere_batch import _backfill_anchor_alignment_metrics

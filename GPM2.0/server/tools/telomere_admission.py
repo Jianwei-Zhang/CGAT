@@ -4,12 +4,46 @@ from lgz_core.splice import homologous
 from refinement_policy import MAX_FLANK_REPLACEMENT_BP, RAW_TIP_BP
 from lgz_step3 import terminal_signal, END_SEARCH_WINDOW as W
 
-ADMISSION_POLICY_VERSION = "cgat.telomere-admission.v3"
+ADMISSION_POLICY_VERSION = "cgat.telomere-admission.v4"
 MIN_ANCHOR_MAPQ = 20
 MAX_PROXIMAL_CLIP_BP = MAX_FLANK_REPLACEMENT_BP
+# The shared DEGAP flank policy also covers non-terminal repairs (5 kb).
+MAX_ORDINARY_TIP_TRIM_BP = min(2000, MAX_FLANK_REPLACEMENT_BP)
+MAX_TANDEM_TIP_TRIM_BP = 25000
+TANDEM_METHOD = "isolated_tandem_replacement"
+
+
+def certified_tandem(cert, t):
+    bindings = cert.get("bindings") or ()
+    probes = cert.get("unique_probe_count")
+    aligned = cert.get("anchor_aligned_bp")
+    identity = cert.get("anchor_identity")
+    return (cert.get("method") == TANDEM_METHOD
+            and type(t) is int and 0 < t <= MAX_TANDEM_TIP_TRIM_BP
+            and type(cert.get("tip_trim_bp")) is int and cert["tip_trim_bp"] == t
+            and cert.get("support_tier") == "multi_molecule"
+            and type(probes) is int and probes >= 5
+            and type(aligned) is int and aligned >= 10000
+            and type(identity) in (int, float) and 0.98 <= identity <= 1
+            and all(isinstance(row, dict) and isinstance(row.get("original_id"), str)
+                    and row["original_id"].strip() and row.get("input_sha256") for row in bindings)
+            and molecule_count(bindings) >= 2)
+
+
+def _valid_clip(cert):
+    clip = cert.get("proximal_clip_bp")
+    if type(clip) is not int or clip < 0:
+        return False
+    t = cert.get("trim", 0)
+    if cert.get("method") == TANDEM_METHOD:
+        return clip <= MAX_TANDEM_TIP_TRIM_BP and certified_tandem(cert, t)
+    # A proximal read clip without a parent trim is still the legacy case.
+    return clip <= (MAX_ORDINARY_TIP_TRIM_BP if t else MAX_PROXIMAL_CLIP_BP)
 
 
 def conserved_tip(parent, chrom, n, side, t, ext, cert=None):
+    if cert and cert.get("method") == TANDEM_METHOD:
+        return certified_tandem(cert, t)
     if t <= RAW_TIP_BP:
         return True
     # Compare from the intact chromosome outwards. The published patch is
@@ -19,12 +53,12 @@ def conserved_tip(parent, chrom, n, side, t, ext, cert=None):
     else:
         tip, donor = parent.seq(chrom, n - t, n), ext[:t]
     if tip.upper() == donor.upper() or (
-        t <= MAX_FLANK_REPLACEMENT_BP and homologous(tip.decode(), donor.decode())
+        t <= MAX_ORDINARY_TIP_TRIM_BP and homologous(tip.decode(), donor.decode())
     ):
         return True
     return (
         isinstance(cert, dict)
-        and t <= MAX_FLANK_REPLACEMENT_BP
+        and t <= MAX_ORDINARY_TIP_TRIM_BP
         and cert.get("tip_trim_bp") == t
         and cert.get("support_tier") == "multi_molecule"
         and molecule_count(cert.get("bindings") or ()) >= 2
@@ -34,10 +68,9 @@ def conserved_tip(parent, chrom, n, side, t, ext, cert=None):
 def strong_anchor(cert):
     identity = cert.get("anchor_identity")
     aligned = cert.get("anchor_aligned_bp", cert.get("aligned_bp"))
-    clip = cert.get("proximal_clip_bp")
     return (type(identity) in (int, float) and 0.95 <= identity <= 1
             and type(aligned) is int and aligned >= 3000
-            and type(clip) is int and 0 <= clip <= MAX_PROXIMAL_CLIP_BP
+            and _valid_clip(cert)
             and all(row.get("original_id") and row.get("input_sha256") for row in cert["bindings"]))
 
 
@@ -76,7 +109,10 @@ def admit(parent, native, evidence, targets, rules):
         cert = [evidence.get(k, {}) for k in sides]
         (l, tl), (r, tr) = [(c.get("net", 0), c.get("trim", 0)) for c in cert]
         m = native.records[chrom][1]
-        if min(l, r, tl, tr) < 0 or tl + tr >= n or n + l + r != m or (tl and not l) or (tr and not r):
+        # Net growth may be negative; the actual graft (net + trim) must not be.
+        if (any(type(v) is not int for v in (l, r, tl, tr)) or min(tl, tr) < 0
+                or tl + tr >= n or n + l + r != m
+                or any(g + t <= 0 for g, t in ((l, tl), (r, tr)) if g or t)):
             raise ValueError("invalid native terminal lengths: " + chrom)
         intact = parent.exact(native, chrom, 0, n, l)
         if not parent.exact(
@@ -85,7 +121,7 @@ def admit(parent, native, evidence, targets, rules):
             0 if intact else tl,
             n if intact else n - tr,
             l if intact else l + tl,
-            unique=bool(l or r),
+            unique=bool(l or r or tl or tr),
         ):
             raise ValueError("unexplained interior edit or ambiguous terminal offsets: " + chrom)
         windows = [parent.seq(chrom, 0, min(n, W)), parent.seq(chrom, max(0, n - W), n)]
@@ -100,7 +136,7 @@ def admit(parent, native, evidence, targets, rules):
                 decision="unchanged",
                 reason="no_candidate",
             )
-            if not g:
+            if not g and not t:
                 continue
             ext = native.seq(chrom, 0, l + tl) if i == 0 else native.seq(chrom, m - r - tr, m)
             expected = c.get("extension")
@@ -113,17 +149,27 @@ def admit(parent, native, evidence, targets, rules):
                 evidence=c.get("bindings", []),
                 trim_bp=t,
             )
-            add = ext[:g] if i == 0 else ext[t:]
+            # The portable path can only prepend/append. Never delete the LGZ
+            # parent or use a signed native delta as a slice of the tandem graft.
+            tandem = c.get("method") == TANDEM_METHOD
+            if g <= 0 and not tandem:
+                row["reason"] = "rejected_terminal_replacement"
+                continue
+            if tandem and not intact:
+                add = ext
+            else:
+                add = ext[:g] if i == 0 else ext[t:]
+            added = len(add)
             combined = (add[:W] + w)[:W] if i == 0 else (w + add[-W:])[-W:]
             after = score(combined, side, rules)
             hits = after["report_signal_intervals"]
-            after = absolute_signal(after, n + g, side)
+            after = absolute_signal(after, n + added, side)
             row["proposal_signal"] = after
             if not conserved_tip(parent, chrom, n, side, t, ext, c):
                 row["reason"] = "rejected_terminal_replacement"
             elif k not in targets or before["present"]:
                 row["reason"] = "protected_end"
-            elif not after["present"] or not any(a < g if i == 0 else b > len(combined) - g for a, b in hits):
+            elif not after["present"] or not any(a < added if i == 0 else b > len(combined) - added for a, b in hits):
                 row["reason"] = "no_new_terminal_signal"
             elif c.get("support_tier") not in (
                 "multi_molecule",
@@ -136,12 +182,12 @@ def admit(parent, native, evidence, targets, rules):
             elif (c.get("mapping_quality") is not None and int(c["mapping_quality"]) < MIN_ANCHOR_MAPQ
                   and not strong_anchor(c)):
                 row["reason"] = "unanchored_low_mapq"
-            elif c.get("proximal_clip_bp") is not None and int(c["proximal_clip_bp"]) > MAX_PROXIMAL_CLIP_BP:
+            elif c.get("proximal_clip_bp") is not None and not _valid_clip(c):
                 row["reason"] = "unanchored_proximal_clip"
             else:
                 accepted[k] = add
                 row.update(
-                    after=after, decision="accepted", reason="verified_terminal_addition", accepted_delta_bp=g
+                    after=after, decision="accepted", reason="verified_terminal_addition", accepted_delta_bp=added
                 )
         if n < W and any(k in accepted for k in sides):
             both = accepted.get(sides[0], b"") + windows[0] + accepted.get(sides[1], b"")

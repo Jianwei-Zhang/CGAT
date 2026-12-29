@@ -2,8 +2,11 @@ import hashlib
 import json
 from pathlib import Path
 
-from telomere_fixture import BODY, TRACT, Case
-from telomere_telseeker import _assembled_telomere_reads, collect_evidence
+from telomere_fixture import BODY, TRACT, RULES, Case
+from telomere_admission import admit
+from telomere_batch import materialize
+from telomere_path import Genome
+from telomere_telseeker import _assembled_telomere_reads, _tandem_certificate, collect_evidence
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -19,6 +22,67 @@ def _sign(payload: dict) -> dict:
 
 
 class TelSeekerAssembledSupportTests(Case):
+    def test_left_tandem_plan_binds_one_based_cut_and_retained_suffix(self):
+        trim, core = 10329, b'GTAC' * 4000
+        seed, linker = b'C' * trim + core, TRACT + core
+        conn = dict(tandem_plan=dict(tip_trim_bp=trim), alignment=dict(s1=trim+1))
+        self.assertEqual(_tandem_certificate(conn, seed, linker, 'L')['extension'], TRACT)
+        conn['alignment']['s1'] = trim
+        with self.assertRaisesRegex(ValueError, 'contradicts alignment'):
+            _tandem_certificate(conn, seed, linker, 'L')
+        del conn['tandem_plan']['tip_trim_bp']
+        self.assertNotIn('tip_trim_bp', _tandem_certificate(conn, seed, linker, 'L'))
+
+    def test_tandem_seed_is_not_the_trim_and_materialization_preserves_parent(self):
+        native, _ = self._build_native('tandem', conn_supporting=[])
+        end = native / 'part2.chr.end.job/chr.R'
+        part3 = native / 'part3.integration.results'
+        trim = 10329
+        core, tail, graft = b'ACGT' * 4000, b'C' * trim, b'TTAGGG' * 327
+        parent = self.genome('tandem-parent', BODY + core + tail)
+        (end / 'seed.fa').write_bytes(b'>seed\n' + core + tail + b'\n')
+        linker = end / 'linker.fa'
+        linker.write_bytes(b'>linker\n' + core + graft + b'\n')
+        (part3 / 'final.genome.fa').write_bytes(b'>chr\n' + BODY + core + graft + b'\n')
+        (part3 / 'check_part2_jobs.csv').write_text(
+            'Chr_end,Extended,Connected_read,Round_num,Connection_type,Support_tier\n'
+            'chr.R,yes,r1,0,isolated_tandem_replacement,multi_molecule\n')
+        conn = dict(method='isolated_tandem_replacement', read_id='r1', supporting_read_ids=['r1', 'r2'],
+                    support_tier='multi_molecule', linker_file=str(linker), tip_trim_bp=trim,
+                    alignment=dict(e1=len(core), len1=13100, len2=13000, identity=99.3),
+                    tandem_plan=dict(tip_trim_bp=trim, unique_probes=[f'probe{i}' for i in range(11)]))
+
+        def collect():
+            (end / 'direct.check/telomere-check.json').write_text(json.dumps(_sign(
+                dict(schema='telomere-check-v1', connection=conn, files={}))))
+            path, _, evidence = collect_evidence(native, parent, ['chr.R'])
+            c = evidence['chr.R']
+            c['bindings'] = [dict(original_id=r, input_sha256='a' * 64) for r in c['reads']]
+            with Genome(path, self.dir) as candidate:
+                return c, admit(parent, candidate, evidence, ['chr.R'], RULES)
+
+        cert, (rows, adds) = collect()
+        self.assertEqual((cert['trim'], cert['tip_trim_bp'], cert['unique_probe_count']), (trim, trim, 11))
+        self.assertEqual((cert['anchor_aligned_bp'], cert['anchor_identity']), (13000, 0.993))
+        self.assertEqual(cert['net'], len(graft) - trim)
+        self.assertEqual(adds, {'chr.R': graft})
+        output = self.dir / 'output'
+        lineage = dict(parent_id='lgz', assembly_sha256=_sha256_bytes(parent.path.read_bytes()))
+        desc = materialize(output, self.dir / 'patch/patches.fa', parent, lineage, 'tel-lgz-degap',
+                           adds, rows, RULES, [], {}, '1' * 32)
+        self.assertEqual(desc['chr.R']['length'], len(graft))
+        self.assertEqual(b''.join((output / 'assembly.fa').read_bytes().splitlines()[1:]), BODY + core + tail + graft)
+        conn['supporting_read_ids'] = ['r2']
+        self.assertFalse(collect()[1][1])
+        conn['supporting_read_ids'] = ['r1', 'r2']
+        conn['tandem_plan']['unique_probes'] = ['x'] * 11
+        self.assertFalse(collect()[1][1])
+        del conn['tandem_plan']['unique_probes']
+        self.assertFalse(collect()[1][1])
+        linker.write_bytes(b'>linker\nT' + core[1:] + graft + b'\n')
+        with self.assertRaisesRegex(ValueError, 'retained seed'):
+            collect()
+
     def _build_native(
         self,
         name: str,

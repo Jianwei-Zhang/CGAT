@@ -21,6 +21,7 @@ except ModuleNotFoundError:
 
 
 FLANK_ANCHOR_BP = 31
+MAX_WALKBACK_FLANK_BP = 3000
 UNSEPARABLE_FLANK = "gap_and_flank_cannot_be_separated"
 FLANK_RETAINED = "native_flank_change_not_independently_supported"
 
@@ -206,12 +207,53 @@ def exact_overlap_deletion(baseline, chromosome, left, right, gap):
     return True
 
 
-def gap_only_projection(baseline, native, chromosome, interval, affected):
-    """Return gap-only coordinates and a decision for each retained known flank.
+def _anchor_positions(genome, chromosome, bounds, candidates):
+    """Locate all candidate words in one scan, even for a long native fill."""
+    width = FLANK_ANCHOR_BP
+    start, end = bounds
+    positions = {}
+    for offset in range(start, end - width + 1, BLOCK):
+        block = genome.fetch(chromosome, offset, min(end, offset + BLOCK + width - 1)).upper()
+        for i in range(len(block) - width + 1):
+            word = block[i:i + width]
+            if word in candidates:
+                positions[word] = None if word in positions else offset + i
+    return positions
+
+
+def _walkback(baseline, native, chromosome, side, adjacent, span, old_bounds, new_bounds, x, y):
+    width = FLANK_ANCHOR_BP
+    direction = -1 if side == "left" else 1
+    outer = adjacent + direction * span
+    start = max(old_bounds[0], min(adjacent, outer))
+    stop = min(old_bounds[1], max(adjacent, outer) + width)
+    flank = baseline.fetch(chromosome, start, stop).upper()
+    candidates = {}
+    for step in range(1, span + 1):
+        anchor = adjacent + direction * step
+        if not start <= anchor <= stop - width:
+            break
+        word = flank[anchor - start:anchor - start + width]
+        if not word.strip(b"ACGT") and len(set(word)) > 1:
+            candidates[word] = anchor
+    old = _anchor_positions(baseline, chromosome, old_bounds, candidates)
+    new = _anchor_positions(native, chromosome, new_bounds, candidates)
+    for word, anchor in candidates.items():  # insertion order: nearest first
+        place = new.get(word)
+        if old.get(word) != anchor or place is None:
+            continue
+        boundary = place + width if side == "left" else place
+        if x <= boundary <= y:
+            return anchor, place
+    raise FlankAnchorError(side, "native_anchor_absent")
+
+
+def gap_only_projection(baseline, native, chromosome, interval, affected, *, allow_walkback=True):
+    """Project a gap and record decisions for any changed known flanks.
 
     A trace boundary or exact trimmed end is already placed. For a boundary
-    covered by the native replacement, require a unique, adjacent exact anchor;
-    the native range may include one anchor's worth of unchanged edge context.
+    covered by the native replacement, prefer a unique adjacent exact anchor.
+    Only an absent (never ambiguous) anchor can move the cut into known bases.
     Do not align/guess a cut from the reported gap size.
     """
     left, right, begin, end = interval
@@ -240,6 +282,22 @@ def gap_only_projection(baseline, native, chromosome, interval, affected):
                 or unique_occurrence(baseline, chromosome, *old_bounds, pattern) != anchor_start):
             raise TraceError(UNSEPARABLE_FLANK)
         place = unique_occurrence(native, chromosome, *new_bounds, pattern)
+        if place is None and allow_walkback and base_end - base_start <= MAX_WALKBACK_FLANK_BP:
+            anchor_start, place = _walkback(baseline, native, chromosome, side, anchor_start,
+                                            base_end - base_start, old_bounds, new_bounds, x, y)
+            if side == "left":
+                lcut = anchor_start + width
+                replaced = [lcut, base_end]
+                base_end = lcut
+            else:
+                rcut = anchor_start
+                replaced = [base_start, rcut]
+                base_start = rcut
+            flanks.append({"side": side, "decision": "bounded_flank_walkback",
+                           "reason": "native_anchor_absent", "baseline_interval": replaced,
+                           "flank_replaced_bp": replaced[1] - replaced[0],
+                           "anchor": {"baseline_interval": [anchor_start, anchor_start + width],
+                                      "native_interval": [place, place + width]}})
         if type(place) is not int:
             raise FlankAnchorError(side, "native_anchor_absent" if place is None else "native_anchor_not_unique")
         boundary = place + width if side == "left" else place
@@ -249,12 +307,14 @@ def gap_only_projection(baseline, native, chromosome, interval, affected):
             x, native_span = boundary, [begin, boundary]
         else:
             y, native_span = boundary, [boundary, end]
+        if base_start == base_end and native_span[0] == native_span[1]:
+            continue
         flanks.append({"side": side, "decision": "retained_lgz", "reason": FLANK_RETAINED,
                        "baseline_interval": [base_start, base_end], "native_interval": native_span,
                        "native_length_delta_bp": native_span[1] - native_span[0] - (base_end - base_start),
                        "anchor": {"baseline_interval": [anchor_start, anchor_start + width],
                                   "native_interval": [place, place + width]}})
-    if x > y:
+    if x > y or (x == y and (lcut < first.start or rcut > last.end)):
         raise TraceError(UNSEPARABLE_FLANK)
     return (lcut, rcut, x, y), flanks, False
 
@@ -320,7 +380,8 @@ def normalized_edits(tool, traces, baseline, native, gaps, *, native_dataset, na
                 if len(part_gaps) > 1 or left < part_gaps[0].start or part_gaps[0].end < right:
                     try:
                         (left, right, begin, end), flank_decisions, overlap = gap_only_projection(
-                            baseline, native, chromosome, (left, right, begin, end), part_gaps)
+                            baseline, native, chromosome, (left, right, begin, end), part_gaps,
+                            allow_walkback=tool in ("tgsgapcloser", "lrgapcloser"))
                     except TraceError as error:
                         rejected.append({"gap_ids": list(gap_ids), "native_job": job, "chromosome": chromosome,
                                          "baseline_interval": [left, right], "native_interval": [begin, end],

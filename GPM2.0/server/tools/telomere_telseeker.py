@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 from post_lgz_telseeker import invocation, native_output
 from run_orchestration import sha256_file
+from telomere_admission import TANDEM_METHOD
 
 
 def one(path):
@@ -63,6 +64,45 @@ def _assembled_telomere_reads(fam_payload, linker_sha):
     if len(matched_rounds) != 1:
         return []
     return matched_rounds[0]
+
+
+def _tandem_certificate(conn, seed, linker, side):
+    """Reduce a full-seed linker to the verified retained core and distal graft."""
+    plan = conn.get("tandem_plan")
+    alignment = conn.get("alignment")
+    if not isinstance(plan, dict) or "tip_trim_bp" not in plan:
+        # Legacy diagnostic plans carry no certified cut. Keep their original
+        # seed/linker geometry but never grant them replacement authority.
+        return dict(method=TANDEM_METHOD)
+    if not isinstance(alignment, dict):
+        alignment = {}
+    trim = plan["tip_trim_bp"]
+    if (type(trim) is not int or not 0 < trim < len(seed)
+            or conn.get("tip_trim_bp", trim) != trim):
+        raise ValueError("invalid TelSeeker tandem trim")
+    retained = len(seed) - trim
+    # Alignment endpoints are 1-based inclusive on the seed axis.
+    coord, expected = ("s1", trim + 1) if side == "L" else ("e1", retained)
+    if alignment.get(coord, expected) != expected:
+        raise ValueError("TelSeeker tandem trim contradicts alignment")
+    core, graft = ((linker[-retained:], linker[:-retained]) if side == "L"
+                   else (linker[:retained], linker[retained:]))
+    if not graft or core.upper() != (seed[trim:] if side == "L" else seed[:-trim]).upper():
+        raise ValueError("TelSeeker tandem linker contradicts retained seed")
+    probes = plan.get("unique_probes")
+    words = set()
+    if isinstance(probes, list):
+        words = {p.strip().upper() for p in probes if isinstance(p, str) and p.strip()}
+    lengths = (alignment.get("len1"), alignment.get("len2"))
+    identity = alignment.get("identity")
+    return dict(
+        method=TANDEM_METHOD, trim=trim, extension=graft, tip_trim_bp=trim,
+        unique_probe_count=len(words),
+        anchor_aligned_bp=min(lengths) if all(type(v) is int for v in lengths) else 0,
+        anchor_identity=identity / 100 if type(identity) in (float, int) and 0 <= identity <= 100 else 0,
+        proximal_clip_bp=conn.get("proximal_clip_bp", alignment.get("proximal_clip_bp")),
+        support_tier=conn.get("support_tier"),
+    )
 
 
 def collect_evidence(native, parent, targets):
@@ -149,6 +189,14 @@ def collect_evidence(native, parent, targets):
             native_tier=conn.get("support_tier"),
             evidence_files=evidence_files,
         )
+        if conn.get("method") == TANDEM_METHOD:
+            if tier not in ("NA", conn.get("support_tier")):
+                raise ValueError("inconsistent TelSeeker tandem support tier")
+            evidence[k].update(_tandem_certificate(conn, seed, ext, s))
+            # Only the explicitly corroborating set counts; do not add an
+            # unlisted representative as an extra molecule.
+            ids = conn.get("supporting_read_ids")
+            evidence[k]["reads"] = sorted(set(supporting)) if isinstance(ids, list) and read in supporting else []
     return genome or parent.path, status, evidence
 
 

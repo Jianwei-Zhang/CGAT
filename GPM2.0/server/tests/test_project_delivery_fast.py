@@ -144,6 +144,7 @@ def _build_minimal_v2_staging_and_patch(
 
 
 class ProjectDeliveryFastTests(unittest.TestCase):
+    @mock.patch.dict(os.environ, CGAT_STRICT_VERIFY="0")
     def test_size_prefilter_skips_hashing_mismatched_files_and_reuses_known_hashes(self):
         shared_bytes = b"q1\t100\t0\t100\t+\tchr1\t1000\t0\t100\t100\t100\t60\n" * 200
         staged_mismatch = b"q1\t100\t0\t100\t+\tchr1\t1000\t0\t100\t100\t100\t60\n" * 500
@@ -313,6 +314,7 @@ class ProjectDeliveryPublishBackupCheckTests(unittest.TestCase):
         )
         return home, dest, names, backup
 
+    @mock.patch.dict(os.environ, CGAT_STRICT_VERIFY="0")
     def test_default_mode_backup_check_skips_sha_and_rejects_symlink_or_size_mismatch(self):
         old_bytes = b"O" * (rv.FAST_STAT_MIN_BYTES + 1024)
         new_bytes = b"N" * (rv.FAST_STAT_MIN_BYTES + 2048)

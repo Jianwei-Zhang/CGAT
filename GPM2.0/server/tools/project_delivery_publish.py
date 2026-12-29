@@ -52,6 +52,7 @@ from refinement_commit import PublicationError, inventory, layout_and_lock, read
 from refinement_tools import fingerprint
 from run_orchestration import sha256_file
 from server_report import _final_report_files, _stage_final_report, _validate_delivery_archive
+from workspace_layout import logical_relative
 from workspace_migration import durable_json, ensure_directory, sync_directories
 
 HOME = ".runtime/refinement/project-delivery"
@@ -199,12 +200,11 @@ def _stage_tree_stats(directory: Path) -> dict[str, tuple[int, int]]:
     return stats
 
 
-def _sealed_stage_inventory(layout, stage: Path, freeze_seal, finalize_seal, baseline_sha: str) -> dict[str, str]:
+def _sealed_stage_inventory(layout, stage: Path, freeze_seal, finalize_seal) -> dict[str, str]:
     """Compute exact {rel: sha256} map while reusing verified upstream seals for >=1 MiB copies."""
     if strict_verify():
         return inventory(stage)["files"]
     precomputed: dict[str, str] = {}
-    root = layout.root
     for path in sorted(Path(stage).rglob("*")):
         if path.is_symlink() or not path.is_file():
             continue
@@ -232,12 +232,10 @@ def _sealed_stage_inventory(layout, stage: Path, freeze_seal, finalize_seal, bas
             elif src_resolved in freeze_seal["output_hashes"]:
                 expected_sha = freeze_seal["output_hashes"][src_resolved]
                 expected_stamp = freeze_seal["output_stamps"].get(src_resolved)
-        if expected_sha is None and rel in ("grt/q/q3.fa", "grt/q/q4.fa"):
-            expected_sha = baseline_sha
         if expected_sha is None:
             continue
         src_st = src.stat()
-        if src_st.st_size != st.st_size:
+        if (src_st.st_size, src_st.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
             continue
         if expected_stamp is not None and not stat_stamp_matches(src, expected_stamp):
             continue
@@ -263,8 +261,9 @@ def publish_pair(root, lock, stages, patch, patch_sha):
     path = layout.path("metadata/grt_final_path.json")
     if (baseline_receipt.get("state") != "committed" or _identity(path) != baseline_receipt["binding"]["final_path_sha256"]):
         raise PublicationError("project deliveries require a committed immutable LGZ baseline")
+    final_path = read_json(path)
     baseline = {
-        "final_path_sha256": fingerprint(read_json(path)),
+        "final_path_sha256": fingerprint(final_path),
         "final_path_file_sha256": baseline_receipt["binding"]["final_path_sha256"],
         "assembly_sha256": baseline_receipt["binding"]["assembly_sha256"],
     }
@@ -309,9 +308,12 @@ def publish_pair(root, lock, stages, patch, patch_sha):
     finalize_seal = load_stage_checkpoint_seal(layout.root, "finalize", hasher=sha256_file) if not strict_verify() else None
     stage_stats_before = {mode: _stage_tree_stats(stage) for mode, stage in stages.items()} if not strict_verify() else None
     stage_inventories = {
-        mode: _sealed_stage_inventory(layout, stage, freeze_seal, finalize_seal, baseline["assembly_sha256"])
+        mode: _sealed_stage_inventory(layout, stage, freeze_seal, finalize_seal)
         for mode, stage in stages.items()
     }
+    # Bind the staged sequence itself, not just its declared manifest digest.
+    if stage_inventories["full"].get(logical_relative(final_path["q4_relpath"])) != baseline["assembly_sha256"]:
+        raise PublicationError("staged LGZ assembly does not match the committed baseline")
     inputs = {mode: fingerprint(inv) for mode, inv in stage_inventories.items()}
     fallbacks = None
     if key is None:
@@ -323,9 +325,9 @@ def publish_pair(root, lock, stages, patch, patch_sha):
             else sha256_file(stages["full"] / FINAL_PATH)
         )
         key = generation_v2(baseline_only_descriptor(baseline, app_base_sha, _origin_descriptor(layout), fallbacks))
-    if prev and prev["inputs"] != inputs:
-        raise PublicationError("LGZ delivery payload changed since this job was published")
     if prev and prev["generation"] == key:
+        if prev["inputs"] != inputs:
+            raise PublicationError("LGZ delivery payload changed since this job was published")
         if patch_sha != prev["files"].get("auto", {}).get("sha256"):
             raise PublicationError("automatic patch bytes differ for a published generation")
         _record_tel_projection(layout, tel_batch, key, prev["files"])

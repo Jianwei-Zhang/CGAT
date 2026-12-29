@@ -23,6 +23,76 @@ from workspace_layout import WorkspaceLayout
 
 @unittest.skipUnless(all(shutil.which(t) for t in ('samtools','minimap2','zip')), 'real closure indexing and delivery required')
 class AutoVersionPatchTests(unittest.TestCase):
+    def test_staging_refresh_requires_new_generation_and_matching_assembly(self):
+        from job_final_catalog import publish_catalog
+        from lgz_app_package import build
+        from project_delivery_publish import HOME, publish_current
+        from test_unified_auto_patch_v2 import _setup_minimal_report
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / 'job'
+            result, _, _ = create(root, with_source_evidence=True, job_outputs=True,
+                                  project_delivery=True, sequence='GTTTAC')
+            layout = WorkspaceLayout.detect(root)
+            _setup_minimal_report(layout)
+            lock = WorkspaceLock(root, 'refreshed-staging')
+            lock.acquire()
+            try:
+                publish_baseline(root, lock)
+                publish_catalog(root, lock, '1' * 32, {})
+                publish_current(root, lock)
+                receipt = layout.path(HOME + '/committed.json')
+                before = json.loads(receipt.read_bytes())
+
+                def refresh(root, stage, *args, **kwargs):
+                    build(root, stage, *args, **kwargs)
+                    (stage / 'metadata/refreshed.json').write_text('{}\n')
+
+                def corrupt(root, stage, *args, **kwargs):
+                    refresh(root, stage, *args, **kwargs)
+                    final = json.loads((stage / 'metadata/grt_final_path.json').read_bytes())
+                    assembly = stage / final['q4_relpath']
+                    assembly.write_bytes(assembly.read_bytes()[:-2] + b'X\n')
+
+                with mock.patch('lgz_app_package.build', refresh), self.assertRaisesRegex(
+                        PublicationError, 'LGZ delivery payload changed'):
+                    publish_current(root, lock)
+                self.assertEqual(json.loads(receipt.read_bytes()), before)
+
+                batch = {'batch_id': '2' * 32, 'status': 'staged', 'exit_code': 0, 'tools': {
+                    'degap': {'status': 'staged', 'run_id': result['run_id'], 'report': build_tool_report(root, result)}}}
+                done = publish_batch(root, lock, {'batch': batch, 'staged_results': {'degap': result}, 'exit_code': 0})
+                self.assertEqual(done['exit_code'], 0)
+                publish_catalog(root, lock, batch['batch_id'], batch['tools'])
+                with mock.patch('lgz_app_package.build', corrupt), self.assertRaisesRegex(
+                        PublicationError, 'staged LGZ assembly'):
+                    publish_current(root, lock)
+                self.assertEqual(json.loads(receipt.read_bytes()), before)
+                with mock.patch('lgz_app_package.build', refresh):
+                    publish_current(root, lock)
+                    after = json.loads(receipt.read_bytes())
+                    self.assertNotEqual(after['generation'], before['generation'])
+                    for mode in ('full', 'light'):
+                        self.assertNotEqual(after['inputs'][mode], before['inputs'][mode])
+                        with zipfile.ZipFile(root / '07_delivery' / after['files'][mode]['file']) as z:
+                            self.assertEqual(z.read('job/metadata/refreshed.json'), b'{}\n')
+                    publish_current(root, lock)
+                    self.assertEqual(json.loads(receipt.read_bytes()), after)
+                    # Same descriptor and staging, different archive bytes. Never
+                    # mutate the prepared patch (hardlinked to the public copy).
+                    changed = Path(scratch) / 'changed.zip'
+                    shutil.copyfile(root / '07_delivery' / after['files']['auto']['file'], changed)
+                    with zipfile.ZipFile(changed, 'a') as z:
+                        z.comment = b'changed'
+                    sha = hashlib.sha256(changed.read_bytes()).hexdigest()
+                    with mock.patch('project_auto_patch.publish_auto_patch', return_value=sha), \
+                            mock.patch('project_auto_patch.patch_path', return_value=changed), \
+                            self.assertRaisesRegex(PublicationError, 'automatic patch bytes differ'):
+                        publish_current(root, lock)
+                    self.assertEqual(json.loads(receipt.read_bytes()), after)
+            finally:
+                lock.release()
+
     def test_project_pair_replaces_baseline_generation_once_and_preserves_direct_results(self):
         from job_final_catalog import publish_catalog
         from project_delivery_publish import publish_current

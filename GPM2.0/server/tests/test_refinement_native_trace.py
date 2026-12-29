@@ -1,12 +1,14 @@
 """Pure native trace composition, independent of aligners or installed runtimes."""
 import hashlib
 from pathlib import Path
+import random
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from server.tools import refinement_path as paths
+from server.tools.refinement_admission import filter_tandem_repeat_collapses, TANDEM_REPEAT_COLLAPSE
 from server.tools.refinement_native_trace import (
     closed_gap_edits, filter_unanchored_lr_edits, retained, inserted, normalized_edits,
     verify_trace, trace_slice, TraceError, UNANCHORED_PARTIAL_CLOSURE,
@@ -48,11 +50,11 @@ class NativeTraceTests(unittest.TestCase):
         gaps, _ = paths.inspect_baseline(payload, catalog)
         return catalog, payload, gaps, Genome(old), Genome(new)
 
-    def project(self, catalog, payload, gaps, old, new, trace, *, expected=None, rejection=None):
+    def project(self, catalog, payload, gaps, old, new, trace, *, expected=None, rejection=None, tool="lrgapcloser"):
         verify_trace(trace, "chr1", old, catalog, new)
-        edits, rejected = normalized_edits("lrgapcloser", {"chr1": trace}, old, new, gaps,
+        edits, rejected = normalized_edits(tool, {"chr1": trace}, old, new, gaps,
                                           native_dataset="native", native_names={"chr1": "chr1"}, job="native/job")
-        final = paths.build_final_path(payload, catalog, edits, tool="lrgapcloser", recipe_sha256="a" * 64, baseline_artifact_sha256="b" * 64)
+        final = paths.build_final_path(payload, catalog, edits, tool=tool, recipe_sha256="a" * 64, baseline_artifact_sha256="b" * 64)
         actual = b"".join(block for row in final["chromosomes"][0]["segments"] for block in paths.segment_blocks(row, catalog))
         self.assertEqual(actual, new.sequence if expected is None else expected.encode())
         if rejection:
@@ -189,12 +191,82 @@ class NativeTraceTests(unittest.TestCase):
         anchor = self.flank_anchor
         tail = "A" * 18 + "CGCA"
         old = "GGTA" + "NNNN" + anchor + tail
-        for proposal in (anchor + "GTT" + anchor, "GTT" + "G" + anchor[1:]):
+        for proposal in (anchor + "GTT" + anchor, "GTT" + "G" * len(anchor)):
             new = "GGTA" + proposal + "A" + tail
             with self.subTest(proposal=proposal):
                 edits, _ = self.project(*self.setup_case(old, new), self.replacement_trace(old, new, 4, 20),
                                         expected=old, rejection="gap_and_flank_cannot_be_separated")
                 self.assertFalse(edits)
+
+    def test_nearest_walkback_preserves_outer_lgz_and_projects_exact_polish(self):
+        left = ''.join(random.Random(12).choices('ACGT', k=140))
+        right = self.flank_anchor + 'GTTA'
+        old = left + 'NNNN' + right
+        polished = left[:-10] + ('A' if left[-10] != 'A' else 'C') + left[-9:]
+        want = polished + 'TCGA' + right
+        for outer_change in (False, True):
+            # A second, more distant edit must not pull the new cut past the nearest anchor.
+            new = want if not outer_change else want[:30] + ('A' if want[30] != 'A' else 'C') + want[31:]
+            data = self.setup_case(old, new)
+            edits, final = self.project(*data, self.replacement_trace(old, new, 20, 20), expected=want)
+            edit, = edits
+            self.assertEqual((edit.start, edit.end), (130, 144))
+            proof = edit.evidence['flank_decisions'][0]
+            self.assertEqual(proof['decision'], 'bounded_flank_walkback')
+            self.assertEqual(proof['flank_replaced_bp'], 10)
+            self.assertEqual(proof['anchor'], {'baseline_interval': [99, 130], 'native_interval': [99, 130]})
+            self.assertEqual(final['chromosomes'][0]['segments'][0]['source'], source('old', 'original', 1, 130))
+            self.assertEqual(closed_gap_edits(edits, data[2], data[0], tool=edit.tool), (edits, []))
+            self.assertEqual(filter_tandem_repeat_collapses(edits, data[3], data[0]), (edits, []))
+
+    def test_right_walkback_keeps_unrelated_outer_insertion_out_of_projection(self):
+        anchor = self.flank_anchor
+        tail = 'A' * 18 + 'CGCA'
+        old = 'GGTA' + 'NNNN' + anchor + tail
+        # The adjacent word is missing, but offset one has an exact 31-mer.
+        prefix = 'GGTAGTTG' + anchor[1:]
+        new = prefix + 'A' + tail
+        edits, _ = self.project(*self.setup_case(old, new), self.replacement_trace(old, new, 4, 20),
+                                expected=prefix + tail)
+        proof, retained_flank = edits[0].evidence['flank_decisions']
+        self.assertEqual((proof['side'], proof['flank_replaced_bp']), ('right', 1))
+        self.assertEqual(retained_flank['decision'], 'retained_lgz')
+        self.assertEqual(retained_flank['native_length_delta_bp'], 1)
+
+    def test_tgs_walkback_both_sides_and_span_limit(self):
+        rng = random.Random(77)
+        outer = self.flank_anchor + 'TACCGT'
+        right = ''.join(rng.choices('ACGT', k=96))
+        for span in (2500, 3000, 3001, 5000):
+            with self.subTest(span=span):
+                old = outer + 'A' + ''.join(rng.choices('ACGT', k=span - 1)) + 'NNNN' + right
+                new = outer + 'CGA' + ('A' if right[9] != 'A' else 'G') + right[10:]
+                ok = span <= 3000
+                data = self.setup_case(old, new)
+                edits, _ = self.project(*data, self.replacement_trace(old, new, 30, 50), tool='tgsgapcloser',
+                                        expected=new if ok else old,
+                                        rejection=None if ok else 'gap_and_flank_cannot_be_separated')
+                if ok:
+                    edit, = edits
+                    self.assertEqual((edit.start, edit.end), (len(outer), len(outer) + span + 14))
+                    self.assertEqual([d['flank_replaced_bp'] for d in edit.evidence['flank_decisions']], [span, 10])
+                    self.assertEqual(filter_tandem_repeat_collapses(edits, data[3], data[0]), (edits, []))
+
+    def test_walkback_does_not_bypass_closure_or_repeat_screen(self):
+        left = self.flank_anchor + 'GCGATACGAT'
+        old = left + 'NNNN' + 'T' * 40
+        for fill in ('ACNG', 'AC' * 500):
+            new = left[:-10] + 'A' + left[-9:] + fill + 'T' * 40
+            data = self.setup_case(old, new)
+            edits, _ = self.project(*data, self.replacement_trace(old, new, 20, 25))
+            kept, held = closed_gap_edits(edits, data[2], data[0], tool='lrgapcloser')
+            if 'N' in fill:
+                self.assertFalse(kept)
+                self.assertEqual(held[0]['residual_n_bp'], 1)
+            else:
+                accepted, rejected = filter_tandem_repeat_collapses(kept, data[3], data[0])
+                self.assertFalse(accepted)
+                self.assertEqual(rejected[0]['reason'], TANDEM_REPEAT_COLLAPSE)
 
     def test_native_cannot_discard_known_nonoverlap_or_unresolved_internal_sequence(self):
         for old, new, trace in [
