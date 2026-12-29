@@ -10,11 +10,15 @@ import tempfile
 
 from .common import reverse_complement, sha256_ascii, sha256_file, write_fasta_and_sha256
 from .source_store import IndexedSourceCatalog
+from .splice import repetitive
 from .stage_alignment import probe_edit
-from .stage_io import atomic_write_json
+from .stage_io import atomic_write_json, slice_segment
+from .splice_proof import _placement as _reference_placement
+from .structural_support import source_bases
 
 SIDECAR = 'telomere_fallback_candidates.json'
-SCHEMA = 'lgz_telomere_fallback_v1'
+SCHEMA = 'lgz_telomere_fallback_v2'
+READ_SCHEMAS = (SCHEMA, 'lgz_telomere_fallback_v1')
 TIER = 'provisional_telomere_fallback'
 ACCEPTED = 'accepted_telomere_fallback'
 SUPERSEDED = 'superseded_by_telomere_refinement'
@@ -22,6 +26,9 @@ CHANGED = 'skipped_terminal_changed'
 ANCHOR = 500
 CONSENSUS = 'multi_donor_consensus_tip_fallback'
 INTERNAL = 'internal_telomere_outer_tail_fallback'
+FOREIGN_TAIL = 'reference_end_foreign_tail_fallback'
+END_FLANK = 10_000
+END_CONTEXT = 50_000
 UNCONSERVED = 'terminal_displaced_tip_not_conserved'
 REASONS = {UNCONSERVED, 'terminal_overlap_too_internal', 'internal_telomere_outer_tail_unverified'}
 CURRENT = '.runtime/telomere/fallback.json'
@@ -75,24 +82,175 @@ def _tip(seq, left, n):
     return cut, seq[cut:], seq[max(0, cut-ANCHOR):cut]
 
 
+def _end_placement(locus, chrom, segment, left):
+    """Require one long primary reaching the actual reference edge, not a repeat-only hit."""
+    ds, name = segment['dataset_name'], segment['contig_name']
+    rows = [r for r in locus.alignments(ds, name)
+            if r['t'] == chrom and r['strand'] == segment['orientation'] and not r['secondary']
+            and (r['c'] == 0 if left else r['d'] == r['tn']) and r['b']-r['a'] >= END_CONTEXT
+            and 100*r['m'] >= 99*r['k']]
+    if len(rows) != 1:
+        return
+    hit, = rows
+    low = left == (hit['strand'] == '+')
+    overhang = hit['a'] if low else hit['qn']-hit['b']
+    if hit['qn'] != segment['length'] or not 0 < overhang <= 100_000:
+        return
+    start = overhang if left else hit['qn']-overhang-END_FLANK
+    flank = slice_segment(segment, start, start+END_FLANK)
+    bases = source_bases(flank, locus.sources, 0, END_FLANK)
+    proof = _reference_placement(locus, chrom, flank, bases, 99)
+    edge = 0 if left else hit['tn']-1
+    if proof and proof[1] is hit and proof[0]['projected'][0 if left else 1] == edge:
+        return overhang, proof[0]
+
+
+def _shared_shoulder(backbone, donor):
+    # A reference may itself end in a long array. Require an exact, locally
+    # discriminating subtelomeric block on the same diagonal as the repeat.
+    for i in range(0, END_CONTEXT, 1000):
+        block = backbone[i:i+1000]
+        j = donor.find(block)
+        if (j >= 0 and abs(i-j) <= 100 and backbone.find(block) == backbone.rfind(block)
+                and j == donor.rfind(block) and not repetitive(block)):
+            return [i, j]
+
+
+def _foreign_tail_trials(status, seq, rules, guard):
+    """Independent reference evidence for a split Q0 tip, never a relaxed single-anchor splice.
+
+    The two assemblies must reach the same reference end and continue in phase.
+    Only an entire, independently placed foreign suffix/prefix can be displaced.
+    """
+    internal = status.get('internal_telomere')
+    if (not internal or internal.get('reason') != 'internal_telomere_outer_tail_unverified'
+            or internal['q2_end']-internal['q2_start']+1 < 3000):
+        return
+    auth = getattr(guard, 'authorization', None)
+    policy = auth and auth.assignment_policy
+    chrom, end = status['chr'], status['terminal']
+    left = end == '5prime'
+    if (not policy or not policy.locality_active or not policy.locus
+            or not policy.locus.receipt_v2 or chrom not in policy.axes):
+        return
+    locus = policy.locus
+    seg = guard.paths[chrom][0 if left else -1]
+    if (seg['segment_kind'] != 'source' or not seg['evidence_ids']
+            or not all(e.startswith('ev-q0-selection-') for e in seg['evidence_ids'])):
+        return
+    ds, name = seg['dataset_name'], seg['contig_name']
+    if seg['source_start'] != 1 or seg['source_end'] != len(locus.sources[ds, name]):
+        return
+    # Bind the cut to the paired foreign alignment, not a motif's arbitrary phase.
+    low = left == (seg['orientation'] == '+')
+    hits = [h for h in locus.alignments(ds, name) if h['t'] in policy.axes and h['t'] != chrom
+            and (h['a'] == 0 if low else h['b'] == h['qn']) and not h['secondary']
+            and 3000 <= h['b']-h['a'] <= 15000 and 30 <= h['mq'] <= 254]
+    if len(hits) != 1:
+        return
+    hit, = hits
+    n = hit['b']-hit['a']
+    motif = next((r['motif'] for r in rules if r['rule_id'] == internal['rule_id']), None)
+    if not motif or hit['qn'] != seg['length'] or abs(n-internal['tail_bp']) >= len(motif):
+        return
+    locus._load_reference()
+    foreign = dict(seg, source_start=hit['a']+1, source_end=hit['b'], length=n, orientation=hit['strand'])
+    bases = source_bases(foreign, locus.sources, 0, n)
+    displaced = _reference_placement(locus, hit['t'], foreign, bases, 99)
+    if not displaced or displaced[1] is not hit:
+        return
+    backbone = _end_placement(locus, chrom, seg, left)
+    if not backbone:
+        return
+    overhang, placement = backbone
+    shared = overhang-n
+    if not 3000 <= shared <= 15000:
+        return
+    size = overhang+END_CONTEXT
+    start = 0 if left else seg['length']-size
+    context = source_bases(seg, locus.sources, start, start+size)
+    if context != (seq[:size] if left else seq[-size:]):
+        return
+    tract = context[n:overhang] if left else context[-overhang:-n]
+    period = len(motif)
+    if period > shared or tract[:period] not in motif*2 or tract[period:] != tract[:-period]:
+        return
+    shoulder = context[overhang:] if left else context[:END_CONTEXT]
+    for (set_id, member), (key, domain) in sorted(auth.members.items()):
+        if set_id != guard.donor_set_id or key.dataset == ds:
+            continue
+        targets = policy.profiles[key.dataset, key.contig]['targets']
+        if len(targets) != 1 or targets[0]['target'] != chrom or targets[0]['orientation'] not in ('+', '-'):
+            continue
+        length = len(locus.sources[key.dataset, key.contig])
+        if domain.start or domain.end != length:
+            continue
+        donor = dict(segment_kind='source', dataset_name=key.dataset, contig_name=key.contig,
+                     source_start=1, source_end=length, length=length, evidence_ids=[],
+                     orientation=targets[0]['orientation'])
+        projection = _end_placement(locus, chrom, donor, left)
+        if not projection or projection[0] <= overhang:
+            continue
+        total, donor_placement = projection
+        start = 0 if left else length-total
+        extension = source_bases(donor, locus.sources, start, start+total)
+        if (extension[-shared:] if left else extension[:shared]) != tract:
+            continue
+        used = extension[:-shared] if left else extension[shared:]
+        in_phase = used[-period:] == tract[:period] if left else used[:period] == tract[-period:]
+        if (not in_phase or used.count(motif)*period*100 < 99*len(used)
+                or set(used)-set('ACGT') or not _present(used, end, rules)):
+            continue
+        inner = total if left else start-END_CONTEXT
+        block = _shared_shoulder(shoulder, source_bases(donor, locus.sources, inner, inner+END_CONTEXT))
+        if not block:
+            continue
+        cut = n if left else len(seq)-n
+        piece = slice_segment(donor, 0, len(used)) if left else slice_segment(donor, length-len(used), length)
+        extract = slice_segment(donor, 0, total+END_CONTEXT) if left else slice_segment(donor, inner, length)
+        yield dict(chr=chrom, terminal=end, member_id=member, source_dataset=key.dataset, source_contig=key.contig,
+                   orientation=donor['orientation'], used_source_start=piece['source_start'], used_source_end=piece['source_end'],
+                   extract_source_start=extract['source_start'], extract_source_end=extract['source_end'],
+                   q2_cut_after=cut, q2_displaced_bp=n, extension_length=len(used)-n,
+                   used_sequence_sha256=sha256_ascii(used), telomere_bp=used.count(motif)*len(motif),
+                   reference_proof=dict(backbone=placement, foreign=displaced[0], donor=donor_placement,
+                                        foreign_chr=hit['t'], shared_bp=shared, rule_id=internal['rule_id'],
+                                        shoulder_offsets=block, member_id=member,
+                                        context_bp=size, context_sha256=sha256_ascii(context)))
+
+
+def _same_context(seq, left, proof):
+    n = proof['context_bp']
+    return sha256_ascii(seq[:n] if left else seq[-n:]) == proof['context_sha256']
+
+
 def collect_telomere_fallbacks(pending, proposals, q2, q3, rules, q3_sha256, guard):
     rows = []
     for oid, status in pending.items():
         chrom, end = status['chr'], status['terminal']
         left = end == '5prime'
-        if not proposals.get(oid) or _present(q3[chrom], end, rules):
+        if not proposals.get(oid) and not status.get('internal_telomere'):
+            continue
+        if _present(q3[chrom], end, rules):
             continue
         # Probe every supporter against the live frame, including strict winners'
         # donor reservations. Only the winner can reserve an interval itself.
         viable = []
-        for t in proposals[oid]:
+        for t in proposals.get(oid, ()):
             n = t['q2_displaced_bp']
             _, tip, anchor = _tip(q3[chrom], left, n)
             if len(anchor) != ANCHOR or (tip, anchor) != _tip(q2[chrom], left, n)[1:]:
                 continue
             if probe_edit(guard, dict(t, target_end=t['q2_cut_after'])) is None:
                 viable.append(t)
-        for t, tier, datasets in _ranked(viable, status.get('internal_telomere')):
+
+        def trials():
+            yield from _ranked(viable, status.get('internal_telomere'))
+            for t in _foreign_tail_trials(status, q2[chrom], rules, guard):
+                if _same_context(q3[chrom], left, t['reference_proof']):
+                    yield t, FOREIGN_TAIL, [t['source_dataset']]
+
+        for t, tier, datasets in trials():
             if guard.try_accept(dict(t, target_end=t['q2_cut_after'])) is not None:
                 continue
             n = t['q2_displaced_bp']
@@ -105,6 +263,8 @@ def collect_telomere_fallbacks(pending, proposals, q2, q3, rules, q3_sha256, gua
                              used_sha256=t['used_sequence_sha256'], telomere_bp=t['telomere_bp'],
                              inner_anchor_len=ANCHOR, inner_anchor=anchor, inner_anchor_sha256=sha256_ascii(anchor),
                              displaced_sha256=sha256_ascii(tip)))
+            if tier == FOREIGN_TAIL:
+                rows[-1]['reference_proof'] = t['reference_proof']
             break
     return dict(schema=SCHEMA, q3_sha256=q3_sha256, rules=rules, candidates=rows)
 
@@ -126,7 +286,7 @@ def load_telomere_sidecar(layout):
     digest, doc = sha256(data).hexdigest(), json.loads(data)
     q3 = hashes.get('grt/q/q3.fa', hashes.get(layout.relative('grt/q/q3.fa')))
     if (cp['status'] != 'success' or not q3 or expected != digest
-            or doc.get('schema') != SCHEMA or q3 != doc.get('q3_sha256')):
+            or doc.get('schema') not in READ_SCHEMAS or q3 != doc.get('q3_sha256')):
         raise ValueError('unsealed or stale telomere fallback sidecar')
     return doc, digest, q3
 
@@ -165,7 +325,7 @@ class _Splice:
 
 def resolve_telomere_fallbacks(genome_records, fallback_doc, source_catalog, *, mode, additions=(), baseline=None):
     """Locate from each physical end: an opposite-end edit may have shifted the Q3 cut."""
-    if mode not in ('lgz_only', 'post_telomere_refinement') or fallback_doc.get('schema') != SCHEMA:
+    if mode not in ('lgz_only', 'post_telomere_refinement') or fallback_doc.get('schema') not in READ_SCHEMAS:
         raise ValueError('invalid telomere fallback mode or schema')
     records, ledger, rules = dict(genome_records), [], fallback_doc['rules']
     for row in fallback_doc['candidates']:
@@ -185,6 +345,7 @@ def resolve_telomere_fallbacks(genome_records, fallback_doc, source_catalog, *, 
         original = genome_records[chrom] if baseline is None else baseline['q3', chrom]
         if (end not in ('5prime', '3prime') or n <= 0 or len(tip) != n
                 or (mode == 'lgz_only' and (n if left else len(original)-n) != row['q3_cut_after'])
+                or (row['fallback_tier'] == FOREIGN_TAIL and not _same_context(seq, left, row['reference_proof']))
                 or len(anchor) != ANCHOR or row['inner_anchor_len'] != ANCHOR
                 or anchor != row['inner_anchor'] or sha256_ascii(anchor) != row['inner_anchor_sha256']
                 or sha256_ascii(tip) != row['displaced_sha256']):
