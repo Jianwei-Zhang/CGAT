@@ -127,6 +127,7 @@ def usage():
 	print ("\ntelseeker mode:")
 	print ("\t-g | --genome genome.fasta    Genome file with all chromosomes (FASTA)")
 	print ("\t-m | --motif ATCG...          Telomere motif (uppercase A/T/C/G); required in telseeker mode, no default")
+	print ("\t--isolated-tandem / --no-isolated-tandem   Certified multi-read tandem tip replacement (default: on)")
 	print ("\t--target_ends|-e END [END ...] Target chromosome ends to extend, e.g. Chr01.L Chr01.R, or one text file")
 	print ("\t-tn | --tel-n num             Motif-length units checked at each read end for tel_reads (default: 100)")
 	print ("\t-tr | --tel-r num             Minimum terminal hit ratio, hits/tel-n (default: 0.6)")
@@ -181,6 +182,8 @@ def getoptions():
 	parser.add_argument('--resume_auto', action='store_true', help='Automatically resume from last interrupted round')
 
 	# Whole-genome / telseeker parameters
+	parser.add_argument('--isolated-tandem', action=argparse.BooleanOptionalAction, default=True,
+	                    help='Enable certified multi-read tandem tip replacement in telseeker')
 	parser.add_argument('-g', '--genome', type=str, help='Complete genome FASTA (required for telseeker; optional in gapfiller/ctglinker)')
 	parser.add_argument('--chr', type=str, help='[Deprecated] Single chromosome FASTA (use --genome instead)')
 	parser.add_argument('-m', '--motif', type=str, help='Telomere motif (uppercase A/T/C/G); required in telseeker modes')
@@ -988,7 +991,7 @@ elif parameter[0] == "telseeker":
     # TelSeeker now handles both single and multiple chromosomes automatically
     print(f"[DEGAP] Using TelSeeker for genome-wide processing ({chr_count} chromosome(s), {work_param} parallel workers)")
     from TelSeeker import TelSeeker
-    telseeker = TelSeeker(parameter, kparameters)
+    telseeker = TelSeeker(parameter, kparameters, isolated_tandem=routing["isolated_tandem"])
     if telseeker.run() != 'skipped':
         from OutputRetention import clean_job
         clean_job(out, parameter[1], 'telseeker')

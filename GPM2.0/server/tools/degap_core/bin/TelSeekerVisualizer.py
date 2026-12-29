@@ -1433,6 +1433,9 @@ def parse_linker_info(linker_info_file: Path) -> Dict:
         elif method == 'direct_single_best':
             info['connection_type'] = 'Direct (Single)'
             info['round_num'] = '0'
+        elif method == 'isolated_tandem_replacement':
+            info['connection_type'] = 'Direct (Tandem)'
+            info['round_num'] = '0'
         elif method == 'extension':
             info['connection_type'] = 'Extension'
         elif 'Direct' in status:
@@ -1506,7 +1509,7 @@ def parse_part3_integration(part3_dir: Path) -> Dict:
                 
                 if extended == 'yes':
                     stats['extended_ends'] += 1
-                    if conn_type == 'direct':
+                    if conn_type in ('direct', 'direct_single_best', 'isolated_tandem_replacement'):
                         stats['direct_connections'] += 1
                     elif conn_type == 'extension':
                         stats['extension_connections'] += 1
@@ -2316,6 +2319,7 @@ dialog.motif-dialog::backdrop {{ background: rgba(15, 23, 42, 0.45); }}
                 unavailable: 'Unavailable',
                 direct: 'Direct',
                 direct_single: 'Direct (Single)',
+                direct_tandem: 'Direct (Tandem)',
                 extension: 'Extension',
                 tier_multi_molecule: 'Multi-molecule',
                 tier_single_molecule_best: 'Single-best',
@@ -2351,6 +2355,7 @@ dialog.motif-dialog::backdrop {{ background: rgba(15, 23, 42, 0.45); }}
                 unavailable: '不可用',
                 direct: '直连',
                 direct_single: '直连（单分子）',
+                direct_tandem: '直连（串联替换）',
                 extension: '多轮延伸',
                 tier_multi_molecule: '多分子佐证',
                 tier_single_molecule_best: '单分子最优',
@@ -2420,6 +2425,9 @@ dialog.motif-dialog::backdrop {{ background: rgba(15, 23, 42, 0.45); }}
             }}
             if (normalized === 'direct (single)' || normalized === 'direct_single_best') {{
                 return t('direct_single');
+            }}
+            if (normalized === 'direct (tandem)' || normalized === 'isolated_tandem_replacement') {{
+                return t('direct_tandem');
             }}
             if (normalized === 'extension') {{
                 return t('extension');
@@ -2816,7 +2824,7 @@ dialog.motif-dialog::backdrop {{ background: rgba(15, 23, 42, 0.45); }}
                 const connectionTypeLabel = getConnectionTypeLabel(row.connection_type);
                 const reportFileName = `${{row.chr_end}}.report.html`;
                 const netDeltaText = (typeof row.net_added_bp === 'number' && Number.isFinite(row.net_added_bp))
-                    ? `+${{row.net_added_bp.toLocaleString()}} bp`
+                    ? `${{row.net_added_bp >= 0 ? '+' : ''}}${{row.net_added_bp.toLocaleString()}} bp`
                     : '-';
                 tr.innerHTML = `
                     <td class="mono">${{escapeHtml(row.chr_end)}}</td>

@@ -137,11 +137,18 @@ def tandem_target(reference, query, alignment, motif, edge):
     c = cert["query_cut"]
     payload = query[c:] if side == "R" else query[:c]
     net = len(payload) - cert["tract"]["length"]
-    if net <= 0 or set(payload) - set("ACGT"):
+    if not payload or set(payload) - set("ACGT"):
         return None
-    # A motif within the subtelomeric replacement itself is not distal novelty.
-    novel = payload[-net:] if side == "R" else payload[:net]
-    array = terminal_array(novel, side, motif)
+    # Trimming a misassembled non-telomeric tandem tail and replacing it with a
+    # real telomere may legitimately be shorter than the redundant tail (net <= 0),
+    # provided the original reference tip did not already carry a canonical telomere.
+    ref_has_tel = terminal_array(reference, side, motif) is not None
+    if net <= 0 and ref_has_tel:
+        return None
+    # Inspect the distal tip of the grafted payload; when extending an end that
+    # already carries a canonical telomere, require the net overhang to be telomeric.
+    distal = (payload[-net:] if side == "R" else payload[:net]) if (net > 0 and ref_has_tel) else payload
+    array = terminal_array(distal, side, motif)
     if not array:
         return None
     return dict(
@@ -171,6 +178,15 @@ def verified_target_sequence(plan, reference, query):
     ):
         raise ValueError("Changed telomere tandem inputs")
     linked = reference[:t] + payload if side == "R" else payload + reference[t:]
-    if len(linked) - len(reference) != plan["net"] or plan["net"] <= 0:
+    if not payload or len(linked) - len(reference) != plan["net"]:
         raise ValueError("Invalid telomere net growth")
+    if "tip_trim_bp" in plan:
+        tip = len(reference) - t if side == "R" else t
+        if tip != plan["tip_trim_bp"] or not 0 < tip <= 25000:
+            raise ValueError("Tandem breakpoint disagrees with certified replacement cut")
+        leader = plan["leader_trim_bp"]
+        if leader:
+            if not 0 < leader <= 200 or leader != plan["array"]["distal_offset"] or leader >= len(payload):
+                raise ValueError("Invalid telomere distal leader trim")
+            linked = linked[:-leader] if side == "R" else linked[leader:]
     return linked

@@ -129,6 +129,8 @@ def parse_arguments():
         help='Disable candidate-read k-mer filtering'
     )
 
+    parser.add_argument('--isolated-tandem', action=argparse.BooleanOptionalAction, default=True,
+                        help='Allow certified multi-read tandem tip replacement at round zero (default: on)')
     parser.add_argument(
         '--motif',
         type=str,
@@ -588,7 +590,8 @@ class ConnectionChecker:
             return False
 
 
-def check_single_chr_end(chr_end: str, work_path: Path, edge: int = 500, threads: int = 1, motif=None) -> Dict:
+def check_single_chr_end(chr_end: str, work_path: Path, edge: int = 500, threads: int = 1,
+                         motif=None, isolated_tandem=True) -> Dict:
     """
     Check direct connection for a single chromosome end (seed vs all telomeric reads).
     This function is designed to be called in parallel.
@@ -641,7 +644,8 @@ def check_single_chr_end(chr_end: str, work_path: Path, edge: int = 500, threads
         check_dir.mkdir(parents=True, exist_ok=True)
         
         checker = TelomereExtensionChecker(
-            edge=edge, threads=threads, motif=motif, cache_directory=work_path / "telomere-alignments",
+            edge=edge, threads=threads, motif=motif, isolated_tandem=isolated_tandem,
+            cache_directory=work_path / "telomere-alignments",
             shared_directory=work_path.parent / ".telomere-target-cache")
         try:
             connection = checker.check_with_telo_reads(seed_file, telo_reads_file, check_dir, end_type, 0)
@@ -780,7 +784,8 @@ class DirectConnectionChecker:
     """Performs direct connection checking for all chromosome ends in parallel."""
     
     def __init__(self, work_base_dir: Path, chr_ends: List[str], work_paths: Dict[str, Path],
-                 max_workers: int = 4, edge: int = 500, threads: int = 1, total_cpus=None, motif=None):
+                 max_workers: int = 4, edge: int = 500, threads: int = 1, total_cpus=None, motif=None,
+                 isolated_tandem=True):
         """
         Initialize direct connection checker.
         
@@ -792,6 +797,7 @@ class DirectConnectionChecker:
             edge: Edge tolerance for alignment boundary checking
         """
         self.work_base_dir = work_base_dir
+        self.isolated_tandem = isolated_tandem
         self.motif = motif
         self.chr_ends = chr_ends
         self.threads = threads
@@ -815,7 +821,7 @@ class DirectConnectionChecker:
         check_args = []
         for chr_end in self.chr_ends:
             work_path = self.work_paths[chr_end]
-            check_args.append((chr_end, work_path, self.edge, self.threads,self.motif))
+            check_args.append((chr_end, work_path, self.edge, self.threads, self.motif, self.isolated_tandem))
         
         from FamilyTools import run_hashes
         with run_hashes(_end_inputs(a[1] for a in check_args)):
@@ -870,20 +876,14 @@ class DirectConnectionChecker:
         for chr_end, result in self.results.items():
             if result['success']:
                 work_path = self.work_paths[chr_end]
-                # Create simple result dict for finalize function
+                connection = dict(result)
+                connection.setdefault('method', 'direct')
+                connection.setdefault('support_tier', 'multi_molecule')
+                connection.setdefault('linker_file', str(work_path / 'direct.check' / 'direct.linker.fa'))
                 finalize_result = {
-                    'success': True,
-                    'skipped': False,
-                    'skip_reason': 'direct_connection_found',
-                    'connection_info': {
-                        'method': 'direct',
-                        'support_tier':result.get('support_tier','multi_molecule'),
-                        'read_id': result.get('read_id'),
-                        'linker_file': str(work_path / 'direct.check' / 'direct.linker.fa')
-                    }
+                    'success': True, 'skipped': True, 'skip_reason': 'direct_connection_found',
+                    'connection_info': connection,
                 }
-                # Treat as direct connection for finalization
-                finalize_result['skipped'] = True
                 if finalize_chr_end_result(chr_end, work_path, finalize_result):
                     success_count += 1
         
@@ -1426,7 +1426,8 @@ class TelomereExtensionChecker:
     
     def __init__(self, edge=500, min_alignment_length=10000, min_identity=80.0,
                  *, cache_directory=None, shared_directory=None, threads=1, motif=None,
-                 aligner=None, read_type=None, preset=None):
+                 aligner=None, read_type=None, preset=None, isolated_tandem=False):
+        self.isolated_tandem = isolated_tandem
         self.motif=motif
         self.edge = edge
         self.min_alignment_length = min_alignment_length
@@ -1457,14 +1458,13 @@ class TelomereExtensionChecker:
             detected_read_type = self.read_type or detect_workspace_read_type(work, work.parent.parent)
             self.targets = TelomereTargets(telo_reads_file, shared, cache, edge=self.edge, motif=self.motif,
                 genome=genome if genome.is_file() else None, chromosome=work.name.rsplit('.',1)[0],
+                isolated_tandem=self.isolated_tandem,
                 minimum_length=self.min_alignment_length, minimum_identity=self.min_identity,
                 threads=_stage_grant[2] if _stage_grant else self.threads,
                 available_threads=(lambda: _current_threads(self.threads)) if _stage_grant else None,
                 aligner=self.aligner, read_type=detected_read_type, preset=self.preset)
         if Path(telo_reads_file).resolve() != self.targets.index.pool:
             raise ValueError("Telomere checker target pool changed; use a new checker")
-        if getattr(self.targets, 'isolated_tandem', False):
-            raise ValueError('Isolated tandem evaluation cannot be published as a production telomere')
         result = publish_check(self.targets, extended_seq_file, end_type, check_dir, round_num)
         self.last_diagnostics = read_json(check_dir / "connection-diagnostics.json")
         logger.info("    Telomere targets: pool=%s, retrieved=%s, eligible=%s, decision=%s",
@@ -1763,10 +1763,13 @@ def finalize_chr_end_result(chr_end: str, work_path: Path, result: Dict) -> bool
             f.write(f"Source File: {source_linker}\n")
             f.write(f"Final File: {final_linker}\n")
             
-            if method in ('direct','direct_single_best'):
+            if method in ('direct', 'direct_single_best', 'isolated_tandem_replacement'):
                 f.write(f"Status: Direct connection found\n")
                 f.write(f"Extension Rounds: 0\n")
                 f.write(f"Total Extension Length: 0 bp\n")
+                if method == 'isolated_tandem_replacement':
+                    f.write(f"Tip Trim: {conn_info['tip_trim_bp']} bp\n")
+                    f.write(f"Net Growth: {conn_info['novel_bases']} bp\n")
                 if 'connection_info' in result and 'read_id' in result['connection_info']:
                     f.write(f"Connected Read: {result['connection_info']['read_id']}\n")
             elif method in ('extension', 'assembled_telomere'):
@@ -1798,7 +1801,7 @@ def extend_single_chr_end(chr_end: str, work_path: Path, out_dir: Path,
                           original_ont: Optional[str] = None,
                           kmer_filter: bool = True,
                           motif: Optional[str] = None,
-                          terminal_telomere_min_bp: int = 500) -> Dict:
+                          terminal_telomere_min_bp: int = 500, isolated_tandem=True) -> Dict:
     """
     Entry function for extending a single chromosome end (for parallel execution).
 
@@ -1872,7 +1875,8 @@ def extend_single_chr_end(chr_end: str, work_path: Path, out_dir: Path,
         marker = direct_dir / 'telomere-check.json'
         if marker.is_file():
             verifier = TelomereExtensionChecker(
-                edge=edge, threads=threads, motif=motif, cache_directory=work_path / "telomere-alignments",
+                edge=edge, threads=threads, motif=motif, isolated_tandem=isolated_tandem,
+                cache_directory=work_path / "telomere-alignments",
                 shared_directory=work_path.parent / ".telomere-target-cache")
             try:
                 connection = verifier.check_with_telo_reads(seed_file,telo_reads_file,direct_dir,end_type,0)
@@ -1883,7 +1887,7 @@ def extend_single_chr_end(chr_end: str, work_path: Path, out_dir: Path,
                     'success': True, 'skipped': True, 'skip_reason': 'direct_connection_found',
                     'rounds': 0, 'total_extension_length': 0,
                     'final_seq_file': connection['linker_file'],
-                    'connection_info': dict(connection,method='direct'),
+                    'connection_info': {'method': 'direct', **connection},
                     'stop_reason': 'direct_connection_found'
                 })
                 return result
@@ -1980,7 +1984,8 @@ class ParallelExtensionManager:
                  original_ont: Optional[str] = None,
                  kmer_filter: bool = True,
                  motif: Optional[str] = None,
-                 terminal_telomere_min_bp: int = 500, total_cpus=None):
+                 terminal_telomere_min_bp: int = 500, total_cpus=None, isolated_tandem=True):
+        self.isolated_tandem = isolated_tandem
         self.chr_ends = chr_ends
         self.work_paths = work_paths
         self.out_dir = out_dir
@@ -2027,7 +2032,8 @@ class ParallelExtensionManager:
                 self.original_ont,
                 self.kmer_filter,
                 self.motif,
-                self.terminal_telomere_min_bp
+                self.terminal_telomere_min_bp,
+                self.isolated_tandem,
             ))
         
         from FamilyTools import run_hashes
@@ -2178,7 +2184,7 @@ def main():
         chr_ends=builder.chr_ends,
         work_paths=builder.work_paths,
         max_workers=workers, threads=per_end, total_cpus=args.work * args.threads,
-        edge=args.edge, motif=args.motif
+        edge=args.edge, motif=args.motif, isolated_tandem=args.isolated_tandem
     )
     results = checker.run_checks()
     
@@ -2209,7 +2215,8 @@ def main():
         original_ont=args.ont,
         kmer_filter=args.kmer_filter,
         motif=args.motif,
-        terminal_telomere_min_bp=args.terminal_telomere_min_bp
+        terminal_telomere_min_bp=args.terminal_telomere_min_bp,
+        isolated_tandem=args.isolated_tandem
     )
     ext_results = ext_manager.run_parallel_extension()
 

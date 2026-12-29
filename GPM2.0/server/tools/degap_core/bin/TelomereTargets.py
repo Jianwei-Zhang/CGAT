@@ -696,6 +696,55 @@ def nucmer_thread_options(executable, executable_hash):
     return ["--threads=1"] if "--threads" in help_text else []
 
 
+def _tandem_consensus(plans, conflicting_ids, end_type):
+    """Require one unambiguous breakpoint band, not an identical noisy payload."""
+    def molecule_key(read_id):
+        name = str(read_id).split()[0]
+        parts = name.split("/")
+        return "/".join(parts[:2]) if len(parts) >= 3 and parts[1].isdigit() else name
+
+    def rank(plan):
+        a = plan["alignment"]
+        return (-plan["array"]["distal_array_bp"], -min(a["len1"], a["len2"]),
+                -a["identity"], plan["read_id"], plan["number"])
+
+    by_id = {}
+    for plan in plans:
+        a = plan["alignment"]
+        if plan["read_id"] in conflicting_ids or plan["end_type"] != end_type:
+            continue
+        tip = a["ref_len"] - a["e1"] if end_type == "R" else a["s1"] - 1
+        offset = plan["array"]["distal_offset"]
+        leader = offset if 0 < offset <= 200 else 0
+        # Grafted payload length beyond the replacement cut equals net + tip;
+        # trimming a long misassembled tandem tail can yield net <= 0 while still
+        # delivering a positive telomere-capped graft after leader trimming.
+        novel_outward_bp = plan["net"] + tip
+        if (0 < tip <= 25000 and len(set(plan["unique_probes"])) >= 5
+                and min(a["len1"], a["len2"]) >= 10000 and a["identity"] >= 98.0
+                and plan["array"]["distal_array_bp"] > 0 and novel_outward_bp > leader):
+            rid = plan["read_id"]
+            if rid not in by_id or rank(plan) < rank(by_id[rid]):
+                by_id[rid] = dict(plan, tip_trim_bp=tip, leader_trim_bp=leader)
+
+    # On one reference, differences in tip length equal differences in cut.
+    # Reject competing bands and chains whose extremes disagree, rather than
+    # letting an arbitrary bin boundary split a real cluster into singletons.
+    bands = []
+    for plan in sorted(by_id.values(), key=lambda p: p["tip_trim_bp"]):
+        if not bands or plan["tip_trim_bp"] - bands[-1][-1]["tip_trim_bp"] > 50:
+            bands.append([])
+        bands[-1].append(plan)
+    supported = [band for band in bands if len({molecule_key(p["read_id"]) for p in band}) >= 2]
+    if len(supported) != 1:
+        return None
+    cluster = supported[0]
+    if cluster[-1]["tip_trim_bp"] - cluster[0]["tip_trim_bp"] > 50:
+        return None
+    ids = sorted(p["read_id"] for p in cluster)
+    return dict(min(cluster, key=rank), cluster_supporting_read_ids=ids, delivery="selected")
+
+
 class TelomereTargets:
     def __init__(self, pool, shared_directory, cache_directory, *, edge=500,
                  minimum_length=10000, minimum_identity=80.0, threads=1, available_threads=None,
@@ -904,7 +953,7 @@ class TelomereTargets:
             lo, hi = terminal_window(len(reference), max(r['length'] for r,_ in selected),
                                      end_type, self.edge, self.minimum_identity)
             if inward:
-                # Strict full-context alignments remain the production search.
+                # Full-context alignments take precedence over tandem replacement.
                 # Lift inward-seed coordinates BEFORE filtering; never compare
                 # or score them in a truncated chromosome coordinate system.
                 a, b = inward_bounds
@@ -1091,6 +1140,7 @@ class TelomereTargets:
                                supporting_tail_lengths_bp={i['read_id']:i['novel_bases'] for i in ranked if i['read_id'] in witnesses},
                                selected_tail_bases=len(chosen)-trim)
         certified = []
+        conflicting_ids = set()
         if tandem_rows:
             words = {
                 w for rows in tandem_rows.values() for item in rows for _, w in item["certificate"]["probes"]
@@ -1102,17 +1152,21 @@ class TelomereTargets:
                     probes = it["certificate"]["probes"]
                     if placed(probes, unique):
                         it["unique_probes"] = [w for _, w in probes if w in unique]
-                        valid[it["payload_sha256"]] = it
+                        key = (it["payload_sha256"], it["certificate"]["ref_cut"])
+                        valid[key] = it
                 if len(valid) == 1:
                     certified.append(next(iter(valid.values())))
+                elif valid:
+                    conflicting_ids.add(rows[0]["read_id"])
         groups = {}
         for it in certified:
             groups.setdefault(it["payload_sha256"], []).append(it)
         # Exact allele incl. copy number; don't count repeated read IDs or
         # disagreeing haplotypes as corroboration. Never promote a singleton.
         denominator = len({self.index.metadata(n)["read_id"] for n in possible})
-        allele_counts = Counter(rid for group in groups.values() for rid in {j["read_id"] for j in group})
-        conflicting_ids = {rid for rid, n in allele_counts.items() if n > 1}
+        alleles = {(p["read_id"], p["payload_sha256"], p["certificate"]["ref_cut"]) for p in certified}
+        allele_counts = Counter(rid for rid, _, _ in alleles)
+        conflicting_ids.update(rid for rid, n in allele_counts.items() if n > 1)
         for group in groups.values():
             ids = sorted({i["read_id"] for i in group} - conflicting_ids)
             for it in group:
@@ -1122,32 +1176,36 @@ class TelomereTargets:
                     baseline_sha256=self.contract["genome"],
                     delivery="diagnostic_only",
                 )
+        isolated = None
+        if self.isolated_tandem and not winner and not single:
+            isolated = _tandem_consensus(certified, conflicting_ids, end_type)
+        if isolated:
+            ids = isolated["cluster_supporting_read_ids"]
+            _, seq = self.index.record(isolated["number"])
+            linked = verified_target_sequence(isolated, reference, seq)
+            linker = root / "linker.fa"
+            linker.write_text(">chromosome_linked\n" + linked + "\n")
+            for it in certified:
+                if it["number"] == isolated["number"]:
+                    it.update(isolated)
+            diagnostics.update(
+                reason="connected", method="isolated_tandem_replacement", winner_read_id=isolated["read_id"],
+                representative_read=isolated["read_id"], support_candidate_read_id=isolated["read_id"],
+                support_tier="multi_molecule", supporting_read_ids=ids, support_count_lower_bound=len(ids),
+                support_covers="chromosome_unique_tandem_breakpoint_not_exact_payload",
+                chromosome_sequence_retained=False, tip_trim_bp=isolated["tip_trim_bp"],
+                leader_trim_bp=isolated["leader_trim_bp"], array=isolated["array"],
+                selected_tail_bases=len(linked) - len(reference) + isolated["tip_trim_bp"],
+                unique_locus_probes=isolated["unique_probes"],
+            )
         atomic_json(
             root / "tandem-alternatives.json",
             dict(schema="telomere-tandem-v1", plans=certified, sha256=seal(certified)),
         )
-        isolated = None
-        if self.isolated_tandem and not winner and not single:
-            for it in sorted(
-                certified,
-                key=lambda row: (-len(row["supporting_read_ids"]), row["read_id"], row["payload_sha256"]),
-            ):
-                if it["read_id"] in conflicting_ids:
-                    continue
-                ids = it["supporting_read_ids"]
-                if len(ids) >= 5 and len(ids) >= 0.8 * denominator:
-                    isolated = it
-                    break
         diagnostics['tandem_alternatives']=len(certified)
         atomic_json(root / "connection-diagnostics.json",diagnostics)
         atomic_json(root / "connection-support.json",{"schema":"telomere-support-v1","attempted":attempted,"deferred_clean_candidate":single})
         if isolated:
-            _, seq = self.index.record(isolated["number"])
-            linker = root / "linker.fa"
-            linker.write_text(
-                ">chromosome_linked\n" + verified_target_sequence(isolated, reference, seq) + "\n"
-            )
-            ids = isolated["supporting_read_ids"]
             return dict(
                 success=True,
                 method="isolated_tandem_replacement",
@@ -1159,7 +1217,9 @@ class TelomereTargets:
                 total_reads=self.index.manifest["raw_records"],
                 support_count_lower_bound=len(ids),
                 supporting_read_ids=ids,
-                novel_bases=isolated["net"],
+                novel_bases=len(linked) - len(reference),
+                tip_trim_bp=isolated["tip_trim_bp"],
+                leader_trim_bp=isolated["leader_trim_bp"],
                 tandem_plan=isolated,
             )
         if not winner:
@@ -1185,8 +1245,8 @@ def publish_check(targets, sequence_file, end_type, directory, round_number):
     receipt_path = directory / "telomere-check.json"
     if not receipt_path.exists() and any(directory.glob("*.check.log")):
         raise ValueError("Legacy telomere connection check; use a new output directory")
-    if getattr(targets, 'isolated_tandem', False):
-        raise ValueError('Isolated evaluation cannot write production telomere checks')
+    if round_number != 0 and getattr(targets, 'isolated_tandem', False):
+        raise ValueError('Tandem replacement requires the original round-zero seed')
     root, connection = targets.search(sequence_file, end_type)
     identity = fingerprint([root.name, round_number])
     if receipt_path.exists():
@@ -1212,6 +1272,8 @@ def publish_check(targets, sequence_file, end_type, directory, round_number):
                           diagnostics_file=str(directory/"connection-diagnostics.json"))
     receipt = {"schema":"telomere-check-v1","identity":identity,"connection":connection,
                "files":{name:content_hash(directory/name) for name in names}}
+    if connection and connection.get("method") == "isolated_tandem_replacement":
+        receipt["connection_info"] = connection
     receipt["payload_sha256"] = fingerprint(receipt)
     atomic_json(receipt_path,receipt)
     return connection
@@ -1232,7 +1294,7 @@ def check_log_lines(diagnostics):
             f"Selected Tel-Read Tail: {d['selected_tail_bases']} bp\n"
             f"Outward Junction Bases Tested: {d['junction_bases_tested']} bp\n"
             f"Support Scope: {d['support_covers']}\n"
-            f"Chromosome Sequence Retained At Join: Yes\n"
+            f"Chromosome Sequence Retained At Join: {'Yes' if d['chromosome_sequence_retained'] else 'No'}\n"
             f"Evidence: connection-diagnostics.json, connection-support.json, candidates.tsv\n")
 
 

@@ -4907,8 +4907,20 @@ def batch_plan(jobs, pool, edge, budget, threads, directory, *, baseline=None, p
 
 
 def _edge_single(row):
-    return row["platform"] == "hifi" and all(
-        a["bp"] >= 5000 and a["identity"] >= 0.985 for a in row["anchors"]
+    anchors = row["anchors"]
+    if len(anchors) != 2:
+        return False
+    if row["platform"] == "hifi":
+        if not all(a.get("identity", 0) >= 0.985 for a in anchors):
+            return False
+        shortest = min(a["bp"] for a in anchors)
+        return shortest >= 5000 or (
+            shortest >= 4000 and sum(a["bp"] for a in anchors) >= 10000
+            and all(a.get("clip", 999) <= 200 for a in anchors)
+        )
+    return row["platform"] == "ont" and all(
+        a["bp"] >= 7000 and a.get("identity", 0) >= 0.99 and a.get("clip", 999) <= 50
+        for a in anchors
     )
 
 
@@ -4952,13 +4964,27 @@ def _choose_reads_pool(rows, *, rescue):
             and a.get("clip", 999) <= 100
         )
 
+    def strong_pair(anchors):
+        if len(anchors) != 2:
+            return False
+        if all(_anchor_strong(a) for a in anchors):
+            return True
+        # Only a long, tightly projected opposite anchor can borrow uniqueness.
+        left, right = anchors
+        return any(
+            unique["mapq"] >= 50 and unique["bp"] >= 5000 and unique.get("identity", 0) >= 0.95
+            and other["mapq"] >= 20 and other["bp"] >= 10000
+            and other.get("identity", 0) >= 0.97 and other.get("clip", 999) <= 50
+            for unique, other in ((left, right), (right, left))
+        )
+
     if rescue:
         peak = max(map(len, clusters), default=0)
         eligible = [g for g in clusters if len(g) == peak]
         if len(eligible) != 1 or (peak == 1 and not _edge_single(eligible[0][0])):
             return None
     else:
-        eligible = [g for g in clusters if len(g) > 1 or all(_anchor_strong(a) for a in g[0]["anchors"])]
+        eligible = [g for g in clusters if len(g) > 1 or strong_pair(g[0]["anchors"])]
     if not eligible:
         return None
     best = min(eligible, key=priority)
@@ -6166,6 +6192,7 @@ def read_bridge(search, base, wings):
         return None
     directory = Path(base.out)
     local = {}
+    polish_local = {}
     source_locations = {}
     default_platform = getattr(base, "data_type", "ont")
     patterns = (
@@ -6260,15 +6287,32 @@ def read_bridge(search, base, wings):
             p = ptr["platform"]
             ppath = pool_paths[p] if ptr.get("pool") == "working" else polish_paths[p]
             pseq = _seek_record(ppath, ptr["record_offset"], ptr["id"], ptr["sha256"])
-            if (p, ptr["id"]) in local and local[p, ptr["id"]] not in (pseq, rc(pseq)):
-                raise ValueError("Conflicting molecule sequences: " + ptr["id"])
-            source_locations.setdefault((p, ptr["id"]), (str(ppath), ptr["record_offset"]))
-            local.setdefault((p, ptr["id"]), pseq)
+            for store in (local, polish_local):
+                if (p, ptr["id"]) in store and store[p, ptr["id"]] not in (pseq, rc(pseq)):
+                    raise ValueError("Conflicting molecule sequences: " + ptr["id"])
+            polish_local.setdefault((p, ptr["id"]), pseq)
+
+    originals = None
+
+    def _get_originals():
+        nonlocal originals
+        if originals is None:
+            originals = tuple(next(fasta(path))[1] for path in (base.seqleft, base.seqright))
+        return originals
+
+    def _valid_candidate_overlap(row):
+        if row["length"] > 0:
+            return True
+        orig = _get_originals()
+        trim = row.get("right_trim") if row.get("right_trim") is not None else -row["length"]
+        l_ov = row.get("left_overlap") if row.get("left_overlap") is not None else trim
+        return verified_original_overlap(orig[0], orig[1], trim, l_ov)
 
     with TemporaryDirectory(dir=directory) as tmp:
         rows = []
         if local:
             # Scan attempt-selected reads not already reconstructed from read_bridge_plan.
+            # Keep recruited polishing_reads in polish_local so they are never re-scanned.
             planned_keys = {(r["platform"], r["id"]) for r in plan_rows}
             local_pools = []
             for platform in ("hifi", "ont"):
@@ -6280,6 +6324,7 @@ def read_bridge(search, base, wings):
                 if path.stat().st_size:
                     local_pools.append((platform, path))
             if local_pools:
+                valid_planned = [r for r in plan_rows if _valid_candidate_overlap(r)]
                 rows += scan_libraries(
                     local_pools,
                     {"gap": wings},
@@ -6289,7 +6334,7 @@ def read_bridge(search, base, wings):
                     tmp,
                     baseline=baseline,
                     alternatives=alternatives,
-                    _allow_edge=not _has_usable_ordinary(plan_rows),
+                    _allow_edge=not _has_usable_ordinary(valid_planned),
                 ).get("gap", [])
         # The selected-read pool above is temporary. Seal the offset and path
         # of the retained evidence record, not an offset into a deleted subset.
@@ -6307,7 +6352,7 @@ def read_bridge(search, base, wings):
         # Standalone single-gap fallback (when run without AutoGapfiller batch_read_plan):
         # scan working_hifi / working_ont directly if no spanning candidate was found yet.
         reads_info = getattr(base, "reads_info", None) or {}
-        if not read_plan_path and reads_info and not _has_usable_ordinary(rows):
+        if not read_plan_path and reads_info and not _has_usable_ordinary([r for r in rows if _valid_candidate_overlap(r)]):
             direct_pools = []
             for platform in ("hifi", "ont"):
                 wpath = reads_info.get("working_" + platform)
@@ -6331,7 +6376,7 @@ def read_bridge(search, base, wings):
                     local.setdefault((cand["platform"], cand["id"]), full_seq)
                 rows.extend(found_direct)
             if rows and direct_pools:
-                preview = choose_reads([dict(r) for r in rows])
+                preview = choose_reads([dict(r) for r in rows if _valid_candidate_overlap(r)])
                 if preview and preview[0]["length"] > 0 and preview[0].get("anchor_mode") != EDGE_RESCUE:
                     ptrs = _recruit_polishing_pointers(
                         direct_pools,
@@ -6343,19 +6388,23 @@ def read_bridge(search, base, wings):
                     pool_map = dict(direct_pools)
                     for ptr in ptrs:
                         pseq = _seek_record(pool_map[ptr["platform"]], ptr["record_offset"], ptr["id"], ptr["sha256"])
-                        local.setdefault((ptr["platform"], ptr["id"]), pseq)
+                        polish_local.setdefault((ptr["platform"], ptr["id"]), pseq)
 
         search.tandem_alternatives = alternatives.get('gap',[])
+        # Drop unverified negative-overlap candidates BEFORE choose_reads() so they
+        # cannot outrank and shadow valid positive spanning bridges.
+        rows = [r for r in rows if _valid_candidate_overlap(r)]
         if not rows:
             return None
         choice = choose_reads(original_molecules(rows, base))
         if not choice:
             return None
         seed, group, alt = choice
+        all_local = {**polish_local, **local}
         text, method = polish(
             seed,
             group,
-            {} if seed.get("anchor_mode") == EDGE_RESCUE else local,
+            {} if seed.get("anchor_mode") == EDGE_RESCUE else all_local,
             base.thread,
             tmp,
             [k for a in alt for k in a["molecules"]],
@@ -6381,16 +6430,16 @@ def read_bridge(search, base, wings):
         )
         if seed.get("anchor_mode") == EDGE_RESCUE:
             evidence["anchor_mode"] = EDGE_RESCUE
-            evidence["selection_reason"] = "Unique leading length band by independent molecules or sole strong HiFi"
-        originals = tuple(next(fasta(path))[1] for path in (base.seqleft, base.seqright))
+            evidence["selection_reason"] = "Unique leading length band by independent molecules or sole strong HiFi/ONT read"
+        orig = _get_originals()
         if seed["length"] > 0:
             # Mapping may use cropped gap-facing windows; assess/hash the original inputs.
-            assessment = assess_read_bridge(seed, group, alt, originals, text, method)
+            assessment = assess_read_bridge(seed, group, alt, orig, text, method)
             can_certify = assessment['decision'] == 'diagnostic_only' and seed.get('anchor_mode') != EDGE_RESCUE
             if (baseline and getattr(base, 'chromosome', None) and getattr(base, 'gap_span0', None)
                     and (can_certify or getattr(base, 'internal_islands', False)
                          or getattr(base, 'certify_locus', False))):
-                assessment['locus_proof'] = _certify_locus(base, wings, group, local, cache)
+                assessment['locus_proof'] = _certify_locus(base, wings, group, all_local, cache)
                 assessment.update(_read_decision(assessment, method))
             evidence['assessment'] = assessment
             if assessment['decision'] == 'diagnostic_only':
@@ -6400,7 +6449,7 @@ def read_bridge(search, base, wings):
         else:
             trim = seed.get("right_trim") if seed.get("right_trim") is not None else -seed["length"]
             l_ov = seed.get("left_overlap") if seed.get("left_overlap") is not None else trim
-            if not verified_original_overlap(originals[0], originals[1], trim, l_ov):
+            if not verified_original_overlap(orig[0], orig[1], trim, l_ov):
                 return None
             neg_assessment = assess_negative_overlap_conflict(seed, group, alt)
             if neg_assessment["decision"] == "diagnostic_only":
