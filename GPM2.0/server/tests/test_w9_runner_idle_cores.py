@@ -79,6 +79,23 @@ class IdleCores(Case):
                 with self.subTest(size=size), patch("telomere_path.BLOCK", size):
                     view = batch._CensusGenome(self.fasta)
                     self.assertEqual(batch.scan(view, RULES), batch.scan(full, RULES))
+        # Unwrapped CRLF sequence whose '\r' lands at the exact 2*BLOCK boundary.
+        unwrapped = b">chr1\n" + b"A" * 57 + b"\r\n>chr2\r\n" + TRACT + b"\r\n"
+        self.fasta.write_bytes(unwrapped)
+        with batch.Genome(self.fasta, self.dir) as full, patch("telomere_path.BLOCK", 32):
+            view = batch._CensusGenome(self.fasta)
+            self.assertEqual(batch.scan(view, RULES), batch.scan(full, RULES))
+        # Short chromosome (< window) and overlapping windows (window < len < 2*window).
+        with patch("lgz_step3.END_SEARCH_WINDOW", 64), patch("telomere_baseline.W", 64):
+            self.fasta.write_bytes(b">s\n" + TRACT[:18] + b"\n>m\n" + TRACT[:40] + b"G" * 20 + TRACT[:40] + b"\n")
+            with batch.Genome(self.fasta, self.dir) as full, patch("telomere_path.BLOCK", 32):
+                view = batch._CensusGenome(self.fasta)
+                self.assertEqual(batch.scan(view, RULES), batch.scan(full, RULES))
+        # Corrupt or empty FASTA fails closed.
+        for bad in (b"", b">empty\n>chr1\nACGT\n", b">chr1\nACG$T\n"):
+            self.fasta.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                batch._CensusGenome(self.fasta)
 
     def test_census_skip_reasons_use_current_q4_before_publication(self):
         other = dict(rule_id="second", motif="AACCGG", chromosome_min_repeat=3)
@@ -130,9 +147,30 @@ class IdleCores(Case):
             sync.assert_not_called()
         with patch.object(batch, "_current_degap_engine_identity", return_value={"revision": "new"}):
             self.assert_parallel()
+        with patch.object(batch, "resolve_tool_runtime",
+                          side_effect=lambda tool: {"tool": tool, "bumped": tool == "teloclip"}):
+            self.assert_parallel()
+        bumped_lock = json.loads(json.dumps(batch.load_telomere_lock()))
+        bumped_lock["tools"]["teloclip"]["recipe"] = "bumped-recipe"
+        with patch.object(batch, "load_telomere_lock", return_value=bumped_lock):
+            self.assert_parallel()
         with patch.object(runner, "_degap_presets_current", return_value=False):
             self.assert_parallel()
-        self.fasta.write_bytes(self.fasta.read_bytes().replace(b"aCgt", b"aCga"))
+        # Stale DEGAP presets must preserve the baseline != "lgz" guard even on census-skip FASTA.
+        self.fasta.write_bytes(b">chr1\n" + TRACT + BODY + b"N" * 100 + TRACT + b"\n")
+        with patch.object(runner, "_degap_presets_current", return_value=False):
+            self.assertEqual(
+                runner._idle_refinement_family(
+                    self.layout, self.gap, {**self.request, "baseline": "lgz", "selected": ["telseeker"]}
+                ),
+                "telomere",
+            )
+            self.assertIsNone(
+                runner._idle_refinement_family(
+                    self.layout, self.gap, {**self.request, "baseline": "auto", "selected": ["telseeker"]}
+                )
+            )
+        self.fasta.write_bytes((self.parent / "assembly.fa").read_bytes().replace(b"aCgt", b"aCga"))
         self.assert_parallel()
 
     def test_interrupted_completions_require_current_targets_engine_and_all_tools(self):
@@ -160,6 +198,20 @@ class IdleCores(Case):
                     self.assert_parallel()
             durable_json(path, dict(json.loads(raw), input_sha256="0" * 64))
             self.assert_parallel()
+            path.write_text("{corrupt json")
+            self.assert_parallel()
+            outside = self.root / "outside.fa"
+            outside.write_text(">chr1\nACGT\n")
+            escaped = json.loads(raw)
+            escaped["result"][0] = str(outside)
+            durable_json(path, escaped)
+            self.assert_parallel()
+            outside.unlink()
+            mapping = path.with_name("mapping.json")
+            mapping.write_text("{corrupt")
+            path.write_bytes(raw)
+            self.assert_parallel()
+            mapping.unlink()
             path.unlink()
             self.assert_parallel()
             path.write_bytes(raw)
@@ -192,3 +244,11 @@ class IdleCores(Case):
                 grants.unlink()
                 with patch.object(refinement_recipes, "_available_memory_bytes", return_value=480 << 30):
                     self.assertEqual(refinement_recipes.degap_worker_budget(self.fasta, threads), (threads // 8, 8))
+        # Refinement failure in sequential mode still runs telomere_refinement + packages and returns non-zero.
+        (self.root / self.units[0].command_relpath).write_text("exit 7\n")
+        run = runner.Runner(self.root, self.units, "run1", color="never")
+        with (patch.object(run, "_terminal_validation", return_value=(True, "fixture")) as validate,
+              patch.object(run, "_delivery_stagings", return_value=[])):
+            self.assertEqual(run.run(), 7)
+        self.assertEqual([row["state"] for row in run.status_rows], ["failed", "success", "success", "success"])
+        self.assertEqual([call.args[0] for call in validate.call_args_list], list(self.names[1:]))

@@ -556,9 +556,10 @@ def _can_reuse_published_batch(layout, request, lineage, seal, counts, state, *,
                 or recipe.get("target_ends") != counts["targets"]
             ):
                 return False
+            if scheduling and not _current_native_recipe(tool, recipe):
+                return False
             if tool == "degap":
-                if scheduling and (recipe.get("degap_engine") != _current_degap_engine_identity()
-                                   or recipe.get("degap_presets") is None):
+                if scheduling and recipe.get("degap_presets") is None:
                     return False
                 if not _degap_engine_matches(recipe):
                     return False
@@ -770,6 +771,8 @@ class _CensusGenome:
                 # in blocks, not one Python iteration per wrapped FASTA line.
                 if not block.endswith(b"\n"):
                     block += stream.readline(BLOCK)
+                if block.endswith(b"\r"):
+                    block += stream.read(1)
                 block = block.replace(b"\r\n", b"\n")
                 for index, chunk in enumerate(block.split(b"\n>")):
                     if index or (head and chunk.startswith(b">")):

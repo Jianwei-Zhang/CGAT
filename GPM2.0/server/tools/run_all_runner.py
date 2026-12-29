@@ -123,7 +123,7 @@ def _idle_refinement_family(layout, gap_request=None, tel_request=None):
         from telomere_batch import can_skip_native
         if (tel_request and {"degap", "telseeker"}.intersection(tel_request["selected"])
                 and not _degap_presets_current(layout)):
-            tel_request = None  # Census skips remain valid, tool reuse is uncertain.
+            tel_request = {**tel_request, "selected": []}  # Census skips remain valid, tool reuse is uncertain.
         if can_skip_native(layout, layout.path(final["q4_relpath"]), tel_request):
             return "telomere"
     except (Exception, SystemExit):
