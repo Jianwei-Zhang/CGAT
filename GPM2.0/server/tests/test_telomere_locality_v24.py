@@ -164,7 +164,11 @@ class TerminalOverhangTests(unittest.TestCase):
                 locality_fixture.paf('5prime', n, TIP, n, '+', 'C', 0, m, tl=m)])
             digest = sha256_file(ref_paf)
             inputs = [dict(path='runs/ds_vs_ref/result.paf', sha256=digest)]
-            locality = rl.build_reference_locality({'ds': ref_paf}, lengths, {'C': m}, paf_digests={'ds': digest})
+            # Strict replay reads the declared reference and derives the actual missing-command scope.
+            (root/'ref.fa').write_text(f'>C\n{q2}\n', encoding='ascii')
+            scope = rl.receipt_scope(ref_paf.parent, root/'ref.fa', m, paf_sha256=digest)
+            locality = rl.build_reference_locality({'ds': ref_paf}, lengths, {'C': m}, scopes={'ds': scope},
+                                                   paf_digests={'ds': digest})
             policy = LocusAssignmentPolicy(snapshot([], lengths, refs), lambda: locality)
             self.assertIsNone(policy.check(c, ROLE))
             self.assertEqual(c['assignment_decision']['reason'], rl.TERMINAL_OVERHANG)
