@@ -756,6 +756,16 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
             raise lookups[tool]
         return lookups[tool]
 
+    def peer_skips_native(tool):
+        if quartet_noop and tool == "quartet":
+            return True
+        try:
+            return lookup(tool) is not None
+        except Exception:
+            # A failing peer lookup will fail immediately in prepare() without
+            # spawning a native worker, so it consumes no CPU lane.
+            return True
+
     def prefer_full_degap_lane(other_tools, lanes):
         # External broker work requires an attempt lease even to size workers;
         # keep its concurrent queue and dispatch-time cache lookups intact.
@@ -764,7 +774,7 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
         try:
             if lookup("degap") is not None:
                 return False
-            if all((quartet_noop and t == "quartet") or lookup(t) is not None for t in other_tools):
+            if all(peer_skips_native(t) for t in other_tools):
                 return True
             baseline = layout.path(final["q4_relpath"])
             full_workers, _ = degap_worker_budget(baseline, threads)

@@ -3,10 +3,13 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import signal
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import post_lgz_refinement as downstream
+import resource_telemetry as telemetry
 import test_refinement_batch_parallel as fixtures
 import refinement_batch as batch
 import refinement_recipes as recipes
@@ -158,3 +161,145 @@ class FullLaneTests(unittest.TestCase):
                     self.assertTrue(Path(rows["tgsgapcloser"]["completion"]).is_file())
                 else:
                     self.assertEqual(rows["degap"]["status"], "not_started")
+
+    def test_peer_lookup_failure_preserves_full_degap_lane_and_is_not_retried(self):
+        # Case 1: One peer cached, another peer lookup fails, small threads -> DEGAP still gets full lane.
+        hit = fixtures.staged(self.root, "tgsgapcloser", "a" * 32)
+
+        def broken_lr(_, tool, groups):
+            if tool == "tgsgapcloser":
+                return hit
+            if tool == "lrgapcloser":
+                raise RuntimeError("corrupt lr receipt")
+            return None
+
+        self.lookup.side_effect = broken_lr
+        with patch.object(batch, "supervise", wraps=batch.supervise) as spy:
+            result = self.execute(5, "degap,tgsgapcloser,lrgapcloser")
+        self.assertEqual(result["batch"]["status"], "partial_failure")
+        self.assertEqual([c.args[1:4] for c in spy.call_args_list], [
+            (["lrgapcloser", "tgsgapcloser"], 5, 2), (["degap"], 5, 1)])
+        self.assertEqual(result["batch"]["tools"]["lrgapcloser"]["error"], "corrupt lr receipt")
+        self.assertEqual(result["batch"]["tools"]["tgsgapcloser"]["reused_from"], "a" * 32)
+        self.assertEqual(list(result["staged_results"]), ["degap", "tgsgapcloser"])
+        self.assert_binding("degap", 5)
+        self.assertCountEqual([c.args[1] for c in self.lookup.call_args_list],
+                              ["degap", "tgsgapcloser", "lrgapcloser"])
+
+        # Case 2: One healthy uncached peer + one broken-lookup peer at threads=36 -> DEGAP still gets full lane.
+        self.lookup.reset_mock()
+        for p in self.root.glob("*.started"):
+            p.unlink()
+        for p in self.root.glob("*.cpus"):
+            p.unlink()
+        self.lookup.side_effect = lambda _, tool, groups: (_ for _ in ()).throw(RuntimeError("bad lr")) if tool == "lrgapcloser" else None
+        with patch.object(batch, "supervise", wraps=batch.supervise) as spy:
+            result = self.execute(36, "degap,tgsgapcloser,lrgapcloser")
+        self.assertEqual(result["batch"]["status"], "partial_failure")
+        self.assertEqual([c.args[1:4] for c in spy.call_args_list], [
+            (["lrgapcloser", "tgsgapcloser"], 36, 2), (["degap"], 36, 1)])
+        self.assertEqual(result["batch"]["tools"]["lrgapcloser"]["error"], "bad lr")
+        self.assertEqual(list(result["staged_results"]), ["degap", "tgsgapcloser"])
+        self.assert_binding("tgsgapcloser", 36)
+        self.assert_binding("degap", 36)
+        self.assertCountEqual([c.args[1] for c in self.lookup.call_args_list],
+                              ["degap", "tgsgapcloser", "lrgapcloser"])
+
+    def test_budget_error_unreadable_baseline_and_zero_memory_fail_closed_cleanly(self):
+        # 1. Invalid worker/memory declarations make real degap_worker_budget() raise ToolError -> falls back cleanly.
+        with (patch.dict(os.environ, CGAT_DEGAP_MAX_WORKERS="0"),
+              patch.object(batch, "supervise", wraps=batch.supervise) as spy):
+            result = self.execute(36, "degap,tgsgapcloser")
+        self.assertEqual(result["exit_code"], 0, result["batch"])
+        self.assertEqual([c.args[1:4] for c in spy.call_args_list], [(["degap", "tgsgapcloser"], 36, 2)])
+
+        with (patch.object(recipes, "_available_memory_bytes", side_effect=recipes.ToolError("corrupt memory.max")),
+              patch.object(batch, "supervise", wraps=batch.supervise) as spy):
+            result = self.execute(36, "degap,tgsgapcloser")
+        self.assertEqual(result["exit_code"], 0, result["batch"])
+        self.assertEqual([c.args[1:4] for c in spy.call_args_list], [(["degap", "tgsgapcloser"], 36, 2)])
+
+        # 2. Unreadable baseline during gap count -> falls back cleanly without crashing siblings.
+        with (patch.object(recipes, "_count_baseline_gaps", side_effect=PermissionError("unreadable baseline")),
+              patch.object(batch, "supervise", wraps=batch.supervise) as spy):
+            result = self.execute(36, "degap,tgsgapcloser")
+        self.assertEqual(result["exit_code"], 0, result["batch"])
+        self.assertEqual([c.args[1:4] for c in spy.call_args_list], [(["degap", "tgsgapcloser"], 36, 2)])
+
+        # 3. Exhausted live memory (0 bytes) -> workers=1 for both full and split -> keeps concurrent queue.
+        with (patch.object(recipes, "_available_memory_bytes", return_value=0),
+              patch.object(batch, "supervise", wraps=batch.supervise) as spy):
+            result = self.execute(36, "degap,tgsgapcloser")
+        self.assertEqual(result["exit_code"], 0, result["batch"])
+        self.assertEqual([c.args[1:4] for c in spy.call_args_list], [(["degap", "tgsgapcloser"], 36, 2)])
+
+    def test_real_sigterm_in_phase1_and_phase2_preserves_outcomes_and_telemetry(self):
+        # Phase 1 SIGTERM: lrgapcloser completes, tgsgapcloser is interrupted, degap is not_started.
+        (self.root / "scenario").write_text(json.dumps({"tgsgapcloser": {"cancel": "lrgapcloser"}}))
+        client1 = telemetry.open_session(self.root, "p1-term", "gap_standalone", threads=36, fresh=True)
+        self.assertIsNotNone(client1)
+        try:
+            with patch.dict(os.environ, CGAT_TEST_OWNER=str(os.getpid())):
+                with self.assertRaises(downstream.Terminated) as raised1:
+                    batch.execute_batch(self.root, self.groups, 36, tools="degap,tgsgapcloser,lrgapcloser",
+                                        max_parallel_tools=2)
+        finally:
+            telemetry.close_session(client1, 128 + signal.SIGTERM)
+        self.assertEqual(raised1.exception.signal_number, signal.SIGTERM)
+        batch_file1, = (self.root / ".runtime/refinement/batches").glob("*.json")
+        journal1 = json.loads(batch_file1.read_bytes())
+        batch_file1.unlink()
+        self.assertEqual(journal1["status"], "interrupted")
+        self.assertEqual(journal1["exit_code"], 128 + signal.SIGTERM)
+        self.assertEqual(journal1["tools"]["lrgapcloser"]["status"], "native_completed")
+        self.assertEqual(journal1["tools"]["tgsgapcloser"]["status"], "interrupted")
+        self.assertEqual(journal1["tools"]["degap"]["status"], "not_started")
+        self.assertFalse((self.root / "degap.started").exists())
+        stat1 = Path("/proc") / (self.root / "grandchild").read_text() / "stat"
+        fixtures.until(lambda: not stat1.exists() or stat1.read_text().rsplit(") ", 1)[1].startswith("Z"))
+        metrics_path = self.root / ".runtime/metrics/stage_resources.json"
+        fixtures.until(metrics_path.exists)
+        telemetry.validate_profile(json.loads(metrics_path.read_bytes())["resource_profile"])
+
+        # Phase 2 SIGTERM after Phase 1 partial failure: preserves both native_completed and failed peers.
+        for name in ("ready", "grandchild", "degap.started", "lrgapcloser.started", "tgsgapcloser.started"):
+            (self.root / name).unlink(missing_ok=True)
+        (self.root / "scenario").write_text(json.dumps({
+            "lrgapcloser": {"fail": True},
+            "degap": {"cancel": "tgsgapcloser"},
+        }))
+        client2 = telemetry.open_session(self.root, "p2-term", "gap_standalone", threads=36, fresh=True)
+        self.assertIsNotNone(client2)
+        try:
+            with patch.dict(os.environ, CGAT_TEST_OWNER=str(os.getpid())):
+                with self.assertRaises(downstream.Terminated) as raised2:
+                    batch.execute_batch(self.root, self.groups, 36, tools="degap,tgsgapcloser,lrgapcloser",
+                                        max_parallel_tools=2)
+        finally:
+            telemetry.close_session(client2, 128 + signal.SIGTERM)
+        self.assertEqual(raised2.exception.signal_number, signal.SIGTERM)
+        batch_file2, = (self.root / ".runtime/refinement/batches").glob("*.json")
+        journal2 = json.loads(batch_file2.read_bytes())
+        self.assertEqual(journal2["status"], "interrupted")
+        self.assertEqual(journal2["tools"]["tgsgapcloser"]["status"], "native_completed")
+        self.assertTrue(Path(journal2["tools"]["tgsgapcloser"]["completion"]).is_file())
+        self.assertEqual(journal2["tools"]["lrgapcloser"]["status"], "failed")
+        self.assertEqual(journal2["tools"]["degap"]["status"], "interrupted")
+        stat2 = Path("/proc") / (self.root / "grandchild").read_text() / "stat"
+        fixtures.until(lambda: not stat2.exists() or stat2.read_text().rsplit(") ", 1)[1].startswith("Z"))
+        fixtures.until(lambda: json.loads(metrics_path.read_bytes())["selection"][-1]["inv"] == client2.inv)
+        profile2 = json.loads(metrics_path.read_bytes())["resource_profile"]
+        telemetry.validate_profile(profile2)
+        self.assertEqual(profile2["unit_metrics"]["gap.lrgapcloser"][0]["status"], "failed")
+        self.assertEqual(profile2["unit_metrics"]["gap.degap"][0]["status"], "interrupted")
+
+    def test_affinity_smaller_than_requested_threads_binds_safely_in_phase2(self):
+        avail = sorted(os.sched_getaffinity(0))
+        requested = max(36, len(avail) + 8)
+        with patch.object(batch, "supervise", wraps=batch.supervise) as spy:
+            result = self.execute(requested, "degap,tgsgapcloser")
+        self.assertEqual(result["exit_code"], 0, result["batch"])
+        self.assertEqual([c.args[1:4] for c in spy.call_args_list], [
+            (["tgsgapcloser"], requested, 1), (["degap"], requested, 1)])
+        self.assertEqual(json.loads((self.root / "degap.cpus").read_text()), avail)
+        self.assertEqual(int((self.root / "degap.started").read_text()), len(avail))
