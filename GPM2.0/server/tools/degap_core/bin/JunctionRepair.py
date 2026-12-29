@@ -5,7 +5,11 @@ contig. Map the original boundaries, retain original cores, and record every
 proposed end edit separately from newly recovered gap sequence.
 """
 from bisect import bisect_left, bisect_right
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from dataclasses import replace
+import errno
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -13,7 +17,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import uuid
 
+from DirectBridge import WING_MINIMIZER_BOUNDS
 from ExtensionFamilies import Version, atomic_json, fingerprint, read_json
 
 POLICY = {"repair_window": 2000, "min_support": 5, "min_fraction": 0.8,
@@ -56,14 +63,17 @@ def operations(cs):
             yield "D", len(text), 0, text, ""
 
 
-def paf_records(path, *, window=None, require_cs=True, min_mapq=0, min_identity=0,
+def paf_records(path, *, window=None, windows=None, require_cs=True, min_mapq=0, min_identity=0,
                 primary_only=False, keep_filtered_primary=False):
     """Validate row headers and required tags; decode cs only for usable hits.
 
     Seam witnesses veto duplicate primaries *before* quality filtering. Keep
     those primary headers on request, without constructing their edit paths.
     """
-    win_lo, win_hi = window if window is not None else (None, None)
+    if window is not None and windows is not None:
+        raise ValueError("Specify at most one of window or windows")
+    if window is not None:
+        windows = (window,)
     with open(path) as stream:
         for line in stream:
             if not line.strip():
@@ -86,7 +96,7 @@ def paf_records(path, *, window=None, require_cs=True, min_mapq=0, min_identity=
                 raise ValueError("Junction PAF lacks its required cs alignment")
             if primary_only and not primary:
                 continue
-            if win_lo is not None and (te < win_lo or ts > win_hi):
+            if windows is not None and not any(te >= lo and ts <= hi for lo, hi in windows):
                 continue
             identity = matches / block if block else 0
             ops = None
@@ -103,16 +113,21 @@ def paf_records(path, *, window=None, require_cs=True, min_mapq=0, min_identity=
                    "primary": primary, "ops": ops}
 
 
-def _screen_candidates(lines, window, offset, min_span, min_mapq, limit, pad=0):
-    """Streaming top K distinct names, retaining the best hit per name."""
-    lo, hi = window
-    best = {}
+def _screen_candidates(lines, window, offset, min_span, min_mapq, limit, pad=0, *, targets=None):
+    """Stream top K per slice, then fairly share K distinct names across slices."""
+    slices = targets if targets is not None else {None: (window, offset)}
+    ranked = {key: {} for key in slices}
     for line in lines:
         if not line.strip():
             continue
         row = line.split("\t", 12)
         if len(row) < 12:
             raise ValueError("Malformed junction screen PAF")
+        key = row[5] if targets is not None else None
+        if key not in slices:
+            raise ValueError("Unexpected junction screen target")
+        (lo, hi), offset = slices[key]
+        best = ranked[key]
         ts, te, matches, block, mapq = map(int, row[7:12])
         if te - ts < min_span or te + offset < lo - pad or ts + offset > hi + pad:
             continue
@@ -127,8 +142,97 @@ def _screen_candidates(lines, window, offset, min_span, min_mapq, limit, pad=0):
         # A discarded rank cannot re-enter the top K unless a better hit
         # arrives. Batch pruning keeps memory bounded even for split reads.
         if len(best) >= 2 * limit:
-            best = {r[-1]: r for r in sorted(best.values())[:limit]}
-    return {r[-1] for r in sorted(best.values())[:limit]}
+            ranked[key] = {r[-1]: r for r in sorted(best.values())[:limit]}
+    # Coordinate order breaks ties for an odd budget. Skip shared names
+    # without charging twice; exhausted slices lend their remaining slots.
+    queues = [iter(sorted(best.values())[:limit]) for best in ranked.values()]
+    selected = set()
+    while len(selected) < limit:
+        before = len(selected)
+        for queue in queues:
+            for *_, name in queue:
+                if name not in selected:
+                    selected.add(name)
+                    break
+            if len(selected) == limit:
+                break
+        if len(selected) == before:
+            break
+    return selected
+
+
+def _merge_windows(windows, pad):
+    merged = []
+    for lo, hi in windows:
+        if merged and lo - pad <= merged[-1][1] + pad:
+            merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _seam_window(length, cut, probes=()):
+    lo, hi = cut - 5000, cut + 5000
+    for offset, _ in probes or ():
+        lo = min(lo, cut + offset - 100)
+        hi = max(hi, cut + offset + 131)
+    return max(0, lo), min(length, hi)
+
+
+_CACHE_LOCK_STRIPES = tuple(threading.Lock() for _ in range(64))
+_FLOCK_UNSUPPORTED_ERRNOS = frozenset(
+    code for code in (errno.ENOLCK, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP), errno.ENOSYS)
+)
+_CACHE_READONLY_ERRNOS = frozenset({errno.EACCES, errno.EROFS, errno.EPERM, errno.ENOENT, errno.ENOTDIR})
+
+
+@contextlib.contextmanager
+def _cache_lock(lock_path, mode):
+    """Serialize per-key cache access; degrade cleanly on lockless or read-only filesystems."""
+    stripe = _CACHE_LOCK_STRIPES[hash(str(lock_path)) & 63]
+    with stripe:
+        lock = None
+        try:
+            lock = lock_path.open("a+b")
+            try:
+                fcntl.flock(lock, mode)
+            except OSError as exc:
+                if exc.errno not in _FLOCK_UNSUPPORTED_ERRNOS:
+                    raise
+        except OSError as exc:
+            if lock is not None:
+                lock.close()
+                lock = None
+            if exc.errno not in _CACHE_READONLY_ERRNOS:
+                raise
+        try:
+            yield lock is not None
+        finally:
+            if lock is not None:
+                lock.close()
+
+
+def _atomic_link_or_copy(source, destination):
+    tmp = destination.with_name(f"{destination.name}.{uuid.uuid4().hex}.pending")
+    try:
+        try:
+            os.link(source, tmp)
+        except OSError:
+            shutil.copy2(source, tmp)
+        tmp.replace(destination)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _mapper_kwargs(threads):
+    # The managed mapper normally re-evaluates the *whole gap* grant at
+    # launch. A pre-split share must not grow back to that total per child.
+    # Keep broker credentials/admission intact and never mutate os.environ.
+    if threads is not None and 'DEGAP_GAP_BUDGET' in os.environ:
+        env = os.environ.copy()
+        del env['DEGAP_GAP_BUDGET']
+        return {'env': env}
+    return {}
 
 
 def _extract_fasta_subset(source, destination, keep_ids):
@@ -515,40 +619,65 @@ class BoundaryVerifier:
     def _verify_tandem_seam(self, root, draft, cut, probes):
         path = root / "tandem-seam.fa"
         path.write_text(">draft\n" + draft + "\n")
-        lo = cut - 5000
-        hi = cut + 5000
-        for offset, _ in probes or ():
-            lo = min(lo, cut + offset - 100)
-            hi = max(hi, cut + offset + 131)
-        window = (max(0, lo), min(len(draft), hi))
-        rows = []
-        for platform, reads, checksum in self.sources:
-            self._align_window(root, "tandem-seam-" + platform, path, reads, "map-" + platform,
-                               window, checksum, records=rows)
+        window = _seam_window(len(draft), cut, probes)
+        rows = self._align_sources(root, "tandem-seam-", path, window=window)
         return exact_seam_witnesses(draft, rows, cut, excluded=self.assembly_reads, probes=probes)
 
-    def _align_window(self, root, name, reference, queries, preset, window, source_hash=None, *, records=None):
+    def _align_sources(self, root, prefix, reference, **intervals):
+        from ResourceLeaseClient import cli_threads, round_threads
+        count = len(self.sources)
+        if not count:
+            return []
+        total = round_threads(cli_threads(getattr(self.base, 'thread', 1)))
+
+        def align(source, threads):
+            platform, reads, checksum = source
+            rows = []
+            self._align_window(root, prefix + platform, reference, reads, 'map-' + platform,
+                               source_hash=checksum, records=rows, threads=threads, **intervals)
+            return rows
+
+        if count == 1 or total < 2 * count:
+            return [row for source in self.sources for row in align(source, total)]
+        share, extra = divmod(total, count)
+        allocations = [share + (i < extra) for i in range(count)]
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            # map preserves source order even when ONT finishes first.
+            return [row for rows in pool.map(align, self.sources, allocations) for row in rows]
+
+    def _align_window(self, root, name, reference, queries, preset, window=None, source_hash=None, *,
+                      windows=None, records=None, threads=None):
+        if (window is None) == (windows is None):
+            raise ValueError("Specify exactly one of window or windows")
+        windows = sorted(windows) if windows is not None else [window]
+        if not windows:
+            raise ValueError("Missing junction support windows")
+        if any(lo > hi for lo, hi in windows):
+            raise ValueError("Invalid junction support window")
+
         def consume(paf):
             # Validate before publication, handing the same decoded rows to
             # the caller. Cached PAFs go through exactly the same filters.
-            for row in paf_records(paf, window=window, primary_only=True,
-                                   min_mapq=min(20, self.policy["min_mapq"]), min_identity=.90,
-                                   keep_filtered_primary=True):
-                if records is not None:
-                    records.append((preset.removeprefix("map-"), row))
+            staged = [
+                (preset.removeprefix("map-"), row)
+                for row in paf_records(paf, windows=windows, primary_only=True,
+                                       min_mapq=min(20, self.policy["min_mapq"]), min_identity=.90,
+                                       keep_filtered_primary=True)
+            ]
+            if records is not None:
+                records.extend(staged)
 
         if Path(queries).stat().st_size <= self.WINDOW_SCREEN_THRESHOLD_BYTES:
-            return self._align(root, name, reference, queries, preset, source_hash, consume=consume)
+            return self._align(root, name, reference, queries, preset, source_hash, consume=consume, threads=threads)
         if not self.tool:
             raise FileNotFoundError("minimap2 is required for checked junction boundaries")
         path, receipt = root/(name+".paf"), root/(name+".json")
-        threads = str(getattr(self.base, "thread", 1))
-        screen_lo = max(0, int(window[0]) - self.WINDOW_SCREEN_PAD_BP)
-        screen_hi = int(window[1]) + self.WINDOW_SCREEN_PAD_BP
-        # Slice single-record references to [screen_lo, screen_hi] during coarse read
-        # screening so distant repeats (e.g. mammalian LINE/SINE elements 40 kb away)
-        # cannot generate millions of irrelevant alignments; exact alignment still runs
-        # on the full unmodified reference for identical coordinates and MAPQ.
+        cpu = str(threads if threads is not None else getattr(self.base, "thread", 1))
+        launch = _mapper_kwargs(threads)
+        pad = self.WINDOW_SCREEN_PAD_BP
+        merged = _merge_windows(windows, pad)
+        # Only merge padded slices for coarse screening, never broaden the
+        # exact evidence filter to include the unrequested space between them.
         ref_records = []
         with Path(reference).open("r", encoding="utf-8") as fh:
             hdr, buf = None, []
@@ -564,21 +693,35 @@ class BoundaryVerifier:
                     buf.append(line)
             if hdr is not None:
                 ref_records.append((hdr, "".join(buf)))
-        use_slice = len(ref_records) == 1 and (min(screen_hi, len(ref_records[0][1])) - screen_lo) < len(ref_records[0][1])
+        if len(merged) > 1 and len(ref_records) != 1:
+            raise ValueError("Disjoint junction windows require one reference sequence")
+        slices = []
+        targets = None
+        if len(ref_records) == 1:
+            header, seq = ref_records[0]
+            for i, (lo, hi) in enumerate(merged):
+                target = header if len(merged) == 1 else f"w{i}"
+                start = min(len(seq), max(0, lo - pad))
+                end = max(start, min(len(seq), hi + pad))
+                slices.append((target, start, end))
+            if len(slices) > 1:
+                targets = {key: (interval, start) for (key, start, _), interval in zip(slices, merged)}
         screen_ref = root/(name+".screen_ref.fa.pending")
-        screen_target = screen_ref if use_slice else Path(reference)
+        screen_target = screen_ref if slices else Path(reference)
         # Keep the existing short-hit screen. Coarse spans are approximate;
         # only exact full-reference hits can supply downstream evidence.
         min_screen_span = max(0, min(self.policy["anchor"] + self.policy["read_margin"], 700) - 50)
         tool_cmd = self._tool_command()
-        screen_cmd = [*tool_cmd, "-x", preset, "--secondary=no", "-t", threads, str(screen_target), str(queries)]
-        exact_flags = [*tool_cmd, "-x", preset, "-c", "--cs=long", "--secondary=no", "-t", threads]
+        screen_options = ["-x", preset, "-U", WING_MINIMIZER_BOUNDS, "--secondary=no"]
+        screen_cmd = [*tool_cmd, *screen_options, "-t", cpu, str(screen_target), str(queries)]
+        exact_flags = [*tool_cmd, "-x", preset, "-c", "--cs=long", "--secondary=no", "-t", cpu]
         from FamilyTools import stat_fingerprint
         current_source = stat_fingerprint(queries) if source_hash else digest(queries)
         if source_hash and current_source != source_hash:
             raise ValueError("Original reads changed during junction validation")
-        identity = fingerprint(["window-v5", preset, digest(reference), current_source, self.tool_hash,
-                                [screen_lo, screen_hi], window, use_slice, min_screen_span,
+        # Runtime CPU grants are not mapping semantics or stable resume keys.
+        identity = fingerprint(["window-v6", screen_options, digest(reference), current_source, self.tool_hash,
+                                windows, merged, slices, pad, min_screen_span,
                                 self.policy["min_mapq"], self.MAX_SCREEN_CANDIDATES])
         if receipt.exists():
             saved = read_json(receipt)
@@ -587,49 +730,73 @@ class BoundaryVerifier:
             consume(path)
             return path
         # Content-addressed locus cache shared across all (L_i, R_j) pairs for the same gap:
-        # multiple version pairs often produce an identical protected.fa and support_window,
+        # multiple version pairs often produce identical protected.fa and support windows,
         # avoiding O(R^2) redundant scans of the full read library.
         cache_dir = self.directory / "_window_cache"
+        cache_writable = True
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            if exc.errno not in _CACHE_READONLY_ERRNOS:
+                raise
+            cache_writable = False
         shared_paf = cache_dir / (identity + ".paf")
         shared_receipt = cache_dir / (identity + ".json")
-        if shared_receipt.exists() and shared_paf.exists():
-            saved_shared = read_json(shared_receipt)
-            if saved_shared == {"identity": identity, "sha256": digest(shared_paf)}:
-                tmp_link = path.with_suffix(".paf.pending")
-                try:
-                    if tmp_link.exists():
-                        tmp_link.unlink()
-                    os.link(shared_paf, tmp_link)
-                except OSError:
-                    shutil.copy2(shared_paf, tmp_link)
-                tmp_link.replace(path)
-                consume(path)
-                atomic_json(receipt, saved_shared)
-                return path
-        screen_err = root/(name+".screen.stderr.log")
+        # Pin a matching PAF/receipt generation across concurrent processes.
+        # Never hold the cache lock during a mapper invocation.
+        lock_path = cache_dir / (identity + ".lock")
         pending = path.with_suffix(".paf.pending")
+        try:
+            with _cache_lock(lock_path, fcntl.LOCK_SH):
+                if shared_receipt.exists() and shared_paf.exists():
+                    saved_shared = None
+                    try:
+                        candidate_receipt = read_json(shared_receipt)
+                        _atomic_link_or_copy(shared_paf, pending)
+                        if candidate_receipt == {"identity": identity, "sha256": digest(pending)}:
+                            consume(pending)
+                            saved_shared = candidate_receipt
+                    except (OSError, ValueError):
+                        pass
+                    if saved_shared is not None:
+                        try:
+                            pending.replace(path)
+                            atomic_json(receipt, saved_shared)
+                            return path
+                        finally:
+                            pending.unlink(missing_ok=True)
+                    pending.unlink(missing_ok=True)
+        except OSError as exc:
+            if exc.errno not in _CACHE_READONLY_ERRNOS:
+                raise
+        screen_err = root/(name+".screen.stderr.log")
         candidates = root/(name+".candidates.fa.pending")
         try:
-            if use_slice:
-                slice_seq = ref_records[0][1][screen_lo:min(screen_hi, len(ref_records[0][1]))]
-                screen_ref.write_text(f">{ref_records[0][0]}\n{slice_seq}\n")
-            with screen_err.open("wb") as errors, subprocess.Popen(
-                screen_cmd, stdout=subprocess.PIPE, stderr=errors, text=True
-            ) as proc:
-                assert proc.stdout is not None
-                keep_ids = _screen_candidates(proc.stdout, window, screen_lo if use_slice else 0,
-                                              min_screen_span, self.policy["min_mapq"], self.MAX_SCREEN_CANDIDATES,
-                                              self.WINDOW_SCREEN_PAD_BP)
-                rc = proc.wait()
-            if rc != 0 or "[ERROR]" in screen_err.read_text(errors="replace"):
-                raise RuntimeError("minimap2 reported a junction alignment error")
+            active_slices = [(key, lo, hi) for key, lo, hi in slices if hi > lo]
+            if slices and not active_slices:
+                keep_ids = set()
+            else:
+                if active_slices:
+                    with screen_ref.open('w') as output:
+                        for key, lo, hi in active_slices:
+                            output.write(f">{key}\n{seq[lo:hi]}\n")
+                with screen_err.open("wb") as errors, subprocess.Popen(
+                    screen_cmd, stdout=subprocess.PIPE, stderr=errors, text=True, **launch
+                ) as proc:
+                    assert proc.stdout is not None
+                    keep_ids = _screen_candidates(proc.stdout, merged[0], slices[0][1] if slices else 0,
+                                                  min_screen_span, self.policy["min_mapq"], self.MAX_SCREEN_CANDIDATES,
+                                                  pad, targets=targets)
+                    rc = proc.wait()
+                if rc != 0 or "[ERROR]" in screen_err.read_text(errors="replace"):
+                    raise RuntimeError("minimap2 reported a junction alignment error")
             if not keep_ids:
                 pending.write_text("")
             else:
                 _extract_fasta_subset(queries, candidates, keep_ids)
                 exact_cmd = exact_flags + [str(reference), str(candidates)]
                 with pending.open("wb") as output, (root/(name+".stderr.log")).open("wb") as errors:
-                    subprocess.run(exact_cmd, stdout=output, stderr=errors, check=True)
+                    subprocess.run(exact_cmd, stdout=output, stderr=errors, check=True, **launch)
                 if "[ERROR]" in (root/(name+".stderr.log")).read_text(errors="replace"):
                     raise RuntimeError("minimap2 reported a junction alignment error")
             consume(pending)
@@ -637,22 +804,22 @@ class BoundaryVerifier:
             paf_sha = digest(path)
             receipt_data = {"identity": identity, "sha256": paf_sha}
             atomic_json(receipt, receipt_data)
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            shared_tmp = cache_dir / (identity + f".paf.{os.getpid()}.pending")
-            try:
-                os.link(path, shared_tmp)
-            except OSError:
-                shutil.copy2(path, shared_tmp)
-            shared_tmp.replace(shared_paf)
-            atomic_json(shared_receipt, receipt_data)
+            if cache_writable:
+                try:
+                    with _cache_lock(lock_path, fcntl.LOCK_EX):
+                        _atomic_link_or_copy(path, shared_paf)
+                        atomic_json(shared_receipt, receipt_data)
+                except OSError as exc:
+                    if exc.errno not in _CACHE_READONLY_ERRNOS:
+                        raise
             return path
         finally:
-            if candidates.exists():
-                candidates.unlink()
-            if screen_ref.exists():
-                screen_ref.unlink()
+            pending.unlink(missing_ok=True)
+            candidates.unlink(missing_ok=True)
+            screen_ref.unlink(missing_ok=True)
 
-    def _align(self, root, name, reference, queries, preset, source_hash=None, *, include_cs=True, consume=None):
+    def _align(self, root, name, reference, queries, preset, source_hash=None, *, include_cs=True, consume=None,
+               threads=None):
         if not self.tool:
             raise FileNotFoundError("minimap2 is required for checked junction boundaries")
         path, receipt = root/(name+".paf"), root/(name+".json")
@@ -666,6 +833,8 @@ class BoundaryVerifier:
             else self.tool
         )
         command = [logical_tool, *flags]
+        if threads is not None:
+            flags[flags.index('-t') + 1] = str(threads)
         exec_cmd = [*self._tool_command(), *flags]
         from FamilyTools import stat_fingerprint
         current_source = stat_fingerprint(queries) if source_hash else digest(queries)
@@ -680,25 +849,29 @@ class BoundaryVerifier:
                 consume(path)
             return path
         pending = path.with_suffix(".paf.pending")
-        with pending.open("wb") as output, (root/(name+".stderr.log")).open("wb") as errors:
-            subprocess.run(exec_cmd, stdout=output, stderr=errors, check=True)
-        if "[ERROR]" in (root/(name+".stderr.log")).read_text(errors="replace"):
-            raise RuntimeError("minimap2 reported a junction alignment error")
-        # Validate before publishing a completion receipt. Empty PAF is valid absence of evidence.
-        if consume is not None:
-            consume(pending)
-        else:
-            for _ in paf_records(pending, require_cs=include_cs):
-                pass
-        pending.replace(path)
-        atomic_json(receipt, {"identity": identity, "sha256": digest(path)})
-        return path
+        try:
+            with pending.open("wb") as output, (root/(name+".stderr.log")).open("wb") as errors:
+                subprocess.run(exec_cmd, stdout=output, stderr=errors, check=True, **_mapper_kwargs(threads))
+            if "[ERROR]" in (root/(name+".stderr.log")).read_text(errors="replace"):
+                raise RuntimeError("minimap2 reported a junction alignment error")
+            # Validate before publishing a completion receipt. Empty PAF is valid absence of evidence.
+            if consume is not None:
+                consume(pending)
+            else:
+                for _ in paf_records(pending, require_cs=include_cs):
+                    pass
+            pending.replace(path)
+            atomic_json(receipt, {"identity": identity, "sha256": digest(path)})
+            return path
+        finally:
+            pending.unlink(missing_ok=True)
 
     def __call__(self, candidate, left, right, comparison_directory):
         from FamilyOverlap import joined_sequence
         a, b = self.origins[left.family], self.origins[right.family]
         a.verify(); b.verify()
-        identity = fingerprint(["junction-v5", self.MAX_SCREEN_CANDIDATES,
+        identity = fingerprint(["junction-v6", self.MAX_SCREEN_CANDIDATES, WING_MINIMIZER_BOUNDS,
+                                self.WINDOW_SCREEN_THRESHOLD_BYTES, self.WINDOW_SCREEN_PAD_BP,
                                 candidate.__dict__, left.__dict__, right.__dict__, a.__dict__, b.__dict__, self.policy,
                                 self.sources, self.tool_hash, sorted(self.assembly_reads)])
         root = self.directory/identity
@@ -830,6 +1003,8 @@ class BoundaryVerifier:
                     return None, "insufficient_spanning_reads_for_medium_overlap"
                 seam_ref = root / "seam_overlap.fa"
                 seam_ref.write_text(">seam\n" + seam_draft[win_lo:win_hi] + "\n")
+                # This -c alignment supplies the final MAPQ/identity vote;
+                # unlike a coarse screen there is no exact second pass.
                 seam_hits = set()
                 for platform, path, checksum in self.sources:
                     if len(seam_hits) >= 2:
@@ -870,26 +1045,36 @@ class BoundaryVerifier:
                     else:
                         summary["repairs"].append(dict(edit, side=side, status="protected", reason="outside_bounded_terminal_window"))
             support_records = []
-            if self.sources and (requires_seam or preserve or projected or any(len(original[side]) >= 1000 + self.policy["anchor"] for side in ("L", "R"))):
+            tcuts = (candidate.evidence or {}).get("tandem_cuts") or ()
+            left_pos = len(original["L"])
+            right_pos = left_pos + len(gap)
+            if requires_seam and not tcuts:
+                # A medium-overlap join can be deep inside the recovered gap.
+                seam_pos = min(max(left_pos, left_pos + candidate.left_end - left_cut), right_pos)
+            if self.sources and (requires_seam or tcuts or preserve or projected or any(
+                    len(original[side]) >= 1000 + self.policy["anchor"] for side in ("L", "R"))):
                 reference = root/"protected.fa"
                 reference.write_text(">protected\n"+protected+"\n")
                 margin = self.policy["repair_window"] + self.policy["anchor"] + 5000
-                win_lo = len(original["L"]) - margin
-                win_hi = len(original["L"]) + len(gap) + margin
-                tcuts = (candidate.evidence or {}).get("tandem_cuts") or ()
-                tprobes = (candidate.evidence or {}).get("seam_probes") or ()
+                windows = [(max(0, pos - margin), min(len(protected), pos + margin))
+                           for pos in (left_pos, right_pos)]
                 if tcuts:
-                    tcut_proj = len(original["L"]) + (tcuts[0] - left_cut)
-                    win_lo = min(win_lo, tcut_proj - 5000)
-                    win_hi = max(win_hi, tcut_proj + 5000)
-                    for offset, _ in tprobes:
-                        win_lo = min(win_lo, tcut_proj + offset - 100)
-                        win_hi = max(win_hi, tcut_proj + offset + 131)
-                support_window = (max(0, win_lo), min(len(protected), win_hi))
-                for platform, path, checksum in self.sources:
-                    self._align_window(root, "support-"+platform, reference, path, "map-"+platform,
-                                       support_window, checksum, records=support_records)
-            if preserve or projected or (candidate.evidence or {}).get("tandem_cuts"):
+                    probes = (candidate.evidence or {}).get("seam_probes")
+                    projected_cut = left_pos + tcuts[0] - left_cut
+                    if 0 <= projected_cut <= len(protected):
+                        windows.append(_seam_window(len(protected), projected_cut, probes))
+                    # When the context is in a restored flank, indels can
+                    # shift the actual witness position away from projection.
+                    context = draft[max(0, tcuts[0] - 500):tcuts[0] + 500]
+                    if len(context) == 1000 and not (projected_cut >= 500 and
+                            protected.startswith(context, projected_cut - 500)):
+                        start = protected.find(context)
+                        if start >= 0 and protected.find(context, start + 1) < 0:
+                            windows.append(_seam_window(len(protected), start + 500, probes))
+                elif requires_seam:
+                    windows.append(_seam_window(len(protected), seam_pos))
+                support_records = self._align_sources(root, "support-", reference, windows=windows)
+            if preserve or projected or tcuts:
                 support_records = [
                     (p, r) for p, r in support_records if r["name"] not in self.assembly_reads
                 ]
@@ -931,11 +1116,8 @@ class BoundaryVerifier:
                 ):
                     return None, "insufficient_original_preserving_seam_support"
                 proposals[side] = []
-            if requires_seam and not (candidate.evidence or {}).get("tandem_cuts"):
+            if requires_seam and not tcuts:
                 # Medium (2-10 kb) overlap requires >=2 primary reads continuously spanning the stitched overlap seam.
-                seam_in_draft = (candidate.evidence or {}).get("tandem_cuts",[candidate.left_end])[0]
-                # Project candidate.left_end into protected coordinate space [len(L) .. len(L)+len(gap)].
-                seam_pos = min(max(len(original["L"]), len(original["L"]) + (seam_in_draft - left_cut)), len(original["L"]) + len(gap))
                 seam_reads = {
                     (plat, r["name"])
                     for plat, r in support_records

@@ -30,7 +30,7 @@
     "bin/GapFiller.py": "dea3166b71b627557a3a20ed5284ebeff25eb90bb8b71bba562c26eb55cc2a48",
     "bin/GapFillerClass.py": "c7e2dcfd0080769466badb4287e633063c7ce10b612d05537f4473698c9d6638",
     "bin/GapfillerVisualizer.py": "bcdc1912da6576825df9ae6d7193554536be58077deee3041644afb78aea5033",
-    "bin/JunctionRepair.py": "7531736b22efd53ed8639a7016135075c0d75ebe37b1c1a9cce907977fe2541c",
+    "bin/JunctionRepair.py": "51703d7943053cfabb45986ebf0874ccc19b455fbf134b2c5bac40cec537c893",
     "bin/JunctionReport.py": "b80d1afc4d016a1d7769a5542e9082df11affd94e49372ea325f6df6330ea296",
     "bin/N50Check.py": "5dae8de90340a47c9268e442d59e0493d803c302b3f0edf2174b7dd11f8c3207",
     "bin/ONTAssemblyReads.py": "4cfacd82bdb9057ab29722d8994f403e6b7dd8008455ed32b24834c43c963a5d",
@@ -58,6 +58,6 @@
     "environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
   },
   "repository": "https://github.com/Jianwei-Zhang/DEGAP",
-  "revision": "c37f25a0c082e9a05aca8c4043e4245019d46db2",
+  "revision": "ff1145e0b69daccad0430918802e8a7c5a0a75d7",
   "schema": "gpm.degap.runtime.v1"
 }
