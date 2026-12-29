@@ -6,11 +6,17 @@ from pathlib import Path
 import re
 import tempfile
 
+try:
+    from runtime_verification import read_stage_stamps, strict_verify, verify_sealed_file
+except ModuleNotFoundError:
+    from ..runtime_verification import read_stage_stamps, strict_verify, verify_sealed_file
+
 from . import highcopy_fallback as gaps, telomere_fallback as tips
 from .common import sha256_file, write_fasta_and_sha256
 from .source_store import IndexedSourceCatalog
 from .stage_io import atomic_write_json
 
+FAST_VERIFY_MIN_BYTES = 16 << 20
 GAP = 'highcopy_fallback'
 TEL = 'telomere_fallback'
 
@@ -24,13 +30,61 @@ def seals(layout):
     return {k: v[1] for k, v in _sidecars(layout).items()} or None
 
 
+def _verified_fasta(path, sha, stamp):
+    # Legacy proofs without an authenticated stamp must still hash the bytes.
+    return verify_sealed_file(path, sha, stamp=stamp or (), min_bytes=FAST_VERIFY_MIN_BYTES,
+                              check_header=True, allow_symlink=False, hasher=sha256_file)
+
+
+def _baseline_stamp(layout):
+    if strict_verify():
+        return None
+    checkpoint = layout.path('grt/checkpoints/step3.json')
+    stamps = read_stage_stamps(layout.root, 'step3', checkpoint, hasher=sha256_file)
+    logical = 'grt/q/q3.fa'
+    return stamps.get(logical, stamps.get(layout.relative(logical)))
+
+
+def _catalog(directory, path, chromosomes, *, dataset='input', wrap=60):
+    # write_assembly wraps at 60; Q3 at 80. An index hint lets IndexedSourceCatalog
+    # verify separators in blocks instead of parsing millions of lines in
+    # Python. It validates every record and falls back to scanning on mismatch.
+    if (not chromosomes or path.stat().st_size < FAST_VERIFY_MIN_BYTES
+            or Path(str(path) + '.fai').is_file()):
+        return IndexedSourceCatalog([(dataset, path, None)])
+    offset, rows = 0, []
+    for chrom in chromosomes:
+        name, length = chrom['chr'], chrom.get('q4_length' if dataset == 'q3' else 'length')
+        if type(length) is not int or length <= 0 or re.search(r'\s', name):
+            return IndexedSourceCatalog([(dataset, path, None)])
+        offset += len(name.encode()) + 2
+        width = min(wrap, length)
+        rows.append(f'{name}\t{length}\t{offset}\t{width}\t{width+1}\n')
+        offset += length + (length + wrap - 1) // wrap
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory) as index:
+        index.writelines(rows)
+        index.flush()
+        return IndexedSourceCatalog([(dataset, path, Path(index.name))])
+
+
+def _ordered_records(genome, resolved):
+    # Keep original FASTA order and stream untouched LazySequence records
+    # through their existing bounded, digest-verifying write_fasta_record.
+    for key in genome:
+        chrom = key[1]
+        yield chrom, resolved[chrom] if chrom in resolved else genome[key]
+
+
 def _gap_input(doc, base, path, provenance, q3):
     seals = provenance['artifacts']
     final = path.with_name('final_path.json')
-    if (provenance['baseline']['assembly_sha256'] != q3 or sha256_file(path) != seals['assembly.fa']
+    if (provenance['baseline']['assembly_sha256'] != q3
+            or not _verified_fasta(path, seals['assembly.fa'], provenance.get('fasta_stat'))
             or sha256_file(final) != seals['final_path.json']):
         raise ValueError('fallback refinement binding changed')
-    return seals['assembly.fa'], gaps._lift_candidates(doc, base, json.loads(final.read_bytes())) if doc else None
+    metadata = json.loads(final.read_bytes())
+    return seals['assembly.fa'], gaps._lift_candidates(doc, base, metadata) if doc else None, metadata.get('chromosomes')
 
 
 def _tel_gaps(doc, base, parent_dir, parent, additions):
@@ -72,35 +126,41 @@ def stage(layout, batch_id, inputs, directory, *, tel_parent=None):
         return {}, {}
     baseline = layout.path('grt/q/q3.fa')
     q3 = next(iter(sealed.values()))[2]
-    if baseline.is_symlink() or sha256_file(baseline) != q3 or any(v[2] != q3 for v in sealed.values()):
+    if not _verified_fasta(baseline, q3, _baseline_stamp(layout)) or any(v[2] != q3 for v in sealed.values()):
         raise ValueError('fallback Q3 binding changed')
     mode = 'post_telomere_refinement' if tel_parent else 'post_refinement' if inputs else 'lgz_only'
     if not tel_parent:
         inputs = {'lgz': (baseline, None), **inputs}
     results = {k: dict(sidecar_sha256=v[1], q3_sha256=q3, mode=mode, versions={}) for k, v in sealed.items()}
     public, written = {}, {}
+    affected = {row['chr'] for doc, _, _ in sealed.values() for row in doc['candidates']}
     with ExitStack() as stack:
         sources = source_catalog(layout.root)
         if hasattr(sources, 'close'):
             stack.callback(sources.close)
-        base = stack.enter_context(IndexedSourceCatalog([('q3', baseline, None)]))
+        hint = None
+        metadata = layout.path('metadata/grt_final_path.json')
+        if (baseline.stat().st_size >= FAST_VERIFY_MIN_BYTES and not Path(str(baseline)+'.fai').is_file()
+                and metadata.is_file() and not metadata.is_symlink()):
+            hint = json.loads(metadata.read_bytes()).get('chromosomes')
+        base = stack.enter_context(_catalog(directory, baseline, hint, dataset='q3', wrap=80))
         for name, (path, proof) in inputs.items():
             if not re.fullmatch(r'[\w.-]+', name):
                 raise ValueError('invalid fallback variant')
-            expected, additions = q3, {}
+            expected, additions, chromosomes = q3, {}, None
             doc = sealed[GAP][0] if GAP in sealed else None
             if tel_parent:
                 expected, additions = tips._refined(path, proof, q3, batch_id)
                 if doc:
                     doc = _tel_gaps(doc, base, tel_parent, proof['parent'], additions)
             elif name != 'lgz':
-                expected, doc = _gap_input(doc, base, path, proof, q3)
+                expected, doc, chromosomes = _gap_input(doc, base, path, proof, q3)
             with ExitStack() as version:
                 same_as_base = path == baseline or (
                     expected == q3 and not additions and path.exists() and os.path.samefile(path, baseline)
                 )
-                genome = base if same_as_base else version.enter_context(IndexedSourceCatalog([('input', path, None)]))
-                records = {c: genome[ds, c] for ds, c in genome}
+                genome = base if same_as_base else version.enter_context(_catalog(directory, path, chromosomes))
+                records = {c: genome[ds, c] for ds, c in genome if c in affected}
                 edits, accepted = [], []
                 if doc:
                     lifted = name != 'lgz' and (not tel_parent or proof['parent']['parent_id'] != 'lgz')
@@ -132,7 +192,7 @@ def stage(layout, batch_id, inputs, directory, *, tel_parent=None):
                         source.parent.mkdir(exist_ok=True)
                         os.link(prior, source)
                     else:
-                        sha = write_fasta_and_sha256(source, records.items())
+                        sha = write_fasta_and_sha256(source, _ordered_records(genome, records))
                         written[identity] = source, sha
                     for family in accepted:
                         dest = directory / family / filename

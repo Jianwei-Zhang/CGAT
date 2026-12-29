@@ -6,11 +6,13 @@ and supplies the versioned App-delivery validator; no public CLI bypass exists.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import uuid
 
@@ -18,15 +20,16 @@ try:
     from workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES
     from workspace_migration import durable_json, ensure_directory, rename_synced, sync_directories
     from run_orchestration import sha256_file as digest
-    from runtime_verification import strict_verify, verify_sealed_file
+    from runtime_verification import stat_identity, strict_verify, verify_sealed_file
 except ModuleNotFoundError:
     from .workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES
     from .workspace_migration import durable_json, ensure_directory, rename_synced, sync_directories
     from .run_orchestration import sha256_file as digest
-    from .runtime_verification import strict_verify, verify_sealed_file
+    from .runtime_verification import stat_identity, strict_verify, verify_sealed_file
 
 SCHEMA = "cgat.refinement-commit"
 AREAS = ("final", "report", "delivery")
+FAST_VERIFY_MIN_BYTES = 16 << 20
 
 
 class PublicationError(ValueError):
@@ -43,76 +46,127 @@ def layout_and_lock(root, lock):
     return layout
 
 
-def inventory(directory, *, precomputed=None):
-    directory = Path(directory)
+def _entries(directory):
     if directory.is_symlink() or not directory.is_dir():
         raise PublicationError("publication tree is missing or symlinked: " + str(directory))
+    for path in sorted(directory.rglob("*")):
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise PublicationError("publication tree cannot contain symlinks")
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            raise PublicationError("publication tree contains a non-regular entry")
+        yield path.relative_to(directory).as_posix(), path, st
+
+
+def inventory(directory, *, precomputed=None, capture=None):
     known = precomputed or {}
     files, directories = {}, []
-    for path in sorted(directory.rglob("*")):
-        if path.is_symlink():
-            raise PublicationError("publication tree cannot contain symlinks")
-        relative = path.relative_to(directory).as_posix()
-        if path.is_dir():
-            directories.append(relative)
-        elif path.is_file():
-            files[relative] = known[relative] if relative in known else digest(path)
+    for rel, path, st in _entries(Path(directory)):
+        if stat.S_ISDIR(st.st_mode):
+            directories.append(rel)
         else:
-            raise PublicationError("publication tree contains a non-regular entry")
+            files[rel] = known[rel] if rel in known else digest(path)
+            if capture is not None and st.st_size >= FAST_VERIFY_MIN_BYTES:
+                capture[rel] = stat_identity(st)
     return {"files": files, "directories": directories}
 
 
+def _stage_tree(source, destination, stamps):
+    """Share sealed payloads only. Reports and small control files can be rewritten in place."""
+    destination.mkdir(mode=0o700)
+    staged = {}
+    directories = [(source, destination)]
+    for rel, path, st in _entries(source):
+        target = destination / rel
+        if stat.S_ISDIR(st.st_mode):
+            target.mkdir(mode=0o700)
+            directories.append((path, target))
+            continue
+        if rel in stamps and stat_identity(st)[:4] != stamps[rel][:4]:
+            raise PublicationError("publication staging changed during preparation")
+        if rel in stamps and stat_identity(st) != stamps[rel]:
+            # Two delivery paths can refer to the same source inode. Linking
+            # the first changes ctime; don't inherit trust across that change.
+            stamps.pop(rel)
+        if rel in stamps and (destination.name == "delivery" or rel == "assembly.fa"):
+            try:
+                os.link(path, target, follow_symlinks=False)
+            except OSError:
+                pass
+            else:
+                # Only link-count/ctime may have changed. Include the new
+                # ctime in subsequent in-process checks (even restored mtimes).
+                linked = stat_identity(target.lstat())
+                if linked[:4] != stamps[rel][:4]:
+                    raise PublicationError("publication staging changed during preparation")
+                staged[rel] = stamps[rel] = linked
+                continue
+        # A copy has a new inode: never give it the source's verification stamp.
+        shutil.copy2(path, target, follow_symlinks=False)
+    for src, dst in reversed(directories):
+        shutil.copystat(src, dst, follow_symlinks=False)
+    return staged
+
+
+def _sync_file(path):
+    with path.open("rb") as stream:
+        os.fsync(stream.fileno())
+
+
 def sync_tree(directory):
-    directories = [directory]
-    for path in directory.rglob("*"):
-        if path.is_file():
-            with path.open("rb") as stream:
-                os.fsync(stream.fileno())
-        elif path.is_dir():
+    # Even hardlinked producers may have dirty pages. Keep the durability
+    # barrier, but overlap independent flushes and flush each inode only once.
+    directories, files = [directory], {}
+    for _, path, st in _entries(directory):
+        if stat.S_ISDIR(st.st_mode):
             directories.append(path)
+        else:
+            files.setdefault((st.st_dev, st.st_ino), path)
+    if len(files) >= 32:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for _ in pool.map(_sync_file, files.values()):
+                pass
+    else:
+        for path in files.values():
+            _sync_file(path)
     sync_directories(*directories)
 
 
-def matches(directory, expected, *, fast: bool = False, stamps=None):
+def matches(directory, expected, *, fast: bool = False, stamps=None, capture=None):
     try:
         if not fast or strict_verify():
-            return inventory(directory) == expected
-        directory = Path(directory)
-        if directory.is_symlink() or not directory.is_dir() or not isinstance(expected, dict):
+            return inventory(directory, capture=capture) == expected
+        if not isinstance(expected, dict) or not isinstance(expected.get("files"), dict):
             return False
-        exp_files = expected.get("files")
-        exp_dirs = expected.get("directories")
-        if not isinstance(exp_files, dict) or not isinstance(exp_dirs, list):
-            return False
-        actual_files = {}
-        actual_dirs = []
-        for path in sorted(directory.rglob("*")):
-            if path.is_symlink():
+        files = expected["files"]
+        seen, directories = set(), []
+        for rel, path, st in _entries(Path(directory)):
+            if stat.S_ISDIR(st.st_mode):
+                directories.append(rel)
+                continue
+            if rel not in files:
                 return False
-            rel = path.relative_to(directory).as_posix()
-            if path.is_dir():
-                actual_dirs.append(rel)
-            elif path.is_file():
-                actual_files[rel] = path
-            else:
+            seen.add(rel)
+            # Transaction-local stamps include inode identity. A different inode
+            # (including EXDEV copies) always requires exact byte verification.
+            stamp = (stamps or {}).get(rel, ())
+            if isinstance(stamp, tuple) and len(stamp) == 5:
+                stamp = stamp[2:4] if stamp == stat_identity(st) else ()
+            if not verify_sealed_file(path, files[rel], stamp=stamp or (), min_bytes=FAST_VERIFY_MIN_BYTES,
+                                      check_header=True, allow_symlink=False, hasher=digest):
                 return False
-        if actual_dirs != exp_dirs or set(actual_files) != set(exp_files):
-            return False
-        stamp_map = stamps or {}
-        for rel, path in actual_files.items():
-            if not verify_sealed_file(
-                path,
-                exp_files[rel],
-                stamp=stamp_map.get(rel),
-                strict=False,
-                check_header=True,
-                allow_symlink=False,
-                hasher=digest,
-            ):
-                return False
-        return True
+            if capture is not None and st.st_size >= FAST_VERIFY_MIN_BYTES:
+                capture[rel] = stat_identity(st)
+        return directories == expected.get("directories") and seen == files.keys()
     except (OSError, ValueError):
         return False
+
+
+def _receipt_stamps(journal, area):
+    stamps = dict(journal["areas"][area].get("large_file_stats", {}))
+    if area == "final" and journal.get("fasta_stat"):
+        stamps["assembly.fa"] = journal["fasta_stat"]
+    return stamps
 
 
 def targets(layout, tool):
@@ -169,9 +223,8 @@ def current_publication(root, tool, *, verify=True):
         raise PublicationError("unsupported or incomplete publication receipt")
     if verify:
         fast = not strict_verify()
-        fstat = journal.get("fasta_stat")
         for name, target in targets(layout, tool).items():
-            stamps = {"assembly.fa": fstat} if (name == "final" and fstat) else None
+            stamps = _receipt_stamps(journal, name)
             if not matches(target, journal["areas"][name]["new"], fast=fast, stamps=stamps):
                 raise PublicationError("published " + name + " changed or is incomplete")
     return journal
@@ -228,7 +281,9 @@ def release_published_stages(layout, tool, result, record, receipt, delivery, ba
         if selected.get(area) != path or path == live[area] or not path.exists():
             continue
         expected = receipt["areas"][area]["new"]
-        if matches(path,expected) and matches(live[area],expected):
+        stamps = _receipt_stamps(receipt, area)
+        fast = not strict_verify()
+        if matches(path, expected, fast=fast, stamps=stamps) and matches(live[area], expected, fast=fast, stamps=stamps):
             try:
                 shutil.rmtree(path)
                 sync_directories(path.parent)
@@ -236,7 +291,9 @@ def release_published_stages(layout, tool, result, record, receipt, delivery, ba
                 print(f"[PROJECT STAGING] publication is committed; could not remove {path}: {exc}",file=sys.stderr)
 
 
-def validate_set(final, report, delivery, tool, run_id, validate_delivery):
+def validate_set(final, report, delivery, tool, run_id, validate_delivery, *, inventories=None):
+    final_files = inventories["final"]["files"] if inventories else inventory(final)["files"]
+    report_files = inventories["report"]["files"] if inventories else inventory(report)["files"]
     provenance = read_json(final / "provenance.json")
     if (provenance.get("schema") != "cgat.refinement-publication" or provenance.get("schema_version") != 1
             or provenance.get("tool") != tool or provenance.get("run_id") != run_id
@@ -245,7 +302,7 @@ def validate_set(final, report, delivery, tool, run_id, validate_delivery):
     if set(provenance.get("artifacts", {})) != {"assembly.fa", "final_path.json", "sources.tsv", "remaining_gaps.tsv"}:
         raise PublicationError("incomplete final result")
     for name, sha in provenance["artifacts"].items():
-        if digest(final / name) != sha:
+        if name not in final_files or final_files[name] != sha:
             raise PublicationError("final artifact changed before publication")
     path = read_json(final / "final_path.json")
     if (path.get("schema") != "cgat.refined-final-path" or path.get("schema_version") != 1 or path.get("tool") != tool
@@ -254,8 +311,8 @@ def validate_set(final, report, delivery, tool, run_id, validate_delivery):
         raise PublicationError("delivery Final Path is not the admitted refined path")
     manifest = read_json(report / "manifest.json")
     if (manifest.get("schema") != "cgat.refinement-report"
-            or manifest.get("binding", {}).get("provenance_sha256") != digest(final / "provenance.json")
-            or manifest.get("files") != {name: sha for name, sha in inventory(report)["files"].items() if name != "manifest.json"}
+            or manifest.get("binding", {}).get("provenance_sha256") != final_files["provenance.json"]
+            or manifest.get("files") != {name: sha for name, sha in report_files.items() if name != "manifest.json"}
             or not (report / "report.html").is_file()):
         raise PublicationError("portable report does not bind the admitted result")
     # The real App format validator must inspect both archives, sequence/source
@@ -268,8 +325,8 @@ def validate_set(final, report, delivery, tool, run_id, validate_delivery):
             or proof.get("modes") != ["full", "light"] or not proof.get("validator")
             or proof.get("final_path_sha256") != provenance["artifacts"]["final_path.json"]
             or proof.get("assemblies") != expected
-            or proof.get("provenance_sha256") != digest(final / "provenance.json")
-            or proof.get("report_manifest_sha256") != digest(report / "manifest.json")):
+            or proof.get("provenance_sha256") != final_files["provenance.json"]
+            or proof.get("report_manifest_sha256") != report_files["manifest.json"]):
         raise PublicationError("App delivery validator did not prove both packages represent this refined result")
     return proof
 
@@ -384,20 +441,26 @@ def publish_result(root, lock, result, report, delivery, validate_delivery, *, v
     source = {"final": Path(result["staging"]), "report": Path(report["directory"]), "delivery": Path(delivery)}
     transaction = uuid.uuid4().hex
     private = journal_path(layout, transaction).parent
+    fast = not strict_verify()
+    inventories = {}
+    source_stamps = {area: {} for area in AREAS}
+    installed = {area: {} for area in AREAS}
     for area, path in source.items():
         if not path.is_absolute() or not path.resolve().is_relative_to(root):
             raise PublicationError("publication staging must belong to its workspace")
         if path == root or private.is_relative_to(path) or any(path in target.parents for target in current.values()):
             raise PublicationError("publication staging cannot contain public or transaction namespaces")
         layout.path(path.relative_to(root).as_posix())
-        inventory(path)
+        # The stable-byte digest memo is normally warm from report/delivery
+        # validation. Never manufacture a trusted stamp from an unverified file.
+        inventories[area] = inventory(path, capture=source_stamps[area])
     marker = read_json(layout.path(f"04_refinement/{TOOL_DIRECTORIES[tool]}/02_jobs/{run_id}/invocation.json"))
     if (marker.get("status") not in {"staged", "published"} or marker.get("tool") != tool or marker.get("run_id") != run_id
-            or marker.get("provenance_sha256") != digest(source["final"] / "provenance.json")):
+            or marker.get("provenance_sha256") != inventories["final"]["files"].get("provenance.json")):
         raise PublicationError("native attempt completion marker does not bind this publication")
-    if digest(source["report"] / "manifest.json") != report.get("manifest_sha256"):
+    if inventories["report"]["files"].get("manifest.json") != report.get("manifest_sha256"):
         raise PublicationError("prepared report manifest changed")
-    proof = validate_set(source["final"], source["report"], source["delivery"], tool, run_id, validate_delivery)
+    proof = validate_set(source["final"], source["report"], source["delivery"], tool, run_id, validate_delivery, inventories=inventories)
     ensure_directory(private / "prepared")
     ensure_directory(private / "previous")
     journal = {"schema": SCHEMA, "schema_version": 1, "transaction": transaction, "tool": tool, "run_id": run_id,
@@ -406,18 +469,29 @@ def publish_result(root, lock, result, report, delivery, validate_delivery, *, v
     if recovery_seal is not None:
         journal["input_seal"] = recovery_seal
     for area in AREAS:
-        expected = inventory(source[area])
+        expected = inventories[area]
         old = previous["areas"][area]["new"] if previous else None
-        unchanged = expected == old and matches(current[area], expected)
+        unchanged = expected == old
+        if unchanged:
+            prepared = current[area]
+            stamps = _receipt_stamps(previous, area)
+        else:
+            prepared = private / "prepared" / area
+            stamps = _stage_tree(source[area], prepared, source_stamps[area])
+        if not matches(prepared, expected, fast=fast, stamps=stamps, capture=installed[area]):
+            raise PublicationError("publication staging changed during preparation")
         if not unchanged:
-            shutil.copytree(source[area], private / "prepared" / area)
-            if not matches(private / "prepared" / area, expected) or not matches(source[area], expected):
+            if not matches(source[area], expected, fast=fast, stamps=source_stamps[area]):
                 raise PublicationError("publication staging changed during preparation")
-            sync_tree(private / "prepared" / area)
-        if area=="final":
-            st=((current[area] if unchanged else private/"prepared"/area)/"assembly.fa").stat()
-            journal["fasta_stat"]=[st.st_size,st.st_mtime_ns]
-        journal["areas"][area] = {"new": expected, "previous": old, "unchanged": unchanged}
+            sync_tree(prepared)
+        if area == "final":
+            st = (prepared / "assembly.fa").stat()
+            journal["fasta_stat"] = [st.st_size, st.st_mtime_ns]
+        row = journal["areas"][area] = {"new": expected, "previous": old, "unchanged": unchanged}
+        extra = {rel: list(stamp[2:4]) for rel, stamp in installed[area].items()
+                 if area != "final" or rel != "assembly.fa"}
+        if extra:
+            row["large_file_stats"] = extra
         ensure_directory(current[area].parent)
     layout_and_lock(root, lock)
     journal["state"] = "publishing"
@@ -426,18 +500,19 @@ def publish_result(root, lock, result, report, delivery, validate_delivery, *, v
     try:
         for area in AREAS:
             if journal["areas"][area].get("unchanged") is True:
-                if not matches(current[area], journal["areas"][area]["new"]):
+                if not matches(current[area], journal["areas"][area]["new"], fast=fast, stamps=installed[area]):
                     raise PublicationError("unchanged publication area changed before commit")
                 continue
             if current[area].exists():
-                if not matches(current[area], journal["areas"][area]["previous"]):
+                if not matches(current[area], journal["areas"][area]["previous"], fast=fast, stamps=_receipt_stamps(previous, area)):
                     raise PublicationError("previous publication changed before replacement")
                 rename_synced(current[area], private / "previous" / area)
             rename_synced(private / "prepared" / area, current[area])
         layout_and_lock(root, lock)
-        if not all(matches(current[area], journal["areas"][area]["new"]) for area in AREAS):
+        if not all(matches(current[area], inventories[area], fast=fast, stamps=installed[area]) for area in AREAS):
             raise PublicationError("new publication changed before commit")
-        validate_set(current["final"], current["report"], current["delivery"], tool, run_id, validate_delivery)
+        if not fast:
+            validate_set(current["final"], current["report"], current["delivery"], tool, run_id, validate_delivery)
         if validate_seal is not None:
             validate_seal()
         journal["state"] = "committed"

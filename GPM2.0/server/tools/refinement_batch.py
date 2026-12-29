@@ -7,6 +7,7 @@ commit successful branches even when another native tool fails.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 import csv
 import ctypes
@@ -626,7 +627,45 @@ def baseline_has_gap(layout, final):
     return False
 
 
-def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_parallel_tools=None, defer_outcomes=False):
+def _failure(root, tool, record, error):
+    record.update(status="failed", error_type=type(error).__name__, error=str(error))
+    try:
+        record["report"] = build_failure_report(root, tool, record["run_id"], error, phase=record["phase"])
+    except Exception as report_error:
+        record["report_error"] = str(report_error)
+
+
+def _parallel_reports(root, batch, staged, target):
+    # Workers own distinct tool directories. Only the coordinator touches the
+    # batch, telemetry, or staged result mappings. Split the alignment budget.
+    workers = min(len(staged), batch["threads"], 4)
+    if not workers:
+        return
+    budget = batch["threads"] // workers
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        evidence = {tool: pool.submit(build_source_evidence, root, result, budget)
+                    for tool, result in staged.items()}
+        reports = {}
+        for tool, future in evidence.items():
+            record = batch["tools"][tool]
+            try:
+                staged[tool]["source_evidence"] = record["source_evidence"] = future.result()
+                record["phase"] = "report"
+                reports[tool] = pool.submit(build_tool_report, root, staged[tool])
+            except Exception as error:
+                _failure(root, tool, record, error)
+            atomic_json(target, batch)
+        for tool, future in reports.items():
+            record = batch["tools"][tool]
+            try:
+                record.update(report=future.result(), phase="staged", status="staged")
+            except Exception as error:
+                _failure(root, tool, record, error)
+            atomic_json(target, batch)
+
+
+def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_parallel_tools=None,
+                  defer_outcomes=False, render_overview_now=True):
     root = Path(root).resolve()
     if WorkspaceLayout.detect(root).version != 2:
         raise ToolError("refinement batch requires explicit migration to the numbered workspace")
@@ -668,6 +707,7 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
     groups, shared_reads, aliases, manifests = freeze_reads(groups, selected)
     supervised = width > 1 or "CGAT_RESOURCE_BROKER" in os.environ or "CGAT_REFINE_ATTEMPT_TIMEOUT" in os.environ
     staged, intervals = {}, {}
+    parallel_prep = threads >= 2 and len(selected) > 1
     quartet_noop = False
     if "quartet" in selected:
         from refinement_recipes import _count_baseline_gaps
@@ -767,7 +807,8 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
                     if reused:
                         record["reused_from"] = result["run_id"]
                         record["requested_reads"] = select_reads(tool, groups)
-                    record.update(status="staged", run_id=result["run_id"], final_staging=result["staging"])
+                    record.update(status="running" if parallel_prep else "staged", run_id=result["run_id"],
+                                  final_staging=result["staging"])
                     staged[tool] = result
                     execution = result.get("provenance", {}).get("execution", {})
                     if "native_executed" in execution:
@@ -775,13 +816,14 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
                     record.update(phase="source_evidence", native_status="staged", native_reused=execution.get("native_reused", False),
                                   native_origin=execution.get("native_origin"))
                     atomic_json(target, batch)
+                    if parallel_prep:
+                        continue
                     result["source_evidence"] = build_source_evidence(root, result, threads)
                     record["source_evidence"] = result["source_evidence"]
                     record["phase"] = "report"
                     record["report"] = build_tool_report(root, result)
                     record["phase"] = "staged"
                 except Exception as error:
-                    record.update(status="failed", error_type=type(error).__name__, error=str(error))
                     if record["phase"] == "native":
                         marker = automatic_dir(root, tool) / "02_jobs" / record["run_id"] / "invocation.json"
                         try:
@@ -793,28 +835,30 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
                                               native_origin=state.get("native_origin"))
                         except (OSError, ValueError, TypeError):
                             pass
-                    try:
-                        record["report"] = build_failure_report(root, tool, record["run_id"], error, phase=record["phase"])
-                    except Exception as report_error:
-                        record["report_error"] = str(report_error)
+                    _failure(root, tool, record, error)
             finally:
                 if telemetry and not supervised:
                     if sys.exc_info()[0]:
                         telemetry.end(phase, "interrupted" if isinstance(sys.exc_info()[1], KeyboardInterrupt) else "failed")
+                    elif parallel_prep and tool in staged:
+                        intervals[tool] = phase, time.monotonic_ns()
                     else:
                         telemetry.outcome(phase, record, result)
             atomic_json(target, batch)
+        if parallel_prep:
+            _parallel_reports(root, batch, staged, target)
         failed = any(record["status"] == "failed" for record in batch["tools"].values())
         ready = any(record["status"] == "staged" for record in batch["tools"].values())
         batch.update(status="partial_failure" if failed and ready else "failed" if failed else "staged", exit_code=int(failed))
         batch["reads_inputs"] = shared_reads
-        try:
-            batch["overview"] = render_overview(root, batch, staged)
-        except Exception as error:
-            batch["overview_error"] = {"type": type(error).__name__, "message": str(error)}
-            if batch["exit_code"] == 0:
-                batch["status"] = "report_failed"
-            batch["exit_code"] = 1
+        if render_overview_now:
+            try:
+                batch["overview"] = render_overview(root, batch, staged)
+            except Exception as error:
+                batch["overview_error"] = {"type": type(error).__name__, "message": str(error)}
+                if batch["exit_code"] == 0:
+                    batch["status"] = "report_failed"
+                batch["exit_code"] = 1
         atomic_json(target, batch)
         answer = {"batch": batch, "staged_results": staged, "exit_code": batch["exit_code"]}
         if defer_outcomes and intervals:
@@ -845,10 +889,10 @@ def _fold_telemetry(intervals, batch, results):
             telemetry.outcome(phase, record, results.get(tool), at_ns=at)
 
 
-def publish_batch(root, lock, batch_result):
+def publish_batch(root, lock, batch_result, *, render_overview_now: bool = True):
     deliveries = []
     try:
-        return _publish_batch(root, lock, batch_result, deliveries)
+        return _publish_batch(root, lock, batch_result, deliveries, render_overview_now=render_overview_now)
     finally:
         # An initially successful commit can still be undone by a sibling's
         # seal check. Keep the original endpoint but report the terminal state.
@@ -862,7 +906,7 @@ def publish_batch(root, lock, batch_result):
 _EMPTY_FILE_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 
-def _publish_batch(root, lock, batch_result, deliveries):
+def _publish_batch(root, lock, batch_result, deliveries, *, render_overview_now=True):
     """Publish every successful branch with the real full/light App validator.
 
     This does not hold/reacquire a second lock or rerun native tools. The caller
@@ -876,90 +920,122 @@ def _publish_batch(root, lock, batch_result, deliveries):
         from .refinement_delivery import build_delivery, validate_delivery, delivery_generation
     layout = layout_and_lock(root, lock)
     batch = batch_result["batch"]
+    if not render_overview_now:
+        batch.pop("overview", None)
     if not batch["tools"] or batch['status'] == 'no_remaining_gaps':
         return batch_result
     results = batch_result["staged_results"]
     if batch["status"] == "invalidated":
         raise ToolError("shared-input-invalidated refinement results cannot be published")
     releases = []
-    for tool, result in results.items():
+    eligible = [tool for tool in results if batch["tools"][tool]["status"] in {"staged", "published"}]
+
+    def prepare_delivery(tool):
+        result, record = results[tool], batch["tools"][tool]
+        previous = current_publication(layout.root, tool, verify=False)
+        live = targets(layout, tool)
+        pub_fasta = live["final"] / "assembly.fa"
+        prev_manifest = (
+            ((previous or {}).get("areas") or {})
+            .get("report", {})
+            .get("new", {})
+            .get("files", {})
+            .get("manifest.json")
+        )
+        cur_manifest = (record.get("report") or {}).get("manifest_sha256")
+        live_manifest = live["report"] / "manifest.json"
+        live_delivery_dir = live["delivery"]
+        delivery_files = (
+            ((previous or {}).get("areas") or {})
+            .get("delivery", {})
+            .get("new", {})
+            .get("files")
+        )
+        live_delivery_ok = (
+            isinstance(delivery_files, dict)
+            and bool(delivery_files)
+            and all(
+                (p := live_delivery_dir / rel).is_file()
+                and (p.stat().st_size > 0 or expected_sha == _EMPTY_FILE_SHA256)
+                for rel, expected_sha in delivery_files.items()
+            )
+        ) if delivery_files is not None else True
+        gen_ok = True
+        if previous and result.get("source_evidence") and (record.get("report") or {}).get("directory"):
+            expected_gen = fingerprint(delivery_generation(layout.root, result, record["report"]))
+            gen_ok = (previous.get("delivery_validation") or {}).get("generation_sha256") == expected_gen
+        if (previous and previous.get("run_id") == result["run_id"]
+                and prev_manifest is not None and prev_manifest == cur_manifest
+                and gen_ok
+                and live_manifest.is_file() and digest(live_manifest) == cur_manifest
+                and live_delivery_ok
+                and pub_fasta.is_file() and pub_fasta.stat().st_size > 0):
+            if os.environ.get("CGAT_STRICT_VERIFY") == "1":
+                current_publication(layout.root, tool, verify=True)
+            return previous, None
+        return None, build_delivery(layout.root, result, record["report"])
+
+    # Keep the serial path lazy: an interruption must not start a later tool
+    # before the previous receipt has been committed on a single-thread run.
+    workers = min(len(eligible), batch.get("threads", 1), 4)
+    phases = {}
+
+    def begin(tool):
         record = batch["tools"][tool]
-        if record["status"] not in {"staged", "published"}:
-            continue
-        phase = telemetry.begin("delivery", "gap." + tool, batch=batch["batch_id"], tool_attempt=record.get("run_id")) if telemetry else None
-        status, execution = "failed", "unknown"
-        try:
-            previous = current_publication(layout.root, tool, verify=False)
-            live = targets(layout, tool)
-            pub_fasta = live["final"] / "assembly.fa"
-            prev_manifest = (
-                ((previous or {}).get("areas") or {})
-                .get("report", {})
-                .get("new", {})
-                .get("files", {})
-                .get("manifest.json")
-            )
-            cur_manifest = (record.get("report") or {}).get("manifest_sha256")
-            live_manifest = live["report"] / "manifest.json"
-            live_delivery_dir = live["delivery"]
-            delivery_files = (
-                ((previous or {}).get("areas") or {})
-                .get("delivery", {})
-                .get("new", {})
-                .get("files")
-            )
-            live_delivery_ok = (
-                isinstance(delivery_files, dict)
-                and bool(delivery_files)
-                and all(
-                    (p := live_delivery_dir / rel).is_file()
-                    and (p.stat().st_size > 0 or expected_sha == _EMPTY_FILE_SHA256)
-                    for rel, expected_sha in delivery_files.items()
-                )
-            ) if delivery_files is not None else True
-            gen_ok = True
-            if previous and result.get("source_evidence") and (record.get("report") or {}).get("directory"):
-                expected_gen = fingerprint(delivery_generation(layout.root, result, record["report"]))
-                gen_ok = (previous.get("delivery_validation") or {}).get("generation_sha256") == expected_gen
-            if (previous and previous.get("run_id") == result["run_id"]
-                    and prev_manifest is not None and prev_manifest == cur_manifest
-                    and gen_ok
-                    and live_manifest.is_file() and digest(live_manifest) == cur_manifest
-                    and live_delivery_ok
-                    and pub_fasta.is_file() and pub_fasta.stat().st_size > 0):
-                record.update(status="published", publication_transaction=previous["transaction"], phase="published")
-                if layout.project_delivery:
-                    releases.append((layout,tool,result,record,previous,None,batch))
-                status, execution = "success", "cache_reused"
-                continue
-            record["phase"] = "app_delivery"
-            delivery = build_delivery(layout.root, result, record["report"])
-            record["phase"] = "publication"
-            receipt = publish_result(layout.root, lock, result, record["report"], delivery, validate_delivery)
-            record.update(status="published", publication_transaction=receipt["transaction"], phase="published")
-            if layout.project_delivery:
-                releases.append((layout,tool,result,record,receipt,Path(delivery),batch))
-            status, execution = "success", "computed"
-        except KeyboardInterrupt:
-            status = "interrupted"
-            raise
-        except Exception as error:
-            record.update(status="failed", error_type=type(error).__name__, error=str(error))
-        finally:
-            if telemetry:
-                deliveries.append((phase, time.monotonic_ns(), status, execution))
-        atomic_json(layout.path(f".runtime/refinement/batches/{batch['batch_id']}.json"), batch)
+        phases[tool] = telemetry.begin("delivery", "gap." + tool, batch=batch["batch_id"],
+                                       tool_attempt=record.get("run_id")) if telemetry else None
+        record["phase"] = "app_delivery"
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext() as pool:
+            pending = {}
+            if pool:
+                for tool in eligible:
+                    begin(tool)
+                    pending[tool] = pool.submit(prepare_delivery, tool)
+            for tool in eligible:
+                if not pool:
+                    begin(tool)
+                result, record = results[tool], batch["tools"][tool]
+                status, execution = "failed", "unknown"
+                try:
+                    receipt, delivery = pending[tool].result() if pool else prepare_delivery(tool)
+                    if receipt is None:
+                        record["phase"] = "publication"
+                        receipt = publish_result(layout.root, lock, result, record["report"], delivery, validate_delivery)
+                        execution = "computed"
+                    else:
+                        execution = "cache_reused"
+                    record.update(status="published", publication_transaction=receipt["transaction"], phase="published")
+                    if layout.project_delivery:
+                        releases.append((layout, tool, result, record, receipt, Path(delivery) if delivery else None, batch))
+                    status = "success"
+                except KeyboardInterrupt:
+                    status = "interrupted"
+                    raise
+                except Exception as error:
+                    record.update(status="failed", error_type=type(error).__name__, error=str(error))
+                finally:
+                    phase = phases.pop(tool)
+                    if telemetry:
+                        deliveries.append((phase, time.monotonic_ns(), status, execution))
+                atomic_json(layout.path(f".runtime/refinement/batches/{batch['batch_id']}.json"), batch)
+    finally:
+        if telemetry:
+            for phase in phases.values():
+                deliveries.append((phase, time.monotonic_ns(), "interrupted", "unknown"))
     for release in releases:
         release_published_stages(*release)
     failed = any(row["status"] != "published" for row in batch["tools"].values())
     success = any(row["status"] == "published" for row in batch["tools"].values())
     batch.update(status="partial_failure" if failed and success else "failed" if failed else "published", exit_code=int(failed))
-    try:
-        batch["overview"] = render_overview(layout.root, batch, results)
-    except Exception as error:
-        batch.update(overview_error={"type": type(error).__name__, "message": str(error)}, exit_code=1)
-        if not failed:
-            batch["status"] = "report_failed"
+    if render_overview_now:
+        try:
+            batch["overview"] = render_overview(layout.root, batch, results)
+        except Exception as error:
+            batch.update(overview_error={"type": type(error).__name__, "message": str(error)}, exit_code=1)
+            if not failed:
+                batch["status"] = "report_failed"
     atomic_json(layout.path(f".runtime/refinement/batches/{batch['batch_id']}.json"), batch)
     batch_result["exit_code"] = batch["exit_code"]
     return batch_result

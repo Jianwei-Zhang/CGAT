@@ -165,9 +165,11 @@ def run(root, lock, request, *, max_parallel_tools=None):
     if isinstance(lock, ParentLock) and task_threads and task_threads.isdecimal() and int(task_threads) >= 1:
         budget = min(budget, int(task_threads))
     try:
+        from lgz_core.final_fallback import seals
+        has_fallback = bool(seals(layout))
         batch_result = execute_batch(root, request["groups"], budget, tools=request["tools"],
-                                     max_parallel_tools=max_parallel_tools, defer_outcomes=True)
-        batch_result = publish_batch(root, lock, batch_result)
+                                     max_parallel_tools=max_parallel_tools, defer_outcomes=True, render_overview_now=False)
+        batch_result = publish_batch(root, lock, batch_result, render_overview_now=not has_fallback)
     except (Exception, KeyboardInterrupt) as error:
         if layout.result_prefix:
             status = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
@@ -180,16 +182,23 @@ def run(root, lock, request, *, max_parallel_tools=None):
     if not batch.get("baseline_inputs"):
         batch["baseline_inputs"] = baseline_seal(root)
     from lgz_core.highcopy_fallback import publish_fallbacks
-    inputs = {tool: (targets(layout, tool)["final"] / "assembly.fa",
-                     batch_result["staged_results"][tool]["provenance"])
-              for tool, row in batch["tools"].items() if row["status"] == "published"}
-    publish_fallbacks(layout, batch, inputs)
+    if has_fallback:
+        inputs = {}
+        for tool, row in batch["tools"].items():
+            if row["status"] != "published":
+                continue
+            proof = current_publication(root, tool, verify=False)
+            provenance = batch_result["staged_results"][tool]["provenance"]
+            if (not proof or proof["transaction"] != row["publication_transaction"]
+                    or proof["areas"]["final"]["new"]["files"]["assembly.fa"] != provenance["artifacts"]["assembly.fa"]):
+                raise ValueError("fallback input differs from published refinement")
+            inputs[tool] = (targets(layout, tool)["final"] / "assembly.fa",
+                            dict(provenance, fasta_stat=proof.get("fasta_stat")))
+        publish_fallbacks(layout, batch, inputs)
     catalog_sha = None
     if layout.result_prefix:
         catalog_sha = publish_catalog(root, lock, request["run_id"], batch["tools"],
                                       fallbacks=batch.get("public_fallbacks", {}))
-    if batch.get("highcopy_fallback") or batch.get("telomere_fallback"):
-        batch.pop("overview", None)  # Re-render before the completion receipt seals the overview.
     if not batch.get("overview"):
         batch["overview"] = render_overview(root, batch, batch_result["staged_results"])
         atomic_write_json(layout.path(f".runtime/refinement/batches/{batch['batch_id']}.json"), batch)

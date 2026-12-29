@@ -16,11 +16,12 @@ import tempfile
 
 from refinement_commit import PublicationError, current_publication, layout_and_lock, read_json
 from run_orchestration import sha256_file
-from runtime_verification import verify_sealed_file
+from runtime_verification import file_stat_stamp, is_valid_stat_stamp, stat_identity, strict_verify, verify_sealed_file
 from workspace_layout import TOOL_DIRECTORIES, WorkspaceLayout
 from workspace_migration import durable_json, ensure_directory, sync_directories
 
 COLUMNS = ('version', 'attempt', 'attempt_status', 'published_status', 'accepted_edits', 'fasta', 'sha256', 'publication')
+FAST_VERIFY_MIN_BYTES = 16 << 20
 OWNERS = '.runtime/refinement/final_catalog'
 
 
@@ -30,23 +31,60 @@ def _regular(path):
     return path
 
 
+def _snapshot(path):
+    try:
+        return stat_identity(path.lstat())
+    except FileNotFoundError:
+        return None
+
+
 def _inspect_entry(layout, name, expected, source):
     target = layout.path('05_final/' + name)
     owner = layout.path(f'{OWNERS}/{name}.json')
-    state = read_json(owner) if owner.exists() or owner.is_symlink() else {}
-    exists = target.exists() or target.is_symlink()
-    shared = exists and source is not None and not target.is_symlink() and target.samefile(source)
-    actual = (expected if shared else sha256_file(_regular(target))) if exists else None
+    before = _snapshot(target), _snapshot(owner), _snapshot(source) if source else None
+    state = read_json(owner) if before[1] is not None else {}
+    exists = before[0] is not None
+    shared = exists and source is not None and _regular(target).samefile(source)
+    actual = expected if shared else None
+    if exists and not shared:
+        _regular(target)
+        stamp = state.get('fasta_stat')
+        # A write-ahead receipt's stamp belongs only to next. Before replace,
+        # the old file may still be present; identify it by its exact digest.
+        if (not strict_verify() and name.endswith('.fa') and is_valid_stat_stamp(stamp)
+                and stamp[0] >= FAST_VERIFY_MIN_BYTES and 'previous' not in state):
+            if not verify_sealed_file(target, state.get('next'), stamp=stamp, min_bytes=FAST_VERIFY_MIN_BYTES,
+                                      check_header=True, allow_symlink=False, hasher=sha256_file):
+                raise PublicationError(f'refusing to replace unowned or modified job result: {target}')
+            actual = state['next']
+        else:
+            actual = sha256_file(target)
     if exists and (not state or actual not in (state.get('previous'), state.get('next'))):
         raise PublicationError(f'refusing to replace unowned or modified job result: {target}')
-    return target, owner, state, exists, actual, shared
+    return target, owner, state, exists, actual, shared, before
 
 
-def _owned_entry(layout, name, expected, *, source=None, contents=None, fallback=None):
-    target, owner, state, exists, actual, shared = _inspect_entry(layout, name, expected, source)
+def _owned_entry(layout, name, expected, *, source=None, contents=None, fallback=None, inspection=None):
+    target, owner, state, exists, actual, shared, before = inspection or _inspect_entry(layout, name, expected, source)
+    # Preserve the preflight-to-commit race guard without a second full hash.
+    if before[1] != _snapshot(owner):
+        raise PublicationError(f'job result owner changed after inspection: {target}')
+    for path, previous, sha in ((target, before[0], actual), (source, before[2], expected)):
+        if path is None:
+            continue
+        now = _snapshot(path)
+        if now != previous:
+            # Installing another version can change link count/ctime on a
+            # deduplicated FASTA. Only allow that after exact re-verification.
+            if not now or not previous or now[:4] != previous[:4] or sha256_file(_regular(path)) != sha:
+                raise PublicationError(f'job result changed after inspection: {path}')
     ensure_directory(owner.parent)
     ensure_directory(target.parent)
     committed = {'next': expected}
+    if source is not None:
+        stamp = file_stat_stamp(_regular(source))
+        if stamp[0] >= FAST_VERIFY_MIN_BYTES:
+            committed['fasta_stat'] = stamp
     if fallback:
         committed['fallback'] = fallback
     if exists and actual == expected and (source is None or shared):
@@ -106,7 +144,8 @@ def publish_catalog(root, lock, attempt, attempts, *, baseline_status='published
             fstat = proof.get('fasta_stat') if isinstance(proof, dict) else None
             if (
                 not verify_sealed_file(
-                    source, files['assembly.fa'], stamp=fstat, check_header=True, allow_symlink=False, hasher=sha256_file
+                    source, files['assembly.fa'], stamp=fstat or (), min_bytes=FAST_VERIFY_MIN_BYTES,
+                    check_header=True, allow_symlink=False, hasher=sha256_file
                 )
                 or sha256_file(provenance) != files['provenance.json']
             ):
@@ -149,12 +188,11 @@ def publish_catalog(root, lock, attempt, attempts, *, baseline_status='published
     digest = hashlib.sha256(data).hexdigest()
     # Do not advance any public name if another entry (including the TSV) is
     # already known to be unowned or modified. Recheck at each replace as well.
+    inspected = {name: _inspect_entry(layout, name, sha, source) for name, sha, source, _ in entries}
+    index = _inspect_entry(layout, 'results.tsv', digest, None)
     for name, sha, source, fallback in entries:
-        _inspect_entry(layout, name, sha, source)
-    _inspect_entry(layout, 'results.tsv', digest, None)
-    for name, sha, source, fallback in entries:
-        _owned_entry(layout, name, sha, source=source, fallback=fallback)
-    _owned_entry(layout, 'results.tsv', digest, contents=data)
+        _owned_entry(layout, name, sha, source=source, fallback=fallback, inspection=inspected[name])
+    _owned_entry(layout, 'results.tsv', digest, contents=data, inspection=index)
     return automatic_sha
 
 
