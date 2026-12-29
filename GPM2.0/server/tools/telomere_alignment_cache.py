@@ -1354,6 +1354,7 @@ def _terminal_pool_covers(spec, fai, bed, reads, platform, mapper_sha, policy):
     distance = terminal.get("distance_bp")
     if (
         type(distance) is not int or distance <= 0
+        or receipt.get("status") not in (None, "completed")
         or receipt.get("platform") != platform
         or receipt.get("mode") != "auto"
         or receipt.get("index_parts") != 1
@@ -1365,9 +1366,16 @@ def _terminal_pool_covers(spec, fai, bed, reads, platform, mapper_sha, policy):
         return False
     try:
         with fai.open("rb") as src:
-            lengths = {name: int(n) for name, n, *_ in (line.split(b"\t") for line in src)}
+            lengths = {
+                name: int(n)
+                for line in src
+                if line.strip()
+                for name, n, *_ in (line.split(b"\t"),)
+            }
         with bed.open("rb") as src:
             for line in src:
+                if not line.strip():
+                    continue
                 chrom, start, end, *_ = line.split(b"\t")
                 lo, hi, n = int(start), int(end), lengths[chrom]
                 if not 0 <= lo < hi <= n or (hi > distance and n - lo > distance):

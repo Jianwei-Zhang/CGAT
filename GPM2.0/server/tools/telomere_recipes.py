@@ -82,31 +82,29 @@ def _write_targets_bed(bed_path: Path, parent, targets) -> None:
             out.write(f"{c}\t{a}\t{b}\n")
 
 
-def _alignment_pool(layout, parent_path, conversion, platform, policy, threads):
-    """Find the same verified terminal IDs for prewarm and both consumers."""
-    spec = find_verified_terminal_safe_pool(
-        conversion, parent_path, platform, policy=policy, allow_step3_reuse=True, threads=threads
-    )
-    if spec is not None:
-        return spec
-    # publish_baseline copies q4_relpath to assembly.fa. A subtraction reused
-    # by TelSeeker can still be bound to the original path: read_sub.verify
-    # checks that path even on an exact digest match. Verify against the real
-    # source, never substitute a path inside a receipt or trust a name alone.
+def _canonical_lgz_baseline(layout, parent_path: Path) -> Path:
+    """Resolve 05_final/00_lgz/assembly.fa back to its byte-identical q4_relpath when present."""
     try:
         if parent_path != layout.path("05_final/00_lgz/assembly.fa"):
-            return None
-        if not (Path(conversion["fasta"]).parent / "subtracted").is_dir():
-            return None
+            return parent_path
         final = json.loads(layout.path("metadata/grt_final_path.json").read_bytes())
         source = layout.path(final["q4_relpath"])
-        if (source.is_symlink() or not source.is_file() or source == parent_path
-                or _resolve_baseline_sha256(source) != _resolve_baseline_sha256(parent_path)):
-            return None
+        if (
+            not source.is_symlink()
+            and source.is_file()
+            and source != parent_path
+            and _resolve_baseline_sha256(source) == _resolve_baseline_sha256(parent_path)
+        ):
+            return source
     except (OSError, ValueError, KeyError, TypeError):
-        return None
+        pass
+    return parent_path
+
+
+def _alignment_pool(layout, parent_path, conversion, platform, policy, threads):
+    """Find the same verified terminal IDs for prewarm and both consumers."""
     return find_verified_terminal_safe_pool(
-        conversion, source, platform, policy=policy, allow_step3_reuse=False, threads=threads
+        conversion, parent_path, platform, policy=policy, allow_step3_reuse=True, threads=threads
     )
 
 
@@ -689,9 +687,10 @@ def execute(
         sub_mode = degap_params.get("read_subtraction", "auto")
         baseline_bp = sum(n for _, n, _ in parent.records.values()) or None
         if sub_mode in ("shadow", "auto") and prepared.get("conversions"):
+            sub_baseline = _canonical_lgz_baseline(layout, Path(parent.path))
             read_subtraction = prepare_read_subtraction_for_conversions(
                 prepared["conversions"],
-                Path(parent.path),
+                sub_baseline,
                 mode=sub_mode,
                 threads=threads,
                 policy=policy,
@@ -706,7 +705,12 @@ def execute(
                 sub = read_subtraction.get(kind)
                 if sub and sub.get("mode") == "auto":
                     sub_fasta = Path(sub["output_fasta"])
-                    if needs_degap_parts(degap_params, sub_fasta):
+                    # ExternalReads binds degap-parts-v1/parts.json to the literal manifest SHA;
+                    # only share degap-parts-v1 on the canonical read-subtraction.json receipt.
+                    if (
+                        Path(sub["receipt_path"]).name == "read-subtraction.json"
+                        and needs_degap_parts(degap_params, sub_fasta)
+                    ):
                         parts_dir = prepare_degap_parts_for_subtraction(sub)
                         if parts_dir is not None:
                             sub["parts"] = str(parts_dir)

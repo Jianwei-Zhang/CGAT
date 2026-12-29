@@ -278,14 +278,16 @@ def _fast_receipt(path, stamp, tag, expected_revision):
 def _live_degap(prefix, lock, tag, saved, managed_sha):
     definition = lock["tools"]["degap"]
     prior = saved["managed"]
+    old_source = (prior.get("tools") or {}).get("degap")
+    if not isinstance(old_source, dict):
+        raise ToolError("incompatible telomere runtime receipt")
     if saved["lock_sha256"] != tag:
         # Old telomere receipts embed the original gap receipt. Prove that no
         # recipe fields changed while the bundled source was updated in place.
-        old_source = prior["tools"]["degap"]
         old_lock = deepcopy(lock)
         old_lock["tools"]["degap"]["revision"] = saved["revision"]
-        old_lock["tools"]["degap"]["source"]["sha256"] = old_source["manifest_sha256"]
-        if (old_source["revision"] != saved["revision"] or fingerprint(old_lock) != saved["lock_sha256"]):
+        old_lock["tools"]["degap"]["source"]["sha256"] = old_source.get("manifest_sha256")
+        if (old_source.get("revision") != saved["revision"] or fingerprint(old_lock) != saved["lock_sha256"]):
             raise ToolError("telomere lock changed; run install.sh --telomere-tools degap")
     elif saved["revision"] != definition["revision"]:
         raise ToolError("incompatible telomere runtime receipt")

@@ -2216,9 +2216,92 @@ class TestTelomereAlignmentCache(Case):
         self.assertEqual(binding["subset_pool"]["read_subtraction_receipt_sha256"], sub["receipt_sha256"])
         self.assertEqual(records, full_records)
         self.assertEqual(warm()[0], dict(reduced, reused=True))
-        # Equal path labels and lengths are not proof of equal assemblies.
+        # Content-addressed binding survives rewriting the original source file as long
+        # as the published assembly still matches the sealed subtraction digest.
         source.write_text(f">chr1\n{seq[::-1]}\n")
+        self.assertEqual(warm()[0], dict(reduced, reused=True))
+        # Equal path labels and lengths are NOT proof of equal assemblies: a subtraction
+        # pool bound to a different same-length sequence must NOT be reused for published.
+        shutil.rmtree(Path(sub["directory"]))
+        prepare_read_subtraction(conv, source, "hifi", mode="auto")
         self.assertEqual(warm()[0], dict(full, reused=True))
+
+    def test_legacy_180_subtracted_cache_adopted_by_prewarm_and_telseeker_parts(self):
+        from refinement_read_subtraction import _set_readonly_tree
+        from refinement_reads import prepare_degap_parts_for_subtraction, shared_cache
+        from refinement_tools import fingerprint
+        from run_orchestration import sha256_file
+        from telomere_recipes import _canonical_lgz_baseline
+        from workspace_migration import durable_json
+
+        seq = _make_dna(928, 430_000)
+        source = self.layout.path("grt/q/q3.fa")
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(f">chr1\n{seq}\n")
+        metadata = self.layout.path("metadata/grt_final_path.json")
+        metadata.parent.mkdir(parents=True, exist_ok=True)
+        metadata.write_text(json.dumps({"q4_relpath": "grt/q/q3.fa"}))
+        published = self.layout.path("05_final/00_lgz/assembly.fa")
+        published.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, published)
+        reads = self.dir / "legacy_pool.fa"
+        reads.write_text(
+            f">left\n{'TTAGGG' * 30}{seq[:3000]}\n>interior\n{seq[210000:215000]}\n"
+            f">right\n{seq[-3000:]}{'CCCTAA' * 30}\n>unmapped\n{'A' * 2000}\n"
+        )
+        conv = prepare_fasta([str(reads)], shared_cache(self.layout))
+        sub = prepare_read_subtraction(conv, source, "hifi", mode="auto")
+
+        # Rewrite the sealed pool into an exact 180 legacy refinev2 layout:
+        # engine_sha256 + baseline_path=q3.fa, no algo_version, and NO status field.
+        orig_dir = Path(sub["directory"])
+        saved = json.loads((orig_dir / "cache-binding.json").read_text())
+        binding = saved["binding"]
+        binding.pop("algo_version")
+        binding.update(engine_sha256="e" * 64, baseline_path=str(source.resolve()))
+        legacy_dir = orig_dir.with_name(fingerprint(binding))
+        orig_dir.rename(legacy_dir)
+        receipt_path = legacy_dir / "read-subtraction.json"
+        receipt = json.loads(receipt_path.read_text().replace(str(orig_dir), str(legacy_dir)))
+        receipt.pop("status", None)
+        durable_json(receipt_path, receipt)
+        saved["receipt_sha256"] = sha256_file(receipt_path)
+        durable_json(legacy_dir / "cache-binding.json", saved)
+        _set_readonly_tree(legacy_dir)
+
+        # 1. Step 3 DEGAP prepares degap-parts-v1 sealed to the legacy read-subtraction.json.
+        step3_sub = prepare_read_subtraction(conv, source, "hifi", mode="auto")
+        self.assertTrue(step3_sub["cache_hit"])
+        self.assertEqual(step3_sub["sub_key"], legacy_dir.name)
+        self.assertEqual(Path(step3_sub["receipt_path"]).name, "read-subtraction.json")
+        if shutil.which("seqkit"):
+            parts_s3 = prepare_degap_parts_for_subtraction(step3_sub)
+            self.assertIsNotNone(parts_s3)
+
+        # 2. Step 4 TelSeeker on copied 05_final/00_lgz/assembly.fa resolves canonical source,
+        # adopts the legacy pool directly, and reuses degap-parts-v1 with zero collision.
+        sub_baseline = _canonical_lgz_baseline(self.layout, published)
+        self.assertEqual(sub_baseline, source)
+        step4_sub = prepare_read_subtraction(conv, sub_baseline, "hifi", mode="auto", allow_step3_reuse=True)
+        self.assertTrue(step4_sub["cache_hit"])
+        self.assertEqual(step4_sub["sub_key"], legacy_dir.name)
+        self.assertEqual(step4_sub["receipt_sha256"], saved["receipt_sha256"])
+        if shutil.which("seqkit"):
+            parts_s4 = prepare_degap_parts_for_subtraction(step4_sub)
+            self.assertEqual(parts_s4, parts_s3)
+
+        # 3. TelomereAlignmentCache prewarm on copied 05_final/00_lgz/assembly.fa adopts
+        # the exact same legacy pool (terminal_safe v2, never falling back to raw-read v1 full).
+        cache = TelomereAlignmentCache(self.dir / "legacy-pool-cache")
+        parent = self.stack.enter_context(Genome(published, self.dir))
+        info = prewarm_alignment_cache(
+            self.layout, parent, {"targets": ["chr1.L", "chr1.R"]},
+            {"hifi": [str(reads)], "ont": []}, 3, work_dir=self.dir, alignment_cache=cache,
+        )["platforms"]["hifi"]
+        self.assertEqual(info["pool"], "terminal_safe")
+        prod_binding = json.loads((cache.cache_root / info["key"] / "producer.json").read_bytes())["binding"]
+        self.assertEqual(prod_binding["minimap2_argv"][-1], "-")
+        self.assertEqual(prod_binding["subset_pool"]["read_subtraction_receipt_sha256"], saved["receipt_sha256"])
 
     def test_terminal_pool_must_cover_bed_and_match_mapper(self):
 
