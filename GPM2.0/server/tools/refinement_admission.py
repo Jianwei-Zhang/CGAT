@@ -970,7 +970,7 @@ def _assess_flank(flank_seq: str, side: str, fill_top_canon: set[str], fill_peri
 
 
 def _has_certified_unique_span(edit: Edit) -> bool:
-    """Respect DEGAP multi-molecule locus-proven spanning consensus bridges."""
+    """Recognize DEGAP span evidence for the repeat screen, not authority to trim flanks."""
     if edit.tool != "degap":
         return False
     ev = edit.evidence or {}
@@ -979,6 +979,21 @@ def _has_certified_unique_span(edit: Edit) -> bool:
     bridge = ev.get("bridge")
     if not isinstance(bridge, dict):
         return False
+    if bridge.get("bridge_method") == "external_contig_bridge":
+        # The adapter verifies the selected source interval against the sealed pool.
+        # DirectBridge carries its two anchors here, not in a read locus_proof.
+        source = bridge.get("source")
+        if bridge.get("confidence_tier") != "assembly_dual_anchor" or not isinstance(source, dict):
+            return False
+        anchors = source.get("anchors")
+        return isinstance(anchors, list) and len(anchors) == 2 and all(
+            isinstance(a, dict)
+            and type(a.get("bp")) is int and a["bp"] >= 2000
+            and type(a.get("mapq")) is int and 30 <= a["mapq"] < 255  # 255 means unavailable
+            and type(a.get("identity")) in (int, float) and 0.95 <= a["identity"] <= 1
+            and a.get("clip_mode") in ("exact", "tolerant_clip")
+            for a in anchors
+        )
     assessment = bridge.get("assessment")
     if not isinstance(assessment, dict):
         return False

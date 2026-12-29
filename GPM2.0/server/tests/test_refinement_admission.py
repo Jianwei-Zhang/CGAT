@@ -17,6 +17,7 @@ from server.tools.refinement_admission import (
     TANDEM_REPEAT_COLLAPSE,
     _assess_macro_satellite,
     _bounded_sample_parts,
+    _has_certified_unique_span,
     _has_unique_end_anchors,
     _macro_period_match,
     assess_tandem_repeat_collapse,
@@ -429,6 +430,73 @@ class RefinementAdmissionTests(unittest.TestCase):
         self.assertEqual(kept_u, [])
         self.assertEqual(len(rej_u), 1)
         self.assertEqual(rej_u[0]["reason"], TANDEM_REPEAT_COLLAPSE)
+
+    def test_external_bridge_requires_two_strong_directbridge_anchors(self):
+        strong = dict(bp=2000, mapq=30, identity=0.95, clip_mode="exact")
+
+        def certified(anchors, tool="degap", **overrides):
+            bridge = dict(bridge_method="external_contig_bridge", confidence_tier="assembly_dual_anchor",
+                          source={"anchors": anchors})
+            bridge.update(overrides)
+            return _has_certified_unique_span(Edit("id", tool, "chr", 1, 2, None, ("g",), "job", {"bridge": bridge}))
+
+        pair = [strong, dict(strong, clip_mode="tolerant_clip")]
+        self.assertTrue(certified(pair))
+        self.assertFalse(certified(pair, tool="quartet"))
+        self.assertFalse(certified(pair, bridge_method="spanning_read_single"))
+        self.assertFalse(certified(pair, confidence_tier="single_molecule"))
+        self.assertFalse(certified(pair, source=None))
+        for anchors in (None, [], [strong], pair + [strong], [strong, None], {"L": strong, "R": strong}):
+            self.assertFalse(certified(anchors))
+        for field, bad in (("bp", 1999), ("mapq", 29), ("mapq", 255), ("identity", 0.9499),
+                           ("identity", float("nan")), ("identity", True), ("mapq", "60"),
+                           ("clip_mode", "repeat_tail"), ("clip_mode", "unknown")):
+            with self.subTest(field=field, bad=bad):
+                weak = {**strong, field: bad}
+                self.assertFalse(certified([weak, strong]))
+                self.assertFalse(certified([strong, weak]))
+                self.assertFalse(certified([strong, {k: v for k, v in strong.items() if k != field}]))
+
+    def test_external_bridge_repeat_screen_and_unverified_controls(self):
+        import random
+
+        rng = random.Random(244)
+        left, right = ("".join(rng.choices("ACGT", k=5000)) for _ in range(2))
+
+        def screen(fill, anchors=None, *, tool="degap", flanks=(left, right)):
+            l, r = flanks
+            baseline = Genome("chr", l + "N" * 100 + r)
+            catalog = _MemoryCatalog({("patch", "fill"): fill})
+            rep = dict(dataset="patch", contig="fill", start=1, end=len(fill), orientation="+")
+            ev = {"method": "sealed_family_junction"}
+            if anchors:
+                ev["bridge"] = dict(bridge_method="external_contig_bridge", confidence_tier="assembly_dual_anchor",
+                                    support_reads=0, source={"anchors": [
+                                        dict(bp=bp, mapq=mq, identity=ident, clip_mode="exact")
+                                        for bp, mq, ident in anchors]})
+            edit = Edit("id", tool, "chr", len(l), len(l) + 100, rep, ("g",), "job", ev)
+            return filter_tandem_repeat_collapses([edit], baseline, catalog)
+
+        # Observed anchor metrics; sequences here are synthetic, not native fills.
+        for n, anchors in ((878, [(50087, 60, 0.97327016), (50236, 60, 0.97991041)]),
+                           (1245, [(27376, 60, 0.99908739), (2386, 60, 0.96551724)])):
+            fill = ("AT" * n)[:n]
+            self.assertEqual(screen(fill)[1][0]["reason"], TANDEM_REPEAT_COLLAPSE)
+            self.assertEqual(len(screen(fill, anchors)[0]), 1)
+
+        monomer = "".join(rng.choices("ACGT", k=232))
+        sat = monomer * 24
+        array = (monomer * 1032)[:239216]
+        mouse = [(5145, 21, 0.96174757), (4184, 27, 0.96140432)]
+        self.assertEqual(screen(array, mouse, flanks=(sat, sat))[1][0]["reason"], TANDEM_REPEAT_COLLAPSE)
+        strong = [(bp, 30, ident) for bp, _, ident in mouse]
+        self.assertEqual(len(screen(array, strong, flanks=(sat, sat))[0]), 1)
+        for n in (12, 752, 2442):
+            rejected = screen(sat[:n], strong, tool="quartet", flanks=(sat, sat))[1]
+            self.assertEqual(rejected[0]["reason"], TANDEM_REPEAT_COLLAPSE)
+        tandem = "ACGTTAGTGC" * 9202
+        rejected = screen(tandem[:92019], flanks=(tandem[:5000], tandem[:5000]))[1]
+        self.assertIn("shared_motif_tandem_flank_slippage", rejected[0]["collapse_metrics"]["triggers"])
 
     def test_macro_satellite_177bp_exact_and_noisy_rejected(self):
         import random
