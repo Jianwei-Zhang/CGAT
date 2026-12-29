@@ -240,7 +240,8 @@ class FindExtensionContigs(object):
 			self.selectExtensionContigsAln = []
 			return "No extension contigs or reads found"
 
-		self.potentialExtensionContigsAln=GapFillerClass.mummer(self.extensionReads.roundInput.inputSeq,self.extensionContigs,self.potentialExtensionContigsAln, strict=self.strict_tools)
+		self.potentialExtensionContigsAln=GapFillerClass.mummer(self.extensionReads.roundInput.inputSeq,self.extensionContigs,self.potentialExtensionContigsAln, strict=self.strict_tools,
+			threads=getattr(self.extensionReads.roundInput.elongation.base, "thread", 1))
 		self.selectContigIdentity=99.0
 		self.selectContigDistance=10
 		self.selectContigAlnLength=1000
@@ -375,32 +376,24 @@ class FindExtensionContigs(object):
 		note1=note1+'selectContigNote\t\tTotalLength: '+str(len(outseq))
 		return outseq,extensionseq,noseq,note1,name1,name2
 
-	def merge(self,list1):
-		list2=sorted(list1,key=lambda x:x[0])
-		j=0
-		while j<len(list2):
-			j1=j+1
-			while j1<len(list2):
-				a,b=list2[j]
-				c,d=list2[j1]
-				x=range(a,b+1,1)
-				y=range(c,d+1,1)
-				t1=sorted(list(set(x)&set(y)))
-				if len(t1)!=0:
-					t2=sorted(list(set(x)|set(y)))
-					list2[j]=[t2[0],t2[-1]]
-					list2.pop(j1)
-					j1-=1
-				j1+=1
-			j+=1
-		list3=[]
-		listLen=0
-		for i in list2:
-			s,e=i
-			if s!=e:
-				list3.append(i)
-				listLen=listLen+(e-s+1)
-		return list3,listLen
+	def merge(self, list1):
+		# Closed intervals: equal endpoints overlap, adjacent bases do not.
+		# A reversed range was empty but retained (including its signed length);
+		# it must not interrupt a run of overlapping forward intervals.
+		merged = []
+		active = None
+		for interval in sorted(list1, key=lambda pair: pair[0]):
+			start, end = interval
+			if start > end:
+				merged.append(interval)
+			elif active is not None and start <= merged[active][1]:
+				lo, hi = merged[active]
+				merged[active] = [lo, max(hi, end)]
+			else:
+				active = len(merged)
+				merged.append(interval)
+		kept = [pair for pair in merged if pair[0] != pair[1]]
+		return kept, sum(end - start + 1 for start, end in kept)
 
 	def mergeContig(self):
 		FuzzyAln=[]
@@ -496,53 +489,57 @@ class FindExtensionContigs(object):
 		file1.close()
 		return FuzzyAln
 
+	def _coords_rows(self):
+		path = self.potentialExtensionContigsAln
+		st = os.stat(path)
+		key = (path, st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino, st.st_ctime_ns)
+		cached = getattr(self, '_coords_cache', None)
+		if cached is None or cached[0] != key:
+			rows = []
+			with open(path) as source:
+				for row in source:
+					fields = row.rstrip().split('\t')
+					rows.append((row, *map(int, fields[:6]), float(fields[6]),
+					             int(fields[7]), int(fields[8]), fields[12]))
+			self._coords_cache = key, rows
+		return self._coords_cache[1]
+
 	def contigAlnFilter(self,selectIdentity):
-		file1=open(self.potentialExtensionContigsAln,'r')
 		self.potentialExtensionContigsAlnDict={}
 		self.selectExtensionContigsAln=[]
 		self.maxextensionLen=0
-		for row in file1:
-			row1=row.rstrip().split('\t')
-			s1,e1,s2,e2=int(row1[0]),int(row1[1]),int(row1[2]),int(row1[3])
+		for row,s1,e1,s2,e2,len1,len2,identity,ref_len,query_len,name in self._coords_rows():
+			if not identity >= selectIdentity:
+				continue
 			if self.extensionReads.roundInput.elongation.base.flag!='left':
 				refDistance=s1-1
 				if e2>=s2:
 					extensionLen=s2-1
-					queryDistance=int(row1[8])-e2
+					queryDistance=query_len-e2
 				else:
-					extensionLen=int(row1[8])-s2
+					extensionLen=query_len-s2
 					queryDistance=e2-1
 			else:
-				refDistance=int(row1[7])-e1
+				refDistance=ref_len-e1
 				if s2<e2:
-					extensionLen=int(row1[8])-e2
+					extensionLen=query_len-e2
 					queryDistance=s2-1
 				else:
 					extensionLen=e2-1
-					queryDistance=int(row1[8])-s2
+					queryDistance=query_len-s2
 
-			if float(row1[6])>=selectIdentity:
-				if row1[12] in self.potentialExtensionContigsAlnDict:
-					listRefForward,listQueryForward,listRefReverse,listQueryReverse,Querylen=self.potentialExtensionContigsAlnDict[row1[12]]
-				else:
-					listRefForward=[]
-					listQueryForward=[]
-					listRefReverse=[]
-					listQueryReverse=[]
-				if e2>=s2:
-					listRefForward.append([s1,e1])
-					listQueryForward.append([s2,e2])
-				else:
-					listRefReverse.append([s1,e1])
-					listQueryReverse.append([e2,s2])
-				self.potentialExtensionContigsAlnDict[row1[12]]=[listRefForward,listQueryForward,listRefReverse,listQueryReverse,int(row1[8])]
-				if extensionLen>self.maxextensionLen:
-					self.maxextensionLen=extensionLen
-				if queryDistance<=self.selectContigDistance and refDistance<=self.selectContigDistance:
-					maxAlnLen=max([int(row1[4]),int(row1[5])])
-					if maxAlnLen>=self.selectContigAlnLength and self.netGrowth(row)>0:
-						self.selectExtensionContigsAln.append([row,extensionLen])
-		file1.close()
+			groups = self.potentialExtensionContigsAlnDict
+			if name not in groups:
+				groups[name] = [[], [], [], [], query_len]
+			entry = groups[name]
+			offset = 0 if e2 >= s2 else 2
+			entry[offset].append([s1, e1])
+			entry[offset + 1].append([min(s2, e2), max(s2, e2)])
+			entry[4] = query_len
+			self.maxextensionLen = max(self.maxextensionLen, extensionLen)
+			if queryDistance <= self.selectContigDistance and refDistance <= self.selectContigDistance:
+				if max(len1, len2) >= self.selectContigAlnLength and self.netGrowth(row) > 0:
+					self.selectExtensionContigsAln.append([row, extensionLen])
 
 	def readCommon(self):
 		self.readCommonResult=self.extensionReads.roundInput.elongation.roundDir+"/readsCommonSequence.fasta"
@@ -583,19 +580,16 @@ class FindExtensionContigs(object):
 			seed_seq_file,
 			extension_reads_file,
 			self.extensionReads.roundInput.elongation.roundDir+'/temp3_prefilter',
-			strict=self.strict_tools
+			strict=self.strict_tools,
+			threads=getattr(getattr(self.extensionReads.roundInput.elongation, 'base', None), 'thread', 1)
 		)
 		
 		# 第二步：从 MUMmer 结果中提取通过预过滤的 reads ID
-		readlisttemp = []
+		# Membership only: the subsequent FASTA pass defines output order.
 		try:
-			ft3 = open(prefilter_mummerout, 'r')
-			for r in ft3:
-				r1 = r.rstrip().split('\t')
-				if len(r1) > 0 and r1[-1] not in readlisttemp:
-					readlisttemp.append(r1[-1])  # 只保留与种子序列有比对的 read ID
-			ft3.close()
-			print(f"Pre-filtering complete: {len(readlisttemp)} reads passed (aligned with seed sequence)")
+			with open(prefilter_mummerout) as ft3:
+				readlist_seen = {row.rstrip().rsplit('\t', 1)[-1] for row in ft3}
+			print(f"Pre-filtering complete: {len(readlist_seen)} reads passed (aligned with seed sequence)")
 			
 			# 清理预过滤临时文件
 			import glob
@@ -611,16 +605,13 @@ class FindExtensionContigs(object):
 			print(f"Error during pre-filtering: {e}")
 			print("Falling back to using all extension reads (no pre-filtering)")
 			# 如果预过滤失败，回退到使用所有 reads
-			readlisttemp = []
 			try:
-				for record in SeqIO.parse(extension_reads_file, 'fasta'):
-					if record.id not in readlisttemp:
-						readlisttemp.append(record.id)
+				readlist_seen = {record.id for record in SeqIO.parse(extension_reads_file, 'fasta')}
 			except Exception as e2:
 				if getattr(self, "strict_tools", False):
 					raise
 				print(f"Error reading extension reads file: {e2}")
-				readlisttemp = []
+				readlist_seen = set()
 		file1=open(self.readCommonResult,'w')
 
 		# Count total extension reads (HiFi + ONT for mixed mode)
@@ -638,7 +629,7 @@ class FindExtensionContigs(object):
 			self.extensionSeqNote='readsCommon'
 			
 			# ========== 方案1：使用 minimap2 all-vs-all 模式 ==========
-			print(f"Using minimap2 all-vs-all mode for overlap detection ({len(readlisttemp)} reads)...")
+			print(f"Using minimap2 all-vs-all mode for overlap detection ({len(readlist_seen)} reads)...")
 			
 			# 创建只包含预过滤后 reads 的临时文件
 			filtered_reads_file = self.extensionReads.roundInput.elongation.roundDir+'/filtered_reads.fa'
@@ -647,7 +638,7 @@ class FindExtensionContigs(object):
 			filtered_count = 0
 			with open(filtered_reads_file, 'w') as f_filtered:
 				for gseq in SeqIO.parse(extension_reads_file, 'fasta'):
-					if gseq.id in readlisttemp:
+					if gseq.id in readlist_seen:
 						f_filtered.write(f">{gseq.id}\n{gseq.seq}\n")
 						filtered_count += 1
 			
@@ -808,7 +799,7 @@ class FindExtensionContigs(object):
 				listCommon=[]
 				j=1
 				for gseq1 in SeqIO.parse(extension_reads_file,'fasta'):
-					if gseq1.id not in readlisttemp:
+					if gseq1.id not in readlist_seen:
 						continue
 					ft1=open(self.extensionReads.roundInput.elongation.roundDir+'/temp1','w')
 					l='>'+gseq1.id+'\n'+gseq1.seq+"\n"
@@ -818,7 +809,7 @@ class FindExtensionContigs(object):
 					listCommon.append(gseq1.id)
 
 					for gseq2 in SeqIO.parse(extension_reads_file,'fasta'):
-						if gseq2.id not in readlisttemp:
+						if gseq2.id not in readlist_seen:
 							continue
 						if gseq1.id != gseq2.id:
 							if gseq2.id in listCommon:
@@ -1599,6 +1590,7 @@ class FindExtensionContigs(object):
 				setattr(self, attr, {})
 		
 		# Clear lists
+		self._coords_cache = None
 		for attr in ['selectExtensionContigsAln', 'extensionContigID', 'contigAlnList', 'FuzzyAln']:
 			if hasattr(self, attr):
 				setattr(self, attr, [])

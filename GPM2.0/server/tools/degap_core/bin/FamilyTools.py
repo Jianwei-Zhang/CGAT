@@ -47,9 +47,11 @@ def drop_file_cache(path, *, min_bytes=_FADVISE_MIN_BYTES):
         pass
 
 
-def _stream_file_nocache(path, *, chunk_bytes=_STREAM_CHUNK_BYTES, evict_bytes=_FADVISE_WINDOW_BYTES):
+def _stream_file_nocache(path, *, start=0, end=None, chunk_bytes=_STREAM_CHUNK_BYTES, evict_bytes=_FADVISE_WINDOW_BYTES):
     """Stream a file to stdout while rolling-evicting clean read cache."""
     if str(path).endswith('.gz'):
+        if start or end is not None:
+            raise ValueError('Cannot slice gzip streams')
         if os.path.getsize(path) == 0:
             raise EOFError('Empty file is not a gzip stream')
         with gzip.open(path, 'rb') as source:
@@ -66,24 +68,43 @@ def _stream_file_nocache(path, *, chunk_bytes=_STREAM_CHUNK_BYTES, evict_bytes=_
     dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
     sequential = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
     try:
-        file_size = os.fstat(fd).st_size
+        st = os.fstat(fd)
+        file_size = st.st_size
+        if (start < 0 or (stat.S_ISREG(st.st_mode) and start > file_size)
+                or (end is not None and not start <= end <= file_size)):
+            raise ValueError('Invalid stream range or truncated shard')
+        if start:
+            os.lseek(fd, start, os.SEEK_SET)
         use_fadvise = fadvise is not None and dontneed is not None and file_size >= _FADVISE_MIN_BYTES
         if use_fadvise and sequential is not None:
             try:
-                fadvise(fd, 0, 0, sequential)
+                fadvise(fd, start, 0 if end is None else end - start, sequential)
             except OSError:
                 pass
-        offset = 0
-        evicted_to = 0
-        while True:
-            data = os.read(fd, chunk_bytes)
-            if not data:
+        # Linux sendfile to a pipe can make short transfers. Use the fd's
+        # current position so a filesystem fallback resumes at the same byte.
+        send = getattr(os, 'sendfile', None) if sys.platform.startswith('linux') and stat.S_ISREG(st.st_mode) else None
+        offset = evicted_to = start
+        while end is None or offset < end:
+            size = chunk_bytes if end is None else min(chunk_bytes, end - offset)
+            if send:
+                try:
+                    count = send(out_fd, fd, None, size)
+                except OSError as exc:
+                    if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV, errno.EPERM):
+                        raise
+                    send = None
+                    continue
+            else:
+                view = memoryview(os.read(fd, size))
+                count = len(view)
+                while view:
+                    view = view[os.write(out_fd, view):]
+            if not count:
+                if end is not None:
+                    raise EOFError('Truncated rough-scan slice')
                 break
-            view = memoryview(data)
-            written = 0
-            while written < len(view):
-                written += os.write(out_fd, view[written:])
-            offset += len(data)
+            offset += count
             if use_fadvise and offset - evicted_to >= evict_bytes:
                 try:
                     fadvise(fd, evicted_to, offset - evicted_to, dontneed)
@@ -108,10 +129,53 @@ def _stream_file_nocache(path, *, chunk_bytes=_STREAM_CHUNK_BYTES, evict_bytes=_
 SCAN_POLICY = 'gzip-stream-v2/manifest-reduction-v2'
 
 
-def _stream_part_command():
+_SLICE_BYTES = 512 << 20
+
+
+def rough_ranges(path, patterns, readers):
+    """Find safe cuts by short forward probes, never copying input records.
+
+    A header matching a literal would pull the preceding line into rg -B1.
+    Skip such cuts, including pathological long records/headers. No ranges
+    means use the original whole-file reader.
+    """
+    if (readers <= 1 or os.environ.get('RIPGREP_CONFIG_PATH') or
+            Path(path).suffix.lower() not in ('.fa', '.fasta', '.fna')):
+        return []
+    st = os.stat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= _SLICE_BYTES:
+        return []
+    words = Path(patterns).read_bytes().splitlines()
+    if not words or not all(words):
+        return []
+    cuts = [0]
+    with open(path, 'rb') as src:
+        if src.read(1) != b'>':
+            return []
+        for pos in range(_SLICE_BYTES, st.st_size, _SLICE_BYTES):
+            if pos <= cuts[-1]:
+                continue
+            src.seek(pos - 1)
+            block = src.read(1 << 20)
+            marker = block.find(b'\n>')
+            if marker == -1:
+                continue
+            stop = block.find(b'\n', marker + 1)
+            if stop == -1:
+                continue
+            header = block[marker + 1:stop]
+            if not any(word in header for word in words):
+                cuts.append(pos + marker)
+    if len(cuts) == 1:
+        return []
+    return list(zip(cuts, cuts[1:] + [st.st_size]))
+
+
+def _stream_part_command(ranged=False):
     py = shlex.quote(sys.executable)
     helper = shlex.quote(str(Path(__file__).resolve()))
-    return f'{py} {helper} stream-part "$PART_FILE"'
+    bounds = ' "$START" "$END"' if ranged else ''
+    return f'{py} {helper} stream-part "$PART_FILE"{bounds}'
 
 
 def run_parallel(stage, script, manifest, threads, *, private=None, script_args=(), validate_inputs=None):
@@ -173,14 +237,14 @@ def _shell(command, strict):
     return os.system(command)
 
 
-def rg_extract_script(destination, top1_destination=None, *, strict=True):
+def rg_extract_script(destination, top1_destination=None, *, strict=True, ranged=False):
     """Stream-filter FASTA records via rg (--no-mmap -j 1) in O(1) RAM.
 
     rg status 1 means no matches, status >=2 is a real failure.
     When top1_destination is provided, the single longest matching record is
     extracted in the same awk pass without seqkit sort or intermediate copies.
     """
-    stream_cmd = _stream_part_command()
+    stream_cmd = _stream_part_command(ranged)
     rg_pipe = (
         f'{stream_cmd} | '
         '(rc=0; rg --no-mmap -j 1 -f "$KMER_FILE" -F -B 1 -N -I - || rc=$?; '
@@ -931,8 +995,9 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "stream-part":
-        raise SystemExit(_stream_file_nocache(sys.argv[2]))
+    if len(sys.argv) in (3, 5) and sys.argv[1] == "stream-part":
+        bounds = dict(start=int(sys.argv[3]), end=int(sys.argv[4])) if len(sys.argv) == 5 else {}
+        raise SystemExit(_stream_file_nocache(sys.argv[2], **bounds))
     if len(sys.argv) == 3 and sys.argv[1] == 'route-wave':
         wave = Path(sys.argv[2])
         with _lock(wave/'writer.pin'):

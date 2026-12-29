@@ -12,7 +12,9 @@ import tempfile
 import subprocess
 import shutil
 import shlex
+from functools import lru_cache
 from FamilyTools import shell_command
+from ResourceLeaseClient import BrokerClient, BrokerUnavailableError, cli_threads, request, round_threads
 import FindExtensionReads
 from FindExtensionReads import FindExtensionReads
 import FindExtensionContigs
@@ -101,7 +103,51 @@ class InputSequence(object):
 						l = '>' + gseq.id + "_" + str(length) + "\n" + str(gseq.seq[:length]) + "\n"
 				filet.write(l)
 
-def mummer(seq1,seq2,name, strict=False):
+@lru_cache(maxsize=32)
+def _nucmer_thread_flag(executable, identity=None):
+	try:
+		help_text = subprocess.run([executable, '--help'], stdout=subprocess.PIPE,
+		                           stderr=subprocess.STDOUT, text=True, errors='replace', timeout=5).stdout
+	except (OSError, subprocess.TimeoutExpired):
+		return None
+	if re.search(r'(?<!\S)--threads(?=[=,\s]|$)', help_text):
+		return '--threads'
+	if re.search(r'(?im)^\s*-t[=,\s].*\bthreads?\b', help_text):
+		return '-t'
+	return None
+
+
+def _run_nucmer(seq1, seq2, prefix, strict, threads):
+	threads = cli_threads(threads)
+	desired = min(16, round_threads(threads)) if threads > 1 else 1
+	if desired > 1:
+		executable = shutil.which('nucmer')
+		if executable:
+			try:
+				st = os.stat(executable)
+				identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+			except OSError:
+				identity = None
+			flag = _nucmer_thread_flag(executable, identity)
+		else:
+			flag = _nucmer_thread_flag('nucmer')
+	else:
+		flag = None
+	def command(cpu):
+		options = [flag, str(cpu)] if flag else []
+		return ['nucmer', *options, '-c', '90', '-l', '40', '-p', prefix, seq1, seq2]
+	client = BrokerClient.from_env() if flag else None
+	if client:
+		# Bound suffix-index and worker memory before starting any extra threads.
+		peak = (512 << 20) + 32 * os.stat(seq1).st_size + 4 * os.stat(seq2).st_size + (desired << 27)
+		code, _ = client.run_supervised(command, req_dict=request('nucmer', prefix, desired, peak))
+		if code and strict:
+			raise subprocess.CalledProcessError(code, 'nucmer')
+		return code
+	return shell_command(shlex.join(command(desired)), strict)
+
+
+def mummer(seq1,seq2,name, strict=False, threads=1):
 	mr=name
 
 	# Check if input files exist
@@ -126,8 +172,7 @@ def mummer(seq1,seq2,name, strict=False):
 		return empty_output
 
 	try:
-		commendline="nucmer -c 90 -l 40 -p "+shlex.quote(mr)+" "+shlex.quote(seq1)+" "+shlex.quote(seq2)
-		result = shell_command(commendline, strict)
+		result = _run_nucmer(seq1, seq2, mr, strict, threads)
 		if result != 0:
 			print(f"Warning: nucmer command failed with exit code {result}")
 
@@ -142,7 +187,7 @@ def mummer(seq1,seq2,name, strict=False):
 			print(f"Warning: show-coords command failed with exit code {result}")
 
 	except Exception as e:
-		if strict:
+		if strict or isinstance(e, BrokerUnavailableError):
 			raise
 		print(f"Error during mummer analysis: {e}")
 		# Create empty output file to avoid downstream errors
@@ -271,7 +316,7 @@ class OutputSequence(object):
 					f.write(f">{gseq.id}\n{tail_seq}\n")
 			
 			# 4. 用截取后的序列进行比对
-			mummerout=mummer(terminal_tail_file, output_tail_file, mummern)
+			mummerout=mummer(terminal_tail_file, output_tail_file, mummern, threads=getattr(self.Elongation.base, "thread", 1))
 			
 			# 5. 保存偏移量信息到文件，供后续使用
 			offset_file = self.Elongation.roundDir + "/linkgap_offset.info"

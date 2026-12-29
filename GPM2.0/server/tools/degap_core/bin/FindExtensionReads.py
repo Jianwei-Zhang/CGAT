@@ -6,14 +6,20 @@ import re
 import getopt
 import subprocess
 from FamilyTools import mapper_command, rg_extract_script, rg_count_script, mapped_mapper_bam as mapped_bam, run_parallel, batched_rough_inputs, DetachedRoughReplay, RoughScanError, drop_file_cache
-from ResourceLeaseClient import BrokerUnavailableError, lone_gap_worker
+from ResourceLeaseClient import BrokerClient, BrokerUnavailableError, lone_gap_worker, round_threads, request
+from FamilyTools import rough_ranges, file_stat_identity
+from itertools import zip_longest
 from ReadStore import ReadStoreIntegrityError
 import pysam
 import time
 from pysam import AlignmentFile
 import Bio
 from Bio import SeqIO
-from collections import defaultdict
+from collections import defaultdict, Counter
+import shlex
+import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory, TemporaryFile
 
 _PROPAGATED_TOOL_ERRORS = (
     OSError,
@@ -55,6 +61,158 @@ def _rough_signature(parts, kmer_file):
 	with open(kmer_file, 'rb') as patterns:
 		words = patterns.read()
 	return words, tuple((str(p), os.path.realpath(p), full_stat_fingerprint(p)) for p in parts)
+
+
+class _MissingNM(Exception):
+	"""A malformed alignment needs the legacy, MQ-dependent NM handling."""
+
+
+def _rg_lines(stage, patterns, files, threads, directory):
+	"""Stream a bounded argv at a time. The broker requires seekable stdout."""
+	counting = stage == 'rg-count'
+	single_file = (not counting) and bool(os.environ.get('RIPGREP_CONFIG_PATH'))
+	def batches():
+		batch, size = [], 0
+		for path in files:
+			path = os.path.abspath(path)
+			cost = len(os.fsencode(path)) + 9
+			if batch and (single_file or size + cost > 64 << 10):
+				yield batch
+				batch, size = [], 0
+			batch.append(path)
+			size += cost
+		if batch:
+			yield batch
+
+	client = BrokerClient.from_env()
+	for batch in batches():
+		# Only count reduction is commutative. -j1 preserves explicit file order.
+		workers = min(round_threads(threads), len(batch)) if counting else 1
+		def argv(cpu):
+			return ['rg', '--no-mmap', '--no-heading', '-j', str(cpu), '-F', '-N', '-I', '-f', str(patterns),
+			        *(['-o'] if counting else ['-B', '1']), '--', *batch]
+		if client:
+			with TemporaryFile(mode='w+', dir=directory) as stream:
+				code, _ = client.run_supervised(argv, stdout=stream,
+					req_dict=request(stage, patterns, workers, (64 + 128 * workers) << 20))
+				if code in (0, 1):
+					stream.seek(0)
+					yield from stream
+		else:
+			with subprocess.Popen(argv(workers), stdout=subprocess.PIPE, text=True) as proc:
+				yield from proc.stdout
+			code = proc.returncode
+		if code not in (0, 1):
+			raise subprocess.CalledProcessError(code, stage)
+
+
+def _reduce_slices(reductions, scratch):
+	# Multiline -B1 can emit lines without a header. Re-run the original
+	# longest-record reduction across the ordered *matches*, not local winners.
+	# Use one lease for all shards; no per-slice or per-shard broker round trips.
+	script = Path(scratch) / 'reduce.sh'
+	with script.open('w') as commands:
+		commands.write('set -e\n')
+		for slices, prefix in reductions:
+			rough = prefix + '.rough.fa'
+			with open(rough, 'wb') as out:
+				for path in slices:
+					with open(path, 'rb') as src:
+						shutil.copyfileobj(src, out)
+					os.remove(path)
+			commands.write(f'TEMP_OUT={shlex.quote(rough)}\nTOP1_OUT={shlex.quote(prefix)}.top1.fa\n')
+			commands.write(TOP_READ_COMMAND)
+			commands.write('if [[ ! -s "$TOP1_OUT" ]]; then rm -f "$TOP1_OUT"; fi\n')
+	cmd = ['bash', str(script)]
+	client = BrokerClient.from_env()
+	if client:
+		code, _ = client.run_supervised(cmd, req_dict=request('rg-rough-reduce', script, 1))
+		if code:
+			raise subprocess.CalledProcessError(code, cmd)
+	else:
+		subprocess.run(cmd, check=True)
+
+
+def _scan_plain(groups, patterns, directory, threads, scratch):
+	"""One manifest/lease across platforms. Only the match streams are staged."""
+	name = next(iter(groups)) if len(groups) == 1 else 'mixed'
+	script = Path(directory) / f'{name}_stage1.sh'
+	manifest = Path(directory) / f'{name}_parts.txt'
+	readers = round_threads(threads)
+	reductions = []
+	queues = []
+	identities = {}
+	for platform, parts in groups.items():
+		jobs = []
+		queues.append(jobs)
+		for part in parts:
+			if len(parts) < readers:
+				identity = file_stat_identity(part)
+				ranges = rough_ranges(part, patterns, readers)
+			else:
+				ranges = []
+			if not ranges:
+				jobs.append(f'{platform}:::|{part}')
+				continue
+			identities[part] = identity
+			slices = []
+			for start, end in ranges:
+				index = f'{platform}-{len(jobs)}'
+				slices.append(os.path.join(scratch, index))
+				jobs.append(f'{platform}:{index}:{start}:{end}|{part}')
+			prefix = os.path.join(directory, f'temp_{platform}_stage1', os.path.basename(part))
+			reductions.append((slices, prefix))
+	# Interleave launches only; both reductions use the original manifest order.
+	manifest.write_text(''.join(job + '\n' for row in zip_longest(*queues) for job in row if job))
+	# Keep paths as data, including spaces and delimiters after the first '|'.
+	script.write_text(
+		'set -e\nIFS=: read -r PLATFORM SLICE START END <<< "${1%%|*}"\n'
+		'PART_FILE="${1#*|}"\n'
+		f'KMER_FILE={shlex.quote(str(patterns))}\n'
+		'if [[ -n "$SLICE" ]]; then\n'
+		f'RG_OUT={shlex.quote(scratch)}/"$SLICE"\n'
+		+ rg_extract_script('$RG_OUT', ranged=True) +
+		'else\n'
+		f'PREFIX={shlex.quote(str(directory))}/temp_${{PLATFORM}}_stage1/"${{PART_FILE##*/}}"\n'
+		+ rg_extract_script('$PREFIX.rough.fa', '$PREFIX.top1.fa') + 'fi\n')
+	try:
+		run_parallel('rg-rough', script, manifest, threads)
+		if reductions:
+			if any(file_stat_identity(p) != stamp for p, stamp in identities.items()):
+				raise RoughScanError('Sliced rough scan input changed during selection')
+			_reduce_slices(reductions, scratch)
+	finally:
+		script.unlink(missing_ok=True)
+		manifest.unlink(missing_ok=True)
+
+
+def _scan_bound(platform, parts, patterns, directory, threads, private, plan):
+	"""Verified spools and detached replay always consume the original manifest."""
+	script = Path(directory) / f'{platform}_stage1.sh'
+	manifest = Path(directory) / f'{platform}_parts.txt'
+	stage1 = Path(directory) / f'temp_{platform}_stage1'
+	manifest.write_text(''.join(f'{part}\n' for part in parts))
+	script.write_text(
+		'set -e\nPART_FILE="${@: -1}"\nBASENAME="${PART_FILE##*/}"\n'
+		f'KMER_FILE={shlex.quote(str(patterns))}\nOUTPUT_DIR={shlex.quote(str(stage1))}\n'
+		'if [ "$#" -eq 2 ]; then PART_FILE="$1/$BASENAME.raw"; '
+		'elif [ "$#" -eq 3 ] && [ "$1" = "--replay-output" ]; then OUTPUT_DIR="$2"; fi\n'
+		+ rg_extract_script('$OUTPUT_DIR/$BASENAME.rough.fa', '$OUTPUT_DIR/$BASENAME.top1.fa'))
+	try:
+		if isinstance(plan, DetachedRoughReplay):
+			staged = os.path.join(private, 'outputs')
+			os.mkdir(staged)
+			try:
+				run_parallel('rg-rough', script, manifest, threads,
+				             script_args=('--replay-output', staged), validate_inputs=plan.validate)
+			finally:
+				plan.validate(manifest)
+			os.replace(staged, stage1)
+		else:
+			run_parallel('rg-rough', script, manifest, threads, private=private)
+	finally:
+		script.unlink(missing_ok=True)
+		manifest.unlink(missing_ok=True)
 
 
 def _single_fasta_seq_len(fasta_path):
@@ -702,6 +860,65 @@ class FindExtensionReads(object):
 					except:
 						pass
 	
+	def _extension_probe(self, input_aln, file_prefix, min_mq, min_al):
+		# The first probe is the loosest MQ/AL combination. All later probes
+		# use the same NM ceiling, used reads and *initial* EL (not combo EL).
+		# Non-file adapters must keep using the original filter pair, including
+		# its I/O and read-store failure propagation.
+		if not os.path.isfile(input_aln):
+			return lambda mq, al, edge: self._test_params_quick(input_aln, file_prefix, mq, al, edge)
+		rows = []
+		used = set(self.usedReads)
+		initial_el = self.readsExtensionLength
+		data_type = 'ont' if file_prefix == 'ont' else 'hifi'
+		reads = check = None
+		try:
+			with AlignmentFile(input_aln, 'rb', check_sq=False) as bam:
+				for r, length in self._sam_candidates(bam, min_mq, min_al, self.selectNMAlignmentLengthratio, probe=True):
+					if reads is None:
+						reads = self._extension_reads_dict(file_prefix)
+						seed = self._resolve_seed_sequence(data_type)
+						store_rows = getattr(reads, '_rows', None)
+						check = getattr(reads, '_check', None)
+						if callable(check):
+							check()
+					distances = self._extension_distances(r, reads, store_rows, data_type, seed)
+					if distances is None:
+						continue
+					qd, rd, el, query = distances
+					if el >= initial_el and r.query_name not in used:
+						rows.append((r.query_name, r.mapping_quality, length, max(qd, rd), query is None))
+		except _MissingNM:
+			# Legacy samFilter can inherit NM from the previous MQ-eligible
+			# record; it is unsafe to freeze that value for all thresholds.
+			return lambda mq, al, edge: self._test_params_quick(input_aln, file_prefix, mq, al, edge)
+		except Exception as exc:
+			if getattr(self, 'strict_tools', False) or isinstance(exc, _PROPAGATED_TOOL_ERRORS):
+				raise
+			print(f'[_extension_probe] Error: {exc}')
+			return lambda mq, al, edge: 0
+
+		verified = set()
+		def probe(mq, al, edge):
+			seen = set()
+			for name, quality, length, distance, fast in rows:
+				if quality >= mq and length >= al and distance <= edge and name not in seen:
+					# A passing fast-path read would have been fetched for FASTA
+					# output. Validate it once; never retain the actual sequence.
+					if fast and name not in verified:
+						try:
+							reads[name]
+						except KeyError:
+							if getattr(self, 'strict_tools', False):
+								raise
+							return 0
+						verified.add(name)
+					seen.add(name)
+			if callable(check):
+				check()
+			return len(seen)
+		return probe
+
 	def _binary_search_extension_reads(self, input_aln, output_select_aln, output_ext_aln, 
 									   output_ext_fa, file_prefix, max_edge):
 		"""
@@ -719,6 +936,9 @@ class FindExtensionReads(object):
 		# 生成 Edge 值列表和内部组合列表
 		edge_values = self._generate_edge_values(max_edge)
 		inner_combos = self._generate_inner_combinations()
+		if not edge_values:
+			print(f"[BinarySearch] No valid Edge values for max_edge={max_edge}, giving up")
+			return (False, 0, 10, 500, max_edge, [])
 		
 		print(f"[BinarySearch] Edge values: {len(edge_values)} ({edge_values[0]} to {edge_values[-1]})")
 		print(f"[BinarySearch] Inner combinations per Edge: {len(inner_combos)}")
@@ -735,8 +955,8 @@ class FindExtensionReads(object):
 		
 		# 先测试最严格的 Edge
 		first_edge = edge_values[0]
-		first_result = self._test_params_quick(input_aln, file_prefix, 
-											   loosest_mq, loosest_al, first_edge)
+		probe = self._extension_probe(input_aln, file_prefix, loosest_mq, loosest_al)
+		first_result = probe(loosest_mq, loosest_al, first_edge)
 		print(f"[BinarySearch] Edge={first_edge} (strictest), loosest params -> {first_result} reads")
 		
 		if first_result > 0:
@@ -746,8 +966,7 @@ class FindExtensionReads(object):
 		else:
 			# 测试最宽松的 Edge
 			last_edge = edge_values[-1]
-			last_result = self._test_params_quick(input_aln, file_prefix,
-												  loosest_mq, loosest_al, last_edge)
+			last_result = probe(loosest_mq, loosest_al, last_edge)
 			print(f"[BinarySearch] Edge={last_edge} (loosest), loosest params -> {last_result} reads")
 			
 			if last_result == 0:
@@ -763,8 +982,7 @@ class FindExtensionReads(object):
 				mid = (left + right) // 2
 				mid_edge = edge_values[mid]
 				
-				result = self._test_params_quick(input_aln, file_prefix,
-												 loosest_mq, loosest_al, mid_edge)
+				result = probe(loosest_mq, loosest_al, mid_edge)
 				search_count += 1
 				print(f"[BinarySearch] Edge binary search #{search_count}: Edge={mid_edge} -> {result} reads")
 				
@@ -783,8 +1001,7 @@ class FindExtensionReads(object):
 		
 		# 先测试最严格的组合
 		strictest_mq, strictest_el, strictest_al = inner_combos[0]
-		first_inner_result = self._test_params_quick(input_aln, file_prefix,
-													 strictest_mq, strictest_al, target_edge)
+		first_inner_result = probe(strictest_mq, strictest_al, target_edge)
 		print(f"[BinarySearch] Combo[0] (MQ={strictest_mq}, EL={strictest_el}, AL={strictest_al}) -> {first_inner_result} reads")
 		
 		if first_inner_result > 0:
@@ -800,8 +1017,7 @@ class FindExtensionReads(object):
 				mid = (left + right) // 2
 				mid_mq, mid_el, mid_al = inner_combos[mid]
 				
-				result = self._test_params_quick(input_aln, file_prefix,
-												 mid_mq, mid_al, target_edge)
+				result = probe(mid_mq, mid_al, target_edge)
 				search_count += 1
 				print(f"[BinarySearch] Inner binary search #{search_count}: Combo[{mid}] (MQ={mid_mq}, EL={mid_el}, AL={mid_al}) -> {result} reads")
 				
@@ -819,6 +1035,7 @@ class FindExtensionReads(object):
 		print(f"\n[BinarySearch] Final execution with: MQ={final_mq}, EL={final_el}, AL={final_al}, Edge={target_edge}")
 		
 		# 更新实例变量
+		del probe
 		self.selectMappingQuality = final_mq
 		self.selectAlignmentLength = final_al
 		self.readsExtensionLength = final_el
@@ -899,15 +1116,7 @@ class FindExtensionReads(object):
 			print(f"Info: No extension reads found at minimum threshold. This is normal and will try alternative approaches.")
 		self.note=''
 
-	# Modified extensionFinder method in FindExtensionReads.py
-	def extensionFinder(self, inputAln, outputAln, outputSeq, file_prefix="", extension_edge=None):
-		import pysam
-		from pysam import AlignmentFile
-		outputSeqFile=open(outputSeq,'w')
-		inputAlnFile=AlignmentFile(inputAln,'rb')
-		outputAlnFile=AlignmentFile(outputAln,'wb',template=inputAlnFile)
-		readslist=[]
-
+	def _extension_reads_dict(self, file_prefix):
 		# 动态选择正确的readsDict
 		if file_prefix == 'ont' and hasattr(self.roundInput.elongation.base, 'ont_readsDict') and self.roundInput.elongation.base.ont_readsDict is not None:
 			# ONT处理：使用ONT专用索引
@@ -962,6 +1171,39 @@ class FindExtensionReads(object):
 		
 		print(f"[extensionFinder] {file_prefix} readsDict ready: type={type(readsDict).__name__}, entries={len(readsDict)}")
 
+		return readsDict
+
+	def _extension_distances(self, r, reads, store_rows, data_type, seed):
+		"""Identical fast-path geometry and checked fallback for probes and output."""
+		name = r.query_name
+		try:
+			if isinstance(store_rows, dict):
+				length = store_rows[name][3]
+				ct = r.cigartuples
+				if length > 0 and ct and ct[0][0] != 5 and ct[-1][0] != 5 and r.query_length == length:
+					qs, qe = r.query_alignment_start, r.query_alignment_end
+					rs, re_pos = r.reference_start, r.reference_end
+					if qs >= 0 and 0 <= qe <= length and rs >= 0 and re_pos is not None and re_pos >= 0:
+						if self.roundInput.elongation.base.flag == 'left':
+							return qs, len(seed.seq) - re_pos, length - qe, None
+						return length - qe, rs, qs, None
+			query = reads[name]
+		except KeyError:
+			if getattr(self, 'strict_tools', False):
+				raise
+			return None
+		qd, rd, el, _ = self.calculateBoundDistance(name, query, r, data_type, seed_sequence=seed)
+		return qd, rd, el, query
+
+	def extensionFinder(self, inputAln, outputAln, outputSeq, file_prefix="", extension_edge=None):
+		import pysam
+		from pysam import AlignmentFile
+		outputSeqFile=open(outputSeq,'w')
+		inputAlnFile=AlignmentFile(inputAln,'rb')
+		outputAlnFile=AlignmentFile(outputAln,'wb',template=inputAlnFile)
+		readslist=[]
+
+		readsDict = self._extension_reads_dict(file_prefix)
 		# Use provided extension_edge or default value
 		if extension_edge is not None:
 			edge_value = extension_edge
@@ -988,8 +1230,6 @@ class FindExtensionReads(object):
 
 		data_type = 'ont' if file_prefix == 'ont' else 'hifi'
 		seed_sequence = self._resolve_seed_sequence(data_type)
-		seed_len = len(seed_sequence.seq)
-		flag = self.roundInput.elongation.base.flag
 		used_reads_set = set(self.usedReads)
 		reads_seen = set()
 		store_rows = getattr(readsDict, "_rows", None)
@@ -1000,75 +1240,14 @@ class FindExtensionReads(object):
 		# ===== Core modification: restore 1.0's direct memory access method =====
 		for r in inputAlnFile:
 			total_reads += 1
-			queryID = r.query_name
-
-			# 直接使用原始 queryID，不做任何前缀处理
-			# 理由：
-			# 1. K-mer过滤不会添加前缀（经代码审查确认）
-			# 2. reads文件中的ID = 索引中的key = BAM中的query_name
-			# 3. 不需要任何ID转换
-			original_queryID = queryID
-
-			query = None
-			used_fast = False
-			if isinstance(store_rows, dict):
-				row = store_rows.get(original_queryID)
-				if row is None:
-					if getattr(self, "strict_tools", False):
-						raise KeyError(original_queryID)
-					filter_stats['keyError'] += 1
-					if total_reads <= 10:  # Only print first 10 errors
-						print(f"[extensionFinder] Warning: Cannot find ID {original_queryID} in {file_prefix} readsDict")
-					continue
-				expected_qlen = row[3]
-				ct = r.cigartuples
-				if (
-					expected_qlen > 0
-					and ct
-					and ct[0][0] != 5
-					and ct[-1][0] != 5
-					and r.query_length == expected_qlen
-				):
-					qs = r.query_alignment_start
-					qe = r.query_alignment_end
-					rs = r.reference_start
-					re_pos = r.reference_end
-					if qs < 0:
-						print('wrong query start', qs)
-					if qe > expected_qlen:
-						print('wrong query end', qe, expected_qlen)
-					if flag == 'left':
-						queryDistance = qs
-						refDistance = seed_len - re_pos
-						extensionLength = expected_qlen - qe
-					else:
-						queryDistance = expected_qlen - qe
-						refDistance = rs
-						extensionLength = qs
-					if qs < 0 or expected_qlen < qe or qe < 0 or rs < 0 or re_pos < 0:
-						query = readsDict[original_queryID]
-						queryDistance, refDistance, extensionLength, _ = self.calculateBoundDistance(
-							original_queryID, query, r, data_type, seed_sequence=seed_sequence
-						)
-					else:
-						used_fast = True
-
-			if not used_fast:
-				# 使用动态选择的readsDict进行查找
-				try:
-					query = readsDict[original_queryID]
-				except KeyError:
-					if getattr(self, "strict_tools", False):
-						raise
-					filter_stats['keyError'] += 1
-					if total_reads <= 10:  # Only print first 10 errors
-						print(f"[extensionFinder] Warning: Cannot find ID {original_queryID} in {file_prefix} readsDict")
-					continue
-
-				# Calculate boundary distance (maintain 1.0 logic)
-				queryDistance, refDistance, extensionLength, _ = self.calculateBoundDistance(
-					original_queryID, query, r, data_type, seed_sequence=seed_sequence
-				)
+			original_queryID = r.query_name
+			distances = self._extension_distances(r, readsDict, store_rows, data_type, seed_sequence)
+			if distances is None:
+				filter_stats['keyError'] += 1
+				if total_reads <= 10:
+					print(f"[extensionFinder] Warning: Cannot find ID {original_queryID} in {file_prefix} readsDict")
+				continue
+			queryDistance, refDistance, extensionLength, query = distances
 
 			# Debug: print first 5 reads' details
 			if total_reads <= 5:
@@ -1283,6 +1462,33 @@ class FindExtensionReads(object):
 					except Exception as e2:
 						print(f"✗ 清理失败 {os.path.basename(temp_dir)}: {e2}")
 
+	@staticmethod
+	def _sam_candidates(samFile, sMQ, sAlignmentLength, sNMAlignmentLengthr, *, probe=False):
+		for r in samFile:
+			if r.is_unmapped==False and r.mapping_quality>=sMQ:
+				get_tag = getattr(r, "get_tag", None)
+				if callable(get_tag):
+					try:
+						NM = get_tag("NM")
+					except KeyError:
+						if probe:
+							raise _MissingNM
+				else:
+					found_nm = False
+					for i in r.tags:
+						if i[0]=='NM':
+							NM=i[1]
+							found_nm = True
+					if not found_nm and probe:
+						raise _MissingNM
+				AlignmentLength = (
+					r.query_alignment_length
+					if getattr(r, "query_length", 0) > 0 and hasattr(r, "query_alignment_length")
+					else len(r.query_alignment_sequence)
+				)
+				if AlignmentLength > 0 and AlignmentLength>=sAlignmentLength and float(NM)/AlignmentLength<=sNMAlignmentLengthr:
+					yield r, AlignmentLength
+
 	def samFilter(self,inputAln,outputAln, file_prefix="", mapping_quality=None, alignment_length=None, nm_ratio=None):
 		samFile=AlignmentFile(inputAln,"rb",check_sq=False)
 		outputBamFile=AlignmentFile(outputAln,"wb", template=samFile)
@@ -1295,29 +1501,12 @@ class FindExtensionReads(object):
 		sAlignmentLength = alignment_length if alignment_length is not None else self.selectAlignmentLength
 		sNMAlignmentLengthr = nm_ratio if nm_ratio is not None else self.selectNMAlignmentLengthratio
 
-		for r in samFile:
-			if r.is_unmapped==False and r.mapping_quality>=sMQ:
-				get_tag = getattr(r, "get_tag", None)
-				if callable(get_tag):
-					try:
-						NM = get_tag("NM")
-					except KeyError:
-						pass
-				else:
-					for i in r.tags:
-						if i[0]=='NM':
-							NM=i[1]
-				AlignmentLength = (
-					r.query_alignment_length
-					if getattr(r, "query_length", 0) > 0 and hasattr(r, "query_alignment_length")
-					else len(r.query_alignment_sequence)
-				)
-				if  AlignmentLength>=sAlignmentLength and float(NM)/AlignmentLength<=sNMAlignmentLengthr:
-					outputBamFile.write(r)
-					qname = r.query_name
-					if qname not in reads_seen:
-						reads_seen.add(qname)
-						readslist.append(qname)
+		for r, _ in self._sam_candidates(samFile, sMQ, sAlignmentLength, sNMAlignmentLengthr):
+			outputBamFile.write(r)
+			qname = r.query_name
+			if qname not in reads_seen:
+				reads_seen.add(qname)
+				readslist.append(qname)
 		samFile.close()
 		outputBamFile.close()
 		print(f"{file_prefix} samFilter completed: found {len(readslist)} reads")
@@ -1733,7 +1922,6 @@ class FindExtensionReads(object):
 		output_dir = self.roundInput.elongation.roundDir
 		temp_count_dir = os.path.join(output_dir, "temp_rg_counts")
 		if os.path.exists(temp_count_dir):
-			import shutil
 			shutil.rmtree(temp_count_dir)
 		os.makedirs(temp_count_dir)
 
@@ -1750,20 +1938,54 @@ class FindExtensionReads(object):
 			kmer_with_rc.add(reverse_complement(kmer))
 
 		query_file = os.path.join(temp_count_dir, "query_kmers.txt")
-		with open(query_file, 'w') as f:
-			for seq in sorted(kmer_with_rc):
-				f.write(f"{seq}\n")
+		try:
+			with open(query_file, 'w') as f:
+				for seq in sorted(kmer_with_rc):
+					f.write(f"{seq}\n")
 
-		print(f"  生成了 {len(kmer_with_rc)} 个唯一序列（包含原始和反向互补）")
+			print(f"  生成了 {len(kmer_with_rc)} 个唯一序列（包含原始和反向互补）")
 
+			if (not os.environ.get('RIPGREP_CONFIG_PATH')
+			        and all(not str(p).endswith('.gz') and os.path.isfile(p) for p in parts_list)
+			        and sum(os.path.getsize(p) for p in parts_list) <= 256 << 20):
+				lines = _rg_lines('rg-count', query_file, parts_list,
+				                  self.roundInput.elongation.base.thread, output_dir)
+				seq_counts = Counter(line.rstrip('\n') for line in lines)
+			else:
+				seq_counts = self._stream_kmer_counts(parts_list, temp_count_dir, query_file)
+		finally:
+			# 7. 清理临时目录
+			shutil.rmtree(temp_count_dir, ignore_errors=True)
+
+		# 6. 为每个原始 kmer 合并频数（kmer + rc）
+		kmer_total_counts = {}
+		for kmer in kmer_list:
+			rc = reverse_complement(kmer)
+			total = seq_counts.get(kmer, 0) + seq_counts.get(rc, 0)
+			if total > 0:  # 只保留频数 > 0 的
+				kmer_total_counts[kmer] = total
+
+		print(f"  合并 kmer+rc 频数：{len(kmer_total_counts)} 个 kmer 有匹配（总提交 {len(kmer_list)} 个）")
+
+		elapsed = time.time() - start_time
+		print(f"[K-mer Count] 统计完成，耗时{elapsed:.2f}秒")
+
+		# Memory cleanup
+		del seq_counts, kmer_with_rc
+		import gc
+		gc.collect()
+
+		return kmer_total_counts
+
+	def _stream_kmer_counts(self, parts_list, temp_count_dir, query_file):
 		# 2. 创建 parallel 脚本（参照 test_rg_01.sh）
 		script_path = os.path.join(temp_count_dir, "count_part.sh")
 		with open(script_path, 'w') as f:
 			f.write("#!/bin/bash\n")
 			f.write("set -e\n")
 			f.write("PART_FILE=\"$1\"\n")
-			f.write(f"QUERY_FILE=\"{query_file}\"\n")
-			f.write(f"OUTPUT_DIR=\"{temp_count_dir}\"\n")
+			f.write(f"QUERY_FILE={shlex.quote(query_file)}\n")
+			f.write(f"OUTPUT_DIR={shlex.quote(temp_count_dir)}\n")
 			f.write("BASENAME=$(basename \"$PART_FILE\")\n")
 			f.write("COUNT_FILE=\"$OUTPUT_DIR/${BASENAME}.counts\"\n")
 			f.write("\n")
@@ -1804,145 +2026,62 @@ class FindExtensionReads(object):
 			except (OSError, ValueError) as e:
 				raise RoughScanError(f"Invalid count file: {cfile}") from e
 
-		# 6. 为每个原始 kmer 合并频数（kmer + rc）
-		kmer_total_counts = {}
-		for kmer in kmer_list:
-			rc = reverse_complement(kmer)
-			total = seq_counts.get(kmer, 0) + seq_counts.get(rc, 0)
-			if total > 0:  # 只保留频数 > 0 的
-				kmer_total_counts[kmer] = total
+		return seq_counts
 
-		print(f"  合并 kmer+rc 频数：{len(kmer_total_counts)} 个 kmer 有匹配（总提交 {len(kmer_list)} 个）")
-
-		# 7. 清理临时目录
-		try:
-			import shutil
-			shutil.rmtree(temp_count_dir)
-		except:
-			pass
-
-		elapsed = time.time() - start_time
-		print(f"[K-mer Count] 统计完成，耗时{elapsed:.2f}秒")
-
-		# Memory cleanup
-		del seq_counts, kmer_with_rc
-		import gc
-		gc.collect()
-
-		return kmer_total_counts
-
-	def _run_kmer_filter_for_platform(self, kmerseq, flag, parts, platform, output_dir, kmer_file, kmer_list_expanded, thread_num):
-		"""
-		对单个平台（HiFi 或 ONT）执行独立的 K-mer 过滤流程
-		
-		Parameters:
-			kmerseq: 种子序列
-			flag: left 或 right
-			parts: 该平台的分片文件列表
-			platform: 'hifi' 或 'ont'
-			output_dir: 输出目录
-			kmer_file: 初始 K-mer 文件路径
-			kmer_list_expanded: 扩展后的 K-mer 列表
-			thread_num: 并行线程数
-			
-		Returns:
-			(output_file, read_count, top1_count, low_freq_count, high_freq_count) 或 (None, 0, 0, 0, 0) 失败时
-		"""
-		import os
-		import subprocess
-		import glob
-		import time
-		
-		if not parts:
-			print(f"[{platform.upper()}] 无分片文件，跳过")
-			return None, 0, 0, 0, 0
-		# Only an empty *rough* scan is independent of the expanded/fine
-		# patterns. Never memoize tool failures, a sparse candidate set or a
-		# previous mapper miss. Direct fallback still runs on the current seed.
+	def _rough_scans(self, groups, flag, output_dir, kmer_file, thread_num):
 		from FamilyTools import strict_hashing
 		misses = getattr(self.roundInput.elongation.base, '_rough_misses', None)
 		cacheable = (self.strict_tools and misses is not None and not strict_hashing()
 		             and not os.environ.get('RIPGREP_CONFIG_PATH'))
-		if cacheable:
-			signature = _rough_signature(parts, kmer_file)
-			if misses.get((platform, flag)) == signature:
-				print(f"[{platform.upper()}] Reusing identical empty rough scan")
-				return None, 0, 0, 0, 0
-		
-		print(f"\n{'='*60}")
-		print(f"[{platform.upper()}] 开始独立 K-mer 过滤（{len(parts)} 个分片）")
-		print(f"{'='*60}")
-		
-		# 创建平台专用的临时目录
-		stage1_dir = os.path.join(output_dir, f"temp_{platform}_stage1")
-		stage2_dir = os.path.join(output_dir, f"temp_{platform}_stage2")
-		
-		import shutil
-		for d in [stage1_dir, stage2_dir]:
-			if os.path.exists(d):
-				shutil.rmtree(d)
-			os.makedirs(d)
-		
-		# Step 1: 第一阶段粗筛提取
-		print(f"[{platform.upper()}] Step 1: 粗筛提取...")
-		compressed = any(str(part).endswith(".gz") for part in parts)
-		stage1_script = os.path.join(output_dir, f"{platform}_stage1.sh")
-		with open(stage1_script, 'w') as f:
-			f.write("#!/bin/bash\n")
-			f.write("set -e\n")
-			f.write('PART_FILE="${@: -1}"\n')
-			f.write(f"KMER_FILE=\"{kmer_file}\"\n")
-			f.write(f"OUTPUT_DIR=\"{stage1_dir}\"\n")
-			f.write("BASENAME=$(basename \"$PART_FILE\")\n")
-			f.write('if [ "$#" -eq 2 ]; then PART_FILE="$1/$BASENAME.raw"; '
-			        'elif [ "$#" -eq 3 ] && [ "$1" = "--replay-output" ]; then OUTPUT_DIR="$2"; fi\n')
-			f.write("RG_OUT=\"$OUTPUT_DIR/${BASENAME}.rough.fa\"\n")
-			f.write("TOP1_OUT=\"$OUTPUT_DIR/${BASENAME}.top1.fa\"\n")
-			f.write(rg_extract_script("$RG_OUT", top1_destination="$TOP1_OUT", strict=True))
-		os.chmod(stage1_script, 0o755)
-		
-		parts_file = os.path.join(output_dir, f"{platform}_parts.txt")
-		with open(parts_file, 'w') as f:
-			for part in parts:
-				f.write(f"{part}\n")
-		
-		from tempfile import TemporaryDirectory
-		start_time = time.time()
-		try:
-			with TemporaryDirectory(dir=output_dir, prefix=".rough-inputs-") as private:
-				# No other request can join the final worker. Retain the normal
-				# manifest/pattern checks without the wave collection delay.
+		signatures, plain, results = {}, {}, {}
+		for platform, parts in groups.items():
+			if not parts:
+				continue
+			if cacheable:
+				signatures[platform] = _rough_signature(parts, kmer_file)
+				if misses.get((platform, flag)) == signatures[platform]:
+					print(f"[{platform.upper()}] Reusing identical empty rough scan")
+					continue
+			stage1 = os.path.join(output_dir, f'temp_{platform}_stage1')
+			if os.path.exists(stage1):
+				shutil.rmtree(stage1)
+			os.makedirs(stage1)
+			with TemporaryDirectory(dir=output_dir, prefix='.rough-inputs-') as private:
 				wave = {'window': 0.0} if self.strict_tools and lone_gap_worker() else {}
 				plan = self.strict_tools and batched_rough_inputs(platform, parts, kmer_file, private, **wave)
-				if isinstance(plan, DetachedRoughReplay):
-					staged = os.path.join(private, 'outputs')
-					os.mkdir(staged)
-					try:
-						run_parallel("rg-rough", stage1_script, parts_file, thread_num,
-						             script_args=('--replay-output', staged), validate_inputs=plan.validate)
-					finally:
-						plan.validate(parts_file)  # Includes failed and empty scans; never publish partial output.
-					os.replace(staged, stage1_dir)
+				if plan:
+					_scan_bound(platform, parts, kmer_file, output_dir, thread_num, private, plan)
 				else:
-					run_parallel("rg-rough", stage1_script, parts_file, thread_num,
-					             private=private if plan else None)
-		except subprocess.CalledProcessError as e:
-			if compressed and not self.strict_tools:
-				raise RoughScanError("Compressed rough-scan source could not be read") from e
-			raise
-		
-		stage1_files = [os.path.join(stage1_dir, os.path.basename(p) + ".rough.fa") for p in parts]
-		valid_stage1_files = [f for f in stage1_files if os.path.getsize(f) > 0]
-		print(f"[{platform.upper()}] 粗筛完成: {len(valid_stage1_files)} 个有效文件，耗时 {time.time() - start_time:.2f}秒")
-		
-		if not valid_stage1_files:
-			if cacheable:
-				if signature != _rough_signature(parts, kmer_file):
+					plain[platform] = parts
+			results[platform] = [os.path.join(stage1, os.path.basename(p) + '.rough.fa') for p in parts]
+
+		if plain:
+			try:
+				with TemporaryDirectory(dir=output_dir, prefix='.rough-slices-') as scratch:
+					_scan_plain(plain, kmer_file, output_dir, thread_num, scratch)
+			except subprocess.CalledProcessError as exc:
+				if not self.strict_tools and any(str(p).endswith('.gz') for parts in plain.values() for p in parts):
+					raise RoughScanError('Compressed rough-scan source could not be read') from exc
+				raise
+
+		# Memoize only a successful, still-identical empty scan, per platform.
+		for platform, paths in results.items():
+			results[platform] = [p for p in paths if os.path.getsize(p) > 0]
+			if cacheable and not results[platform]:
+				if signatures[platform] != _rough_signature(groups[platform], kmer_file):
 					raise RoughScanError('Empty rough scan inputs changed during selection')
-				misses[platform, flag] = signature
-			print(f"[{platform.upper()}] 粗筛无结果")
+				misses[platform, flag] = signatures[platform]
+		return results
+
+	def _run_kmer_filter_for_platform(self, kmerseq, flag, parts, platform, output_dir, kmer_file,
+	                                  kmer_list_expanded, thread_num, *, rough=None):
+		if rough is None:
+			rough = self._rough_scans({platform: parts}, flag, output_dir, kmer_file, thread_num)
+		valid_stage1_files = rough.get(platform)
+		if not valid_stage1_files:
 			return None, 0, 0, 0, 0
-		
+		stage1_dir = os.path.join(output_dir, f'temp_{platform}_stage1')
+
 		# Step 2: 独立频次统计（只统计该平台的 reads）
 		print(f"[{platform.upper()}] Step 2: 独立频次统计...")
 		kmer_counts = self._count_kmers_in_parts_using_rg(kmer_list_expanded, valid_stage1_files)
@@ -1976,52 +2115,23 @@ class FindExtensionReads(object):
 			for seq in sorted(low_freq_with_rc):
 				f.write(f"{seq}\n")
 		
-		# Step 4: 第二阶段精细筛选
-		print(f"[{platform.upper()}] Step 3: 精细筛选...")
-		stage2_script = os.path.join(output_dir, f"{platform}_stage2.sh")
-		with open(stage2_script, 'w') as f:
-			f.write("#!/bin/bash\n")
-			f.write("set -e\n")
-			f.write("PART_FILE=\"$1\"\n")
-			f.write(f"KMER_FILE=\"{low_freq_kmer_file}\"\n")
-			f.write(f"OUTPUT_DIR=\"{stage2_dir}\"\n")
-			f.write("BASENAME=$(basename \"$PART_FILE\")\n")
-			f.write("FINAL_OUT=\"$OUTPUT_DIR/${BASENAME}.final.fa\"\n")
-			f.write("if [ ! -s \"$PART_FILE\" ] || [ ! -s \"$KMER_FILE\" ]; then touch \"$FINAL_OUT\"; exit 0; fi\n")
-			f.write(rg_extract_script("$FINAL_OUT", strict=True))
-		os.chmod(stage2_script, 0o755)
-		
-		stage1_list_file = os.path.join(output_dir, f"{platform}_stage1_files.txt")
-		with open(stage1_list_file, 'w') as f:
-			for part in valid_stage1_files:
-				f.write(f"{part}\n")
-		
-		run_parallel("rg-fine", stage2_script, stage1_list_file, thread_num)
-		
-		# Step 5: 归并结果（简化：直接合并该平台的所有结果）
-		print(f"[{platform.upper()}] Step 4: 归并结果...")
+		# Fine matches and top1 supplements retain independent manifest order.
 		output_file = os.path.join(output_dir, f"{platform}.kmer.Reads.{flag}.fa")
-		
-		final_files = [os.path.join(stage2_dir, os.path.basename(p) + ".final.fa") for p in valid_stage1_files]
 		top1_files = [os.path.join(stage1_dir, os.path.basename(p) + ".top1.fa") for p in parts]
-		
-		read_count = 0
-		top1_count = 0
+		read_count = top1_count = 0
 		read_ids = set()
-		
-		with open(output_file, 'w') as out_f:
-			# 归并精细筛选结果
-			for final_file in final_files:
-				if os.path.getsize(final_file) == 0:
-					continue
-				with open(final_file, 'r') as f:
-					for line in f:
-						out_f.write(line)
-						if line.startswith('>'):
-							read_id = line.strip()[1:].split()[0]
-							read_ids.add(read_id)
-							read_count += 1
-			
+		# Never publish a partial candidate file if rg fails after emitting matches.
+		pending = os.path.join(stage1_dir, 'merged.pending')
+		with open(pending, 'w') as out_f:
+			if low_freq_kmers:
+				for line in _rg_lines('rg-fine', low_freq_kmer_file, valid_stage1_files, thread_num, output_dir):
+					if line == '--\n':
+						continue
+					out_f.write(line)
+					if line.startswith('>'):
+						read_ids.add(line.strip()[1:].split()[0])
+						read_count += 1
+
 			# 归并 top1 补充（去重）
 			for top1_file in top1_files:
 				if not os.path.exists(top1_file) or os.path.getsize(top1_file) == 0:
@@ -2045,16 +2155,12 @@ class FindExtensionReads(object):
 						read_ids.add(current_id)
 						top1_count += 1
 		
+		os.replace(pending, output_file)
 		print(f"[{platform.upper()}] 完成: {read_count} reads + {top1_count} top1补充")
 		
 		# 清理临时文件
 		try:
 			shutil.rmtree(stage1_dir)
-			shutil.rmtree(stage2_dir)
-			os.remove(stage1_script)
-			os.remove(stage2_script)
-			os.remove(parts_file)
-			os.remove(stage1_list_file)
 			os.remove(low_freq_kmer_file)
 		except:
 			pass
@@ -2213,17 +2319,18 @@ class FindExtensionReads(object):
 		hifi_stats = (0, 0, 0, 0)  # (read_count, top1_count, low_freq, high_freq)
 		ont_stats = (0, 0, 0, 0)
 		
+		rough = self._rough_scans({'hifi': hifi_parts, 'ont': ont_parts}, flag, output_dir, kmer_file, thread_num)
 		# 处理 HiFi
 		if hifi_parts:
 			hifi_output, hifi_read_count, hifi_top1, hifi_low, hifi_high = self._run_kmer_filter_for_platform(
-				kmerseq, flag, hifi_parts, 'hifi', output_dir, kmer_file, kmer_list_expanded, thread_num
+				kmerseq, flag, hifi_parts, 'hifi', output_dir, kmer_file, kmer_list_expanded, thread_num, rough=rough
 			)
 			hifi_stats = (hifi_read_count, hifi_top1, hifi_low, hifi_high)
 		
 		# 处理 ONT
 		if ont_parts:
 			ont_output, ont_read_count, ont_top1, ont_low, ont_high = self._run_kmer_filter_for_platform(
-				kmerseq, flag, ont_parts, 'ont', output_dir, kmer_file, kmer_list_expanded, thread_num
+				kmerseq, flag, ont_parts, 'ont', output_dir, kmer_file, kmer_list_expanded, thread_num, rough=rough
 			)
 			ont_stats = (ont_read_count, ont_top1, ont_low, ont_high)
 		
