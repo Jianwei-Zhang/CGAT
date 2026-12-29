@@ -1280,16 +1280,20 @@ def _estimate_library_peak_scratch_bytes(platform, pool_path, wings):
     return wing_bytes + max(p1_est, pool_bytes + p2_est, hor_est)
 
 
-def _estimate_minimap2_peak_bytes(target_path, query_path, cpu=1, *, extra_args=()):
-    """Conservative qualified minimap2 memory envelope sensitive to target index, query batch, CIGAR, and CPU."""
+def _minimap2_memory_costs(target_path, query_path, extra_args):
+    """Return fixed and per-thread bytes for both local admission and broker requests."""
     t_size = _stat_file_bytes(target_path)
     q_size = _stat_file_bytes(query_path)
     has_cigar = ("-c" in extra_args) or ("--eqx" in extra_args)
     base_bytes = 256 * 1024 * 1024
     index_bytes = t_size * 12
     query_batch_bytes = min(q_size, 512 * 1024 * 1024) * 3
-    thread_bytes = max(1, int(cpu)) * ((96 if has_cigar else 48) * 1024 * 1024)
-    return base_bytes + index_bytes + query_batch_bytes + thread_bytes
+    return base_bytes + index_bytes + query_batch_bytes, (96 if has_cigar else 48) << 20
+
+
+def _estimate_minimap2_peak_bytes(target_path, query_path, cpu=1, *, extra_args=()):
+    fixed, per_thread = _minimap2_memory_costs(target_path, query_path, extra_args)
+    return fixed + max(1, int(cpu)) * per_thread
 
 
 def _cgroup_reclaimable_bytes(stat_path, *, v2):
@@ -1321,13 +1325,100 @@ def _cgroup_reclaimable_bytes(stat_path, *, v2):
         return 0
 
 
+def _declared_memory_cap_bytes(env=None):
+    """Tightest exported allocation ceiling, not a measurement of unused RAM."""
+    env = os.environ if env is None else env
+
+    def positive(key):
+        value = str(env.get(key, "")).strip()
+        return int(value) if re.fullmatch(r"[0-9]{1,20}", value) else 0
+
+    explicit = []
+    for key in ("GPM_JOB_MEMORY_LIMIT_BYTES", "GPM_REFINEMENT_MEMORY_BYTES"):
+        if key in env:
+            val = positive(key)
+            if not val:
+                return 0  # Never silently bypass a broken explicit override.
+            explicit.append(val)
+    # LSF sites can change the default bsub -M unit (KB).
+    lsf_units = {
+        "KB": 1 << 10,
+        "MB": 1 << 20,
+        "GB": 1 << 30,
+        "TB": 1 << 40,
+        "PB": 1 << 50,
+        "EB": 1 << 60,
+    }
+    lsf_mem = positive("LSB_DJOB_MEMLIMIT")
+    lsf_cap = 0
+    if lsf_mem:
+        lsf_unit = (str(env.get("LSF_UNIT_FOR_LIMITS", "")).strip() or "KB").upper()
+        if lsf_unit not in lsf_units:
+            return 0  # Fail closed when a declared LSF limit has an unknown unit.
+        lsf_cap = lsf_mem * lsf_units[lsf_unit]
+    slurm_mem_per_cpu = positive("SLURM_MEM_PER_CPU")
+    slurm_per_cpu_cap = (
+        (slurm_mem_per_cpu * (positive("SLURM_CPUS_ON_NODE") or 1)) << 20
+        if slurm_mem_per_cpu
+        else 0
+    )
+    caps = (
+        *explicit,
+        positive("PBS_JOB_MEMORY_LIMIT_BYTES"),
+        positive("SGE_JOB_MEMORY_LIMIT_BYTES"),
+        positive("SLURM_MEM_PER_NODE") << 20,
+        slurm_per_cpu_cap,
+        lsf_cap,
+    )
+    return min((cap for cap in caps if cap), default=None)
+
+
+def _cgroup_headroom(group, *, v2):
+    """Return None for an absent, inaccessible or unlimited controller, not corrupt data."""
+    def counter(text):
+        if not text.isascii() or not text.isdecimal():
+            raise ValueError("invalid cgroup memory counter")
+        return int(text)
+
+    limit = group / ("memory.max" if v2 else "memory.limit_in_bytes")
+    usage = group / ("memory.current" if v2 else "memory.usage_in_bytes")
+    try:
+        if not limit.is_file():
+            return None
+        value = limit.read_text().strip()
+    except OSError as exc:
+        # A scheduler may hide just one ancestor. Still probe the other levels.
+        if isinstance(exc, (PermissionError, FileNotFoundError)) or exc.errno in (
+            errno.EACCES, errno.EPERM, errno.ENOENT
+        ):
+            return None
+        raise
+    if value == "max":
+        return None
+    limit_val = counter(value)
+    if limit_val >= 1 << 60:
+        return None
+    try:
+        used_text = usage.read_text().strip()
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT:
+            return None
+        raise
+    used_val = counter(used_text)
+    reclaimable = min(used_val, _cgroup_reclaimable_bytes(group / "memory.stat", v2=v2))
+    return limit_val - max(0, used_val - reclaimable)
+
+
 def _available_memory_bytes():
-    """Linux MemAvailable, limited by any tighter job/ancestor cgroup (v2 or v1)."""
+    """Linux MemAvailable, bounded by declared caps and readable cgroup ancestors."""
     try:
         meminfo = Path("/proc/meminfo").read_text().splitlines()
         free = next(int(row.split()[1]) * 1024 for row in meminfo if row.startswith("MemAvailable:"))
     except (OSError, ValueError, StopIteration, IndexError):
         return 0  # no speculative parallelism without a memory estimate
+    cap = _declared_memory_cap_bytes()
+    if cap is not None:
+        free = min(free, cap)
     try:
         cgroup_rows = Path("/proc/self/cgroup").read_text().splitlines()
     except FileNotFoundError:
@@ -1340,34 +1431,21 @@ def _available_memory_bytes():
             root = Path("/sys/fs/cgroup")
             v2 = not controllers
             if v2:
-                limit, used = "memory.max", "memory.current"
+                roots = [root]
             elif "memory" in controllers.split(","):
-                mem_root = root / "memory"
-                if (
-                    not (mem_root / "memory.limit_in_bytes").is_file()
-                    and "," in controllers
-                    and "/" not in controllers
-                    and ".." not in controllers
-                    and (root / controllers / "memory.limit_in_bytes").is_file()
-                ):
-                    root = root / controllers
-                else:
-                    root = mem_root
-                limit, used = "memory.limit_in_bytes", "memory.usage_in_bytes"
+                roots = [root / "memory"]
+                if "," in controllers and "/" not in controllers and ".." not in controllers:
+                    roots.append(root / controllers)
             else:
                 continue
-            group = root
-            for component in ("", *Path(name).parts[1:]):
-                if component == "..":
-                    break
-                group /= component
-                if (group / limit).is_file():
-                    value = (group / limit).read_text().strip()
-                    if value != "max":
-                        limit_val = int(value)
-                        used_val = int((group / used).read_text())
-                        reclaimable = min(used_val, _cgroup_reclaimable_bytes(group / "memory.stat", v2=v2))
-                        free = min(free, limit_val - max(0, used_val - reclaimable))
+            for group in roots:
+                for component in ("", *Path(name).parts[1:]):
+                    if component == "..":
+                        break
+                    group /= component
+                    headroom = _cgroup_headroom(group, v2=v2)
+                    if headroom is not None:
+                        free = min(free, headroom)
         return max(0, free)
     except (OSError, ValueError, IndexError):
         return 0  # fail closed if an active cgroup memory limit cannot be parsed
@@ -1377,14 +1455,19 @@ _chunk_ram_cond = threading.Condition()
 _chunk_ram_reserved = 0
 
 
-def _reserve_chunk_workers(jobs, budget, cancel):
-    """Share headroom between simultaneous library waves, leaving 20% for other work."""
+def _reserve_chunk_workers(jobs, budget, cancel, *, parallel=True):
+    """Atomically reserve a CPU split and its RAM, leaving 20% for other work."""
     global _chunk_ram_reserved
-    cap = min(len(jobs), QUERY_CHUNK_MAX_CHUNKS, max(1, budget // 2))
-    peak = max(_CHUNK_WORKER_RAM, max(
-        _estimate_minimap2_peak_bytes(target, query, 4, extra_args=extra)
+    cap = min(len(jobs), QUERY_CHUNK_MAX_CHUNKS, max(1, budget // 2)) if parallel else 1
+    # Any job can take any slot. Bound both costs across the wave, including
+    # mixed CIGAR/non-CIGAR jobs, without re-statting inputs while waiting.
+    costs = [
+        _minimap2_memory_costs(target, query, extra)
         for _, target, query, _, _, extra in jobs
-    ))
+    ]
+    fixed = max(base for base, _ in costs)
+    per_thread = max(rate for _, rate in costs)
+    minimum = max(_CHUNK_WORKER_RAM, fixed + per_thread)
 
     def _wake():
         with _chunk_ram_cond:
@@ -1398,12 +1481,19 @@ def _reserve_chunk_workers(jobs, budget, cancel):
                 if cancel is not None and cancel.is_set():
                     raise _CancelledError("Wave cancelled while waiting for memory")
                 available = _available_memory_bytes() * 4 // 5 - _chunk_ram_reserved
-                if available >= peak or not _chunk_ram_reserved:
-                    # Preserve serial progress on small/unknown hosts. The broker, if
-                    # configured, must still grant the full envelope before each launch.
-                    workers = max(1, min(cap, available // peak))
-                    _chunk_ram_reserved += workers * peak
-                    return workers, workers * peak
+                if available >= minimum or not _chunk_ram_reserved:
+                    # Prefer independent processes, then fill the admitted slots
+                    # with as many threads as their memory envelopes permit.
+                    workers = max(1, min(cap, available // minimum))
+                    if available < minimum:
+                        # Preserve serial progress without speculative extra threads.
+                        cpus = [1]
+                    else:
+                        per_slot = (available // workers - fixed) // per_thread
+                        cpus = _split_threads(min(budget, workers * per_slot), workers)
+                    reservation = sum(max(_CHUNK_WORKER_RAM, fixed + cpu * per_thread) for cpu in cpus)
+                    _chunk_ram_reserved += reservation
+                    return cpus, reservation
                 _chunk_ram_cond.wait(timeout=0.1)
     finally:
         if cancel is not None:
@@ -1827,26 +1917,27 @@ def _run_minimap2_wave(
         avail_after = _available_scratch_bytes(out_dir)
         allow_parallel = parallel and (avail_after >= total_scratch + SCRATCH_SAFETY_MARGIN_BYTES or pre_reserved is not None)
 
-        if len(jobs) == 1 or not allow_parallel or budget <= 1:
-            for job in jobs:
-                if cancel is not None and cancel.is_set():
-                    raise _CancelledError("Wave cancelled by sibling failure")
-                _run_minimap2_job(job, budget, broker, cancel=cancel, include_merge=is_chunked)
-            succeeded = True
-            return own_res if return_reservation else None
-
+        serial = len(jobs) == 1 or not allow_parallel or budget <= 1
         if is_chunked and any(job[4] == "asm20" or "-c" in job[5] for job in jobs):
-            # Whole-contig external queries and candidate subsets scale across
-            # processes better than within a mapper processing a few giant records.
-            max_workers, ram_res = _reserve_chunk_workers(jobs, budget, cancel)
-            budget = min(budget, 4 * max_workers)
+            # Even one mapper must fit the per-thread memory envelope.
+            slot_cpus, ram_res = _reserve_chunk_workers(jobs, budget, cancel, parallel=not serial)
+        elif serial:
+            slot_cpus = [budget]
         elif is_chunked:
             # Preserve the ordinary read screen's wider per-process CPU shares.
             cap = budget if budget < 8 else max(2, min(QUERY_CHUNK_READ_MAX_CHUNKS, budget // 4))
-            max_workers = min(len(jobs), cap)
+            slot_cpus = _split_threads(budget, min(len(jobs), cap))
         else:
-            max_workers = min(len(jobs), budget)
-        slot_cpus = _split_threads(budget, max_workers)
+            slot_cpus = _split_threads(budget, len(jobs))
+
+        if serial:
+            for job in jobs:
+                if cancel is not None and cancel.is_set():
+                    raise _CancelledError("Wave cancelled by sibling failure")
+                _run_minimap2_job(job, slot_cpus[0], broker, cancel=cancel, include_merge=is_chunked)
+            succeeded = True
+            return own_res if return_reservation else None
+
         slots = queue.Queue()
         for cpu in slot_cpus:
             slots.put(cpu)
@@ -1864,7 +1955,7 @@ def _run_minimap2_wave(
             finally:
                 slots.put(cpu)
 
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        with ThreadPoolExecutor(max_workers=len(slot_cpus)) as pool:
             futures = [pool.submit(worker, job) for job in jobs]
             first_err = None
             for fut in as_completed(futures):
