@@ -69,7 +69,8 @@ def _overlap_lengths_ok(left_len: int, right_len: int) -> bool:
 def homologous_overlap(genome: Genome, name: str, lstart: int, rstart: int,
                        left_len: int, right_len: int, *, k: int = 21, min_identity: float = 0.94) -> bool:
     """Prove a forward negative gap using unique seeds, then bounded repeats on long overlaps."""
-    if not _overlap_lengths_ok(left_len, right_len) or min(left_len, right_len) < 500:
+    if (type(lstart) is not int or type(rstart) is not int or lstart < 0 or rstart < 0
+            or not _overlap_lengths_ok(left_len, right_len) or min(left_len, right_len) < 500):
         return False
     s1 = genome.fetch(name, lstart, lstart + left_len).upper()
     s2 = genome.fetch(name, rstart, rstart + right_len).upper()
@@ -312,10 +313,14 @@ def degap_family_proposal(row, baseline, integration, full_candidate, gaps, *, s
     if mode == "overlap":
         # Iterative junctions and direct bridges carry the left span in
         # different records. Legacy equal-span rows may omit it altogether.
-        bridge = row.get("bridge") or {}
-        if not isinstance(bridge, dict) or not isinstance(bridge.get("source") or {}, dict):
+        raw_bridge = row.get("bridge")
+        if raw_bridge is not None and not isinstance(raw_bridge, dict):
             return None, "unproven_native_overlap"
-        source = bridge.get("source") or {}
+        bridge = raw_bridge or {}
+        raw_source = bridge.get("source")
+        if raw_source is not None and not isinstance(raw_source, dict):
+            return None, "unproven_native_overlap"
+        source = raw_source or {}
         left_spans = [v for v in (junction.get("left_overlap"), source.get("left_overlap")) if v is not None]
         l_ov = left_spans[0] if left_spans else trim
         if (lcut != 0 or delta != 0 or not 0 < trim == rcut or gap_len != -trim
@@ -1316,13 +1321,18 @@ def filter_tandem_repeat_collapses(
         r_end = min(chr_len, edit.end + flank_bp)
         left_flank = baseline.fetch(chrom, l_start, edit.start).upper().decode("ascii", "replace") if edit.start > l_start else ""
         right_flank = baseline.fetch(chrom, edit.end, r_end).upper().decode("ascii", "replace") if r_end > edit.end else ""
-        bridge = (edit.evidence or {}).get("bridge") or {}
+        ev = edit.evidence or {}
+        bridge = ev.get("bridge")
+        external_contig_bridge = bool(ev.get("assembly_bridge_source")) or (
+            bridge is not None
+            and (not isinstance(bridge, dict) or bridge.get("bridge_method") == "external_contig_bridge")
+        )
         assessment = assess_tandem_repeat_collapse(
             raw_fill.decode("ascii", "replace"),
             left_flank,
             right_flank,
-            tool=edit.tool if tool in (None, "degap") else tool,
-            external_contig_bridge=not isinstance(bridge, dict) or bridge.get("bridge_method") == "external_contig_bridge",
+            tool=edit.tool if tool in (None, "", "degap") else tool,
+            external_contig_bridge=external_contig_bridge,
         )
         if assessment["reject"]:
             assessment["fill_length_bp"] = fill_len
