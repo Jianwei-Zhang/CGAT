@@ -1125,7 +1125,8 @@ class ConcurrentDegapTests(unittest.TestCase):
         if threads < 2:
             self.skipTest("requires two lanes")
         # Neither tool can finish if the other is held behind a phase barrier.
-        scenario = {"degap": {"wait": "lrgapcloser.finished"}, "lrgapcloser": {"wait": "degap.started"}}
+        scenario = {"degap": {"wait": "lrgapcloser.finished"}, "lrgapcloser": {"wait": "degap.started"},
+                    "tgsgapcloser": {"wait": "quartet.started"}}
         with patch.object(batch, "supervise", wraps=batch.supervise) as spy:
             result = self._run_batch(scenario, tools="all", threads=threads, max_parallel_tools=2)
         self.assertEqual(result["exit_code"], 0, result["batch"])
@@ -1349,11 +1350,12 @@ class ConcurrentDegapTests(unittest.TestCase):
             resumed = self._run_batch({}, tools="degap,tgsgapcloser", threads=threads, max_parallel_tools=2)
 
         self.assertEqual(resumed["exit_code"], 0, resumed["batch"])
-        self.assertEqual(calls, [(["degap", "tgsgapcloser"], threads, 2)])
+        # Unlike the interrupted run, the verified peer needs no CPU lane.
+        self.assertEqual(calls, [(["tgsgapcloser"], threads, 1), (["degap"], threads, 1)])
         self.assertFalse((self.root / "tgsgapcloser.started").exists(), "Completed peer must be reused")
         self.assertEqual(resumed["batch"]["tools"]["tgsgapcloser"]["reused_from"], prior_tgs["run_id"])
-        self.assertEqual(int((self.root / "degap.started").read_text()), threads // 2)
-        self.assertEqual(len(json.loads((self.root / "degap.cpus").read_text())), threads // 2)
+        self.assertEqual(int((self.root / "degap.started").read_text()), threads)
+        self.assertEqual(json.loads((self.root / "degap.cpus").read_text()), sorted(os.sched_getaffinity(0))[:threads])
         self.assertEqual(self.reports, ["degap", "tgsgapcloser"])
 
         # Part B: A long-running DEGAP can be interrupted after both siblings finish.
@@ -1407,7 +1409,8 @@ class ConcurrentDegapTests(unittest.TestCase):
         self.assertEqual(
             resumed_phases,
             [
-                (["degap", "lrgapcloser", "tgsgapcloser"], 8, 2, [("degap", 8, 2)]),
+                (["lrgapcloser", "tgsgapcloser"], 8, 2, []),
+                (["degap"], 8, 1, [("degap", 8, 1)]),
             ],
         )
 

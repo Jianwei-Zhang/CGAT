@@ -7,6 +7,7 @@ commit successful branches even when another native tool fails.
 """
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 import csv
@@ -34,7 +35,7 @@ try:
     from workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
     from post_lgz_degap import digest
     from refinement_tools import ToolError, fingerprint
-    from refinement_recipes import select_tools, select_reads, broker_control
+    from refinement_recipes import select_tools, select_reads, broker_control, degap_worker_budget
     from refinement_native import stage_refinement
     from refinement_cache import find_completed
     from refinement_presets import sync_workspace
@@ -48,7 +49,7 @@ except ModuleNotFoundError:
     from .workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
     from .post_lgz_degap import digest
     from .refinement_tools import ToolError, fingerprint
-    from .refinement_recipes import select_tools, select_reads, broker_control
+    from .refinement_recipes import select_tools, select_reads, broker_control, degap_worker_budget
     from .refinement_native import stage_refinement
     from .refinement_cache import find_completed
     from .refinement_presets import sync_workspace
@@ -432,22 +433,18 @@ def supervise(root, tools, threads, width, prepare, finish, verify, *, family, b
     cpus = sorted(os.sched_getaffinity(0))[:threads]
     width = min(width, len(cpus))
     slots = len(cpus) // width
-    pending = iter(tools)
+    pending = deque(tools)
     with ExitStack() as stack:
         for sig in (signal.SIGINT, signal.SIGTERM):
             stack.callback(signal.signal, sig, signal.signal(sig, stop))
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="attempts-", dir=root)))
         signal_fd = None
         overlay = None
-        exhausted = False
         try:
-            while live or not exhausted:
+            while live or pending:
                 check_stop()
-                if not exhausted and len(live) < width:
-                    tool = next(pending, None)
-                    if tool is None:
-                        exhausted = True
-                        continue
+                if pending and len(live) < width:
+                    tool = pending.popleft()
                     attempt = uuid.uuid4().hex
                     unit = family + "." + ("telseeker" if family == "tel" and tool == "degap" else tool)
                     starts[tool] = unit, attempt, time.monotonic_ns()
@@ -461,8 +458,12 @@ def supervise(root, tools, threads, width, prepare, finish, verify, *, family, b
                             cwd.mkdir(mode=0o700)
                             env = {**os.environ, **overlay(unit + ":" + attempt), "TMPDIR": str(cwd)}
                             env.pop("CGAT_TELEMETRY_CHANNEL", None)
-                            task.update(tool=tool, attempt=attempt, threads=max(1, slots-task.get("helpers", 0)),
-                                        cpus=cpus[lane*slots:(lane+1)*slots], family=family)
+                            # A local ledger covers this whole affinity; an external
+                            # broker may share a smaller allocation with other jobs.
+                            sole = not live and not pending and "CGAT_RESOURCE_BROKER" not in os.environ
+                            assigned = cpus if sole else cpus[lane*slots:(lane+1)*slots]
+                            task.update(tool=tool, attempt=attempt, family=family, cpus=assigned,
+                                        threads=max(1, len(assigned) - task.get("helpers", 0)))
                             (cwd / "request.json").write_text(json.dumps(task))
                             check_stop()
                             critical = True
@@ -739,14 +740,43 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
     def verify():
         pass
 
+    # Planning and dispatch must use the same validated receipt (or failure).
+    # Surface lookup errors in the normal per-tool attempt, not as batch errors.
+    lookups = {}
+
     def lookup(tool):
-        return find_completed(root, tool, groups)
+        if tool not in lookups:
+            try:
+                if tool == "degap":
+                    sync_workspace(root)
+                lookups[tool] = find_completed(root, tool, groups)
+            except Exception as error:
+                lookups[tool] = error
+        if isinstance(lookups[tool], Exception):
+            raise lookups[tool]
+        return lookups[tool]
+
+    def prefer_full_degap_lane(other_tools, lanes):
+        # External broker work requires an attempt lease even to size workers;
+        # keep its concurrent queue and dispatch-time cache lookups intact.
+        if "CGAT_RESOURCE_BROKER" in os.environ:
+            return False
+        try:
+            if lookup("degap") is not None:
+                return False
+            if all((quartet_noop and t == "quartet") or lookup(t) is not None for t in other_tools):
+                return True
+            baseline = layout.path(final["q4_relpath"])
+            full_workers, _ = degap_worker_budget(baseline, threads)
+            split_workers, _ = degap_worker_budget(baseline, max(1, threads // lanes))
+            return full_workers > split_workers
+        except Exception:
+            # A scheduling hint must not prevent healthy siblings from running.
+            return False
 
     def prepare(tool, attempt):
         batch["tools"][tool].update(status="running", request_attempt=attempt, run_id=attempt, phase="native")
         atomic_json(target, batch)
-        if tool == "degap":
-            sync_workspace(root)
         cached = lookup(tool)
         if cached is not None:
             return None, cached
@@ -783,16 +813,23 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
         if supervised:
             if width > 1:
                 _prewarm_read_subtraction(root, layout, final, selected, groups, threads)
-            # Fill independent lanes immediately. Only change native launch order;
-            # admission, reporting and publication still fold in selected order.
+            # Only native launch order changes. Admission, reporting and
+            # publication still fold in selected order across both phases.
             launch = list(selected)
             if width > 1 and "degap" in launch and "lrgapcloser" in launch:
                 launch.remove("lrgapcloser")
                 launch.insert(1, "lrgapcloser")
             # A no-op quartet has no native lease and must not reserve a CPU lane.
             lanes = min(width, max(1, len(launch) - int(quartet_noop)))
-            supervise(target.parent, launch, threads, lanes, prepare, finish, verify,
-                      family="gap", batch=batch_id, intervals=intervals)
+            phases = [(launch, lanes)]
+            if "degap" in launch and lanes > 1:
+                other_tools = [t for t in launch if t != "degap"]
+                if prefer_full_degap_lane(other_tools, lanes):
+                    peer_lanes = min(width, max(1, len(other_tools) - int(quartet_noop)))
+                    phases = [(other_tools, peer_lanes), (["degap"], 1)]
+            for phase_tools, phase_lanes in phases:
+                supervise(target.parent, phase_tools, threads, phase_lanes, prepare, finish, verify,
+                          family="gap", batch=batch_id, intervals=intervals)
         for tool in selected:
             record = batch["tools"][tool]
             attempt = record.get("request_attempt") or uuid.uuid4().hex
@@ -811,8 +848,6 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
                         if result is None:
                             result = stage(tool, attempt)
                     else:
-                        if tool == "degap":
-                            sync_workspace(root)
                         result = lookup(tool)
                         reused = result is not None
                         if not reused:
