@@ -331,6 +331,12 @@ def _receipt_stamp(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+@lru_cache(maxsize=2)
+def _default_lock(stamp):
+    lock = load_lock()
+    return lock, fingerprint(lock)
+
+
 def _runtime_index(saved):
     # Calculated at install, never by walking installed packages during resolution.
     compact = {**saved, **{group: {k: {key: value for key, value in row.items() if key != "files_sha256"}
@@ -348,7 +354,9 @@ def _runtime_index(saved):
 def _read_index(path, stamp):
     try:
         index = json.loads(path.with_suffix(".index.json").read_bytes())
-        if index.get("stamp") == list(stamp) and isinstance(index.get("tool_digests"), dict):
+        if index.get("stamp") == list(stamp):
+            if not isinstance(index.get("tool_digests"), dict):
+                index.update(_runtime_index(_normalized(json.loads(path.read_bytes()))))
             return index
     except (FileNotFoundError, ValueError):
         pass
@@ -470,21 +478,156 @@ def equivalent_tool_runtime_sha256s(prefix, runtime, tool) -> frozenset[str]:
     return frozenset(accepted)
 
 
+def _tool_lock_sha256(lock, name):
+    # Keep recipe/driver patches and every applicable dependency pin bound.
+    definition = dict(lock["tools"][name])
+    if name == "degap":
+        definition.pop("revision")
+        definition.pop("manifest_sha256")
+    return fingerprint({**lock, "tools": {name: definition}, "dependencies": {
+        dep: lock["dependencies"][dep] for dep in TOOL_DEPENDENCIES[name]
+    }})
+
+
+def _compatible_lock(index, lock, names):
+    scopes = index.get("tool_locks")
+    if scopes:
+        return all(scopes.get(name) == _tool_lock_sha256(lock, name) for name in names)
+    # Legacy receipts don't carry per-tool lock hashes. Reconstruct the exact
+    # installed lock, replacing ONLY the two bundled source pins.
+    saved = index["compact"]
+    old = saved["tools"].get("degap", {})
+    prior = deepcopy(lock)
+    for key in ("revision", "manifest_sha256"):
+        prior["tools"]["degap"][key] = old.get(key)
+    return fingerprint(prior) == saved["lock_sha256"]
+
+
+def _check_package(record, definition, architecture, name):
+    pin = package_pin(definition, architecture)
+    if (record.get("name") != name
+            or record.get("version") != (pin or definition)["version"]
+            or (pin and (record.get("build") != pin["build"]
+                         or record.get("archive_sha256") != pin["sha256"]))):
+        raise ToolError(f"stale {name} conda package identity; rerun install.sh")
+
+
+def _check_binary(prefix, name, record):
+    relative = "bin/" + name
+    path = safe_path(prefix, relative)
+    files = record.get("files_sha256", {})
+    expected = files.get(relative) or files.get(path.resolve().relative_to(prefix).as_posix())
+    if not path.is_file() or not os.access(path, os.X_OK) or digest(path) != expected:
+        raise ToolError(f"missing or changed managed {name} binary")
+
+
+def check_managed_binaries(prefix, records, definitions, architecture):
+    for name, record in records.items():
+        _check_package(record, definitions[name], architecture, name)
+        if name in ("python", "samtools", "minimap2", "racon", "bwa", "perl"):
+            _check_binary(prefix, name, record)
+
+
+@lru_cache(maxsize=8)
+def _selected_inventory(path, stamp, tool):
+    installed = _read_receipt_cached(str(path), stamp)
+    names = (tool,) if tool else TOOLS
+    if installed is None or not all(_has_tool_receipt(installed, name) for name in names):
+        raise ToolError("incomplete refinement runtime receipt")
+    return _normalized(_select(installed, tool))
+
+
+@lru_cache(maxsize=8)
+def _updated_index(path, stamp, tool, tag, source_json):
+    # Hash the full dependency inventory once per receipt and live source,
+    # not on every resolve. Leave the installed receipt and cached rows intact.
+    saved = _selected_inventory(path, stamp, tool)
+    rows = dict(saved["tools"], degap=json.loads(source_json))
+    return _runtime_index(dict(saved, tools=rows, lock_sha256=tag))
+
+
+def _revalidate_selected(path, stamp, lock, tool, names, index):
+    saved = _selected_inventory(path, stamp, tool)
+    prefix = path.parents[1]
+    check_managed_binaries(prefix, saved["dependencies"], lock["dependencies"], saved["platform"])
+    for name in names:
+        definition = lock["tools"][name]
+        if name == "degap":
+            source = bundled_receipt(definition)
+            index = _updated_index(path, stamp, tool, fingerprint(lock), json.dumps(source, sort_keys=True))
+        elif name == "quartet":
+            if source_receipt(prefix, definition) != saved["tools"][name]:
+                raise ToolError("stale quarTeT source identity")
+        else:
+            pin = package_pin(definition, saved["platform"])
+            if not pin or package_receipt(prefix, pin["name"], definition, saved["platform"]) != saved["tools"][name]:
+                raise ToolError(f"stale {name} package identity")
+    return index
+
+
+_COMMANDS = {"tgsgapcloser": "tgsgapcloser", "lrgapcloser": "LR_Gapcloser.sh"}
+_BUNDLE = Path(__file__).resolve().parent / "degap_core"
+_BUNDLE_PROBES = ("SOURCE.json", "bin/AutoGapfiller.py", "bin/TelSeekerPart2.py")
+
+
+def _entrypoint_files(prefix, name):
+    if name in _COMMANDS:
+        yield prefix / "bin" / _COMMANDS[name]
+    if name == "degap":
+        for relative in _BUNDLE_PROBES:
+            yield _BUNDLE / relative
+    for dep in ("python", "samtools", "minimap2"):
+        if dep in TOOL_DEPENDENCIES[name]:
+            yield prefix / "bin" / dep
+
+
+def _entrypoint_stamps(prefix, name):
+    # Same trust boundary as the installer index: if a probe moved or changed,
+    # compare its content with the detailed receipt instead of trusting its path.
+    return [list(_receipt_stamp(path.stat())) if path.is_file() else None
+            for path in _entrypoint_files(prefix, name)]
+
+
+@lru_cache(maxsize=16)
+def _verify_entrypoint_content(prefix, name, receipt_stamp, probes):
+    detailed = _read_receipt_cached(str(prefix / RECEIPT), receipt_stamp)
+    if not _has_tool_receipt(detailed, name):
+        raise ToolError("incomplete refinement runtime receipt")
+    record = detailed["tools"][name]
+    if name == "degap":
+        bundled_receipt(record)
+    for path in _entrypoint_files(prefix, name):
+        if path.parent != prefix / "bin":
+            continue
+        owner = record if path.name == _COMMANDS.get(name) else detailed["dependencies"][path.name]
+        _check_binary(prefix, path.name, owner)
+
+
 def _check_entrypoint(prefix, lock, name, saved):
     definition = lock["tools"][name]
-    commands = {"tgsgapcloser": "tgsgapcloser", "lrgapcloser": "LR_Gapcloser.sh"}
     record = saved["tools"][name]
-    if name in commands:
+    if name in _COMMANDS:
         pin = package_pin(definition, saved["platform"])
-        if pin is None or record.get("name") != pin["name"]:
+        if pin is None:
             raise ToolError(f"stale {name} package identity")
-        executable = prefix / "bin" / commands[name]
+        _check_package(record, definition, saved["platform"], pin["name"])
+        executable = prefix / "bin" / _COMMANDS[name]
     else:
         executable = prefix / "bin/python"
         script = (source_location(prefix, definition) / "quartet_runner.py" if name == "quartet" else
                   Path(__file__).parent / "degap_core/bin/AutoGapfiller.py")
         if record.get("revision") != definition["revision"] or not script.is_file() or not os.access(script, os.R_OK):
             raise ToolError(f"missing {name} runtime: {script}")
+    if name == "quartet" and (record.get("archive_sha256") != definition["archive"]["sha256"]
+                              or record.get("patches", []) != definition.get("patches", [])
+                              or record.get("entrypoint_sha256") != digest(script)):
+        raise ToolError("stale quarTeT runtime identity")
+    if name == "degap":
+        if record.get("manifest_sha256") != definition["manifest_sha256"]:
+            raise ToolError("stale DEGAP source identity")
+        mapper = prefix / "bin/minimap2"
+        if not mapper.is_file() or not os.access(mapper, os.X_OK):
+            raise ToolError("missing managed minimap2")
     if (record.get("version") != definition["version"]
             or not executable.is_file() or not os.access(executable, os.X_OK)):
         raise ToolError(f"missing or stale {name} runtime: {executable}")
@@ -492,29 +635,46 @@ def _check_entrypoint(prefix, lock, name, saved):
 
 def validate_runtime(prefix=None, lock=None, tool=None):
     prefix = Path(prefix or sys.prefix).resolve()
-    lock = lock or load_lock()
+    strict = strict_verify()
+    if strict:
+        lock = lock or load_lock()
+    elif lock is None:
+        lock, tag = _default_lock(_receipt_stamp(LOCK_PATH.stat()))
+    else:
+        tag = fingerprint(lock)
     path = prefix / RECEIPT
     if not path.is_file():
         raise ToolError("refinement runtime is not installed in the active environment; run install.sh and activate cgat-server")
     if tool is not None and tool not in TOOLS:
         raise ToolError("unknown refinement tool")
-    if strict_verify():
+    if strict:
         saved = _normalized(_select(json.loads(path.read_bytes()), tool))
         actual = _ReceiptDict(collect_receipt(prefix, lock, tool))
         actual._prefix = prefix
         if saved != actual:
             raise ToolError("refinement runtime receipt is stale or its content changed; rerun install.sh")
     else:
-        index = _read_index(path, _receipt_stamp(path.stat()))
-        saved = _select(index["compact"], tool)
-        # The lock fingerprint binds the selected recipe, not just its version.
-        if (saved.get("schema") != "cgat.refinement-runtime" or saved.get("schema_version") != 1
-                or saved.get("lock_sha256") != fingerprint(lock) or saved.get("platform") != current_platform()):
+        stamp = _receipt_stamp(path.stat())
+        index = _read_index(path, stamp)
+        saved = index["compact"]
+        names = (tool,) if tool else TOOLS
+        if (not _is_valid_receipt(saved) or saved["platform"] != current_platform()
+                or not all(_has_tool_receipt(saved, name) for name in names)):
             raise ToolError("stale refinement runtime receipt; rerun install.sh")
-        for name in ((tool,) if tool else TOOLS):
+        changed = saved["lock_sha256"] != tag
+        if changed:
+            if not _compatible_lock(index, lock, names):
+                raise ToolError("stale refinement runtime receipt; rerun install.sh")
+            index = _revalidate_selected(path, stamp, lock, tool, names, index)
+        saved = _select(index["compact"], tool)
+        for name in names:
             _check_entrypoint(prefix, lock, name, saved)
+            if not changed:
+                probes = _entrypoint_stamps(prefix, name)
+                if probes != index.get("entrypoint_stamps", {}).get(name) or None in probes:
+                    _verify_entrypoint_content(prefix, name, stamp, tuple(tuple(p or ()) for p in probes))
         actual = RuntimeIdentity(deepcopy(saved), index["digests"][tool or "all"])
-        actual._tool_digests = dict(index.get("tool_digests") or {})
+        actual._tool_digests = {name: index["tool_digests"][name] for name in names}
         actual._prefix = prefix
     expected = (prefix / "bin/samtools").resolve()
     located = shutil.which("samtools")
@@ -620,11 +780,15 @@ def install_runtime(prefix=None, lock=None, archive=None):
     if not (prefix / "conda-meta").is_dir():
         raise ToolError("refinement tools must be installed inside the shared conda environment")
     install_source(prefix, lock["tools"]["quartet"], archive)
+    probes = {name: _entrypoint_stamps(prefix, name) for name in TOOLS}
     receipt = collect_receipt(prefix, lock)
     target = prefix / RECEIPT
     _archive_prior_receipt(prefix, target)
     stamp = _write_receipt(target, receipt)
-    _write_receipt(target.with_suffix(".index.json"), {"stamp": stamp, **_runtime_index(receipt)})
+    _write_receipt(target.with_suffix(".index.json"), {
+        "stamp": stamp, **_runtime_index(receipt), "entrypoint_stamps": probes,
+        "tool_locks": {name: _tool_lock_sha256(lock, name) for name in receipt["tools"]},
+    })
     return receipt
 
 

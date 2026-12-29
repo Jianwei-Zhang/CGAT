@@ -33,6 +33,7 @@ try:
         strict_verify,
     )
     from workspace_layout import WorkspaceLayout
+    from workspace_migration import durable_json
 except ModuleNotFoundError:
     from . import refinement_presets as _refinement_presets
     from .refinement_recipes import _conversion_flight
@@ -46,6 +47,7 @@ except ModuleNotFoundError:
         strict_verify,
     )
     from .workspace_layout import WorkspaceLayout
+    from .workspace_migration import durable_json
 
 READ_SUBTRACTION_MODES = getattr(_refinement_presets, "READ_SUBTRACTION_MODES", ("off", "shadow", "auto"))
 DEFAULT_READ_SUBTRACTION_ONT_MIN_TARGETS = getattr(
@@ -62,6 +64,8 @@ ENV_READ_SUBTRACTION_ONT_MIN_TARGETS = getattr(
 )
 
 CACHE_SCHEMA = "cgat.read-subtraction-cache.v1"
+# Bump only for changes to filtering semantics. Pre-versioned pools implement v1.
+READ_SUBTRACTION_ALGO_VERSION = "v1"
 DEGAP_CORE_BIN = Path(__file__).resolve().parent / "degap_core" / "bin"
 DEFAULT_MIXED_MIN_HIFI_DEPTH = 15.0
 DEFAULT_PARALOG_MIN_ALN_BP = 500
@@ -716,6 +720,112 @@ def _verify_dir_no_symlinks(directory: Path) -> None:
             raise ToolError(f"refusing symlink in read-subtraction cache: {member}")
 
 
+def _completed(receipt, *, legacy):
+    # The original engine atomically published v1 receipts without a status.
+    # Only a sealed legacy binding can supply that implicit completion marker.
+    return (receipt.get("status", "completed" if legacy else None) == "completed"
+            and "fail_closed_reason" in receipt and receipt["fail_closed_reason"] is None
+            and receipt.get("index_parts") == 1)
+
+
+def _ordered_bindings(root, expected, canonical, baseline):
+    if canonical is not None and (canonical.exists() or canonical.is_symlink()):
+        _verify_dir_no_symlinks(canonical)
+        saved = _read_regular_json(canonical / "cache-binding.json")
+        if not saved or saved.get("schema") != CACHE_SCHEMA or saved.get("binding") != expected:
+            raise ToolError(f"missing or tampered read-subtraction cache binding: {canonical}")
+        yield canonical, saved
+
+    # Read-only subset lookups don't specify every option. Prefer a current
+    # exact binding over historical equivalents, and exhaust both before B3.
+    matches = []
+    for directory in root.iterdir():
+        if (directory == canonical or directory.name.startswith(".")
+                or directory.is_symlink() or not directory.is_dir()):
+            continue
+        saved = _read_regular_json(directory / "cache-binding.json")
+        if not saved or saved.get("schema") != CACHE_SCHEMA:
+            continue
+        binding = saved.get("binding")
+        if not isinstance(binding, dict) or binding.get("algo_version", "v1") != READ_SUBTRACTION_ALGO_VERSION:
+            continue
+        if "algo_version" not in binding and not (binding.get("engine_sha256") and binding.get("baseline_path")):
+            continue
+        if any(binding.get(k) != v for k, v in expected.items() if k not in ("algo_version", "baseline_sha256")):
+            continue
+        if directory.name != fingerprint(binding):
+            continue
+        # If both historical paths already exist, retain each original
+        # producer receipt rather than manufacturing unnecessary path views.
+        priority = (binding.get("baseline_sha256") != expected["baseline_sha256"],
+                    "algo_version" not in binding, binding.get("baseline_path") != str(baseline))
+        matches.append((priority, directory, saved))
+    for _, directory, saved in sorted(matches):
+        yield directory, saved
+
+
+def _verified_pools(root, expected, parent, baseline, read_sub, *, allow_step3_reuse, threads,
+                    canonical=None, want_filter=None):
+    for directory, saved in _ordered_bindings(root, expected, canonical, baseline):
+        binding = saved["binding"]
+        sha = binding.get("baseline_sha256")
+        exact = sha == expected["baseline_sha256"]
+        if not exact and not allow_step3_reuse:
+            continue
+        receipt_path = directory / "read-subtraction.json"
+        try:
+            _verify_dir_no_symlinks(directory)
+            receipt = _read_regular_json(receipt_path)
+            if not receipt or sha256_file(receipt_path) != saved.get("receipt_sha256"):
+                raise ValueError("missing or tampered subtraction receipt")
+            info = receipt["baseline_fasta"]
+            mapper = receipt["minimap2"]
+            if (not _completed(receipt, legacy="algo_version" not in binding)
+                    or binding["platform"] not in ("hifi", "ont")
+                    or receipt["mode"] != binding["mode"] or receipt["platform"] != binding["platform"]
+                    or not isinstance(receipt["options"], dict) or receipt["options"] != binding["options"]
+                    or info["sha256"] != sha or not re.fullmatch(r"[0-9a-f]{64}", sha)
+                    or any(mapper.get(k) != v for k, v in binding["minimap2"].items())):
+                raise ValueError("incomplete or inconsistent subtraction receipt")
+            if canonical is None and receipt["options"].get("minimap_filter") != want_filter:
+                continue
+            reason = None
+            target = baseline
+            if not exact:
+                target = Path(info["path"])
+                if target.is_symlink() or not target.is_file() or _resolve_baseline_sha256(target) != sha:
+                    continue
+                ok, reason = verify_step3_to_step4_ancestry(
+                    baseline, sha, step3_baseline=target, step3_depth_summary=receipt.get("depth_summary"),
+                    threads=threads,
+                )
+                if not ok:
+                    continue
+            # Verify the requested bytes, not the historical name. Never edit
+            # the sealed producer receipt or change the baseline for ancestry.
+            projected = receipt
+            if exact and info["path"] != str(target):
+                projected = dict(receipt, baseline_fasta=dict(info, path=str(target)))
+            read_sub.verify(projected, platform=binding["platform"], parent=parent, baseline=target,
+                            strict=strict_verify(), verified_baseline_sha256=sha)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            if directory == canonical:
+                raise ToolError(f"existing read-subtraction cache is corrupted or tampered: {exc}") from exc
+            continue
+        if canonical is not None and projected is not receipt:
+            # ExternalReads validates the literal baseline path in the manifest.
+            # Give it a small immutable view; all FASTA/FAI/IDs stay in place.
+            receipt_path = directory / ("baseline-" + fingerprint(projected) + ".json")
+            if receipt_path.exists() or receipt_path.is_symlink():
+                if _read_regular_json(receipt_path) != projected:
+                    raise ToolError(f"tampered subtraction baseline view: {receipt_path}")
+            else:
+                durable_json(receipt_path, projected)
+                receipt_path.chmod(0o444)
+            receipt = projected
+        yield directory, receipt_path, receipt, exact, reason
+
+
 def _entry_from_receipt(
     *,
     sub_dir: Path,
@@ -762,6 +872,8 @@ def verify_subtraction_entry(entry: dict, *, platform: str, parent_fasta: Path) 
         raise ToolError(f"tampered read-subtraction receipt: {receipt_path}")
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if not _completed(receipt, legacy=True):
+            raise ValueError("incomplete subtraction receipt")
         read_sub.verify(
             receipt,
             platform=platform,
@@ -840,7 +952,6 @@ def prepare_read_subtraction(
     conversion_key = parent_dir.name
     conversion_sha = sha256_file(conversion_json)
     baseline_sha = _resolve_baseline_sha256(baseline_resolved)
-    engine_sha = sha256_file(DEGAP_CORE_BIN / "ReadSubtraction.py")
     mapper_identity = _minimap2_identity()
     is_strict = strict_verify()
 
@@ -850,11 +961,10 @@ def prepare_read_subtraction(
         "conversion_sha256": conversion_sha,
         "platform": platform,
         "mode": mode,
-        "baseline_path": str(baseline_resolved),
         "baseline_sha256": baseline_sha,
         "policy": normalized_policy,
         "options": opts,
-        "engine_sha256": engine_sha,
+        "algo_version": READ_SUBTRACTION_ALGO_VERSION,
         "minimap2": mapper_identity,
     }
     sub_key = fingerprint(key_binding)
@@ -865,137 +975,16 @@ def prepare_read_subtraction(
         raise ToolError(f"refusing symlinked read-subtraction cache root: {sub_root}")
 
     with _conversion_flight(sub_root, [str(parent_fasta), platform, mode]):
-        # 1. Exact cache hit (fail-closed on any corruption or tampering).
-        if sub_dir.exists() or sub_dir.is_symlink():
-            _verify_dir_no_symlinks(sub_dir)
-            receipt_path = sub_dir / "read-subtraction.json"
-            binding_path = sub_dir / "cache-binding.json"
-            if receipt_path.is_symlink() or not receipt_path.is_file():
-                raise ToolError(f"incomplete read-subtraction cache entry: {sub_dir}")
-            try:
-                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-                if receipt.get("mode") != mode or receipt.get("options") != opts:
-                    raise ValueError("cached read-subtraction receipt options mismatch")
-                read_sub.verify(
-                    receipt,
-                    platform=platform,
-                    parent=parent_fasta,
-                    baseline=baseline_resolved,
-                    strict=is_strict,
-                    verified_baseline_sha256=baseline_sha,
-                )
-            except Exception as exc:
-                raise ToolError(f"existing read-subtraction cache is corrupted or tampered: {exc}") from exc
-            if binding_path.exists() or binding_path.is_symlink():
-                saved_binding = _read_regular_json(binding_path)
-                if (
-                    saved_binding is None
-                    or saved_binding.get("binding") != key_binding
-                    or saved_binding.get("receipt_sha256") != sha256_file(receipt_path)
-                ):
-                    raise ToolError(f"tampered read-subtraction cache binding: {binding_path}")
+        for directory, path, receipt, exact, reason in _verified_pools(
+            sub_root, key_binding, parent_fasta, baseline_resolved, read_sub,
+            allow_step3_reuse=allow_step3_reuse, threads=threads, canonical=sub_dir,
+        ):
             return _entry_from_receipt(
-                sub_dir=sub_dir,
-                sub_key=sub_key,
-                receipt=receipt,
-                receipt_path=receipt_path,
-                cache_hit=True,
-                reused_from_step3=False,
+                sub_dir=directory, sub_key=directory.name, receipt=receipt, receipt_path=path,
+                cache_hit=True, reused_from_step3=not exact, reuse_reason=reason,
             )
 
-        # 2. Step3 -> Step4 safe reuse: scan sibling entries for the same conversion,
-        #    platform, mode, policy, mapper, and motif whose baseline is a verified ancestor.
-        if allow_step3_reuse and sub_root.is_dir():
-            for cand in sorted(sub_root.iterdir()):
-                if cand.name.startswith(".") or cand == sub_dir or cand.is_symlink() or not cand.is_dir():
-                    continue
-                binding_path = cand / "cache-binding.json"
-                receipt_path = cand / "read-subtraction.json"
-                saved_binding = _read_regular_json(binding_path)
-                cand_receipt_raw = _read_regular_json(receipt_path)
-                if saved_binding is not None:
-                    b = saved_binding.get("binding") or {}
-                    if (
-                        b.get("schema") != CACHE_SCHEMA
-                        or b.get("conversion_key") != conversion_key
-                        or b.get("conversion_sha256") != conversion_sha
-                        or b.get("platform") != platform
-                        or b.get("mode") != mode
-                        or b.get("policy") != normalized_policy
-                        or b.get("options") != opts
-                        or b.get("engine_sha256") != engine_sha
-                        or b.get("minimap2") != mapper_identity
-                    ):
-                        continue
-                    cand_baseline_sha = b.get("baseline_sha256")
-                    cand_baseline_raw = b.get("baseline_path")
-                else:
-                    if (
-                        cand_receipt_raw is None
-                        or cand_receipt_raw.get("platform") != platform
-                        or cand_receipt_raw.get("mode") != mode
-                        or cand_receipt_raw.get("options") != opts
-                    ):
-                        continue
-                    mm = cand_receipt_raw.get("minimap2") or {}
-                    if mm.get("version") != mapper_identity["version"] or mm.get("sha256") != mapper_identity["sha256"]:
-                        continue
-                    cand_baseline_sha = (cand_receipt_raw.get("baseline_fasta") or {}).get("sha256")
-                    cand_baseline_raw = (cand_receipt_raw.get("baseline_fasta") or {}).get("path")
-                if not isinstance(cand_baseline_sha, str) or len(cand_baseline_sha) != 64:
-                    continue
-                # N3: if the historical Step3 baseline moved/vanished/was replaced at its old path,
-                # skip this sibling cleanly and fall back to fresh classification against Step4's baseline.
-                cand_b3_path = Path(cand_baseline_raw) if isinstance(cand_baseline_raw, str) and cand_baseline_raw else None
-                if cand_b3_path is None or cand_b3_path.is_symlink() or not cand_b3_path.is_file():
-                    continue
-                try:
-                    if _resolve_baseline_sha256(cand_b3_path) != cand_baseline_sha:
-                        continue
-                except OSError:
-                    continue
-                ok, reason = verify_step3_to_step4_ancestry(
-                    baseline_resolved,
-                    cand_baseline_sha,
-                    step3_baseline=cand_b3_path,
-                    step3_depth_summary=(cand_receipt_raw or {}).get("depth_summary"),
-                    threads=threads,
-                )
-                if not ok:
-                    continue
-                # Candidate matches ancestry + policy + motif + intact B3: fail-closed verify cache integrity!
-                _verify_dir_no_symlinks(cand)
-                if receipt_path.is_symlink() or not receipt_path.is_file():
-                    raise ToolError(f"missing Step3 read-subtraction receipt: {receipt_path}")
-                try:
-                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-                    if receipt.get("mode") != mode or receipt.get("options") != opts:
-                        raise ValueError("Step3 read-subtraction options mismatch")
-                    if (receipt.get("baseline_fasta") or {}).get("sha256") != cand_baseline_sha:
-                        raise ValueError("Step3 read-subtraction baseline digest mismatch")
-                    read_sub.verify(
-                        receipt,
-                        platform=platform,
-                        parent=parent_fasta,
-                        baseline=cand_b3_path,
-                        strict=is_strict,
-                        verified_baseline_sha256=cand_baseline_sha,
-                    )
-                except Exception as exc:
-                    raise ToolError(f"Step3 read-subtraction cache verification failed: {exc}") from exc
-                if saved_binding is not None and saved_binding.get("receipt_sha256") != sha256_file(receipt_path):
-                    raise ToolError(f"Step3 read-subtraction cache binding tampered: {binding_path}")
-                return _entry_from_receipt(
-                    sub_dir=cand,
-                    sub_key=cand.name,
-                    receipt=receipt,
-                    receipt_path=receipt_path,
-                    cache_hit=True,
-                    reused_from_step3=True,
-                    reuse_reason=reason,
-                )
-
-        # 3. Cache miss: run ReadSubtraction once, publish atomically, seal 0o444.
+        # Cache miss: run ReadSubtraction once, publish atomically, seal 0o444.
         sub_root.mkdir(parents=True, exist_ok=True)
         read_sub.run(
             parent_fasta,
@@ -1025,23 +1014,18 @@ def prepare_read_subtraction(
             strict=is_strict,
             verified_baseline_sha256=baseline_sha,
         )
-        binding_payload = {
+        if (not _completed(receipt, legacy=True) or receipt["mode"] != mode
+                or receipt["options"] != opts or receipt["baseline_fasta"]["sha256"] != baseline_sha
+                or any(receipt["minimap2"].get(k) != v for k, v in mapper_identity.items())):
+            raise ToolError("refusing to seal an incomplete or inconsistent read-subtraction cache")
+        if "status" not in receipt:
+            receipt["status"] = "completed"
+            durable_json(receipt_path, receipt)
+        durable_json(sub_dir / "cache-binding.json", {
             "schema": CACHE_SCHEMA,
             "binding": key_binding,
             "receipt_sha256": sha256_file(receipt_path),
-        }
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=sub_dir, prefix=".cache-binding.", delete=False
-        ) as handle:
-            tmp_binding = Path(handle.name)
-            try:
-                handle.write(json.dumps(binding_payload, sort_keys=True, indent=2) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-                handle.close()
-                os.replace(tmp_binding, sub_dir / "cache-binding.json")
-            finally:
-                tmp_binding.unlink(missing_ok=True)
+        })
         _set_readonly_tree(sub_dir)
         return _entry_from_receipt(
             sub_dir=sub_dir,
@@ -1188,91 +1172,29 @@ def find_verified_terminal_safe_pool(
             if raw_filter is not None and str(raw_filter).strip()
             else None
         )
-        conversion_key = parent_dir.name
-        conversion_sha = sha256_file(conversion_json)
-        baseline_sha = _resolve_baseline_sha256(baseline_resolved)
-        engine_sha = sha256_file(DEGAP_CORE_BIN / "ReadSubtraction.py")
-        mapper_identity = _minimap2_identity()
-        is_strict = strict_verify()
+        expected = {
+            "schema": CACHE_SCHEMA, "conversion_key": parent_dir.name,
+            "conversion_sha256": sha256_file(conversion_json), "mode": "auto",
+            "baseline_sha256": _resolve_baseline_sha256(baseline_resolved),
+            "policy": normalized_policy, "minimap2": _minimap2_identity(),
+        }
+        if platform is not None:
+            expected["platform"] = platform
     except Exception:
         return None
 
-    # Prefer exact baseline match over Step3->Step4 ancestry match.
-    exact_match = None
-    ancestry_match = None
-    for cand in sorted(sub_root.iterdir()):
-        if cand.name.startswith(".") or cand.is_symlink() or not cand.is_dir():
-            continue
-        binding_path = cand / "cache-binding.json"
-        receipt_path = cand / "read-subtraction.json"
-        saved_binding = _read_regular_json(binding_path)
-        receipt = _read_regular_json(receipt_path)
-        if saved_binding is None or receipt is None:
-            continue
-        b = saved_binding.get("binding") or {}
-        if (
-            b.get("schema") != CACHE_SCHEMA
-            or b.get("conversion_key") != conversion_key
-            or b.get("conversion_sha256") != conversion_sha
-            or b.get("platform") != platform
-            or b.get("mode") != "auto"
-            or b.get("policy") != normalized_policy
-            or b.get("engine_sha256") != engine_sha
-            or b.get("minimap2") != mapper_identity
-        ):
-            continue
-        if receipt.get("mode") != "auto" or receipt.get("index_parts") != 1 or receipt.get("fail_closed_reason") is not None:
-            continue
-        if "status" in receipt and receipt.get("status") != "completed":
-            continue
-        if receipt.get("options", {}).get("minimap_filter") != want_filter:
-            continue
+    for _, receipt_path, receipt, is_exact, _ in _verified_pools(
+        sub_root, expected, parent_fasta, baseline_resolved, read_sub,
+        allow_step3_reuse=allow_step3_reuse, threads=threads, want_filter=want_filter,
+    ):
         ts_info = receipt.get("terminal_safe")
         if not isinstance(ts_info, dict) or not ts_info.get("path") or not ts_info.get("sha256"):
             continue
         ts_path = Path(ts_info["path"])
         if ts_path.is_symlink() or not ts_path.is_file():
             continue
-        cand_b_sha = b.get("baseline_sha256")
-        cand_b_raw = b.get("baseline_path")
-        if not isinstance(cand_b_sha, str) or len(cand_b_sha) != 64:
-            continue
-        is_exact = cand_b_sha == baseline_sha
-        if not is_exact:
-            if not allow_step3_reuse or not isinstance(cand_b_raw, str) or not cand_b_raw:
-                continue
-            cand_b_path = Path(cand_b_raw)
-            if cand_b_path.is_symlink() or not cand_b_path.is_file():
-                continue
-            try:
-                if _resolve_baseline_sha256(cand_b_path) != cand_b_sha:
-                    continue
-            except OSError:
-                continue
-            ok_anc, _ = verify_step3_to_step4_ancestry(
-                baseline_resolved,
-                cand_b_sha,
-                step3_baseline=cand_b_path,
-                step3_depth_summary=receipt.get("depth_summary"),
-                min_untouched_end_bp=DEFAULT_END_UNTOUCHED_BP,
-                audit_paralogs=True,
-                threads=threads,
-            )
-            if not ok_anc:
-                continue
         try:
-            _verify_dir_no_symlinks(cand)
             receipt_sha = sha256_file(receipt_path)
-            if saved_binding.get("receipt_sha256") != receipt_sha:
-                continue
-            read_sub.verify(
-                receipt,
-                platform=platform,
-                parent=parent_fasta,
-                baseline=baseline_resolved if is_exact else Path(cand_b_raw),
-                strict=is_strict,
-                verified_baseline_sha256=cand_b_sha,
-            )
             spec = {
                 "pool_kind": "terminal_safe",
                 "ids_gz_path": ts_path,
@@ -1286,12 +1208,8 @@ def find_verified_terminal_safe_pool(
             }
         except Exception:
             continue
-        if is_exact:
-            exact_match = spec
-            break
-        if ancestry_match is None:
-            ancestry_match = spec
-    return exact_match or ancestry_match
+        return spec
+    return None
 
 
 def find_verified_terminal_safe_residual(
@@ -1308,7 +1226,7 @@ def find_verified_terminal_safe_residual(
     Returns a verified ``pool_kind="filtered"`` spec dict ONLY when an existing
     ``<converted_dir>/subtracted/<key>/read-subtraction.json`` passes all fail-closed checks:
     - ``mode == "auto"`` (never ``shadow`` or ``off``) and not degraded (``index_parts == 1``,
-      ``fail_closed_reason is None``; if ``status`` is present it must be ``"completed"``),
+      ``fail_closed_reason is None``; ``status == "completed"`` or a sealed pre-versioned v1 receipt),
     - exact parent converted FASTA & ``conversion.json`` seal match,
     - exact baseline SHA-256 match (or verified Step3->Step4 gap-interior-only ancestry when
       ``allow_step3_reuse=True``),
@@ -1354,55 +1272,23 @@ def find_verified_terminal_safe_residual(
             if raw_filter is not None and str(raw_filter).strip()
             else None
         )
-        conversion_key = parent_dir.name
-        conversion_sha = sha256_file(conversion_json)
-        baseline_sha = _resolve_baseline_sha256(baseline_resolved)
-        engine_sha = sha256_file(DEGAP_CORE_BIN / "ReadSubtraction.py")
-        mapper_identity = _minimap2_identity()
-        is_strict = strict_verify()
+        expected = {
+            "schema": CACHE_SCHEMA, "conversion_key": parent_dir.name,
+            "conversion_sha256": sha256_file(conversion_json), "mode": "auto",
+            "baseline_sha256": _resolve_baseline_sha256(baseline_resolved),
+            "policy": normalized_policy, "minimap2": _minimap2_identity(),
+        }
+        if platform is not None:
+            expected["platform"] = platform
         parent_fai_ok = not parent_fai.is_symlink() and parent_fai.is_file()
         parent_fai_sha = sha256_file(parent_fai) if parent_fai_ok else None
     except Exception:
         return None
 
-    exact_match = None
-    ancestry_match = None
-    for cand in sorted(sub_root.iterdir()):
-        if cand.name.startswith(".") or cand.is_symlink() or not cand.is_dir():
-            continue
-        binding_path = cand / "cache-binding.json"
-        receipt_path = cand / "read-subtraction.json"
-        saved_binding = _read_regular_json(binding_path)
-        receipt = _read_regular_json(receipt_path)
-        if saved_binding is None or receipt is None:
-            continue
-        b = saved_binding.get("binding") or {}
-        cand_platform = b.get("platform")
-        if cand_platform not in ("hifi", "ont"):
-            continue
-        if platform is not None and cand_platform != platform:
-            continue
-        if (
-            b.get("schema") != CACHE_SCHEMA
-            or b.get("conversion_key") != conversion_key
-            or b.get("conversion_sha256") != conversion_sha
-            or b.get("mode") != "auto"
-            or b.get("policy") != normalized_policy
-            or b.get("engine_sha256") != engine_sha
-            or b.get("minimap2") != mapper_identity
-        ):
-            continue
-        if (
-            receipt.get("mode") != "auto"
-            or receipt.get("platform") != cand_platform
-            or receipt.get("index_parts") != 1
-            or receipt.get("fail_closed_reason") is not None
-        ):
-            continue
-        if "status" in receipt and receipt.get("status") != "completed":
-            continue
-        if receipt.get("options", {}).get("minimap_filter") != want_filter:
-            continue
+    for _, receipt_path, receipt, is_exact, _ in _verified_pools(
+        sub_root, expected, parent_fasta, baseline_resolved, read_sub,
+        allow_step3_reuse=allow_step3_reuse, threads=threads, want_filter=want_filter,
+    ):
         out_info = receipt.get("output_fasta")
         fai_info = receipt.get("output_fai")
         ts_info = receipt.get("terminal_safe")
@@ -1441,50 +1327,11 @@ def find_verified_terminal_safe_residual(
         counts = receipt.get("counts") or {}
         if int(counts.get("output_reads") or 0) <= 0:
             continue
-        cand_b_sha = b.get("baseline_sha256")
-        cand_b_raw = b.get("baseline_path")
-        if not isinstance(cand_b_sha, str) or len(cand_b_sha) != 64:
-            continue
-        is_exact = cand_b_sha == baseline_sha
-        if not is_exact:
-            if not allow_step3_reuse or not isinstance(cand_b_raw, str) or not cand_b_raw:
-                continue
-            cand_b_path = Path(cand_b_raw)
-            if cand_b_path.is_symlink() or not cand_b_path.is_file():
-                continue
-            try:
-                if _resolve_baseline_sha256(cand_b_path) != cand_b_sha:
-                    continue
-            except OSError:
-                continue
-            ok_anc, _ = verify_step3_to_step4_ancestry(
-                baseline_resolved,
-                cand_b_sha,
-                step3_baseline=cand_b_path,
-                step3_depth_summary=receipt.get("depth_summary"),
-                min_untouched_end_bp=DEFAULT_END_UNTOUCHED_BP,
-                audit_paralogs=True,
-                threads=threads,
-            )
-            if not ok_anc:
-                continue
         try:
-            _verify_dir_no_symlinks(cand)
             receipt_sha = sha256_file(receipt_path)
-            if saved_binding.get("receipt_sha256") != receipt_sha:
-                continue
-            read_sub.verify(
-                receipt,
-                platform=cand_platform,
-                output=out_path,
-                parent=parent_fasta,
-                baseline=baseline_resolved if is_exact else Path(cand_b_raw),
-                strict=is_strict,
-                verified_baseline_sha256=cand_b_sha,
-            )
             spec = {
                 "pool_kind": "filtered",
-                "platform": cand_platform,
+                "platform": receipt["platform"],
                 "mode": "auto",
                 "output_fasta": out_path,
                 "output_fasta_sha256": str(out_info["sha256"]),
@@ -1493,7 +1340,7 @@ def find_verified_terminal_safe_residual(
                 "receipt_path": receipt_path,
                 "read_subtraction_receipt_sha256": receipt_sha,
                 "read_subtraction_policy": dict(normalized_policy),
-                "baseline_sha256": cand_b_sha,
+                "baseline_sha256": receipt["baseline_fasta"]["sha256"],
                 "reused_from_step3": not is_exact,
                 "ids_gz_path": ts_path,
                 "ids_gz_sha256": str(ts_info["sha256"]),
@@ -1506,12 +1353,8 @@ def find_verified_terminal_safe_residual(
             }
         except Exception:
             continue
-        if is_exact:
-            exact_match = spec
-            break
-        if ancestry_match is None:
-            ancestry_match = spec
-    return exact_match or ancestry_match
+        return spec
+    return None
 
 
 def prepare_read_subtraction_for_conversions(

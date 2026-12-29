@@ -530,6 +530,103 @@ class SharedReadSubtractionAndReuseTests(unittest.TestCase):
             with self.assertRaises(ToolError):
                 read_sub_mod.prepare_read_subtraction(self.conv, self.b3, "hifi", mode="auto", motif="TTTAGGG")
 
+    def _legacy_pool(self, **overrides):
+        entry = read_sub_mod.prepare_read_subtraction(self.conv, self.b3, "hifi", mode="auto")
+        directory = Path(entry["directory"])
+        saved = json.loads((directory / "cache-binding.json").read_text())
+        binding = saved["binding"]
+        self.assertEqual(binding.pop("algo_version"), "v1")
+        self.assertNotIn("baseline_path", binding)
+        self.assertNotIn("engine_sha256", binding)
+        binding.update(engine_sha256="f" * 64, baseline_path=str(self.b3))
+        binding.update(overrides)
+        legacy = directory.with_name(fingerprint(binding))
+        directory.rename(legacy)
+        path = legacy / "read-subtraction.json"
+        receipt = json.loads(path.read_text().replace(str(directory), str(legacy)))
+        self.assertEqual(receipt.pop("status"), "completed")  # historical v1 has no status
+        self._reseal(legacy, saved, receipt)
+        return legacy, saved, receipt
+
+    @staticmethod
+    def _reseal(directory, saved, receipt):
+        path = directory / "read-subtraction.json"
+        read_sub_mod.durable_json(path, receipt)
+        saved["receipt_sha256"] = sha256_file(path)
+        read_sub_mod.durable_json(directory / "cache-binding.json", saved)
+        read_sub_mod._set_readonly_tree(directory)
+
+    def test_exact_content_hit_rebinds_only_native_manifest_after_move(self):
+        with self._with_fake_path():
+            before = read_sub_mod.prepare_read_subtraction(self.conv, self.b3, "hifi", mode="auto")
+            other = self.b3.rename(self.base / "assembly.fa")
+            after = read_sub_mod.prepare_read_subtraction(self.conv, other, "hifi", mode="auto")
+            self.assertTrue(after["cache_hit"])
+            self.assertFalse(after["reused_from_step3"])
+            self.assertEqual(before["sub_key"], after["sub_key"])
+            self.assertEqual(before["output_fasta"], after["output_fasta"])
+            self.assertEqual(before["receipt_sha256"], sha256_file(Path(before["receipt_path"])))
+            self.assertEqual(after["baseline_fasta"], str(other))
+            read_sub_mod.verify_subtraction_entry(after, platform="hifi", parent_fasta=Path(self.conv["fasta"]))
+            self.assertEqual(self._call_count(), 1)
+
+    def test_legacy_seal_exact_and_ancestry_reused_by_all_consumers(self):
+        with self._with_fake_path():
+            directory, saved, receipt = self._legacy_pool()
+            other = self.base / "assembly.fa"
+            shutil.copyfile(self.b3, other)
+            seq = self.chr_seq[:150000] + "ACGT" * 25 + self.chr_seq[150100:]
+            b4 = self._write_step3_publication(self.base / "pub", seq, 150000, 150100)
+            for baseline, ancestry in ((other, False), (b4, True)):
+                result = read_sub_mod.prepare_read_subtraction(
+                    self.conv, baseline, "hifi", mode="auto", allow_step3_reuse=ancestry)
+                self.assertTrue(result["cache_hit"])
+                self.assertEqual(result["reused_from_step3"], ancestry)
+                self.assertEqual(result["sub_key"], directory.name)
+                self.assertEqual(result["output_fasta"], receipt["output_fasta"]["path"])
+                for lookup in (read_sub_mod.find_verified_terminal_safe_pool,
+                               read_sub_mod.find_verified_terminal_safe_residual):
+                    spec = lookup(self.conv, baseline, "hifi", allow_step3_reuse=ancestry)
+                    self.assertEqual(spec["read_subtraction_receipt_sha256"], saved["receipt_sha256"])
+            self.assertEqual(self._call_count(), 1)
+            with mock.patch.object(read_sub_mod, "READ_SUBTRACTION_ALGO_VERSION", "v2"):
+                self.assertIsNone(read_sub_mod.find_verified_terminal_safe_pool(self.conv, other, "hifi"))
+                fresh = read_sub_mod.prepare_read_subtraction(self.conv, other, "hifi", mode="auto")
+                self.assertFalse(fresh["cache_hit"])
+
+    def test_incompatible_sealed_siblings_do_not_alias_current_binding(self):
+        with self._with_fake_path():
+            for overrides in (dict(conversion_sha256="0" * 64), dict(algo_version="v2"),
+                              dict(policy={"other": True}), dict(minimap2={"version": "other"})):
+                directory, saved, receipt = self._legacy_pool(**overrides)
+                self._reseal(directory, saved, dict(receipt, status="completed"))
+                self.assertIsNone(read_sub_mod.find_verified_terminal_safe_pool(self.conv, self.b3, "hifi"))
+                self.assertIsNone(read_sub_mod.find_verified_terminal_safe_residual(self.conv, self.b3, "hifi"))
+            result = read_sub_mod.prepare_read_subtraction(self.conv, self.b3, "hifi", mode="auto")
+            self.assertFalse(result["cache_hit"])
+            self.assertEqual(self._call_count(), 5)
+
+    def test_invalid_legacy_candidates_are_never_adopted(self):
+        with self._with_fake_path():
+            directory, saved, receipt = self._legacy_pool()
+            for changes in (dict(status="running"), dict(fail_closed_reason="partial"), dict(index_parts=2),
+                            dict(options={}), dict(baseline_fasta=dict(receipt["baseline_fasta"], sha256="a" * 64)),
+                            dict(minimap2=dict(receipt["minimap2"], version="different"))):
+                self._reseal(directory, saved, dict(receipt, **changes))
+                for lookup in (read_sub_mod.find_verified_terminal_safe_pool,
+                               read_sub_mod.find_verified_terminal_safe_residual):
+                    self.assertIsNone(lookup(self.conv, self.b3, "hifi"))
+            self._reseal(directory, saved, receipt)
+            Path(receipt["output_fasta"]["path"]).chmod(0o644)
+            Path(receipt["output_fasta"]["path"]).write_text(">truncated\n")
+            result = read_sub_mod.prepare_read_subtraction(self.conv, self.b3, "hifi", mode="auto")
+            self.assertFalse(result["cache_hit"])
+            self.assertEqual(self._call_count(), 2)
+            # Missing binding on the canonical entry must not become a receipt-only hit.
+            (Path(result["directory"]) / "cache-binding.json").unlink()
+            with self.assertRaises(ToolError):
+                read_sub_mod.prepare_read_subtraction(self.conv, self.b3, "hifi", mode="auto")
+
     def _write_step3_publication(self, pub_dir: Path, b4_seq: str, edit_start: int, edit_end: int) -> Path:
         pub_dir.mkdir(parents=True, exist_ok=True)
         b4 = pub_dir / "assembly.fa"

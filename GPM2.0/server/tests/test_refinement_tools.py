@@ -13,6 +13,37 @@ from server.tools import refinement_tools as tools
 from server.tools.refinement_recipes import ToolError as RecipeError, select_tools, select_reads, make_invocation, materialize_native_driver
 
 
+def make_runtime_fixture(prefix):
+    """Tiny conda metadata and source inventories; nothing is downloaded or executed."""
+    lock = tools.load_lock()
+    arch = tools.current_platform()
+    (prefix / "bin").mkdir(parents=True)
+    (prefix / "conda-meta").mkdir()
+    packages = dict(lock["dependencies"])
+    for name in ("tgsgapcloser", "lrgapcloser"):
+        definition = lock["tools"][name]
+        packages[tools.package_pin(definition, arch)["name"]] = definition
+    for name, definition in packages.items():
+        pin = tools.package_pin(definition, arch) or definition
+        binary = prefix / "bin" / ("LR_Gapcloser.sh" if name == "lr_gapcloser" else name)
+        binary.write_text("fixture:" + name)
+        binary.chmod(0o755)
+        record = dict(name=name, version=pin["version"], build=pin.get("build", "fixture"),
+                      sha256=pin.get("sha256", "a" * 64), paths_data={"paths": [{
+                          "_path": "bin/" + binary.name, "path_type": "hardlink", "sha256": tools.digest(binary)}]})
+        (prefix / "conda-meta" / (name + "-fixture.json")).write_text(json.dumps(record))
+    quartet = lock["tools"]["quartet"]
+    root = tools.source_location(prefix, quartet)
+    (root / "source").mkdir(parents=True)
+    (root / "source/main.py").write_text("# controlled source")
+    (root / "quartet_runner.py").write_bytes(tools.WRAPPER)
+    (root / "SOURCE.json").write_text(json.dumps(dict(
+        schema="cgat.refinement-installed-source", schema_version=1, revision=quartet["revision"],
+        archive_sha256=quartet["archive"]["sha256"], patches=quartet["patches"],
+        files_sha256={"main.py": tools.digest(root / "source/main.py")})))
+    return lock
+
+
 class LockedToolTests(unittest.TestCase):
     def test_fast_lookup_indexes_large_receipt_and_preserves_recipe_identity(self):
         import os
@@ -21,7 +52,8 @@ class LockedToolTests(unittest.TestCase):
         from server.tools.refinement_path import identity
         lock = tools.load_lock()
         tool = 'tgsgapcloser'
-        row = {'name': tool, 'version': lock['tools'][tool]['version']}
+        pin = tools.package_pin(lock['tools'][tool], tools.current_platform())
+        row = dict(name=tool, version=pin['version'], build=pin['build'], archive_sha256=pin['sha256'])
         deps = {k: {'name': k, 'version': 'fixture'} for k in tools.TOOL_DEPENDENCIES[tool]}
         deps['python']['files_sha256'] = {f'lib/python/site-packages/dependency/module{i}.py': 'a'*64 for i in range(6000)}
         detailed = dict(schema='cgat.refinement-runtime', schema_version=1, platform=tools.current_platform(),
@@ -30,8 +62,11 @@ class LockedToolTests(unittest.TestCase):
             prefix = Path(tmp); path = prefix/tools.RECEIPT; path.parent.mkdir()
             (prefix/'bin').mkdir()
             samtools, entry = (prefix/'bin'/cmd for cmd in ('samtools', tool))
-            for exe in (samtools, entry):
+            for name in ('samtools', 'python', 'minimap2', tool):
+                exe = prefix / 'bin' / name
                 exe.touch(); exe.chmod(0o755)
+                owner = row if name == tool else deps[name]
+                owner.setdefault('files_sha256', {})['bin/' + name] = tools.digest(exe)
             path.write_text(json.dumps(detailed))
             with mock.patch.dict(os.environ, PATH=str(prefix/'bin'), CGAT_STRICT_VERIFY='0'):
                 lookup = lambda: tools.validate_runtime(prefix, lock, tool)
@@ -62,6 +97,57 @@ class LockedToolTests(unittest.TestCase):
                 path.write_text(json.dumps(detailed))  # stale sidecar and in-process index cannot win
                 with self.assertRaisesRegex(tools.ToolError, 'stale'):
                     lookup()
+
+    def test_legacy_degap_update_revalidates_selected_content_and_full_digests(self):
+        from copy import deepcopy
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict("os.environ", PATH=tmp + "/bin"):
+            prefix = Path(tmp)
+            lock = make_runtime_fixture(prefix)
+            current = tools.collect_receipt(prefix, lock)
+            old_lock = deepcopy(lock)
+            old = deepcopy(current)
+            for row in (old_lock["tools"]["degap"], old["tools"]["degap"]):
+                row.update(revision="1" * 40, manifest_sha256="2" * 64)
+            old["lock_sha256"] = tools.fingerprint(old_lock)
+            path = prefix / tools.RECEIPT
+            path.write_text(json.dumps(old))
+            with mock.patch.dict("os.environ", CGAT_STRICT_VERIFY="1"), self.assertRaises(tools.ToolError):
+                tools.validate_runtime(prefix, lock, "tgsgapcloser")
+            with mock.patch.dict("os.environ", CGAT_STRICT_VERIFY="0"):
+                for name in (*tools.TOOLS, None):
+                    expected = tools._select(current if name in (None, "degap") else old, name)
+                    actual = tools.validate_runtime(prefix, lock, name)
+                    self.assertEqual(tools.fingerprint(actual), tools.fingerprint(expected))
+                    for selected in expected["tools"]:
+                        sha = tools.tool_runtime_sha256(actual, selected)
+                        self.assertEqual(sha, tools.tool_runtime_sha256(current, selected))
+                        self.assertEqual(sha != tools.tool_runtime_sha256(old, selected), selected == "degap")
+                self.assertEqual(json.loads(path.read_text()), old)
+                with mock.patch.dict(lock["tools"]["degap"], manifest_sha256="f" * 64):
+                    with self.assertRaisesRegex(tools.ToolError, "manifest"):
+                        tools.validate_runtime(prefix, lock, "degap")
+                    tools.validate_runtime(prefix, lock, "quartet")
+                for name, binary in (("tgsgapcloser", "tgsgapcloser"), ("lrgapcloser", "LR_Gapcloser.sh"),
+                                     ("degap", "minimap2")):
+                    (prefix / "bin" / binary).write_text("tampered")
+                    with self.assertRaises(tools.ToolError):
+                        tools.validate_runtime(prefix, lock, name)
+
+    def test_new_installer_scopes_recipe_and_detects_changed_binary(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            "os.environ", PATH=tmp + "/bin", CGAT_STRICT_VERIFY="0"
+        ):
+            prefix = Path(tmp)
+            lock = make_runtime_fixture(prefix)
+            saved = tools.install_runtime(prefix, lock)
+            lock["tools"]["lrgapcloser"]["recipe"] += "-changed"
+            tgs = tools.validate_runtime(prefix, lock, "tgsgapcloser")
+            self.assertEqual(tools.fingerprint(tgs), tools.fingerprint(tools._select(saved, "tgsgapcloser")))
+            with self.assertRaisesRegex(tools.ToolError, "stale"):
+                tools.validate_runtime(prefix, lock, "lrgapcloser")
+            (prefix / "bin/tgsgapcloser").write_text("changed")
+            with self.assertRaises(tools.ToolError):
+                tools.validate_runtime(prefix, tools.load_lock(), "tgsgapcloser")
 
     def test_conda_content_and_archive_build_are_both_bound(self):
         with tempfile.TemporaryDirectory() as directory:

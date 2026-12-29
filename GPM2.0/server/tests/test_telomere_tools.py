@@ -33,6 +33,8 @@ class Lock(Case):
         source = lock['tools']['degap']
         deps = {k:{'name': k} for k in gap.TOOL_DEPENDENCIES['degap']}
         deps['python']['files_sha256'] = {f'lib/module{i}.py': 'a'*64 for i in range(6000)}
+        for cmd in ('python', 'samtools', 'minimap2'):
+            deps[cmd].setdefault('files_sha256', {})['bin/' + cmd] = digest(prefix / 'bin' / cmd)
         managed = dict(schema='cgat.refinement-runtime', schema_version=1, platform=gap.current_platform(),
                        lock_sha256=gap.fingerprint(lock), dependencies=deps,
                        tools={'degap':{k:source[k] for k in ('version','revision','manifest_sha256')}})
@@ -76,6 +78,82 @@ class Lock(Case):
             os.utime(other, ns=(st.st_atime_ns, st.st_mtime_ns)); other.replace(receipt)
             with self.assertRaisesRegex(ToolError, 'incompatible'):
                 tel.resolve('degap', prefix=prefix)
+
+    def test_degap_uses_live_gap_inventory_without_rewriting_prior_receipts(self):
+        import json
+        import refinement_tools as gap
+        import telomere_tools as tel
+        from tests.test_refinement_tools import make_runtime_fixture
+
+        prefix = self.dir / "env"
+        lock = make_runtime_fixture(prefix)
+        tel_lock = load_lock()
+        current = gap.collect_receipt(prefix, lock)
+        expected = gap._select(current, "degap")
+        old = json.loads(json.dumps(current))
+        for row in (old["tools"]["degap"], lock["tools"]["degap"]):
+            row.update(revision="1" * 40, manifest_sha256="2" * 64)
+        old["lock_sha256"] = gap.fingerprint(lock)
+        (prefix / gap.RECEIPT).write_text(json.dumps(old))
+        tel_lock["tools"]["degap"]["revision"] = "1" * 40
+        tel_lock["tools"]["degap"]["source"]["sha256"] = "2" * 64
+        saved = dict(schema="cgat.telomere-runtime.v1", tool="degap", platform=gap.current_platform(),
+                     lock_sha256=gap.fingerprint(tel_lock), revision="1" * 40, files={},
+                     managed=gap._select(old, "degap"))
+        path = prefix / "conda-meta/cgat-telomere-degap.json"
+        path.write_text(json.dumps(saved))
+        with patch.dict("os.environ", PATH=str(prefix / "bin"), CGAT_STRICT_VERIFY="0"):
+            actual = tel.resolve("degap", prefix=prefix)
+            self.assertEqual(actual["managed"], expected)
+            self.assertNotEqual(gap.fingerprint(actual), gap.fingerprint(saved))
+            self.assertEqual(json.loads(path.read_text()), saved)
+            with patch.dict("os.environ", CGAT_STRICT_VERIFY="1"), self.assertRaises(ToolError):
+                tel.resolve("degap", prefix=prefix)
+            (prefix / "bin/python").write_text("wrong interpreter")
+            with self.assertRaises(ToolError):
+                tel.resolve("degap", prefix=prefix)
+
+    def test_external_home_and_hash_survive_degap_only_update_but_not_pin_or_binary_changes(self):
+        import json
+        import refinement_tools as gap
+        import telomere_tools as tel
+        from tests.test_refinement_tools import make_runtime_fixture
+
+        prefix = self.dir / "env"
+        installed = gap.collect_receipt(prefix, make_runtime_fixture(prefix))
+        for name in ("teloclip", "telocomp"):
+            lock = load_lock()
+            definition = lock["tools"][name]
+            home = tel.runtime_path(prefix, name, lock)
+            scripts = ["src/teloclip/cli.py"] if name == "teloclip" else definition["entrypoints"]
+            for script in scripts:
+                path = home / "source" / script
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("# controlled")
+            saved = dict(schema="cgat.telomere-runtime.v1", tool=name, platform=gap.current_platform(),
+                         revision=definition["revision"], lock_sha256=gap.fingerprint(lock), files=tel.inventory(home),
+                         managed={k: installed["dependencies"][k] for k in definition["managed_dependencies"]})
+            receipt = prefix / f"conda-meta/cgat-telomere-{name}.json"
+            receipt.write_text(json.dumps(saved))
+            lock["tools"]["degap"]["revision"] = "1" * 40
+            lock["tools"]["degap"]["source"]["sha256"] = "2" * 64
+            with (self.subTest(name=name), patch.dict("os.environ", PATH=str(prefix / "bin"), CGAT_STRICT_VERIFY="0"),
+                  patch.object(tel, "unpack", side_effect=AssertionError("redownload"))):
+                self.assertEqual(home, tel.runtime_path(prefix, name, lock))
+                self.assertEqual(tel.resolve(name, prefix=prefix, lock=lock), saved)
+                self.assertEqual(json.loads(receipt.read_text()), saved)
+                with patch.dict("os.environ", CGAT_STRICT_VERIFY="1"), self.assertRaises(ToolError):
+                    tel.resolve(name, prefix=prefix, lock=lock)
+                self.assertEqual(tel.resolve(name, prefix=prefix, lock=lock, install=True), saved)
+                with patch.dict("os.environ", CGAT_STRICT_VERIFY="1"):
+                    self.assertEqual(tel.resolve(name, prefix=prefix, lock=lock), saved)
+                wheel = lock["wheels"][definition["wheel_dependencies"][0]]["packages"][gap.current_platform()]
+                for pin in (definition["source"], wheel):
+                    with patch.dict(pin, sha256="f" * 64), self.assertRaises(ToolError):
+                        tel.resolve(name, prefix=prefix, lock=lock)
+                path.write_text("# changed")
+                with self.assertRaises(ToolError):
+                    tel.resolve(name, prefix=prefix, lock=lock)
 
     def test_offline_tamper(self):
         sha = "1" * 64
@@ -125,7 +203,7 @@ class Lock(Case):
         meta = prefix / "conda-meta"
         meta.mkdir(parents=True)
         (prefix / "bin").mkdir()
-        for cmd in ("minimap2", "samtools"):
+        for cmd in ("python", "minimap2", "samtools"):
             binary = prefix / "bin" / cmd
             binary.touch(); binary.chmod(0o755)
         home = prefix / "share/cgat/telomere" / tool / _LEGACY_LOCK
@@ -133,13 +211,18 @@ class Lock(Case):
         cli.parent.mkdir(parents=True); cli.write_text("# controlled source\n")
         self.assertEqual(home, runtime_path(prefix, tool, lock))
         d = lock["tools"][tool]
+        from refinement_tools import load_lock as gap_lock
+        deps = gap_lock()["dependencies"]
+        managed = {name: dict(name=name, version=deps[name]["version"], files_sha256={
+            "bin/" + name: digest(prefix / "bin" / name)
+        } if (prefix / "bin" / name).is_file() else {}) for name in d["managed_dependencies"]}
         old = dict(schema="cgat.telomere-runtime.v1", tool=tool, platform=current_platform(),
                    revision=d["revision"], lock_sha256=_LEGACY_LOCK, files=inventory(home),
-                   managed={name: {} for name in d["managed_dependencies"]},
+                   managed=managed,
                    adapter_files={"telomere_recipes.py": "0c7e92f1a07be5f48c79841f0e7eebe5d68afc8ae29f15ab9d792e7149615f37"})
         path = meta / "cgat-telomere-teloclip.json"
         path.write_text(json.dumps(old))
-        with patch.dict('os.environ', PATH=str(prefix / "bin")), patch('telomere_tools.package_receipt', return_value={}), \
+        with patch.dict('os.environ', PATH=str(prefix / "bin")), patch('telomere_tools.package_receipt', side_effect=lambda p, n, *_: managed[n]), \
                 patch('telomere_tools.unpack', side_effect=AssertionError('redownload')):
             fast = resolve(tool, prefix=prefix)
             self.assertNotIn("adapter_files", fast)
