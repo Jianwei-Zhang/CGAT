@@ -9,7 +9,7 @@
 [degap]
 # Per gap, left and right share this many attempts, including unsuccessful attempts.
 # 每处缺口左右合计；正常失败也计数。使用正整数，或 "unlimited" 取消此限制。
-max_extension_rounds = 10
+max_extension_rounds = 20
 
 # A cumulative budget in bp, not a gap-size filter. The last complete attempt may cross it.
 # 使用正整数（bp），或 "unlimited"。仅在一次尝试完成后检查预算，最后一轮可能越过它。
@@ -31,5 +31,5 @@ kmer_auto_max_gb = 4.0
 # TelSeeker-specific overrides (defaults to 1 Mb extension budget, matching DEGAP2.0 TelSeeker).
 # Settings omitted here inherit from [degap].
 # TelSeeker 端粒延伸专用覆盖项（默认单端最大累计延伸 1 Mb，与 DEGAP2.0 TelSeeker 保持一致）；未列出的项继承 [degap]。
-max_extension_rounds = 10
+max_extension_rounds = 20
 max_extension_bp = 1000000

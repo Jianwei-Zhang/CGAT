@@ -21,6 +21,7 @@ _LEGACY_DEFAULT_TEMPLATE_SHAS = frozenset({
     'eeab8d1a85e215fbd027ac46a72e2410716bb00ce58259ec29d0d72437694ad3',  # 65642b4e2e
     '30d9b29779828fb611dce7877760ad61834081edb9d36272a13503c87d7581b7',  # 605cfe2c20
     '2db9198426360661e62e46cff04ba9b2f6b75a1e1b9e52a704be2df77014c564',  # 2c32af65 (40.0 GiB default)
+    '0123f48cff1f0172d189fd7bd6eb8591af4d0692b47cde231eafb208fb8ff86e',  # 4.0 GiB + 10 rounds default
 })
 LIMITS = {'max_extension_rounds': '--MaximumExtensionRound', 'max_extension_bp': '--MaximumExtensionLength'}
 KMER_MODES = ('auto', 'on', 'off')

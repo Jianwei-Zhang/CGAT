@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import re
+import stat
 import time
 import tempfile
 import shutil
@@ -12,6 +13,8 @@ import fcntl
 import uuid
 from dataclasses import dataclass
 from contextlib import contextmanager
+from contextvars import ContextVar
+from types import MappingProxyType
 from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
@@ -266,15 +269,115 @@ def read_digest(path):
     return fast_file_fingerprint(path)
 
 
+# Fork workers inherit this table. Only the gap launcher needs an exec handoff.
+_RUN_HASHES = ContextVar("degap_run_hashes", default=None)
+_HASH_FD_ENV = "_DEGAP_RUN_HASH_FD"
+
+
+def strict_hashing():
+    return os.environ.get("DEGAP_STRICT_HASH") == "1" or os.environ.get("CGAT_STRICT_VERIFY") == "1"
+
+
+def _stamp(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+@contextmanager
+def run_hashes(paths):
+    """Hash each canonical regular file once, never persisting a reusable receipt."""
+    table = {}
+    if not strict_hashing():
+        for path in paths:
+            resolved = Path(path).resolve()
+            key = str(resolved)
+            if key in table or not resolved.is_file():
+                continue
+            before = _stamp(resolved.stat())
+            digest = content_hash(resolved)
+            if before != _stamp(resolved.stat()) or Path(path).resolve() != resolved:
+                raise ValueError("Input changed during snapshot: " + key)
+            table[key] = (before, digest)
+    table = MappingProxyType(table)
+    token = _RUN_HASHES.set(table)
+    try:
+        yield table
+    finally:
+        _RUN_HASHES.reset(token)
+
+
+@contextmanager
+def gap_hash_manifest(table):
+    """Private, unlinked manifest: pass its descriptor only to this batch's bash children."""
+    if not table:
+        yield None
+        return
+    data = json.dumps(dict(table), separators=(",", ":")).encode()
+    with tempfile.TemporaryDirectory(prefix="degap-hashes-") as directory:
+        path = Path(directory) / "inputs.json"
+        path.write_bytes(data)
+        path.chmod(0o400)
+        with path.open("rb") as stream:
+            # No writable descriptors or pathname survive into any worker.
+            path.unlink()
+            yield stream.fileno(), hashlib.sha256(data).hexdigest()
+
+
+def gap_hash_env(env, manifest):
+    env.pop(_HASH_FD_ENV, None)
+    if manifest is None:
+        return ()
+    fd, checksum = manifest
+    env[_HASH_FD_ENV] = f"{fd}:{checksum}"
+    return (fd,)
+
+
+def load_gap_hashes():
+    """Consume once at DEGAP worker startup. Missing/invalid proof is a cache miss."""
+    binding = os.environ.pop(_HASH_FD_ENV, None)
+    if not binding or strict_hashing():
+        return
+    try:
+        number, checksum = binding.split(":", 1)
+        fd = int(number)
+        st = os.fstat(fd)
+        if (fd < 3 or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+                or st.st_size > 64 << 20):
+            return
+        # Forked jobs share the file description; never advance a shared offset.
+        data = os.pread(fd, st.st_size, 0)
+        if len(data) != st.st_size or hashlib.sha256(data).hexdigest() != checksum:
+            return
+        os.close(fd)
+        table = {}
+        for path, (stamp, digest) in json.loads(data).items():
+            if (len(stamp) != 5 or not all(type(x) is int for x in stamp)
+                    or not re.fullmatch("[0-9a-f]{64}", digest)):
+                return
+            table[path] = (tuple(stamp), digest)
+        _RUN_HASHES.set(MappingProxyType(table))
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+        return
+
+
 @lru_cache(maxsize=256)
 def _memoized_sha256(path, size, mtime_ns, dev, ino, ctime_ns):
     return _read_hash(path)
 
 
 def content_hash(path):
-    """Return true byte SHA-256 hex digest; memoizes unchanged >=1 MiB files in-process."""
+    """True byte SHA-256, with identity-fenced run and process caches."""
     resolved = Path(path).resolve()
     st = resolved.stat()
+    if os.environ.get("DEGAP_STRICT_HASH") == "1":
+        return _read_hash(str(resolved))
+    table = _RUN_HASHES.get()
+    if table and not strict_hashing():
+        entry = table.get(str(resolved))
+        if entry is not None:
+            if entry[0] == _stamp(st):
+                return entry[1]
+            return _read_hash(str(resolved))
     if st.st_size >= _STAT_FINGERPRINT_MIN_BYTES:
         return _memoized_sha256(str(resolved), st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino, st.st_ctime_ns)
     return _read_hash(str(resolved))
@@ -288,10 +391,8 @@ def _read_hash(path):
     sequential = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
     with open(path, "rb") as stream:
         fd = stream.fileno()
-        try:
-            file_size = os.fstat(fd).st_size
-        except OSError:
-            file_size = 0
+        before = os.fstat(fd)
+        file_size = before.st_size
         use_fadvise = fadvise is not None and dontneed is not None and file_size >= _FADVISE_MIN_BYTES
         if use_fadvise and sequential is not None:
             try:
@@ -314,6 +415,8 @@ def _read_hash(path):
                 fadvise(fd, evicted_to, offset - evicted_to, dontneed)
             except OSError:
                 pass
+        if _stamp(before) != _stamp(os.fstat(fd)) or _stamp(before) != _stamp(os.stat(path)):
+            raise ValueError("File changed while hashing: " + str(path))
     return digest.hexdigest()
 
 

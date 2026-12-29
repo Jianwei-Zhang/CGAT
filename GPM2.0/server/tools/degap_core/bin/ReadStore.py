@@ -250,7 +250,11 @@ def _indexed(f, fai, size, *, full_validate=None):
         start = end
     if start != size:
         raise ReadStoreIntegrityError("Incomplete FASTA index")
-    for key, n, seq, bases, width, rec_start, rec_end in (*head_sample, *tail_sample):
+    _check_fai_sample(f, size, (*head_sample, *tail_sample))
+
+
+def _check_fai_sample(f, size, sample):
+    for key, n, seq, bases, width, rec_start, rec_end in sample:
         f.seek(rec_start)
         actual, _ = _header(f.readline())
         if actual != key or seq != f.tell():
@@ -460,6 +464,56 @@ def plan_fai_ranges(fasta_path, *, fai_path=None, num_ranges=None, records_per_r
         return result
 
 
+class ChangedReadIndex(ReadStoreIntegrityError):
+    """The selected index no longer points at the input seen during setup."""
+
+
+class LazyReadIndex:
+    """One end-local handle shared by shallow round copies; never share a file cursor across ends."""
+    def __init__(self, path, directory):
+        self.path = Path(path)
+        self.directory = directory
+        self._files = [self.path]
+        fai = Path(str(self.path) + ".fai")
+        if self.path.suffix != '.idx' and fai.is_file():
+            self._files.append(fai)
+        self._stamp = self._identity()
+        self._store = None
+        self._pid = None
+
+    def _identity(self):
+        try:
+            return [(identity(p.lstat()), identity(p.stat())) for p in self._files]
+        except OSError as exc:
+            raise ChangedReadIndex("Unavailable input: " + str(self.path)) from exc
+
+    def get(self):
+        pid = os.getpid()
+        if self._store is not None and self._pid != pid:
+            self._store = None
+        if self._store is None:
+            if self._identity() != self._stamp:
+                raise ChangedReadIndex("Changed input before index open: " + str(self.path))
+            store = (SeqIO.index_db(str(self.path)) if self.path.suffix == '.idx'
+                     else FaiReadStore(self.path, directory=self.directory))
+            try:
+                if self._identity() != self._stamp:
+                    raise ChangedReadIndex("Changed input during index open: " + str(self.path))
+            except BaseException:
+                store.close()
+                raise
+            self._store = store
+            self._pid = pid
+        return self._store
+
+    def close(self):
+        if self._store is not None:
+            if self._pid == os.getpid():
+                self._store.close()
+            self._store = None
+            self._pid = None
+
+
 def open_store(path, directory, kind, *, legacy_path=None):
     idx = Path(directory) / (kind + "_reads.idx")
     if not idx.exists() and legacy_path and Path(legacy_path).is_file():
@@ -521,34 +575,86 @@ def _stream_fasta_stats(fasta_path):
     }
 
 
-def fasta_stats(fasta_path, *, directory=None):
-    """Exact O(N_reads) summary from an existing .fai or a zero-temp-file streaming scan."""
+def fasta_stats(fasta_path, *, directory=None, prior_stats=None):
+    """Summarize an indexed parent or stream once. Pass prior_stats ({} if
+    missing) when a mismatch will publish a new stats file and seed length.
+    """
     path = Path(fasta_path).absolute()
     candidates = [Path(str(path) + ".fai")]
     if directory is not None:
         candidates.append(Path(directory) / (path.name + ".fai"))
     fai_path = next((c for c in candidates if c.is_file() and c.stat().st_size > 0), None)
     if fai_path is not None:
-        with FaiReadStore(path, fai_path=fai_path, directory=directory) as store:
-            count = len(store._rows)
-            total = max_len = 0
-            min_len = None
-            for row in store._rows.values():
-                length = row[3]
+        # Keep duplicate detection and the same geometry checks, but no random
+        # access row dictionary (six extra integers per read) just to sum lengths.
+        link = identity(path.lstat())
+        with path.open("rb") as stream, fai_path.open() as index:
+            stamp = identity(os.fstat(stream.fileno()))
+            index_stamp = identity(os.fstat(index.fileno()))
+            keys = set()
+            total = 0
+            shortest = longest = None
+            canonical = True
+            for row in _indexed(stream, index, stamp[2]):
+                key, length, seq, bases, width, start, _, _ = row
+                if key in keys:
+                    raise ReadStoreIntegrityError("Duplicate FASTA identifier: " + key)
+                keys.add(key)
                 total += length
-                if length > max_len:
-                    max_len = length
-                if min_len is None or length < min_len:
-                    min_len = length
-        return {
-            "Number": count,
-            "TolalLenth": total,
-            "MinLength": 0 if min_len is None else min_len,
-            "MeanLength": (total / count) if count else 0.0,
-            "MaxLength": max_len,
-            "SeedLength": seed_length_for_max(max_len),
-        }
+                if longest is None or length > longest[1]:
+                    longest = row
+                if shortest is None or length < shortest[1]:
+                    shortest = row
+                # In normalized FASTA, no omitted record or sequence bytes
+                # can be hidden inside an arbitrarily long header span.
+                if canonical and (seq - start != len(key.encode()) + 2 or bases != length or width != length + 1):
+                    canonical = False
+            count = len(keys)
+            del keys
+            max_len = longest[1] if longest else 0
+            summary = {
+                "Number": count,
+                "TolalLenth": total,
+                "MinLength": shortest[1] if shortest else 0,
+                "MeanLength": (total / count) if count else 0.0,
+                "MaxLength": max_len,
+                "SeedLength": seed_length_for_max(max_len),
+            }
+            if (stamp[2] > _FULL_FAI_VALIDATE_MAX_BYTES and prior_stats is not None
+                    and not stats_match_parent(prior_stats, summary)):
+                from FamilyTools import strict_hashing
+                if not canonical or index_stamp[3] < stamp[3] or strict_hashing():
+                    # Unusual wrapping, descriptions or stale/untrusted indexes:
+                    # retain an independent check rather than publish a bad seed.
+                    if _stream_fasta_stats(path) != summary:
+                        raise ReadStoreIntegrityError("FASTA index statistics mismatch full parent library")
+                else:
+                    # Large indexes normally only check the first/last records.
+                    # Also authenticate the extrema used for cold publication.
+                    _check_fai_sample(stream, stamp[2], (shortest[:7], longest[:7]))
+            if (link != identity(path.lstat()) or stamp != identity(path.stat())
+                    or stamp != identity(os.fstat(stream.fileno())) or index_stamp != identity(fai_path.stat())
+                    or index_stamp != identity(os.fstat(index.fileno()))):
+                raise ReadStoreIntegrityError("Changed parent or index during stats scan: " + str(path))
+        return summary
     return _stream_fasta_stats(path)
+
+
+def write_parent_stats(path, expected, *, standalone=False):
+    """Serialize the two historical seqkit -T consumers, including their spelling.
+
+    seqkit rounds the nonnegative mean to tenths (half up); the standalone
+    writer then truncates that *rounded* value, not the raw quotient.
+    """
+    mean = math.floor(expected["MeanLength"] * 10 + 0.5) / 10
+    stats = dict(expected, MeanLength=mean)
+    if standalone:
+        stats = {key: stats[key] for key in ("Number", "TolalLenth", "MaxLength", "MeanLength", "SeedLength")}
+        stats["MeanLength"] = int(mean)
+    with open(path, "w") as out:
+        for key, value in stats.items():
+            out.write(f"{key}\t{value}\n")
+    return stats
 
 
 def read_stats_file(stats_file):
@@ -582,6 +688,33 @@ def stats_match_parent(stats, expected):
         and max_len == expected["MaxLength"]
         and seed_len == expected["SeedLength"]
     )
+
+
+def shared_read_paths(root, options):
+    """Enumerate known read inputs, never following arbitrary paths from a receipt.
+
+    Receipt checks still run in each consumer (including the full parent and
+    baseline checks for native subtraction). Only content_hash is accelerated.
+    """
+    from GapFillDefaults import enabled, use_kmers
+    root = Path(root)
+    for kind in ("hifi", "ont"):
+        parent = root / "processed_reads" / (kind + "_reads.fa")
+        if not parent.is_file():
+            continue
+        yield parent
+        subtraction = root / "read-subtraction" / kind
+        if (subtraction / "read-subtraction.json").is_file():
+            yield subtraction / "subtracted_ids.txt.gz"
+            yield subtraction / "terminal_safe_ids.txt.gz"
+        residual = subtraction / ("filtered_" + kind + ".fa")
+        pool = residual if residual.is_file() else parent
+        if pool != parent:
+            yield pool
+            yield Path(str(pool) + ".fai")
+        policy = use_kmers(options, pool)
+        if pool.stat().st_size and enabled(policy, kind):
+            yield from (root / (kind + "_reads_part")).glob("*.fa*")
 
 
 def working_fasta(root, platform):

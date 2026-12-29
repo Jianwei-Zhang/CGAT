@@ -1134,11 +1134,14 @@ class JobExecutor:
         start_iso = datetime.now().isoformat()
 
         try:
-            # 执行 run.sh
+            from FamilyTools import gap_hash_env
+            env = self._worker_env()
+            inherited = gap_hash_env(env, getattr(self, '_hash_manifest', None))
             result = subprocess.run(
                 ['bash', str(run_script)],
                 cwd=str(job_dir),
-                env=self._worker_env(),
+                env=env,
+                pass_fds=inherited,
                 capture_output=True,
                 text=True,
                 timeout=None  # 不设置超时
@@ -1392,6 +1395,27 @@ class JobExecutor:
                 'skipped': 0
             }
 
+        from FamilyTools import gap_hash_manifest, run_hashes
+        with run_hashes(self._shared_inputs()) as table, gap_hash_manifest(table) as manifest:
+            self._hash_manifest = manifest
+            try:
+                return self._execute_prepared_jobs(total_jobs)
+            finally:
+                self._hash_manifest = None
+
+    def _shared_inputs(self):
+        from ReadStore import shared_read_paths
+        cfg = self.job_config
+        root = cfg.get('preprocessing_dir') or self.main_output_dir / '01.reads_preprocessor'
+        yield from shared_read_paths(root, cfg.get('degap_params', {}))
+        detection = cfg.get('gap_detection_dir') or self.main_output_dir / '02.gap_detection'
+        config = Path(detection) / 'gap_detection_config.json'
+        if config.is_file():
+            baseline = json.loads(config.read_text()).get('genome_file')
+            if baseline:
+                yield baseline
+
+    def _execute_prepared_jobs(self, total_jobs):
         print(f"\n{'='*60}")
         print(f"Starting parallel execution (workers={self.workers})")
         print(f"Strategy: One bidirectional family search per gap (legacy left/right jobs remain readable)")

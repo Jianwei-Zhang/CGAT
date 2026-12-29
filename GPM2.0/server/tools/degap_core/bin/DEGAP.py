@@ -6,7 +6,6 @@ from pathlib import Path
 import argparse  # Replace getopt
 import pysam
 from pysam import AlignmentFile
-import math
 import Bio
 from Bio import SeqIO
 import GapFiller
@@ -18,47 +17,13 @@ from CtgLinker import CtgLinker
 
 import selectRawReads
 from selectRawReads import selectRawReads
-import subprocess
 import GapfillerVisualizer
 from GapfillerVisualizer import GapfillerLogParser, HTMLReportGenerator
 import glob
-from GapFillDefaults import add_options, resolve_defaults, resolve_read_subtraction
-def generate_stats_with_seqkit(input_file, output_file):
-	try:
-		# 直接调用 seqkit（不检查是否安装，不做本地检测）
-		cmd = ['seqkit', 'stats', str(input_file), '-T']  # TSV 输出：file\tformat\ttype\tnum_seqs\tsum_len\tmin_len\tavg_len\tmax_len
-		result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-		lines = [l for l in result.stdout.strip().split('\n') if l.strip()]
-		if len(lines) < 2:
-			raise RuntimeError('seqkit stats returned no data')
-		cols = lines[1].split('\t')
-		if len(cols) < 8:
-			raise RuntimeError('seqkit stats TSV columns insufficient')
-		# 解析列 (正确的索引)
-		reads_count = int(cols[3])      # num_seqs
-		total_length = int(cols[4])     # sum_len
-		min_length = int(cols[5])       # min_len
-		mean_length = float(cols[6])    # avg_len
-		max_length = int(cols[7])       # max_len
-		# 计算 SeedLength
-		a = 10**(int(math.log(max_length, 10))) if max_length > 0 else 1
-		b = max_length / a + 1
-		seed_length = int(a * b)
-		# 写文件（保持原有键名/拼写）
-		with open(output_file, 'w') as f:
-			f.write(f"Number\t{reads_count}\n")
-			f.write(f"TolalLenth\t{total_length}\n")
-			f.write(f"MaxLength\t{max_length}\n")
-			f.write(f"MeanLength\t{int(mean_length)}\n")
-			f.write(f"SeedLength\t{seed_length}\n")
-		return reads_count, total_length, max_length, mean_length, seed_length
-	except subprocess.CalledProcessError as e:
-		print(f"Error running seqkit stats: {e}")
-		print(f"seqkit stderr: {e.stderr}")
-		sys.exit(1)
-	except Exception as e:
-		print(f"Error generating statistics with seqkit: {e}")
-		sys.exit(1)
+from GapFillDefaults import DEFAULT_LENGTH, DEFAULT_ROUNDS, add_options, resolve_defaults, resolve_read_subtraction
+from FamilyTools import load_gap_hashes
+
+load_gap_hashes()
 
 
 def preprocess_reads_files(hifi_reads, ont_reads, out, data_type, external=None):
@@ -141,7 +106,7 @@ def usage():
 	print ("\nExtension Control Options:")
 	print ("--MaximumExtensionLength BP|unlimited   Shared extension budget; last complete attempt may cross it")
 	print ("--MaximumExtensionRound N|unlimited     Shared left/right attempts, including unsuccessful attempts")
-	print ("                                 GapFiller defaults: 10 attempts and 500000 bp; other modes unchanged")
+	print (f"                                 GapFiller defaults: {DEFAULT_ROUNDS} attempts and {DEFAULT_LENGTH} bp; other modes unlimited by default")
 	print ("\nK-mer Filtering Options:")
 	print ("--kmer_filter / --no-kmer-filter        On by default in all modes; use --no-kmer-filter to disable")
 	print ("--kmer-mode auto|on|off --kmer-auto-max-gb N  auto: direct mapping below or at N GiB per library (4 by default)")
@@ -760,7 +725,7 @@ else:
 # Resolve each platform independently: stats belong to the parent, offsets and
 # rough-scan shards belong to the effective pool. Never rewrite a prepared alias.
 from GapFillDefaults import use_kmers
-from ReadStore import fasta_stats, open_store, read_stats_file, stats_match_parent
+from ReadStore import fasta_stats, open_store, read_stats_file, stats_match_parent, write_parent_stats
 from ReadSubtraction import route
 from AutoGapfillerPart1 import ReadsPreprocessor
 
@@ -808,18 +773,15 @@ for kind in platforms:
         if Path(stats_parent).absolute().parent == prepared_dir and not prepared_dir.is_symlink()
         else Path(out).absolute()
     )
-    expected_stats = fasta_stats(stats_parent, directory=stats_index_dir)
-    loaded_stats = read_stats_file(stat) if stat.is_file() and stat.stat().st_size else None
+    loaded_stats = read_stats_file(stat) if stat.is_file() and stat.stat().st_size else {}
+    expected_stats = fasta_stats(stats_parent, directory=stats_index_dir, prior_stats=loaded_stats)
     if not stats_match_parent(loaded_stats, expected_stats):
         if stat.is_symlink():
             raise ValueError(
                 f"Linked {label}.reads.stat mismatches parent library {stats_parent}; "
                 "refusing to overwrite shared preprocessor statistics"
             )
-        generate_stats_with_seqkit(stats_parent, stat)
-        loaded_stats = read_stats_file(stat)
-        if not stats_match_parent(loaded_stats, expected_stats):
-            raise ValueError(f"Generated {label} statistics mismatch full parent library")
+        loaded_stats = write_parent_stats(stat, expected_stats, standalone=True)
     stats[kind] = loaded_stats
     pool = str(route(routing, parent, kind, out, int(float(stats[kind]['SeedLength']))))
     effective[kind] = pool

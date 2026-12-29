@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from datetime import datetime
+import json
 import math
 import re
 from urllib.parse import quote
@@ -2082,3 +2083,1556 @@ def render(result, checked):
 {"".join(sections)}
 <footer>{bi("DEGAP · GapFiller bidirectional extension report", "DEGAP · GapFiller 双向延伸报告")}{footer_id}</footer>
 </main>{rt_dialog_html}<script>{SCRIPT}</script></body></html>"""
+
+
+# ---------------------------------------------------------------------------
+# DirectBridge visual SVG report (reuses FamilyReport shell, CSS, and controls)
+# ---------------------------------------------------------------------------
+
+_BRIDGE_CSS = """
+:root {
+  --br-mol-bg:#eef2f7;--br-mol-line:#64748b;--br-clip:#d97706;
+  --br-ov-band:#7c3aed;--br-sup-bg:#e2e8f0;
+}
+html[data-theme="dark"] {
+  --br-mol-bg:#1e293b;--br-mol-line:#94a3b8;--br-clip:#f59e0b;
+  --br-ov-band:#a78bfa;--br-sup-bg:#334155;
+}
+.br-swatch-clip {display:inline-block;width:8px;height:7px;border-radius:2px;background:var(--br-clip);flex-shrink:0}
+.br-swatch-ov {display:inline-block;width:10px;height:7px;border-radius:2px;background:var(--br-ov-band);flex-shrink:0}
+.graphic .br-wing-outer {fill:var(--flank-orig)}
+.graphic .br-anchor-l {fill:var(--fr-left)}
+.graphic .br-anchor-r {fill:var(--fr-right)}
+.graphic .br-fill-seg {fill:var(--gen-closed)}
+.graphic .br-overlap-seg {fill:var(--br-ov-band)}
+.graphic .br-overlap-band {fill:var(--br-ov-band);fill-opacity:.18;stroke:none}
+.graphic .br-overlap-edge {fill:none;stroke:var(--br-ov-band);stroke-width:1;stroke-dasharray:3 2;stroke-opacity:.72}
+.graphic .br-clip-nub {fill:var(--br-clip);fill-opacity:.92}
+.graphic .br-rib-l {fill:var(--fr-left);fill-opacity:.14;stroke:none}
+.graphic .br-rib-l-edge {fill:none;stroke:var(--fr-left);stroke-width:.8;stroke-opacity:.5}
+.graphic .br-rib-r {fill:var(--fr-right);fill-opacity:.14;stroke:none}
+.graphic .br-rib-r-edge {fill:none;stroke:var(--fr-right);stroke-width:.8;stroke-opacity:.5}
+.graphic .br-rib-fill {fill:var(--gen-closed);fill-opacity:.14;stroke:none}
+.graphic .br-rib-overlap {fill:var(--br-ov-band);fill-opacity:.14;stroke:none}
+.graphic .br-cut-line {fill:none;stroke:var(--border-strong);stroke-width:.95;stroke-dasharray:3 3;stroke-opacity:.68}
+.graphic .br-mol-bar {fill:var(--br-mol-bg);stroke:var(--br-mol-line);stroke-width:1.1}
+.graphic .br-overhang-bar {fill:var(--br-mol-bg);stroke:var(--br-mol-line);stroke-width:.9;stroke-dasharray:3 2;fill-opacity:.65}
+.graphic .br-gap-void {fill:none;stroke:var(--border-strong);stroke-width:1.1;stroke-dasharray:4 3}
+.graphic .br-seg-txt {font-size:10px;font-weight:650;font-family:var(--font-mono);fill:#ffffff;pointer-events:none}
+.graphic .br-wing-txt {font-size:10px;font-weight:600;font-family:var(--font-mono);fill:var(--ink-secondary);pointer-events:none}
+.graphic .br-sub-txt {font-size:10px;font-family:var(--font-mono);fill:var(--ink-muted);pointer-events:none}
+.graphic .br-mol-label {font-size:10.5px;font-weight:600;font-family:var(--font-mono);fill:var(--ink-secondary)}
+.graphic .br-sup-sep {fill:none;stroke:var(--border);stroke-width:.9;stroke-dasharray:3 3}
+.graphic .br-sup-bar {fill:var(--br-sup-bg);stroke:var(--br-mol-line);stroke-width:.7;stroke-opacity:.55}
+.graphic .br-sup-seed {fill:var(--br-mol-bg);stroke:var(--gen-closed);stroke-width:1.1}
+.graphic .br-sup-lbl {font-size:9.5px;font-family:var(--font-mono);fill:var(--ink-secondary)}
+.br-mol-pill {display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border:1px solid var(--border);border-radius:999px;background:var(--surface-subtle);color:var(--ink-secondary);font-size:11px;cursor:default;max-width:100%}
+.br-mol-pill code {background:transparent;padding:0;font-size:11px;color:var(--ink);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.br-mol-plat {color:var(--ink-muted);font-family:var(--font-mono);font-size:10.5px;flex-shrink:0}
+.br-coord-note {display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;margin:2px 0 8px;font-size:11.5px;color:var(--ink-secondary);font-variant-numeric:tabular-nums}
+.br-coord-note b {color:var(--ink);font-family:var(--font-mono);font-weight:600}
+.br-side-pill {display:inline-flex;align-items:center;gap:6px;font-family:var(--font-mono);font-weight:650;white-space:nowrap}
+.br-side-dot {display:inline-block;width:8px;height:8px;border-radius:2px;flex-shrink:0}
+.br-side-dot.is-l {background:var(--fr-left)}
+.br-side-dot.is-r {background:var(--fr-right)}
+.br-cigar-cell {white-space:normal!important;min-width:180px}
+.br-cigar-fold > summary {cursor:pointer;list-style:none;font-size:11px;color:var(--ink-secondary);display:inline-flex;align-items:center;gap:5px;font-family:var(--font-mono);white-space:nowrap}
+.br-cigar-fold > summary::-webkit-details-marker {display:none}
+.br-cigar-fold > summary::before {content:"\\25B8";font-size:.65rem;color:var(--ink-muted)}
+.br-cigar-fold[open] > summary::before {content:"\\25BE"}
+.br-cigar-fold > summary:hover {color:var(--ink)}
+.br-cigar-full {display:block;margin-top:4px;padding:6px 8px;max-height:110px;max-width:460px;overflow:auto;word-break:break-all;font-size:10.5px;background:var(--surface-subtle);border:1px solid var(--border);border-radius:var(--radius-sm)}
+.br-tbl th,.br-tbl td {white-space:nowrap}
+.rt-badge.tone-neutral {color:var(--tone-neutral-ink);background:var(--tone-neutral-bg);border-color:var(--tone-neutral-line)}
+.br-assess-strip {display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:7px 10px;margin:4px 0 8px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-subtle);font-size:11.5px;color:var(--ink-secondary);font-variant-numeric:tabular-nums}
+.br-assess-strip b {color:var(--ink);font-family:var(--font-mono);font-weight:600}
+.br-drawer-sub {font-size:11.5px;font-weight:600;color:var(--ink-secondary);margin:10px 0 6px}
+"""
+
+_BRIDGE_SCRIPT = """(() => {
+  if (!document.documentElement || !document.addEventListener || !document.querySelectorAll) return;
+  const rtDlg = document.getElementById ? document.getElementById('frRuntimeDialog') : null;
+  function openRt() {
+    if (!rtDlg) return;
+    if (typeof rtDlg.showModal === 'function') { if (!rtDlg.open) rtDlg.showModal(); }
+    else { rtDlg.setAttribute('open', ''); }
+  }
+  function closeRt() {
+    if (!rtDlg) return;
+    if (typeof rtDlg.close === 'function' && rtDlg.open) rtDlg.close();
+    else rtDlg.removeAttribute('open');
+  }
+  document.addEventListener('click', (e) => {
+    const t = e.target;
+    if (rtDlg && t === rtDlg) { closeRt(); return; }
+    const rtOpen = t && t.closest ? t.closest('[data-rt-open]') : null;
+    if (rtOpen) { openRt(); return; }
+    const rtClose = t && t.closest ? t.closest('[data-rt-close]') : null;
+    if (rtClose) { closeRt(); return; }
+    const tbtn = t && t.closest ? t.closest('[data-theme-toggle]') : null;
+    if (tbtn) {
+      const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+      const nextTheme = dark ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', nextTheme);
+      tbtn.setAttribute('aria-pressed', nextTheme === 'dark' ? 'true' : 'false');
+      return;
+    }
+    const btn = t && t.closest ? t.closest('[data-lang-switch] button[data-lang]') : null;
+    if (!btn) return;
+    const l = btn.getAttribute('data-lang') === 'zh' ? 'zh' : 'en';
+    document.documentElement.setAttribute('data-lang', l);
+    document.documentElement.lang = l === 'zh' ? 'zh-CN' : 'en';
+    document.querySelectorAll('[data-lang-switch] button[data-lang]').forEach(b => {
+      b.setAttribute('aria-pressed', b.getAttribute('data-lang') === l ? 'true' : 'false');
+    });
+  });
+})();"""
+
+_BRIDGE_METHOD_LABELS = {
+    "external_contig_bridge": ("External contig bridge", "外部 Contig 直连"),
+    "spanning_read_consensus": ("Spanning read consensus", "跨越读段共识直连"),
+    "spanning_read_single": ("Single spanning read", "单读段直连"),
+    "read_direct_bridge": ("Read direct bridge", "单读段直连"),
+}
+
+_CIGAR_OP_RE = re.compile(r"(\d+)([=XMIDNSHP])")
+
+
+def _bridge_method_label(code):
+    key = str(code or "").strip()
+    if key in _BRIDGE_METHOD_LABELS:
+        return _BRIDGE_METHOD_LABELS[key]
+    if not key:
+        return ("Direct bridge", "直接跨桥")
+    human = key.replace("_", " ").strip()
+    return (human[:1].upper() + human[1:], human)
+
+
+def _bridge_ident(val):
+    """Normalize bridge anchor identity (0..1 fraction or 0..100 percent) -> (pct_float, formatted_str)."""
+    num = _finite_float(val)
+    if num is None or num < 0:
+        return None, "—"
+    pct = num * 100.0 if num <= 1.0 else num
+    pct = max(0.0, min(100.0, pct))
+    return pct, f"{pct:.2f}%"
+
+
+def _is_int(val):
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _valid_interval(val):
+    return (
+        isinstance(val, (list, tuple))
+        and len(val) == 2
+        and _is_int(val[0])
+        and _is_int(val[1])
+        and 0 <= val[0] < val[1]
+    )
+
+
+def _fmt_int(val, suffix=""):
+    if isinstance(val, bool) or val is None:
+        return "—"
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return "—"
+    return f"{n:,}{suffix}"
+
+
+def _bp_compact(val):
+    """Compact human-readable length for SVG blocks (e.g. 24831 -> '24.8 kb', 750 -> '750 bp')."""
+    if not _is_int(val):
+        return ""
+    v = abs(val)
+    if v >= 1_000_000:
+        return f"{v / 1_000_000:.2f} Mb"
+    if v >= 1_000:
+        return f"{v / 1_000:.1f} kb" if v % 1_000 else f"{v // 1_000} kb"
+    return f"{v} bp"
+
+
+def _fmt_interval(pair_val):
+    if isinstance(pair_val, (list, tuple)) and len(pair_val) == 2:
+        a, b = pair_val
+        if _is_int(a) and _is_int(b):
+            return f"[{a:,}, {b:,})"
+    return "—"
+
+
+def _short_id(val, limit=44):
+    s = str(val or "").strip()
+    if not s:
+        return "—"
+    if len(s) <= limit:
+        return s
+    head = max(8, limit // 2 - 1)
+    tail = max(6, limit - head - 1)
+    return f"{s[:head]}…{s[-tail:]}"
+
+
+def _bridge_source_label(obj):
+    """Return (display_label, raw_id) preferring display_id -> molecule_id -> id."""
+    if not isinstance(obj, dict):
+        return ("", "")
+    raw_id = str(obj.get("id") or "").strip()
+    for key in ("display_id", "molecule_id", "id"):
+        val = str(obj.get(key) or "").strip()
+        if val:
+            return (val, raw_id or val)
+    return ("", "")
+
+
+def _fmt_called_pct(ppm):
+    """Format sub-100% source_called_ppm (returns '' if >= 1,000,000 or invalid)."""
+    if not (_is_int(ppm) and 0 <= ppm < 1_000_000):
+        return ""
+    pct = min(99.99, ppm / 10000.0)
+    return f"{pct:.2f}%"
+
+
+def _svg_bi_text(x, y, en, zh, anchor="start", cls=""):
+    c_en = f"{cls} t-en".strip()
+    c_zh = f"{cls} t-zh".strip()
+    return text(x, y, en, anchor, c_en) + text(x, y, zh, anchor, c_zh)
+
+
+def _fits_inside(px_width, label_str, char_px=6.4, pad=10.0):
+    return px_width >= len(label_str) * char_px + pad
+
+
+def _cigar_summary(cigar):
+    if not cigar or not isinstance(cigar, str):
+        return ""
+    ops = _CIGAR_OP_RE.findall(cigar)
+    if not ops:
+        return f"{len(cigar)} chars"
+    totals = defaultdict(int)
+    for n_str, op in ops:
+        totals[op] += int(n_str)
+    order = ("=", "M", "X", "I", "D", "S", "H", "N", "P")
+    parts = [f"{op}{totals[op]:,}" for op in order if totals.get(op)]
+    return f'{" ".join(parts)} ({len(ops)} ops)'
+
+
+def _anchor_tooltip(side_name, anchor, source_label="", raw_source_id=""):
+    if not isinstance(anchor, dict):
+        return f"{side_name} anchor (coordinates not recorded)"
+    parts = [f"{side_name} anchor"]
+    if _is_int(anchor.get("bp")):
+        parts.append(f"{anchor['bp']:,} bp")
+    _, id_s = _bridge_ident(anchor.get("identity"))
+    if id_s != "—":
+        parts.append(id_s)
+    if _is_int(anchor.get("mapq")):
+        parts.append(f"MAPQ {anchor['mapq']}")
+    if anchor.get("strand"):
+        parts.append(f"strand {anchor['strand']}")
+    tgt = _fmt_interval(anchor.get("target"))
+    if tgt != "—":
+        parts.append(f"target {tgt}")
+    qry = _fmt_interval(anchor.get("query"))
+    if qry != "—":
+        parts.append(f"query {qry}")
+    if _is_int(anchor.get("cut")):
+        parts.append(f"cut {anchor['cut']:,}")
+    clip_v = anchor.get("clip")
+    if _is_int(clip_v) and clip_v > 0:
+        cm = str(anchor.get("clip_mode") or "").strip()
+        parts.append(f"clip {clip_v:,} bp" + (f" ({cm})" if cm else ""))
+    elif anchor.get("clip_mode"):
+        parts.append(f"clip 0 bp ({anchor['clip_mode']})")
+    if source_label:
+        src_desc = f"{source_label} ({raw_source_id})" if raw_source_id and raw_source_id != source_label else source_label
+        parts.append(f"source {src_desc}")
+    elif raw_source_id:
+        parts.append(f"source {raw_source_id}")
+    return " · ".join(parts)
+
+
+def _anchor_inline_summary(anchor):
+    if not isinstance(anchor, dict):
+        return "—"
+    bp_s = _fmt_int(anchor.get("bp"), " bp")
+    _, id_s = _bridge_ident(anchor.get("identity"))
+    mq_s = f"MQ {anchor['mapq']}" if _is_int(anchor.get("mapq")) else "MQ —"
+    return f"{bp_s} · {id_s} · {mq_s}"
+
+
+def _bridge_ruler_tick(val):
+    return bp_tick(val).lstrip("+")
+
+
+def _add_bridge_ruler(parts, x_fn, u_start, seq_len, y_line, y_txt, *,
+                      above=True, val_start=0, descending=False,
+                      start_pad=0.0, end_pad=0.0):
+    """Draw a clean linear bp ruler (ascending or descending) with zero colliding tick labels."""
+    if seq_len <= 0:
+        return
+    xa, xb = x_fn(u_start), x_fn(u_start + seq_len)
+    if xb - xa < 6.0:
+        return
+    tick_h = -4 if above else 4
+    parts.append(f'<path class="svg-grid" d="M{xa:.2f},{y_line} H{xb:.2f}" stroke-width="0.8"/>')
+    parts.append(f'<path class="svg-grid" d="M{xa:.2f},{y_line} v{tick_h} M{xb:.2f},{y_line} v{tick_h}" stroke-width="0.9"/>')
+    v_left = val_start + seq_len if descending else val_start
+    v_right = val_start if descending else val_start + seq_len
+    lbl_left = _bridge_ruler_tick(v_left)
+    lbl_right = _bridge_ruler_tick(v_right)
+    if xb - xa < 96.0:
+        range_lbl = f"{lbl_left}–{lbl_right}"
+        if xb - xa >= 36.0:
+            parts.append(text((xa + xb) / 2.0, y_txt, range_lbl, "middle", "tick"))
+        return
+    parts.append(text(xa + start_pad, y_txt, lbl_left, "start", "tick"))
+    parts.append(text(xb - end_pad, y_txt, lbl_right, "end", "tick"))
+    step = nice_step(seq_len, max(2, int((xb - xa) // 130)))
+    lo_v, hi_v = val_start, val_start + seq_len
+    first_tick = ((lo_v // step) + 1) * step
+    ticks = []
+    t_val = first_tick
+    while t_val < hi_v:
+        ticks.append(t_val)
+        t_val += step
+    if descending:
+        ticks.reverse()
+    last_tx = xa + start_pad
+    for tv in ticks:
+        offset = (hi_v - tv) if descending else (tv - lo_v)
+        tx = x_fn(u_start + offset)
+        if tx - last_tx >= 78.0 and (xb - end_pad) - tx >= 78.0:
+            parts.append(f'<path class="svg-grid" d="M{tx:.2f},{y_line} v{tick_h}" stroke-width="0.8"/>')
+            parts.append(text(tx, y_txt, _bridge_ruler_tick(tv), "middle", "tick"))
+            last_tx = tx
+
+
+def _bridge_ribbon(a, b, c, d, y1, y2, cls_fill, cls_edge, title):
+    ym = (y1 + y2) / 2.0
+    path_fill = (
+        f'<path class="{cls_fill}" d="M{a:.2f},{y1} H{b:.2f} C{b:.2f},{ym:.1f} {d:.2f},{ym:.1f} {d:.2f},{y2} '
+        f'H{c:.2f} C{c:.2f},{ym:.1f} {a:.2f},{ym:.1f} {a:.2f},{y1} Z"><title>{esc(title)}</title></path>'
+    )
+    if not cls_edge:
+        return path_fill
+    path_edge = (
+        f'<path class="{cls_edge}" d="M{a:.2f},{y1} C{a:.2f},{ym:.1f} {c:.2f},{ym:.1f} {c:.2f},{y2} '
+        f'M{b:.2f},{y1} C{b:.2f},{ym:.1f} {d:.2f},{ym:.1f} {d:.2f},{y2}"/>'
+    )
+    return path_fill + path_edge
+
+
+def _bridge_break_marks(bx, y_top, h):
+    """Draw diagonal // break marks across an overhang stub."""
+    y0, y1 = y_top + h + 1.5, y_top - 1.5
+    dx = 4.0
+    dy = y1 - y0
+    return (
+        f'<path class="seg-break" d="M{bx - 3.0:.2f},{y0:.1f} l{dx:.1f},{dy:.1f} '
+        f'M{bx + 1.2:.2f},{y0:.1f} l{dx:.1f},{dy:.1f}" stroke-width="1.6"/>'
+    )
+
+
+def _bridge_mol_tooltip(source, src_label, src_raw_id, selection_reason=""):
+    mol_tip_parts = []
+    if src_label and src_raw_id and src_label != src_raw_id:
+        mol_tip_parts.append(f"Source: {src_label} ({src_raw_id})")
+    else:
+        mol_tip_parts.append(f"Source: {src_label or src_raw_id or 'Bridging molecule'}")
+    if source.get("platform"):
+        mol_tip_parts.append(f"platform {source['platform']}")
+    if source.get("strand"):
+        mol_tip_parts.append(f"strand {source['strand']}")
+    if _is_int(source.get("molecule_length")):
+        mol_tip_parts.append(f"length {source['molecule_length']:,} bp")
+    if _is_int(source.get("start")) and _is_int(source.get("end")):
+        mol_tip_parts.append(f"interval [{source['start']:,}, {source['end']:,})")
+    called_s = _fmt_called_pct(source.get("source_called_ppm"))
+    if called_s:
+        mol_tip_parts.append(f"called {called_s}")
+    if selection_reason:
+        mol_tip_parts.append(f"selection: {selection_reason}")
+    return " · ".join(mol_tip_parts)
+
+
+def _bridge_span_tooltip(source, gap_length, src_label, src_raw_id, *, polish_method="", support_reads=None):
+    is_overlap = _is_int(gap_length) and gap_length < 0
+    is_zero = _is_int(gap_length) and gap_length == 0
+    span_tip_parts = []
+    if is_overlap:
+        span_tip_parts.append(f"Overlap trimmed: {abs(gap_length):,} bp (signed {gap_length:,} bp)")
+    elif is_zero:
+        span_tip_parts.append("Direct join: 0 bp")
+    elif _is_int(gap_length):
+        span_tip_parts.append(f"Bridged fill: {gap_length:,} bp")
+    else:
+        span_tip_parts.append("Bridged span")
+    if _is_int(source.get("start")) and _is_int(source.get("end")):
+        span_tip_parts.append(f"source interval [{source['start']:,}, {source['end']:,})")
+    if polish_method:
+        span_tip_parts.append(f"polish {polish_method}")
+    if _is_int(support_reads) and support_reads > 0:
+        span_tip_parts.append(f"{support_reads:,} support reads")
+    if src_label:
+        src_desc = f"{src_label} ({src_raw_id})" if src_raw_id and src_raw_id != src_label else src_label
+        span_tip_parts.append(f"source {src_desc}")
+    return " · ".join(span_tip_parts)
+
+
+def _bridge_support_rows_svg(supporting_molecules, source, x_fn, b_l0, b_l1, b_r0, b_r1,
+                             y_start, x0_plot, x1_plot, is_overlap):
+    """Render thin stacked supporting read bars aligned to the shared bp scale."""
+    valid = [m for m in (supporting_molecules or []) if isinstance(m, dict)]
+    if len(valid) <= 1:
+        return [], 0
+    src_label, src_raw_id = _bridge_source_label(source)
+    seed_keys = {k for k in (src_raw_id, src_label) if k}
+
+    def _is_seed(mol):
+        ml, mr = _bridge_source_label(mol)
+        return bool({k for k in (ml, mr) if k} & seed_keys)
+
+    ordered = [m for m in valid if _is_seed(m)] + [m for m in valid if not _is_seed(m)]
+    shown = ordered[:6]
+    extra = len(ordered) - len(shown)
+
+    parts = [
+        f'<path class="br-sup-sep" d="M{x0_plot:.1f},{y_start - 6:.1f} H{x1_plot:.1f}"/>',
+        _svg_bi_text(16, y_start + 10, "Reads", "支持读段", cls="label"),
+    ]
+    bar_h = 12.0
+    row_pitch = 20.0
+    fill_cls = "br-overlap-seg" if is_overlap else "br-fill-seg"
+
+    for idx, mol in enumerate(shown):
+        ry = y_start + idx * row_pitch
+        ml, mr = _bridge_source_label(mol)
+        is_seed = _is_seed(mol)
+        anchors = mol.get("anchors") if isinstance(mol.get("anchors"), list) else []
+        la = anchors[0] if len(anchors) >= 1 and isinstance(anchors[0], dict) else None
+        ra = anchors[1] if len(anchors) >= 2 and isinstance(anchors[1], dict) else None
+        la_bp = la.get("bp") if isinstance(la, dict) and _is_int(la.get("bp")) and la["bp"] > 0 else (b_l1 - b_l0)
+        ra_bp = ra.get("bp") if isinstance(ra, dict) and _is_int(ra.get("bp")) and ra["bp"] > 0 else (b_r1 - b_r0)
+        u_l0 = b_l1 - la_bp
+        u_r1 = b_r0 + ra_bp
+        x_l0 = max(x0_plot, min(x1_plot, x_fn(u_l0)))
+        x_l1 = max(x0_plot, min(x1_plot, x_fn(b_l1)))
+        x_r0 = max(x0_plot, min(x1_plot, x_fn(b_r0)))
+        x_r1 = max(x0_plot, min(x1_plot, x_fn(u_r1)))
+        bx0 = min(x_l0, x_r0)
+        bx1 = max(x_l1, x_r1)
+        if bx1 - bx0 < 6.0:
+            bx1 = min(x1_plot, bx0 + 6.0)
+
+        tip_parts = [f"{ml} ({mr})" if mr and mr != ml else (ml or "Supporting read")]
+        if is_seed:
+            tip_parts.append("seed")
+        if mol.get("platform"):
+            tip_parts.append(str(mol["platform"]))
+        if mol.get("strand"):
+            tip_parts.append(f"strand {mol['strand']}")
+        if _is_int(mol.get("length")):
+            tip_parts.append(f"gap {mol['length']:,} bp")
+        if la:
+            tip_parts.append(f"L: {_anchor_inline_summary(la)}")
+        if ra:
+            tip_parts.append(f"R: {_anchor_inline_summary(ra)}")
+        tip = " · ".join(tip_parts)
+
+        bar_cls = "br-sup-seed" if is_seed else "br-sup-bar"
+        g_parts = [
+            f'<rect x="{bx0:.2f}" y="{ry:.1f}" width="{max(4.0, bx1 - bx0):.2f}" height="{bar_h:.1f}" rx="2.5" class="{bar_cls}"/>',
+        ]
+        if x_l1 > x_l0 + 1.0:
+            g_parts.append(
+                f'<rect x="{x_l0:.2f}" y="{ry + 1.5:.1f}" width="{x_l1 - x_l0:.2f}" height="{bar_h - 3.0:.1f}" rx="1.5" class="br-anchor-l" fill-opacity="0.82"/>'
+            )
+        if x_r1 > x_r0 + 1.0:
+            g_parts.append(
+                f'<rect x="{x_r0:.2f}" y="{ry + 1.5:.1f}" width="{x_r1 - x_r0:.2f}" height="{bar_h - 3.0:.1f}" rx="1.5" class="br-anchor-r" fill-opacity="0.82"/>'
+            )
+        if x_r0 > x_l1 + 1.0:
+            g_parts.append(
+                f'<rect x="{x_l1:.2f}" y="{ry + 1.5:.1f}" width="{x_r0 - x_l1:.2f}" height="{bar_h - 3.0:.1f}" rx="1" class="{fill_cls}" fill-opacity="0.82"/>'
+            )
+        elif x_l1 > x_r0 + 1.0:
+            ov_a, ov_b = max(x_l0, x_r0), min(x_l1, x_r1)
+            if ov_b > ov_a + 1.0:
+                g_parts.append(
+                    f'<rect x="{ov_a:.2f}" y="{ry + 1.0:.1f}" width="{ov_b - ov_a:.2f}" height="{bar_h - 2.0:.1f}" rx="1" class="br-overlap-seg" fill-opacity="0.85"/>'
+                )
+
+        short_lbl = _short_id(ml or f"read-{idx + 1}", 36) + (" ★" if is_seed else "")
+        lbl_px = len(short_lbl) * 5.8 + 8.0
+        if bx0 - x0_plot >= lbl_px:
+            g_parts.append(text(bx0 - 8.0, ry + 9.5, short_lbl, "end", "br-sup-lbl"))
+        elif x1_plot - bx1 >= lbl_px:
+            g_parts.append(text(bx1 + 8.0, ry + 9.5, short_lbl, "start", "br-sup-lbl"))
+        elif _fits_inside(bx1 - bx0, short_lbl, char_px=5.8, pad=8.0):
+            g_parts.append(text((bx0 + bx1) / 2.0, ry + 9.5, short_lbl, "middle", "br-seg-txt"))
+        elif bx0 - x0_plot >= 64.0:
+            compact_lbl = _short_id(ml or f"read-{idx + 1}", max(10, int((bx0 - x0_plot - 12.0) // 6.0)))
+            g_parts.append(text(bx0 - 8.0, ry + 9.5, compact_lbl, "end", "br-sup-lbl"))
+        parts.append(f'<g><title>{esc(tip)}</title>{"".join(g_parts)}</g>')
+
+    added_h = int(len(shown) * row_pitch) + 8
+    if extra > 0:
+        note_y = y_start + len(shown) * row_pitch + 10
+        parts.append(
+            _svg_bi_text(
+                x0_plot,
+                note_y,
+                f"+{extra} more supporting reads",
+                f"另有 {extra} 条支持读段",
+                "start",
+                "br-sub-txt",
+            )
+        )
+        added_h += 16
+    return parts, added_h
+
+
+def _bridge_svg_schematic(source, left_anchor, right_anchor, gap_length, left_wing_len, right_wing_len,
+                          *, polish_method="", support_reads=None, selection_reason=""):
+    """Graceful fallback schematic when per-anchor target/query intervals are absent."""
+    width, height = 1120, 204
+    y_top, h_top = 34, 24
+    y_bot, h_bot = 128, 24
+
+    wing_l_x0, wing_l_x1 = 92.0, 206.0
+    anc_l_x0, anc_l_x1 = 206.0, 446.0
+    l_clip = left_anchor.get("clip") if isinstance(left_anchor, dict) else 0
+    r_clip = right_anchor.get("clip") if isinstance(right_anchor, dict) else 0
+    has_l_clip = _is_int(l_clip) and l_clip > 0
+    has_r_clip = _is_int(r_clip) and r_clip > 0
+    clip_w = 10.0
+    cut_l_x = anc_l_x1 + (clip_w if has_l_clip else 0.0)
+    cut_r_x = 714.0 - (clip_w if has_r_clip else 0.0)
+    anc_r_x0, anc_r_x1 = 714.0, 954.0
+    wing_r_x0, wing_r_x1 = 954.0, 1068.0
+    mol_x0, mol_x1 = 148.0, 1012.0
+
+    is_overlap = _is_int(gap_length) and gap_length < 0
+    is_zero = _is_int(gap_length) and gap_length == 0
+    fill_cls = "br-overlap-seg" if is_overlap else "br-fill-seg"
+    rib_fill_cls = "br-rib-overlap" if is_overlap else "br-rib-fill"
+
+    src_label, src_raw_id = _bridge_source_label(source)
+    strand = str(source.get("strand") or (left_anchor or {}).get("strand") or "+").strip() or "+"
+    l_strand = (left_anchor or {}).get("strand") or strand
+    r_strand = (right_anchor or {}).get("strand") or strand
+    l_dir = "left" if l_strand == "-" else "right"
+    r_dir = "left" if r_strand == "-" else "right"
+
+    parts = [
+        f'<path class="svg-guide" d="M84,{y_top + h_top / 2:.1f} H1078 M84,{y_bot + h_bot / 2:.1f} H1078" stroke-dasharray="3 3" stroke-width="0.9"/>',
+        _svg_bi_text(16, y_top + 16, "Flanks", "侧翼", cls="label"),
+        _svg_bi_text(16, y_bot + 16, "Bridge", "跨桥", cls="label"),
+    ]
+
+    lw_ok = _is_int(left_wing_len) and left_wing_len > 0
+    rw_ok = _is_int(right_wing_len) and right_wing_len > 0
+    lw_title = f"Left flanking wing · {left_wing_len:,} bp" if lw_ok else "Left flanking wing"
+    rw_title = f"Right flanking wing · {right_wing_len:,} bp" if rw_ok else "Right flanking wing"
+    parts.append(rect(wing_l_x0, y_top, wing_l_x1 - wing_l_x0, h_top, ORIGINAL, lw_title, cls="br-wing-outer", rx=3))
+    parts.append(text((wing_l_x0 + wing_l_x1) / 2.0, y_top + 15.5, "L flank", "middle", "br-wing-txt"))
+    parts.append(rect(wing_r_x0, y_top, wing_r_x1 - wing_r_x0, h_top, ORIGINAL, rw_title, cls="br-wing-outer", rx=3))
+    parts.append(text((wing_r_x0 + wing_r_x1) / 2.0, y_top + 15.5, "R flank", "middle", "br-wing-txt"))
+
+    fill_title = _bridge_span_tooltip(
+        source, gap_length, src_label, src_raw_id, polish_method=polish_method, support_reads=support_reads
+    )
+    gap_cx = (cut_l_x + cut_r_x) / 2.0
+    parts.append(
+        f'<rect x="{cut_l_x + 3:.2f}" y="{y_top + 2}" width="{max(4.0, cut_r_x - cut_l_x - 6):.2f}" '
+        f'height="{h_top - 4}" rx="3" class="br-gap-void"><title>{esc(fill_title)}</title></rect>'
+    )
+    if is_overlap:
+        parts.append(_svg_bi_text(gap_cx, y_top + 15.5, "Overlap", "重叠", "middle", "br-sub-txt"))
+    else:
+        parts.append(_svg_bi_text(gap_cx, y_top + 15.5, "Gap", "缺口", "middle", "br-sub-txt"))
+
+    y1, y2 = y_top + h_top, y_bot
+    l_tip = _anchor_tooltip("Left", left_anchor, src_label, src_raw_id)
+    r_tip = _anchor_tooltip("Right", right_anchor, src_label, src_raw_id)
+    parts.append(_bridge_ribbon(anc_l_x0, anc_l_x1, anc_l_x0, anc_l_x1, y1, y2, "br-rib-l", "br-rib-l-edge", l_tip))
+    parts.append(_bridge_ribbon(anc_r_x0, anc_r_x1, anc_r_x0, anc_r_x1, y1, y2, "br-rib-r", "br-rib-r-edge", r_tip))
+    parts.append(_bridge_ribbon(cut_l_x, cut_r_x, cut_l_x, cut_r_x, y1, y2, rib_fill_cls, "", fill_title))
+
+    for cx, side_lbl, anc in ((cut_l_x, "Left cut", left_anchor), (cut_r_x, "Right cut", right_anchor)):
+        c_val = (anc or {}).get("cut")
+        c_tip = f"{side_lbl}: {c_val:,}" if _is_int(c_val) else side_lbl
+        parts.append(f'<path class="br-cut-line" d="M{cx:.2f},{y1} V{y2}"><title>{esc(c_tip)}</title></path>')
+
+    if left_anchor:
+        l_compact = _bp_compact(left_anchor.get("bp"))
+        l_lbl = f"L anchor · {l_compact}" if l_compact else "L anchor"
+        parts.append(arrow_block(anc_l_x0, anc_l_x1, y_top, h_top, l_dir, LEFT, l_tip, cls="br-anchor-l"))
+        parts.append(text((anc_l_x0 + anc_l_x1) / 2.0, y_top + 15.5, l_lbl, "middle", "br-seg-txt"))
+        if has_l_clip:
+            l_cm = left_anchor.get("clip_mode") or "clip"
+            parts.append(rect(anc_l_x1, y_top + 3, clip_w, h_top - 6, "#d97706", f"Left clip: {l_clip:,} bp ({l_cm})", cls="br-clip-nub", rx=1.5))
+    else:
+        parts.append(rect(anc_l_x0, y_top, anc_l_x1 - anc_l_x0, h_top, LEFT, l_tip, cls="br-anchor-l", rx=3))
+        parts.append(text((anc_l_x0 + anc_l_x1) / 2.0, y_top + 15.5, "L anchor", "middle", "br-seg-txt"))
+
+    if right_anchor:
+        r_compact = _bp_compact(right_anchor.get("bp"))
+        r_lbl = f"R anchor · {r_compact}" if r_compact else "R anchor"
+        parts.append(arrow_block(anc_r_x0, anc_r_x1, y_top, h_top, r_dir, RIGHT, r_tip, cls="br-anchor-r"))
+        parts.append(text((anc_r_x0 + anc_r_x1) / 2.0, y_top + 15.5, r_lbl, "middle", "br-seg-txt"))
+        if has_r_clip:
+            r_cm = right_anchor.get("clip_mode") or "clip"
+            parts.append(rect(cut_r_x, y_top + 3, clip_w, h_top - 6, "#d97706", f"Right clip: {r_clip:,} bp ({r_cm})", cls="br-clip-nub", rx=1.5))
+    else:
+        parts.append(rect(anc_r_x0, y_top, anc_r_x1 - anc_r_x0, h_top, RIGHT, r_tip, cls="br-anchor-r", rx=3))
+        parts.append(text((anc_r_x0 + anc_r_x1) / 2.0, y_top + 15.5, "R anchor", "middle", "br-seg-txt"))
+
+    mol_title = _bridge_mol_tooltip(source, src_label, src_raw_id, selection_reason)
+    parts.append(
+        f'<rect x="{mol_x0:.1f}" y="{y_bot}" width="{mol_x1 - mol_x0:.1f}" height="{h_bot}" rx="6" class="br-mol-bar">'
+        f'<title>{esc(mol_title)}</title></rect>'
+    )
+    parts.append(arrow_block(anc_l_x0, anc_l_x1, y_bot + 2, h_bot - 4, l_dir, LEFT, l_tip, cls="br-anchor-l"))
+    parts.append(arrow_block(anc_r_x0, anc_r_x1, y_bot + 2, h_bot - 4, r_dir, RIGHT, r_tip, cls="br-anchor-r"))
+    if has_l_clip:
+        parts.append(rect(anc_l_x1, y_bot + 4, clip_w, h_bot - 8, "#d97706", f"Left clip: {l_clip:,} bp", cls="br-clip-nub", rx=1.5))
+    if has_r_clip:
+        parts.append(rect(cut_r_x, y_bot + 4, clip_w, h_bot - 8, "#d97706", f"Right clip: {r_clip:,} bp", cls="br-clip-nub", rx=1.5))
+
+    parts.append(rect(cut_l_x, y_bot + 2, max(6.0, cut_r_x - cut_l_x), h_bot - 4, BRIDGE, fill_title, cls=fill_cls, rx=2))
+    if is_overlap:
+        bar_lbl = f"-{_bp_compact(gap_length)}"
+    elif is_zero:
+        bar_lbl = "0 bp"
+    elif _is_int(gap_length):
+        bar_lbl = _bp_compact(gap_length)
+    else:
+        bar_lbl = "Bridge"
+    parts.append(text(gap_cx, y_bot + 15.5, bar_lbl, "middle", "br-seg-txt"))
+    parts.append(text((anc_l_x0 + anc_l_x1) / 2.0, y_bot + 15.5, "L", "middle", "br-seg-txt"))
+    parts.append(text((anc_r_x0 + anc_r_x1) / 2.0, y_bot + 15.5, "R", "middle", "br-seg-txt"))
+
+    parts.append(_svg_bi_text(gap_cx, 18, "Anchor coordinates not recorded", "未记录锚定坐标", "middle", "br-sub-txt"))
+    if src_label:
+        mol_lbl = f"{_short_id(src_label, 48)} ({strand})"
+        parts.append(f'<g><title>{esc(mol_title)}</title>{text(gap_cx, 178, mol_lbl, "middle", "br-mol-label")}</g>')
+
+    return svg("DirectBridge dual-anchor alignment schematic", height, parts, width=width)
+
+
+def _bridge_svg(source, left_anchor, right_anchor, gap_length, left_wing_len, right_wing_len,
+                *, polish_method="", support_reads=None, selection_reason="",
+                supporting_molecules=None):
+    """Render a true-scale coordinate collinearity SVG for DirectBridge (2-track fill / 3-track overlap)."""
+    has_coords = (
+        isinstance(left_anchor, dict)
+        and isinstance(right_anchor, dict)
+        and _valid_interval(left_anchor.get("target"))
+        and _valid_interval(left_anchor.get("query"))
+        and _valid_interval(right_anchor.get("target"))
+        and _valid_interval(right_anchor.get("query"))
+        and _is_int(gap_length)
+    )
+    if not has_coords:
+        return _bridge_svg_schematic(
+            source,
+            left_anchor,
+            right_anchor,
+            gap_length,
+            left_wing_len,
+            right_wing_len,
+            polish_method=polish_method,
+            support_reads=support_reads,
+            selection_reason=selection_reason,
+        )
+
+    l_t0, l_t1 = left_anchor["target"]
+    r_t0, r_t1 = right_anchor["target"]
+    l_q0, l_q1 = left_anchor["query"]
+    r_q0, r_q1 = right_anchor["query"]
+
+    l_clip = left_anchor.get("clip") if _is_int(left_anchor.get("clip")) and left_anchor["clip"] > 0 else 0
+    r_clip = right_anchor.get("clip") if _is_int(right_anchor.get("clip")) and right_anchor["clip"] > 0 else 0
+
+    l_win_len = l_t1 + l_clip
+    l_len = max(left_wing_len if _is_int(left_wing_len) and left_wing_len > 0 else 0, l_win_len)
+    l_shift = l_len - l_win_len
+    l_a0, l_a1 = l_shift + l_t0, l_shift + l_t1
+    r_len = max(right_wing_len if _is_int(right_wing_len) and right_wing_len > 0 else 0, r_t1)
+
+    strand = str(source.get("strand") or left_anchor.get("strand") or "+").strip() or "+"
+    is_rev = strand == "-"
+
+    q_min = min(l_q0, l_q1, r_q0, r_q1)
+    q_max = max(l_q0, l_q1, r_q0, r_q1)
+    q_span = max(1, q_max - q_min)
+
+    def map_q(q):
+        return (q_max - q) if is_rev else (q - q_min)
+
+    lq_g0, lq_g1 = sorted((map_q(l_q0), map_q(l_q1)))
+    rq_g0, rq_g1 = sorted((map_q(r_q0), map_q(r_q1)))
+
+    # Place Bridge so L query end aligns vertically under Left flank L anchor end.
+    b_off = l_a1 - lq_g1
+    b_l0, b_l1 = b_off + lq_g0, b_off + lq_g1
+    b_r0, b_r1 = b_off + rq_g0, b_off + rq_g1
+    # Place Right flank so R anchor start aligns vertically with Bridge R query start.
+    r_off = b_r0 - r_t0
+    r_a0, r_a1 = r_off + r_t0, r_off + r_t1
+
+    mol_len_raw = source.get("molecule_length")
+    mol_len = mol_len_raw if _is_int(mol_len_raw) and mol_len_raw >= q_max else None
+    if is_rev:
+        ovh_left = (mol_len - q_max) if mol_len is not None else 0
+        ovh_right = q_min
+    else:
+        ovh_left = q_min
+        ovh_right = (mol_len - q_max) if mol_len is not None else 0
+
+    core_lo = min(0, r_off, b_off)
+    core_hi = max(l_len, r_off + r_len, b_off + q_span)
+    flank_pad = max(1, int((core_hi - core_lo) * 0.075))
+    l_stub = min(ovh_left, flank_pad) if ovh_left > 0 else 0
+    r_stub = min(ovh_right, flank_pad) if ovh_right > 0 else 0
+    l_broken = ovh_left > l_stub
+    r_broken = ovh_right > r_stub
+
+    bridge_u0 = b_off - l_stub
+    bridge_u1 = b_off + q_span + r_stub
+    min_u = min(core_lo, bridge_u0)
+    max_u = max(core_hi, bridge_u1)
+    span_u = max(1, max_u - min_u)
+
+    width = 1120
+    x0_plot, x1_plot = 84.0, 1088.0
+    span_px = x1_plot - x0_plot
+
+    def x(u):
+        return x0_plot + span_px * (u - min_u) / span_u
+
+    is_overlap = gap_length < 0
+    is_zero = gap_length == 0
+    use_three_track = is_overlap or (r_off < l_len)
+
+    src_label, src_raw_id = _bridge_source_label(source)
+    l_tip = _anchor_tooltip("Left", left_anchor, src_label, src_raw_id)
+    r_tip = _anchor_tooltip("Right", right_anchor, src_label, src_raw_id)
+    mol_title = _bridge_mol_tooltip(source, src_label, src_raw_id, selection_reason)
+    fill_title = _bridge_span_tooltip(
+        source, gap_length, src_label, src_raw_id, polish_method=polish_method, support_reads=support_reads
+    )
+    lw_title = f"Left flank · {l_len:,} bp"
+    rw_title = f"Right flank · {r_len:,} bp"
+
+    l_bp = left_anchor.get("bp") if _is_int(left_anchor.get("bp")) else (l_t1 - l_t0)
+    r_bp = right_anchor.get("bp") if _is_int(right_anchor.get("bp")) else (r_t1 - r_t0)
+    l_anc_lbl_full = f"L · {_bp_compact(l_bp)}"
+    r_anc_lbl_full = f"R · {_bp_compact(r_bp)}"
+
+    l_clip_px = max(4.0, span_px * l_clip / span_u) if l_clip > 0 else 0.0
+    r_clip_px = max(4.0, span_px * r_clip / span_u) if r_clip > 0 else 0.0
+
+    def _draw_bridge_overhangs(y_b, h_b):
+        out = []
+        xb_core0, xb_core1 = x(b_off), x(b_off + q_span)
+        if l_stub > 0:
+            xs0 = x(bridge_u0)
+            sw = max(4.0, xb_core0 - xs0)
+            ovh_tip = (
+                f"Unaligned bridge overhang (left): {ovh_left:,} bp"
+                + (" (truncated)" if l_broken else "")
+            )
+            out.append(
+                f'<rect x="{xb_core0 - sw:.2f}" y="{y_b + 2}" width="{sw:.2f}" height="{h_b - 4}" rx="2" class="br-overhang-bar">'
+                f'<title>{esc(ovh_tip)}</title></rect>'
+            )
+            if l_broken and sw >= 10.0:
+                out.append(_bridge_break_marks(xb_core0 - sw * 0.55, y_b + 2, h_b - 4))
+        if r_stub > 0:
+            xs1 = x(bridge_u1)
+            sw = max(4.0, xs1 - xb_core1)
+            ovh_tip = (
+                f"Unaligned bridge overhang (right): {ovh_right:,} bp"
+                + (" (truncated)" if r_broken else "")
+            )
+            out.append(
+                f'<rect x="{xb_core1:.2f}" y="{y_b + 2}" width="{sw:.2f}" height="{h_b - 4}" rx="2" class="br-overhang-bar">'
+                f'<title>{esc(ovh_tip)}</title></rect>'
+            )
+            if r_broken and sw >= 10.0:
+                out.append(_bridge_break_marks(xb_core1 + sw * 0.55, y_b + 2, h_b - 4))
+        return out
+
+    mol_tag = f"{_short_id(src_label or 'Bridge', 48)} ({strand})"
+    if mol_len is not None:
+        mol_tag += f" · {_bp_compact(mol_len)}"
+
+    parts = []
+    if not use_three_track:
+        # --- Case A: 2-Track True-Scale Collinearity (Gap Fill / Zero-Length Join) ---
+        base_height = 216
+        y_top, h_top = 34, 24
+        y_bot, h_bot = 124, 24
+        y1, y2 = y_top + h_top, y_bot
+
+        parts.append(
+            f'<path class="svg-guide" d="M{x0_plot:.0f},{y_top + h_top / 2:.1f} H{x1_plot:.0f} '
+            f'M{x0_plot:.0f},{y_bot + h_bot / 2:.1f} H{x1_plot:.0f}" stroke-dasharray="3 3" stroke-width="0.9"/>'
+        )
+        parts.append(_svg_bi_text(14, y_top + 16, "Flanks", "侧翼", cls="label"))
+        parts.append(_svg_bi_text(14, y_bot + 16, "Bridge", "跨桥", cls="label"))
+
+        # Top rulers for L flank and R flank (guard junction collision at 0 bp gap)
+        xl_end, xr_start = x(l_len), x(r_off)
+        junc_tight = (xr_start - xl_end) < 18.0
+        _add_bridge_ruler(parts, x, 0, l_len, 24, 15, above=True, val_start=0, end_pad=6.0 if junc_tight else 0.0)
+        _add_bridge_ruler(parts, x, r_off, r_len, 24, 15, above=True, val_start=0, start_pad=6.0 if junc_tight else 0.0)
+
+        # Bottom query ruler on Bridge anchored span (ascending for '+', descending for '-')
+        _add_bridge_ruler(parts, x, b_off, q_span, 158, 171, above=False, val_start=q_min, descending=is_rev)
+
+        # Coordinates on plot
+        xl_f0, xl_f1 = x(0), x(l_len)
+        xl_a0, xl_a1 = x(l_a0), x(l_a1)
+        xr_f0, xr_f1 = x(r_off), x(r_off + r_len)
+        xr_a0, xr_a1 = x(r_a0), x(r_a1)
+        xb_l0, xb_l1 = x(b_l0), x(b_l1)
+        xb_r0, xb_r1 = x(b_r0), x(b_r1)
+        xb_c0, xb_c1 = x(b_off), x(b_off + q_span)
+
+        # Cut positions in gap space
+        cut_l_u = l_len
+        cut_r_u = r_off
+        x_cut_l, x_cut_r = x(cut_l_u), x(cut_r_u)
+
+        # Vertical collinearity ribbons
+        parts.append(_bridge_ribbon(xl_a0, xl_a1, xb_l0, xb_l1, y1, y2, "br-rib-l", "br-rib-l-edge", l_tip))
+        parts.append(_bridge_ribbon(xr_a0, xr_a1, xb_r0, xb_r1, y1, y2, "br-rib-r", "br-rib-r-edge", r_tip))
+        if x_cut_r > x_cut_l + 1.0:
+            parts.append(_bridge_ribbon(x_cut_l, x_cut_r, x_cut_l, x_cut_r, y1, y2, "br-rib-fill", "", fill_title))
+
+        # Subtle vertical cut guides
+        for cx, side_lbl, anc in ((x_cut_l, "Left cut", left_anchor), (x_cut_r, "Right cut", right_anchor)):
+            c_val = anc.get("cut")
+            c_tip = f"{side_lbl}: {c_val:,}" if _is_int(c_val) else side_lbl
+            parts.append(f'<path class="br-cut-line" d="M{cx:.2f},{y1} V{y2}"><title>{esc(c_tip)}</title></path>')
+
+        # Top track: L flank + L anchor + Gap void + R anchor + R flank
+        parts.append(rect(xl_f0, y_top, xl_f1 - xl_f0, h_top, ORIGINAL, lw_title, cls="br-wing-outer", rx=3))
+        parts.append(rect(xr_f0, y_top, xr_f1 - xr_f0, h_top, ORIGINAL, rw_title, cls="br-wing-outer", rx=3))
+        if xl_a0 - xl_f0 >= 64.0:
+            parts.append(text((xl_f0 + xl_a0) / 2.0, y_top + 15.5, "L flank", "middle", "br-wing-txt"))
+        if xr_f1 - xr_a1 >= 64.0:
+            parts.append(text((xr_a1 + xr_f1) / 2.0, y_top + 15.5, "R flank", "middle", "br-wing-txt"))
+
+        parts.append(arrow_block(xl_a0, xl_a1, y_top, h_top, "right", LEFT, l_tip, cls="br-anchor-l"))
+        if _fits_inside(xl_a1 - xl_a0, l_anc_lbl_full):
+            parts.append(text((xl_a0 + xl_a1) / 2.0, y_top + 15.5, l_anc_lbl_full, "middle", "br-seg-txt"))
+        elif xl_a1 - xl_a0 >= 18.0:
+            parts.append(text((xl_a0 + xl_a1) / 2.0, y_top + 15.5, "L", "middle", "br-seg-txt"))
+
+        parts.append(arrow_block(xr_a0, xr_a1, y_top, h_top, "right", RIGHT, r_tip, cls="br-anchor-r"))
+        if _fits_inside(xr_a1 - xr_a0, r_anc_lbl_full):
+            parts.append(text((xr_a0 + xr_a1) / 2.0, y_top + 15.5, r_anc_lbl_full, "middle", "br-seg-txt"))
+        elif xr_a1 - xr_a0 >= 18.0:
+            parts.append(text((xr_a0 + xr_a1) / 2.0, y_top + 15.5, "R", "middle", "br-seg-txt"))
+
+        if l_clip > 0:
+            l_cm = left_anchor.get("clip_mode") or "clip"
+            parts.append(rect(xl_a1, y_top + 3, l_clip_px, h_top - 6, "#d97706", f"Left clip: {l_clip:,} bp ({l_cm})", cls="br-clip-nub", rx=1.5))
+        if r_clip > 0:
+            r_cm = right_anchor.get("clip_mode") or "clip"
+            parts.append(rect(xr_a0 - r_clip_px, y_top + 3, r_clip_px, h_top - 6, "#d97706", f"Right clip: {r_clip:,} bp ({r_cm})", cls="br-clip-nub", rx=1.5))
+
+        # Gap void slot on top track
+        gap_w = x_cut_r - x_cut_l
+        gap_cx = (x_cut_l + x_cut_r) / 2.0
+        if gap_w >= 4.0:
+            parts.append(
+                f'<rect x="{x_cut_l + 1.5:.2f}" y="{y_top + 2}" width="{max(2.0, gap_w - 3.0):.2f}" '
+                f'height="{h_top - 4}" rx="3" class="br-gap-void"><title>{esc(fill_title)}</title></rect>'
+            )
+            gap_slot_lbl = "0 bp" if is_zero else f"Gap · +{_bp_compact(gap_length)}"
+            if _fits_inside(gap_w, gap_slot_lbl):
+                parts.append(text(gap_cx, y_top + 15.5, gap_slot_lbl, "middle", "br-sub-txt"))
+            elif gap_w >= 34.0:
+                parts.append(_svg_bi_text(gap_cx, y_top + 15.5, "Gap", "缺口", "middle", "br-sub-txt"))
+
+        # Bottom track: Bridge molecule + overhangs + L/R anchors + bridged fill
+        parts.extend(_draw_bridge_overhangs(y_bot, h_bot))
+        parts.append(
+            f'<rect x="{xb_c0:.2f}" y="{y_bot}" width="{max(6.0, xb_c1 - xb_c0):.2f}" height="{h_bot}" rx="4" class="br-mol-bar">'
+            f'<title>{esc(mol_title)}</title></rect>'
+        )
+        parts.append(arrow_block(xb_l0, xb_l1, y_bot + 2, h_bot - 4, "right", LEFT, l_tip, cls="br-anchor-l"))
+        parts.append(arrow_block(xb_r0, xb_r1, y_bot + 2, h_bot - 4, "right", RIGHT, r_tip, cls="br-anchor-r"))
+        if xb_l1 - xb_l0 >= 18.0:
+            parts.append(text((xb_l0 + xb_l1) / 2.0, y_bot + 15.5, "L", "middle", "br-seg-txt"))
+        if xb_r1 - xb_r0 >= 18.0:
+            parts.append(text((xb_r0 + xb_r1) / 2.0, y_bot + 15.5, "R", "middle", "br-seg-txt"))
+        if l_clip > 0:
+            parts.append(rect(xb_l1, y_bot + 4, l_clip_px, h_bot - 8, "#d97706", f"Left clip: {l_clip:,} bp", cls="br-clip-nub", rx=1.5))
+        if r_clip > 0:
+            parts.append(rect(xb_r0 - r_clip_px, y_bot + 4, r_clip_px, h_bot - 8, "#d97706", f"Right clip: {r_clip:,} bp", cls="br-clip-nub", rx=1.5))
+
+        fill_draw_w = max(4.0, x_cut_r - x_cut_l)
+        fill_draw_x = x_cut_l if (x_cut_r - x_cut_l) >= 4.0 else (gap_cx - 2.0)
+        parts.append(rect(fill_draw_x, y_bot + 2, fill_draw_w, h_bot - 4, BRIDGE, fill_title, cls="br-fill-seg", rx=2))
+
+        bar_lbl = "0 bp" if is_zero else _bp_compact(gap_length)
+        if _fits_inside(fill_draw_w, bar_lbl):
+            parts.append(text(gap_cx, y_bot + 15.5, bar_lbl, "middle", "br-seg-txt"))
+        else:
+            pill_lbl = "Direct join · 0 bp" if is_zero else f"Fill · +{_bp_compact(gap_length)}"
+            parts.append(svg_pill(gap_cx, (y1 + y2) / 2.0, pill_lbl, min_x=x0_plot, max_x=x1_plot))
+
+        # Exact source molecule label cleanly under bottom ruler
+        half_mol_w = min(span_px / 2.0, len(mol_tag) * 3.3 + 8.0)
+        mol_cx = max(x0_plot + half_mol_w, min(x1_plot - half_mol_w, (xb_c0 + xb_c1) / 2.0))
+        parts.append(f'<g><title>{esc(mol_title)}</title>{text(mol_cx, 196, mol_tag, "middle", "br-mol-label")}</g>')
+
+        sup_y = 216
+    else:
+        # --- Case B: 3-Track True-Scale Collinearity (Overlap Trim, e.g. Chr10 -6,628 bp) ---
+        base_height = 258
+        y_l, h_f = 32, 22
+        y_m, h_m = 104, 24
+        y_r = 178
+
+        parts.append(
+            f'<path class="svg-guide" d="M{x0_plot:.0f},{y_l + h_f / 2:.1f} H{x1_plot:.0f} '
+            f'M{x0_plot:.0f},{y_m + h_m / 2:.1f} H{x1_plot:.0f} '
+            f'M{x0_plot:.0f},{y_r + h_f / 2:.1f} H{x1_plot:.0f}" stroke-dasharray="3 3" stroke-width="0.9"/>'
+        )
+        parts.append(_svg_bi_text(14, y_l + 15, "L flank", "左翼", cls="label"))
+        parts.append(_svg_bi_text(14, y_m + 16, "Bridge", "跨桥", cls="label"))
+        parts.append(_svg_bi_text(14, y_r + 15, "R flank", "右翼", cls="label"))
+
+        # Top ruler for L flank, bottom ruler for R flank
+        _add_bridge_ruler(parts, x, 0, l_len, 22, 13, above=True, val_start=0)
+        _add_bridge_ruler(parts, x, r_off, r_len, 210, 223, above=False, val_start=0)
+
+        xl_f0, xl_f1 = x(0), x(l_len)
+        xl_a0, xl_a1 = x(l_a0), x(l_a1)
+        xr_f0, xr_f1 = x(r_off), x(r_off + r_len)
+        xr_a0, xr_a1 = x(r_a0), x(r_a1)
+        xb_l0, xb_l1 = x(b_l0), x(b_l1)
+        xb_r0, xb_r1 = x(b_r0), x(b_r1)
+        xb_c0, xb_c1 = x(b_off), x(b_off + q_span)
+
+        # Overlap band coordinates on Bridge track
+        if b_l1 > b_r0:
+            ov_u0, ov_u1 = max(b_l0, b_r0), min(b_l1, b_r1)
+        else:
+            ov_u0, ov_u1 = b_l1, b_r0
+        x_ov0, x_ov1 = x(ov_u0), x(ov_u1)
+        ov_w = max(0.0, x_ov1 - x_ov0)
+        ov_cx = (x_ov0 + x_ov1) / 2.0
+
+        # Vertical ribbons: Track 1 (L) -> Track 2 (Bridge) and Track 2 (Bridge) -> Track 3 (R)
+        parts.append(_bridge_ribbon(xl_a0, xl_a1, xb_l0, xb_l1, y_l + h_f, y_m, "br-rib-l", "br-rib-l-edge", l_tip))
+        parts.append(_bridge_ribbon(xb_r0, xb_r1, xr_a0, xr_a1, y_m + h_m, y_r, "br-rib-r", "br-rib-r-edge", r_tip))
+
+        # Highlight overlap band vertically across Bridge track
+        if ov_w >= 2.0:
+            parts.append(
+                f'<rect x="{x_ov0:.2f}" y="{y_l + h_f}" width="{ov_w:.2f}" height="{y_r - (y_l + h_f)}" class="br-overlap-band">'
+                f'<title>{esc(fill_title)}</title></rect>'
+                f'<path class="br-overlap-edge" d="M{x_ov0:.2f},{y_l + h_f} V{y_r} M{x_ov1:.2f},{y_l + h_f} V{y_r}"/>'
+            )
+
+        # Track 1: L flank
+        parts.append(rect(xl_f0, y_l, xl_f1 - xl_f0, h_f, ORIGINAL, lw_title, cls="br-wing-outer", rx=3))
+        if xl_a0 - xl_f0 >= 64.0:
+            parts.append(text((xl_f0 + xl_a0) / 2.0, y_l + 14.5, "L flank", "middle", "br-wing-txt"))
+        parts.append(arrow_block(xl_a0, xl_a1, y_l, h_f, "right", LEFT, l_tip, cls="br-anchor-l"))
+        if _fits_inside(xl_a1 - xl_a0, l_anc_lbl_full):
+            parts.append(text((xl_a0 + xl_a1) / 2.0, y_l + 14.5, l_anc_lbl_full, "middle", "br-seg-txt"))
+        elif xl_a1 - xl_a0 >= 18.0:
+            parts.append(text((xl_a0 + xl_a1) / 2.0, y_l + 14.5, "L", "middle", "br-seg-txt"))
+        if l_clip > 0:
+            l_cm = left_anchor.get("clip_mode") or "clip"
+            parts.append(rect(xl_a1, y_l + 3, l_clip_px, h_f - 6, "#d97706", f"Left clip: {l_clip:,} bp ({l_cm})", cls="br-clip-nub", rx=1.5))
+
+        # Track 2: Bridge molecule (split top/bottom halves for L and R when overlapping + overlap highlight)
+        parts.extend(_draw_bridge_overhangs(y_m, h_m))
+        parts.append(
+            f'<rect x="{xb_c0:.2f}" y="{y_m}" width="{max(6.0, xb_c1 - xb_c0):.2f}" height="{h_m}" rx="4" class="br-mol-bar">'
+            f'<title>{esc(mol_title)}</title></rect>'
+        )
+        parts.append(rect(xb_l0, y_m + 2, max(2.0, xb_l1 - xb_l0), (h_m - 4) / 2.0, LEFT, l_tip, cls="br-anchor-l", rx=1.5))
+        parts.append(rect(xb_r0, y_m + 2 + (h_m - 4) / 2.0, max(2.0, xb_r1 - xb_r0), (h_m - 4) / 2.0, RIGHT, r_tip, cls="br-anchor-r", rx=1.5))
+        if ov_w >= 2.0:
+            parts.append(rect(x_ov0, y_m + 2, ov_w, h_m - 4, "#7c3aed", fill_title, cls="br-overlap-seg", rx=1.5))
+        if l_clip > 0:
+            parts.append(rect(xb_l1, y_m + 4, l_clip_px, h_m - 8, "#d97706", f"Left clip: {l_clip:,} bp", cls="br-clip-nub", rx=1.5))
+        if r_clip > 0:
+            parts.append(rect(xb_r0 - r_clip_px, y_m + 4, r_clip_px, h_m - 8, "#d97706", f"Right clip: {r_clip:,} bp", cls="br-clip-nub", rx=1.5))
+
+        ov_lbl = f"-{_bp_compact(gap_length)}" if is_overlap else _bp_compact(gap_length)
+        if _fits_inside(ov_w, ov_lbl):
+            parts.append(text(ov_cx, y_m + 15.5, ov_lbl, "middle", "br-seg-txt"))
+        else:
+            pill_lbl = f"Overlap · {ov_lbl}" if is_overlap else ov_lbl
+            pill_x = ov_cx
+            pill_y = y_m - 15.0
+            parts.append(svg_pill(pill_x, pill_y, pill_lbl, min_x=x0_plot, max_x=x1_plot))
+
+        # Subtle bridge query endpoint tick labels on middle track (ascending for '+', descending for '-')
+        q_left_lbl = _bridge_ruler_tick(q_max if is_rev else q_min)
+        q_right_lbl = _bridge_ruler_tick(q_min if is_rev else q_max)
+        if xb_c0 - x0_plot >= 54.0:
+            parts.append(text(xb_c0 - (6.0 if l_stub == 0 else (xb_c0 - x(bridge_u0) + 6.0)), y_m + 15.0, q_left_lbl, "end", "tick"))
+        if x1_plot - xb_c1 >= 54.0:
+            parts.append(text(xb_c1 + (6.0 if r_stub == 0 else (x(bridge_u1) - xb_c1 + 6.0)), y_m + 15.0, q_right_lbl, "start", "tick"))
+
+        # Track 3: R flank
+        parts.append(rect(xr_f0, y_r, xr_f1 - xr_f0, h_f, ORIGINAL, rw_title, cls="br-wing-outer", rx=3))
+        if xr_f1 - xr_a1 >= 64.0:
+            parts.append(text((xr_a1 + xr_f1) / 2.0, y_r + 14.5, "R flank", "middle", "br-wing-txt"))
+        parts.append(arrow_block(xr_a0, xr_a1, y_r, h_f, "right", RIGHT, r_tip, cls="br-anchor-r"))
+        if _fits_inside(xr_a1 - xr_a0, r_anc_lbl_full):
+            parts.append(text((xr_a0 + xr_a1) / 2.0, y_r + 14.5, r_anc_lbl_full, "middle", "br-seg-txt"))
+        elif xr_a1 - xr_a0 >= 18.0:
+            parts.append(text((xr_a0 + xr_a1) / 2.0, y_r + 14.5, "R", "middle", "br-seg-txt"))
+        if r_clip > 0:
+            r_cm = right_anchor.get("clip_mode") or "clip"
+            parts.append(rect(xr_a0 - r_clip_px, y_r + 3, r_clip_px, h_f - 6, "#d97706", f"Right clip: {r_clip:,} bp ({r_cm})", cls="br-clip-nub", rx=1.5))
+
+        # Exact source molecule label cleanly under bottom ruler
+        q_span_txt = f"{q_left_lbl} → {q_right_lbl}"
+        mol_full_lbl = f"{mol_tag} · query {q_span_txt}"
+        parts.append(f'<g><title>{esc(mol_title)}</title>{text((x0_plot + x1_plot) / 2.0, 244, mol_full_lbl, "middle", "br-mol-label")}</g>')
+
+        sup_y = 258
+
+    sup_parts, sup_h = _bridge_support_rows_svg(
+        supporting_molecules, source, x, b_l0, b_l1, b_r0, b_r1, sup_y, x0_plot, x1_plot, is_overlap
+    )
+    parts.extend(sup_parts)
+    total_height = base_height + sup_h
+
+    return svg("DirectBridge true-scale collinearity plot", total_height, parts, width=width)
+
+
+def _bridge_anchor_drawer_body(source, left_anchor, right_anchor, *, polish_method="", selection_reason=""):
+    parts = []
+    note_items = []
+    if polish_method:
+        note_items.append(f'<span>{bi("Polish", "纠错")}: <b>{esc(polish_method)}</b></span>')
+    called_s = _fmt_called_pct(source.get("source_called_ppm"))
+    if called_s:
+        note_items.append(f'<span>{bi("Called", "有效碱基")}: <b>{esc(called_s)}</b></span>')
+    if note_items:
+        parts.append(f'<div class="br-coord-note">{" · ".join(note_items)}</div>')
+
+    src_label, src_raw_id = _bridge_source_label(source)
+    row_htmls = []
+    for en_lbl, zh_lbl, dot_cls, anchor in (
+        ("Left", "左侧", "is-l", left_anchor),
+        ("Right", "右侧", "is-r", right_anchor),
+    ):
+        if not isinstance(anchor, dict):
+            continue
+        strand_v = str(anchor.get("strand") or "").strip()
+        side_html = (
+            f'<span class="br-side-pill"><i class="br-side-dot {dot_cls}"></i>'
+            f'{bi(en_lbl, zh_lbl)}'
+            + (f' <span class="muted">({esc(strand_v)})</span>' if strand_v else "")
+            + '</span>'
+        )
+        clip_v = anchor.get("clip")
+        clip_mode = str(anchor.get("clip_mode") or "").strip()
+        clip_tip = (
+            f"Clip: {clip_v:,} bp" + (f" ({clip_mode})" if clip_mode else "")
+            if _is_int(clip_v) and clip_v > 0
+            else (f"Clip: 0 bp ({clip_mode})" if clip_mode else "")
+        )
+        clip_tag = (
+            f' <span class="rt-badge tone-info" title="{esc(clip_tip)}">+{clip_v:,} clip</span>'
+            if _is_int(clip_v) and clip_v > 0
+            else ""
+        )
+        cut_tip_attr = f' title="{esc(clip_tip)}"' if clip_tip else ""
+        cigar = anchor.get("cigar") if isinstance(anchor.get("cigar"), str) and anchor.get("cigar").strip() else ""
+        if cigar:
+            c_sum = _cigar_summary(cigar)
+            cigar_html = (
+                f'<details class="br-cigar-fold">'
+                f'<summary title="{esc(cigar)}">{esc(c_sum)}</summary>'
+                f'<code class="br-cigar-full">{esc(cigar)}</code>'
+                f'</details>'
+            )
+        else:
+            cigar_html = '<span class="muted">—</span>'
+
+        row_tip = _anchor_tooltip(en_lbl, anchor, src_label, src_raw_id)
+        row_htmls.append(
+            f'<tr title="{esc(row_tip)}">'
+            f'<td>{side_html}</td>'
+            f'<td><span class="mono">{esc(_fmt_interval(anchor.get("target")))}</span></td>'
+            f'<td><span class="mono">{esc(_fmt_interval(anchor.get("query")))}</span></td>'
+            f'<td><span class="mono"{cut_tip_attr}>{esc(_fmt_int(anchor.get("cut")))}</span>{clip_tag}</td>'
+            f'<td class="br-cigar-cell">{cigar_html}</td>'
+            f'</tr>'
+        )
+
+    if not row_htmls:
+        parts.append(
+            f'<p class="note">{bi("No per-anchor alignment coordinates recorded.", "跨桥证据中未记录单翼比对坐标。")}</p>'
+        )
+        return "".join(parts)
+
+    headers = [
+        bi("Side", "侧翼"),
+        bi("Target", "目标区间"),
+        bi("Query", "查询区间"),
+        bi("Cut", "切点"),
+        "CIGAR",
+    ]
+    parts.append(
+        '<div class="well" tabindex="0"><table class="br-tbl"><thead><tr>'
+        + "".join(f'<th scope="col">{h}</th>' for h in headers)
+        + '</tr></thead><tbody>'
+        + "".join(row_htmls)
+        + '</tbody></table></div>'
+    )
+    return "".join(parts)
+
+
+def _bridge_candidates_table(candidates, *, selected_id=None, default_en="Alternative", default_zh="备选", default_tone="muted"):
+    valid = [c for c in candidates if isinstance(c, dict)]
+    if not valid:
+        return ""
+    plats = {str(c.get("platform") or "—") for c in valid}
+    show_platform = len(plats) > 1
+
+    rows = []
+    for cand in valid:
+        label, raw_id = _bridge_source_label(cand)
+        cid = raw_id or "—"
+        disp_lbl = label or "—"
+        lbl_tip = f"{disp_lbl} ({raw_id})" if raw_id and raw_id != disp_lbl else disp_lbl
+        plat = str(cand.get("platform") or "—")
+        length_s = _fmt_int(cand.get("length"), " bp")
+        c_anchors = cand.get("anchors") if isinstance(cand.get("anchors"), list) else []
+        la = c_anchors[0] if len(c_anchors) >= 1 and isinstance(c_anchors[0], dict) else None
+        ra = c_anchors[1] if len(c_anchors) >= 2 and isinstance(c_anchors[1], dict) else None
+        if selected_id and (cid == selected_id or disp_lbl == selected_id):
+            status_html = badge_bi("Selected", "已采用", "ok")
+        elif cand.get("status"):
+            status_html = f'<span class="rt-badge tone-info">{esc(str(cand["status"]))}</span>'
+        else:
+            status_html = badge_bi(default_en, default_zh, default_tone)
+        notes = []
+        if cand.get("note"):
+            notes.append(str(cand["note"]))
+        elif cand.get("reason"):
+            notes.append(str(cand["reason"]))
+        called_s = _fmt_called_pct(cand.get("source_called_ppm"))
+        if called_s:
+            notes.append(f"called {called_s}")
+        note_attr = f' title="{esc(" · ".join(notes))}"' if notes else ""
+        note_html = f' <span class="muted">{" · ".join(esc(n) for n in notes)}</span>' if notes else ""
+
+        cells = [f'<code title="{esc(lbl_tip)}">{esc(_short_id(disp_lbl, 44))}</code>']
+        if show_platform:
+            cells.append(
+                f'<span class="rt-badge tone-neutral">{esc(plat)}</span>' if plat != "—" else '<span class="muted">—</span>'
+            )
+        cells.extend([
+            f'<span class="mono">{esc(length_s)}</span>',
+            f'<span class="mono" title="{esc(_anchor_tooltip("Left", la))}">{esc(_anchor_inline_summary(la))}</span>',
+            f'<span class="mono" title="{esc(_anchor_tooltip("Right", ra))}">{esc(_anchor_inline_summary(ra))}</span>',
+            f'<span{note_attr}>{status_html}{note_html}</span>',
+        ])
+        rows.append(tuple(cells))
+
+    headers = [bi("Candidate", "候选分子")]
+    if show_platform:
+        headers.append(bi("Platform", "平台"))
+    headers.extend([
+        bi("Length", "长度"),
+        bi("L anchor", "左锚定"),
+        bi("R anchor", "右锚定"),
+        bi("Status", "状态"),
+    ])
+    return table(headers, rows, raw_cols=tuple(range(len(headers))), cls="br-tbl")
+
+
+def _bridge_clusters_table(clusters):
+    rows = []
+    for idx, cl in enumerate(clusters, 1):
+        if not isinstance(cl, dict):
+            continue
+        lengths = [x for x in (cl.get("lengths") or []) if _is_int(x)]
+        mols = [str(m) for m in (cl.get("molecule_ids") or cl.get("molecules") or []) if m is not None]
+        if lengths:
+            span_s = f"{min(lengths):,} bp" if min(lengths) == max(lengths) else f"{min(lengths):,} – {max(lengths):,} bp"
+        else:
+            span_s = _fmt_int(cl.get("length"), " bp")
+        votes = len(lengths) or len(mols) or cl.get("votes")
+        mol_preview = ", ".join(mols[:4]) + (f" (+{len(mols) - 4})" if len(mols) > 4 else "")
+        rows.append((
+            f'<span class="mono">#{idx}</span>',
+            f'<span class="mono">{esc(span_s)}</span>',
+            f'<span class="mono">{esc(_fmt_int(votes))}</span>',
+            f'<code>{esc(mol_preview or "—")}</code>',
+        ))
+    if not rows:
+        return ""
+    headers = [
+        bi("Cluster", "簇"),
+        bi("Length range", "长度范围"),
+        bi("Votes", "支持数"),
+        bi("Molecules", "读段"),
+    ]
+    return table(headers, rows, raw_cols=tuple(range(len(headers))), cls="br-tbl")
+
+
+def render_bridge(result):
+    """Render a self-contained visual HTML + SVG report for DirectBridge closures aligned with render()."""
+    evidence = result.get("bridge") if isinstance(result.get("bridge"), dict) else {}
+    final_seq = str(result.get("final_sequence") or "")
+    safe_final = bool(re.fullmatch(r"[\w.\-+]+\.final\.fa", final_seq))
+    raw_name = final_seq[:-9] if safe_final else "Bidirectional gap"
+    display_title, sub_id = format_display_title(raw_name)
+
+    bridge_method = str(evidence.get("bridge_method") or result.get("bridge_method") or "direct_bridge")
+    method_en, method_zh = _bridge_method_label(bridge_method)
+    polish_method = str(evidence.get("polish_method") or "")
+    selection_reason = str(evidence.get("selection_reason") or result.get("selection_reason") or "")
+    support_reads = evidence.get("support_reads", result.get("support_reads"))
+
+    source = evidence.get("source") if isinstance(evidence.get("source"), dict) else {}
+    src_label, src_raw_id = _bridge_source_label(source)
+    anchors = source.get("anchors") if isinstance(source.get("anchors"), list) else []
+    left_anchor = anchors[0] if len(anchors) >= 1 and isinstance(anchors[0], dict) else None
+    right_anchor = anchors[1] if len(anchors) >= 2 and isinstance(anchors[1], dict) else None
+
+    gap_length = result.get("gap_length")
+    if gap_length is None:
+        gap_length = source.get("length")
+    if gap_length is None and isinstance(result.get("junction"), dict):
+        gap_length = result["junction"].get("gap_length")
+
+    families_list = result.get("families") if isinstance(result.get("families"), list) else []
+    fam_map = {f["key"]: f for f in families_list if isinstance(f, dict) and "key" in f}
+    left_wing_len = None
+    right_wing_len = None
+    if "L" in fam_map and (fam_map["L"].get("versions") or []):
+        left_wing_len = fam_map["L"]["versions"][0].get("length")
+    if "R" in fam_map and (fam_map["R"].get("versions") or []):
+        right_wing_len = fam_map["R"]["versions"][0].get("length")
+
+    alternatives = [c for c in (evidence.get("alternative_candidates") or []) if isinstance(c, dict)]
+    alt_clusters = [c for c in (evidence.get("alternative_clusters") or []) if isinstance(c, dict)]
+    supporting_mols = [c for c in (evidence.get("supporting_molecules") or []) if isinstance(c, dict)]
+    competing_gaps = [str(g) for g in (evidence.get("competing_gaps") or []) if g is not None]
+    assessment = evidence.get("assessment") if isinstance(evidence.get("assessment"), dict) else None
+
+    # --- Chapter 0: Overview (Exact 3-column fr-ov-kpis + true-scale collinearity SVG + render_runtime) ---
+    is_overlap = _is_int(gap_length) and gap_length < 0
+    if is_overlap:
+        k1_en, k1_zh = "Overlap trimmed", "重叠裁剪"
+        k1_val = f"{abs(gap_length):,} bp"
+        k1_tip = f' title="{gap_length:,} bp"'
+    elif _is_int(gap_length) and gap_length == 0:
+        k1_en, k1_zh = "Direct join", "零长直连"
+        k1_val = "0 bp"
+        k1_tip = ""
+    elif _is_int(gap_length):
+        k1_en, k1_zh = "Gap filled", "缺口填补"
+        k1_val = f"{gap_length:,} bp"
+        k1_tip = ""
+    else:
+        k1_en, k1_zh = "Gap bridged", "跨桥闭合"
+        k1_val = "—"
+        k1_tip = ""
+
+    sup_suffix = ""
+    if _is_int(support_reads) and support_reads > 0:
+        s_en = f"{support_reads:,} read" if support_reads == 1 else f"{support_reads:,} reads"
+        s_zh = f"{support_reads:,} 条读段"
+        sup_suffix = f' <span class="fr-ov-sub-muted">· {bi(s_en, s_zh)}</span>'
+    col1_html = (
+        f'<div class="fr-ov-kpi is-ok"{k1_tip}>'
+        f'<span class="t-zh">{esc(k1_zh)} <b>{esc(k1_val)}</b></span>'
+        f'<span class="t-en">{esc(k1_en)} <b>{esc(k1_val)}</b></span>'
+        f'<div class="fr-ov-sub"><span><span class="fr-ov-sub-ok">{bi(method_en, method_zh)}</span>{sup_suffix}</span></div>'
+        f'</div>'
+    )
+
+    l_pct, l_id_s = _bridge_ident((left_anchor or {}).get("identity"))
+    r_pct, r_id_s = _bridge_ident((right_anchor or {}).get("identity"))
+    l_bp_s = _fmt_int((left_anchor or {}).get("bp"), " bp")
+    r_bp_s = _fmt_int((right_anchor or {}).get("bp"), " bp")
+    l_mq_s = f"MAPQ {left_anchor['mapq']}" if _is_int((left_anchor or {}).get("mapq")) else "MAPQ —"
+    r_mq_s = f"MAPQ {right_anchor['mapq']}" if _is_int((right_anchor or {}).get("mapq")) else "MAPQ —"
+
+    l_bar = (
+        '<div class="fr-lr-track" aria-hidden="true">'
+        + (f'<span class="fr-lr-seg-l" style="width:{l_pct:.1f}%"></span>' if l_pct is not None else "")
+        + '</div>'
+    )
+    r_bar = (
+        '<div class="fr-lr-track" aria-hidden="true">'
+        + (f'<span class="fr-lr-seg-r" style="width:{r_pct:.1f}%"></span>' if r_pct is not None else "")
+        + '</div>'
+    )
+    col2_html = (
+        f'<div class="fr-ov-kpi" title="{esc(_anchor_tooltip("Left", left_anchor, src_label, src_raw_id))}">'
+        f'<span class="t-zh">左侧锚定 <b>{esc(l_bp_s)}</b></span>'
+        f'<span class="t-en">Left anchor <b>{esc(l_bp_s)}</b></span>'
+        f'<div class="fr-ov-sub"><span><b>{esc(l_id_s)}</b> <span class="fr-ov-sub-muted">· {esc(l_mq_s)}</span></span></div>'
+        f'{l_bar}'
+        f'</div>'
+    )
+    col3_html = (
+        f'<div class="fr-ov-kpi" title="{esc(_anchor_tooltip("Right", right_anchor, src_label, src_raw_id))}">'
+        f'<span class="t-zh">右侧锚定 <b>{esc(r_bp_s)}</b></span>'
+        f'<span class="t-en">Right anchor <b>{esc(r_bp_s)}</b></span>'
+        f'<div class="fr-ov-sub"><span><b>{esc(r_id_s)}</b> <span class="fr-ov-sub-muted">· {esc(r_mq_s)}</span></span></div>'
+        f'{r_bar}'
+        f'</div>'
+    )
+
+    # Compact legend using bi(en, zh)
+    has_clip_legend = any(
+        _is_int((anc or {}).get("clip")) and anc["clip"] > 0
+        for anc in (left_anchor, right_anchor)
+    )
+    clip_leg_html = (
+        f'<span class="fr-leg-item"><span class="br-swatch-clip"></span>{bi("Clip", "裁剪")}</span>'
+        if has_clip_legend
+        else ""
+    )
+    mid_leg_html = (
+        f'<span class="fr-leg-item"><span class="br-swatch-ov"></span>{bi("Overlap trim", "重叠裁剪")}</span>'
+        if is_overlap
+        else f'<span class="fr-leg-item"><span class="fr-swatch is-bridge"></span>{bi("Bridged fill", "跨桥填补")}</span>'
+    )
+    svg_legend = (
+        '<div class="fr-legend">'
+        f'<span class="fr-leg-item"><span class="fr-swatch is-orig"></span>{bi("Original flank", "原始侧翼")}</span>'
+        f'<span class="fr-leg-item"><span class="fr-swatch is-l"></span>{bi("L anchor", "左锚定")}</span>'
+        f'{mid_leg_html}'
+        f'<span class="fr-leg-item"><span class="fr-swatch is-r"></span>{bi("R anchor", "右锚定")}</span>'
+        f'{clip_leg_html}'
+        '</div>'
+    )
+    collinearity_svg = _bridge_svg(
+        source,
+        left_anchor,
+        right_anchor,
+        gap_length,
+        left_wing_len,
+        right_wing_len,
+        polish_method=polish_method,
+        support_reads=support_reads,
+        selection_reason=selection_reason,
+        supporting_molecules=supporting_mols,
+    )
+
+    # Exact source read/contig pill in collinearity header (never truncates short/medium IDs <= 44 chars)
+    src_pill_html = ""
+    if src_label:
+        pill_tip = _bridge_mol_tooltip(source, src_label, src_raw_id, selection_reason)
+        src_plat = str(source.get("platform") or "").strip()
+        plat_span = f'<span class="br-mol-plat">{esc(src_plat)}</span>' if src_plat else ""
+        src_pill_html = (
+            f'<span class="br-mol-pill" title="{esc(pill_tip)}">'
+            f'<code>{esc(_short_id(src_label, 44))}</code>{plat_span}'
+            '</span>'
+        )
+
+    total_rounds = result.get("total_rounds")
+    total_rounds_int = total_rounds if _is_int(total_rounds) else 0
+    rt_bar_html, rt_dialog_html = render_runtime(
+        result.get("runtime"),
+        display_title=display_title,
+        w=result.get("winner") or True,
+        status=str(result.get("status") or "closed"),
+        mode_str="DirectBridge",
+        total_rounds=total_rounds_int,
+    )
+
+    overview_section = (
+        '<section class="chapter" id="fr-overview">'
+        f'<div class="section-title"><div class="section-head-left"><h2>{bi("Overview", "总览")}</h2></div></div>'
+        '<div class="chapter-body">'
+        f'<div class="fr-ov-kpis">{col1_html}{col2_html}{col3_html}</div>'
+        '<div class="fr-ov-subblock">'
+        f'<div class="ov-sub-head"><div class="ov-sub-left"><h3>{bi("Bridge collinearity", "跨桥共线图")}</h3>{src_pill_html}</div>{svg_legend}</div>'
+        f'<div class="scene">{collinearity_svg}</div>'
+        '</div>'
+        f'{rt_bar_html}'
+        '</div></section>'
+    )
+
+    # --- Chapter 1: Evidence & provenance (streamlined, zero duplication) ---
+    drawers = []
+
+    # Drawer 1: Alignment coordinates (non-duplicated coordinate + inline CIGAR table)
+    anchor_cnt = sum(1 for a in (left_anchor, right_anchor) if isinstance(a, dict))
+    drawers.append(
+        drawer(
+            bi("Alignment coordinates", "比对坐标"),
+            _bridge_anchor_drawer_body(
+                source,
+                left_anchor,
+                right_anchor,
+                polish_method=polish_method,
+                selection_reason=selection_reason,
+            ),
+            count=anchor_cnt or None,
+        )
+    )
+
+    # Drawer 2 (optional): Alternative candidates / supporting reads / clusters / competing gaps / assessment
+    alt_parts = []
+    if assessment:
+        dec = str(assessment.get("decision") or "—")
+        dec_tone = "tone-ok" if dec == "pass" else "tone-warn"
+        a_items = [f'<span class="rt-badge {dec_tone}">{bi("Assessment", "评估")}: {esc(dec)}</span>']
+        if assessment.get("policy"):
+            a_items.append(f'<span>{bi("Policy", "策略")} <b>{esc(str(assessment["policy"]))}</b></span>')
+        if _is_int(assessment.get("winner_votes")) and _is_int(assessment.get("positive_voters")):
+            a_items.append(
+                f'<span>{bi("Votes", "投票")} <b>{assessment["winner_votes"]:,}/{assessment["positive_voters"]:,}</b></span>'
+            )
+        if _is_int(assessment.get("best_paired_mapq")):
+            a_items.append(f'<span>{bi("Paired MAPQ", "成对 MAPQ")} <b>{assessment["best_paired_mapq"]}</b></span>')
+        if assessment.get("reason"):
+            a_items.append(f'<span>{bi("Reason", "原因")} <code>{esc(str(assessment["reason"]))}</code></span>')
+        alt_parts.append(f'<div class="br-assess-strip">{"".join(a_items)}</div>')
+
+    if alternatives:
+        alt_parts.append(
+            _bridge_candidates_table(alternatives, default_en="Alternative", default_zh="备选", default_tone="muted")
+        )
+    if supporting_mols:
+        if alternatives:
+            alt_parts.append(f'<div class="br-drawer-sub">{bi("Supporting reads", "支持读段")} ({len(supporting_mols)})</div>')
+        alt_parts.append(
+            _bridge_candidates_table(
+                supporting_mols,
+                selected_id=src_raw_id or src_label,
+                default_en="Support",
+                default_zh="支持",
+                default_tone="info",
+            )
+        )
+    if alt_clusters:
+        alt_parts.append(f'<div class="br-drawer-sub">{bi("Alternative length clusters", "备选长度簇")} ({len(alt_clusters)})</div>')
+        alt_parts.append(_bridge_clusters_table(alt_clusters))
+    if competing_gaps:
+        alt_parts.append(
+            f'<p class="note">{bi("Competing gaps sharing this contig: ", "共享该 Contig 的竞争缺口：")}'
+            + ", ".join(f"<code>{esc(g)}</code>" for g in competing_gaps)
+            + '</p>'
+        )
+
+    if alt_parts:
+        if alternatives and supporting_mols:
+            alt_title = bi("Candidates & support", "候选与支持读段")
+        elif supporting_mols and not alternatives:
+            alt_title = bi("Supporting reads", "支持读段")
+        else:
+            alt_title = bi("Alternative candidates", "备选候选")
+        alt_drawer_cnt = (len(alternatives) + len(supporting_mols)) or len(alt_clusters) or len(competing_gaps) or None
+        drawers.append(drawer(alt_title, "".join(alt_parts), count=alt_drawer_cnt))
+
+    # Drawer 3 (only if iterative extension versions exist — never on 0-round DirectBridge)
+    if fam_map and any(len(f.get("versions") or []) > 1 for f in fam_map.values()):
+        history = [
+            (
+                s,
+                f"v{v.get('number', 0)}",
+                _fmt_int(v.get("length"), " bp"),
+                f'<span class="hash hash-short" title="{esc(str(v.get("sha256") or ""))}">{esc(str(v.get("sha256") or "—"))}</span>',
+            )
+            for s in ("L", "R")
+            if s in fam_map
+            for v in (fam_map[s].get("versions") or [])
+            if isinstance(v, dict)
+        ]
+        if history:
+            drawers.append(
+                drawer(
+                    bi("Sequence history & SHA-256", "版本历史与校验值"),
+                    table(
+                        [bi("Family", "侧别"), bi("Version", "版本"), bi("Length", "长度"), "SHA-256"],
+                        history,
+                        raw_cols=(3,),
+                        cls="hist-tbl",
+                    ),
+                    count=len(history),
+                )
+            )
+
+    # Drawer 4: Core Artifacts only
+    links = ([final_seq] if safe_final else []) + [
+        "process.agp",
+        "family-result.json",
+    ]
+    if result.get("junction"):
+        links.append("junction-evidence.json")
+    drawers.append(
+        drawer(
+            bi("Artifacts", "输出文件"),
+            '<nav class="links" aria-label="Artifacts">'
+            + "".join(f'<a href="{esc(quote(link))}">{esc(link)}</a>' for link in links)
+            + "</nav>",
+            count=len(links),
+        )
+    )
+
+    evidence_section = chapter(1, bi("Evidence & provenance", "证据与溯源"), "".join(drawers))
+
+    # --- Page Shell & Topbar (Identical to render()) ---
+    badge = f'<span class="fr-status-plate is-closed">{bi("Closed", "已闭合")}</span>'
+    lang_ctrl = (
+        '<div class="lang-switch" data-lang-switch role="group" aria-label="Language Switcher">'
+        '<button type="button" data-lang="zh" aria-pressed="false">中文</button>'
+        '<button type="button" data-lang="en" aria-pressed="true">EN</button>'
+        '</div>'
+    )
+    theme_ctrl = (
+        '<div class="fr-theme-wrap">'
+        '<button type="button" data-theme-toggle="1" aria-label="Switch to dark theme" title="Switch to dark theme" aria-pressed="false">'
+        '<svg class="ico-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>'
+        '<svg class="ico-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2m-7.07-14.93 1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>'
+        '</button>'
+        '</div>'
+    )
+    brand_icon = degap_logo_html(24)
+    rt_obj = result.get("runtime") if isinstance(result.get("runtime"), dict) else {}
+    raw_time = (
+        result.get("generated_at")
+        or result.get("finished_at")
+        or result.get("timestamp")
+        or rt_obj.get("ended_at")
+        or rt_obj.get("end_time")
+    )
+    current_time = str(raw_time).strip() if raw_time else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    header_time = current_time.replace("T", " ")[:16]
+    time_html = (
+        f'<time class="degap-time" datetime="{esc(current_time)}" title="{esc(current_time)}">{esc(header_time)}</time>'
+        '<span class="hdr-sep" aria-hidden="true"></span>'
+    )
+    heading_prefix = bi("DEGAP (GapFiller) Report: ", "DEGAP（GapFiller）报告：")
+    heading_proj = f'<span class="degap-heading-project" title="{esc(display_title)}">{esc(display_title)}</span>'
+    footer_id = f" · {esc(sub_id)}" if sub_id else ""
+
+    return f"""<!doctype html>
+<html lang="en" data-lang="en" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DEGAP (GapFiller) Report: {esc(display_title)}</title><style>{report_css(CSS + _BRIDGE_CSS)}</style></head>
+<body><header class="degap-topbar"><div class="degap-topbar-inner"><div class="degap-topbar-left">{brand_icon}<h1><span class="degap-heading-prefix">{heading_prefix}</span>{heading_proj}</h1>{badge}</div><div class="degap-topbar-right">{time_html}{lang_ctrl}{theme_ctrl}</div></div></header>
+<main class="sheet">
+{overview_section}{evidence_section}
+<footer>{bi("DEGAP · DirectBridge gap closure report", "DEGAP · DirectBridge 跨桥闭合报告")}{footer_id}</footer>
+</main>{rt_dialog_html}<script>{_BRIDGE_SCRIPT}</script></body></html>"""

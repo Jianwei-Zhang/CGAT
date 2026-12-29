@@ -986,12 +986,17 @@ def _has_certified_unique_span(edit: Edit) -> bool:
         if bridge.get("confidence_tier") != "assembly_dual_anchor" or not isinstance(source, dict):
             return False
         anchors = source.get("anchors")
-        return isinstance(anchors, list) and len(anchors) == 2 and all(
-            isinstance(a, dict)
-            and type(a.get("bp")) is int and a["bp"] >= 2000
-            and type(a.get("mapq")) is int and 30 <= a["mapq"] < 255  # 255 means unavailable
+        if not isinstance(anchors, list) or len(anchors) != 2 or not all(isinstance(a, dict) for a in anchors):
+            return False
+        both_exact = all(a.get("clip_mode") == "exact" for a in anchors)
+        return all(
+            type(a.get("bp")) is int
+            and type(a.get("mapq")) is int and 20 <= a["mapq"] < 255  # 255 means unavailable
             and type(a.get("identity")) in (int, float) and 0.95 <= a["identity"] <= 1
-            and a.get("clip_mode") in ("exact", "tolerant_clip")
+            and (
+                (a["mapq"] >= 30 and a["bp"] >= 2000 and a.get("clip_mode") in ("exact", "tolerant_clip"))
+                or (both_exact and a["bp"] >= 4000)
+            )
             for a in anchors
         )
     assessment = bridge.get("assessment")

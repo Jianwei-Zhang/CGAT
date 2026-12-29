@@ -7,7 +7,6 @@ Reads Preprocessor Module for AutoGapfiller v3
 import os
 import sys
 import subprocess
-import math
 import tempfile
 from pathlib import Path
 from Bio import SeqIO
@@ -300,87 +299,18 @@ class ReadsPreprocessor:
         Returns:
             dict: 统计信息字典
         """
-        from ReadStore import fasta_stats, stats_match_parent
+        from ReadStore import fasta_stats, stats_match_parent, write_parent_stats
 
         stats_file = self.output_dir / f"{label}.reads.stat"
-        expected = fasta_stats(fasta_file, directory=self._parent_stats_index_dir(fasta_file))
-        
-        # 检查是否已存在且与完整母库一致
-        if stats_file.exists() and stats_file.stat().st_size > 0:
-            existing = self._read_stats_file(stats_file)
-            if stats_match_parent(existing, expected):
-                print(f"  ✓ {label} statistics file already exists: {stats_file}")
-                return existing
-            print(f"  ⚠ Existing {label} statistics file mismatches parent library; recomputing: {stats_file}")
-        
-        print(f"  Generating {label} statistics with seqkit stats...")
-        
-        try:
-            # 运行 seqkit stats
-            cmd = ['seqkit', 'stats', str(fasta_file), '-T']
-            result = subprocess.run(cmd, check=True, capture_output=True, text=True)
-            
-            # 解析输出
-            lines = [l for l in result.stdout.strip().split('\n') if l.strip()]
-            if len(lines) < 2:
-                raise RuntimeError('seqkit stats returned no data')
-            
-            cols = lines[1].split('\t')
-            if len(cols) < 8:
-                raise RuntimeError('seqkit stats TSV columns insufficient')
-            
-            # 提取统计信息
-            num_seqs = int(cols[3])
-            sum_len = int(cols[4])
-            min_len = int(cols[5])
-            avg_len = float(cols[6])
-            max_len = int(cols[7])
+        existing = self._read_stats_file(stats_file) if stats_file.is_file() and stats_file.stat().st_size else {}
+        expected = fasta_stats(fasta_file, directory=self._parent_stats_index_dir(fasta_file), prior_stats=existing)
+        if stats_match_parent(existing, expected):
+            print(f"  ✓ {label} statistics file already exists: {stats_file}")
+            return existing
+        if stats_file.is_symlink():
+            raise ValueError(f"Refusing to overwrite shared statistics: {stats_file}")
+        return write_parent_stats(stats_file, expected)
 
-            # 计算 SeedLength（使用 DEGAP.py 的算法）
-            # 算法：将 max_length 向上取整到下一个"整数倍"的数量级
-            # 例如：25000 -> 35000, 150000 -> 250000
-            a = 10**(int(math.log(max_len, 10))) if max_len > 0 else 1
-            b = max_len / a + 1
-            seed_len = int(a * b)
-            
-            stats = {
-                'Number': num_seqs,
-                'TolalLenth': sum_len,  # 保持拼写以兼容旧版
-                'MinLength': min_len,
-                'MeanLength': avg_len,
-                'MaxLength': max_len,
-                'SeedLength': seed_len
-            }
-            
-            if not stats_match_parent(stats, expected):
-                raise ValueError(f"Computed {label} statistics mismatch full parent library")
-
-            # 保存统计文件
-            self._write_stats_file(stats_file, stats)
-            
-            print(f"  ✓ Statistics generated:")
-            print(f"    Number:     {num_seqs:,}")
-            print(f"    Total:      {sum_len:,} bp")
-            print(f"    Mean:       {avg_len:.1f} bp")
-            print(f"    Max:        {max_len:,} bp")
-            print(f"    SeedLength: {seed_len:,} bp")
-            
-            return stats
-            
-        except subprocess.CalledProcessError as e:
-            print(f"  ✗ Error running seqkit stats:")
-            print(f"    {e.stderr}")
-            sys.exit(1)
-        except Exception as e:
-            print(f"  ✗ Error generating statistics: {e}")
-            sys.exit(1)
-    
-    def _write_stats_file(self, stats_file, stats):
-        """写入统计文件"""
-        with open(stats_file, 'w') as f:
-            for key, value in stats.items():
-                f.write(f"{key}\t{value}\n")
-    
     def _read_stats_file(self, stats_file):
         """读取统计文件"""
         stats = {}

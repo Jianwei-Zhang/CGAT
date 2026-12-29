@@ -5,7 +5,7 @@ from pathlib import Path
 
 ROUNDS = 'MaximumExtensionRound'
 LENGTH = 'MaximumExtensionLength'
-DEFAULT_ROUNDS = 10
+DEFAULT_ROUNDS = 20
 DEFAULT_LENGTH = 500_000
 DEFAULT_KMER_AUTO_MAX_GB = 4.0
 
@@ -57,10 +57,10 @@ def add_options(limits, filtering, *, gapfill=None):
                           help='Unused assembly contigs for exact dual-flank gap bridges')
     limits.add_argument('--' + ROUNDS, type=extension_limit, metavar='N|unlimited',
                         default=argparse.SUPPRESS,
-                        help='Shared left/right attempts per gap, including unsuccessful attempts (GapFiller default: 10)')
+                        help=f'Shared left/right attempts per gap, including unsuccessful attempts (GapFiller default: {DEFAULT_ROUNDS})')
     limits.add_argument('--' + LENGTH, type=extension_limit, metavar='BP|unlimited',
                         default=argparse.SUPPRESS,
-                        help='Shared cumulative extension budget in bp; last completed attempt may cross it (GapFiller default: 500000)')
+                        help=f'Shared cumulative extension budget in bp; last completed attempt may cross it (GapFiller default: {DEFAULT_LENGTH})')
     switches = filtering.add_mutually_exclusive_group()
     add_kmer_mode(filtering, switches)
     filtering.add_argument('--read-subtraction', choices=('off', 'shadow', 'auto'), default=argparse.SUPPRESS,

@@ -87,18 +87,14 @@ def parse_arguments():
         '--max_rounds',
         type=int,
         default=None,
-        help='Maximum number of extension rounds per chromosome end. Extension stops when round number exceeds this value. '
-             'Default: None (no limit, unified with gapfiller and ctglinker modes). '
-             'Note: Each chromosome end is extended independently; this limit applies to each end separately'
+        help='Maximum extension attempts per chromosome end, including unsuccessful attempts (default: no limit)'
     )
 
     parser.add_argument(
         '--max_extension_length',
         type=int,
         default=None,
-        help='Maximum cumulative extension length in bp per chromosome end. Extension stops when total extended length exceeds this value. '
-             'Default: None (no limit, unified with gapfiller and ctglinker modes). '
-             'Note: Each chromosome end is extended independently; this limit applies to each end separately'
+        help='Cumulative extension budget in bp per chromosome end; last completed attempt may cross it (default: no limit)'
     )
 
     parser.add_argument(
@@ -728,6 +724,12 @@ def _run_end(fn, args):
             remaining.value -= 1
 
 
+def _end_inputs(work_paths):
+    for work in work_paths:
+        yield Path(work) / 'telo.reads.fa'
+        yield Path(work) / 'source.genome.fa'
+
+
 class _ReadyCount:
     """Single coordinator writer; a killed reader cannot strand a semaphore."""
     def __init__(self, directory, initial=1):
@@ -815,7 +817,9 @@ class DirectConnectionChecker:
             work_path = self.work_paths[chr_end]
             check_args.append((chr_end, work_path, self.edge, self.threads,self.motif))
         
-        results = _map_ends(check_single_chr_end, check_args, self.max_workers, self.total_cpus)
+        from FamilyTools import run_hashes
+        with run_hashes(_end_inputs(a[1] for a in check_args)):
+            results = _map_ends(check_single_chr_end, check_args, self.max_workers, self.total_cpus)
 
         # Store results
         for result in results:
@@ -1247,6 +1251,7 @@ class TelomereExtender:
             return run_telomere(self)
         finally:
             self.extension_checker.close()
+            self.base.close_indexes()
 
     def _check_connection(self, round_dir: Path, extended_seq_file: Path) -> Optional[Dict]:
         """Check if extended sequence connects to telomeric reads."""
@@ -1395,9 +1400,11 @@ class TelomereExtender:
         
         # Clear base object's large data structures
         if hasattr(self, 'base') and self.base is not None:
-            # Clear reads-related attributes
+            if hasattr(self.base, 'close_indexes'):
+                self.base.close_indexes()
+            # Clear non-property reads-related attributes without triggering lazy index opens
             for attr in ['readsDict', 'ont_readsdict', 'original_reads_info']:
-                if hasattr(self.base, attr):
+                if not isinstance(getattr(type(self.base), attr, None), property) and hasattr(self.base, attr):
                     setattr(self.base, attr, None)
         
         # Clear extension checker
@@ -1538,9 +1545,32 @@ def prepare_base_object(chr_end: str, work_path: Path, out_dir: Path,
     
     chr_name, end_type = parts
     
-    # Create base object (simple namespace)
+    from ReadStore import ChangedReadIndex, LazyReadIndex, working_fasta
+
+    # SingleRound shallow-copies the base. Keep the lazy handles shared by
+    # those copies and return the actual store (including FAI fast paths).
     class BaseObject:
-        pass
+        @property
+        def readsDict(self):
+            return self._primary.get()
+
+        @property
+        def ont_readsDict(self):
+            if self._secondary is not None:
+                try:
+                    return self._secondary.get()
+                except ChangedReadIndex:
+                    raise  # Never turn an input swap into a HiFi-only result.
+                except Exception as exc:
+                    # As before, a failed optional mixed ONT index falls back to HiFi.
+                    logger.error("  [%s] Failed to load ONT readsDict: %s", chr_end, exc)
+                    self._secondary = None
+            return None
+
+        def close_indexes(self):
+            self._primary.close()
+            if self._secondary is not None:
+                self._secondary.close()
     
     base = BaseObject()
     
@@ -1604,53 +1634,21 @@ def prepare_base_object(chr_end: str, work_path: Path, out_dir: Path,
     else:
         raise ValueError(f"No reads statistics found in {out_dir}")
     
-    # Set reads paths (links should already exist in work_path)
-    ont_reads_idx = work_path / 'ont_reads.idx'
-    hifi_reads_idx = work_path / 'hifi_reads.idx'
-    
-    from ReadStore import FaiReadStore, working_fasta
-    def open_index(path):
-        return SeqIO.index_db(str(path)) if path.suffix=='.idx' else FaiReadStore(path, directory=work_path)
-    if not ont_reads_idx.exists():
-        ont_reads_idx = working_fasta(work_path, 'ont')
-    if not hifi_reads_idx.exists():
-        hifi_reads_idx = working_fasta(work_path, 'hifi')
-    if base.data_type == 'mixed':
-        base.reads = str(hifi_reads_idx) if hifi_reads_idx.exists() else None
-        base.ont_reads = str(ont_reads_idx) if ont_reads_idx.exists() else None
-    elif base.data_type == 'ont':
-        base.reads = str(ont_reads_idx) if ont_reads_idx.exists() else None
-        base.ont_reads = None
-    else:  # hifi
-        base.reads = str(hifi_reads_idx) if hifi_reads_idx.exists() else None
-        base.ont_reads = None
-    
-    # Prepare readsDict by loading from index files
-    from Bio import SeqIO
-    
-    # Load HiFi readsDict (main readsDict)
-    base.readsDict = None
-    if base.data_type in ['hifi', 'mixed'] and hifi_reads_idx.exists():
-        try:
-            logger.info(f"  [{chr_end}] Loading HiFi readsDict from {hifi_reads_idx}")
-            base.readsDict = open_index(hifi_reads_idx)
-            logger.info(f"  [{chr_end}] HiFi readsDict loaded: {len(base.readsDict)} entries")
-        except Exception as e:
-            logger.error(f"  [{chr_end}] Failed to load HiFi readsDict: {e}")
-            raise
-    elif base.data_type == 'ont' and ont_reads_idx.exists():
-        # For ONT-only mode, load ONT reads as main readsDict
-        try:
-            logger.info(f"  [{chr_end}] Loading ONT readsDict from {ont_reads_idx}")
-            base.readsDict = open_index(ont_reads_idx)
-            logger.info(f"  [{chr_end}] ONT readsDict loaded: {len(base.readsDict)} entries")
-        except Exception as e:
-            logger.error(f"  [{chr_end}] Failed to load ONT readsDict: {e}")
-            raise
-    
-    if base.readsDict is None:
+    platforms = ('hifi', 'ont') if base.data_type == 'mixed' else (base.data_type,)
+    pools = {kind: working_fasta(work_path, kind) for kind in platforms}
+    indexes = {}
+    for kind, pool in pools.items():
+        legacy = work_path / (kind + '_reads.idx')
+        path = legacy if legacy.exists() else pool
+        if path.exists():
+            indexes[kind] = LazyReadIndex(path, work_path)
+    if platforms[0] not in indexes:
         raise ValueError(f"Failed to load readsDict for {chr_end}")
-    
+    base._primary = indexes[platforms[0]]
+    base._secondary = indexes.get('ont') if base.data_type == 'mixed' else None
+    base.reads = str(base._primary.path)
+    base.ont_reads = str(base._secondary.path) if base._secondary else None
+
     # Read seed length from stats
     base.seedLen = 0
     base.hifiSeedLen = 0
@@ -1697,23 +1695,10 @@ def prepare_base_object(chr_end: str, work_path: Path, out_dir: Path,
         original_reads_info['original_ont'] = original_ont
     base.original_reads_info = original_reads_info if original_reads_info else None
     base.reads_info = dict(original_reads_info)
-    for platform in ('hifi', 'ont'):
-        path = working_fasta(work_path, platform)
+    for platform, path in pools.items():
         if path.is_file():
             base.reads_info['working_'+platform] = str(path)
-    
-    # Load ONT readsDict for mixed mode
-    base.ont_readsDict = None
-    if base.data_type == 'mixed' and ont_reads_idx.exists():
-        try:
-            logger.info(f"  [{chr_end}] Loading ONT readsDict from {ont_reads_idx}")
-            base.ont_readsDict = open_index(ont_reads_idx)
-            logger.info(f"  [{chr_end}] ONT readsDict loaded: {len(base.ont_readsDict)} entries")
-        except Exception as e:
-            logger.error(f"  [{chr_end}] Failed to load ONT readsDict: {e}")
-            # Non-fatal for mixed mode - can fall back to HiFi only
-            base.ont_readsDict = None
-    
+
     return base
 
 
@@ -2045,7 +2030,16 @@ class ParallelExtensionManager:
                 self.terminal_telomere_min_bp
             ))
         
-        results = _map_ends(extend_single_chr_end, extension_args, self.max_workers, self.total_cpus)
+        from FamilyTools import run_hashes
+        from ReadStore import shared_read_paths
+
+        def inputs():
+            if extension_args:
+                yield from shared_read_paths(self.out_dir, {'kmer_filter': self.kmer_filter})
+                yield from _end_inputs(a[1] for a in extension_args)
+
+        with run_hashes(inputs()):
+            results = _map_ends(extend_single_chr_end, extension_args, self.max_workers, self.total_cpus)
 
         # Collect results
         for result in results:

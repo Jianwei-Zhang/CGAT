@@ -134,7 +134,10 @@ def _foreign_tail_trials(status, seq, rules, guard):
             or not policy.locus.receipt_v2 or chrom not in policy.axes):
         return
     locus = policy.locus
-    seg = guard.paths[chrom][0 if left else -1]
+    chrom_path = getattr(guard, 'paths', None) and guard.paths.get(chrom)
+    if not chrom_path:
+        return
+    seg = chrom_path[0 if left else -1]
     if (seg['segment_kind'] != 'source' or not seg['evidence_ids']
             or not all(e.startswith('ev-q0-selection-') for e in seg['evidence_ids'])):
         return
@@ -179,7 +182,10 @@ def _foreign_tail_trials(status, seq, rules, guard):
     for (set_id, member), (key, domain) in sorted(auth.members.items()):
         if set_id != guard.donor_set_id or key.dataset == ds:
             continue
-        targets = policy.profiles[key.dataset, key.contig]['targets']
+        profile = policy.profiles.get((key.dataset, key.contig))
+        if not profile:
+            continue
+        targets = profile['targets']
         if len(targets) != 1 or targets[0]['target'] != chrom or targets[0]['orientation'] not in ('+', '-'):
             continue
         length = len(locus.sources[key.dataset, key.contig])
@@ -220,8 +226,12 @@ def _foreign_tail_trials(status, seq, rules, guard):
 
 
 def _same_context(seq, left, proof):
-    n = proof['context_bp']
-    return sha256_ascii(seq[:n] if left else seq[-n:]) == proof['context_sha256']
+    if not isinstance(proof, dict):
+        return False
+    n = proof.get('context_bp')
+    if type(n) is not int or n <= 0 or len(seq) < n:
+        return False
+    return sha256_ascii(seq[:n] if left else seq[-n:]) == proof.get('context_sha256')
 
 
 def collect_telomere_fallbacks(pending, proposals, q2, q3, rules, q3_sha256, guard):

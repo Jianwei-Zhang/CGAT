@@ -1421,11 +1421,8 @@ def render_family_report_from_data(result, families=None, junction_evidence=None
         data["connection_diagnostics"] = connection_diagnostics
     if data.get('bridge'):
         # Do not draw a contig-overlap ribbon for a spanning molecule.
-        from html import escape
-        evidence=data['bridge']
-        return ('<!doctype html><html><head><meta charset="utf-8"><title>DEGAP bridge</title></head><body><h1>Closed · '+escape(data['final_sequence'])+
-                '</h1><p>'+escape(evidence['bridge_method'])+' · '+str(data['gap_length'])+' bp</p><p>'+escape(evidence['selection_reason'])+
-                '</p><h2>Dual-anchor evidence and alternatives / 双翼证据与备选</h2><pre>'+escape(json.dumps(evidence,indent=2))+'</pre></body></html>')
+        from FamilyReport import render_bridge
+        return render_bridge(data)
     report = render(data, checkpoint.get("checked"))
     note = _slippage_note(data)
     if note:

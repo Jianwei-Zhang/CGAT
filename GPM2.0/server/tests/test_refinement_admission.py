@@ -433,6 +433,7 @@ class RefinementAdmissionTests(unittest.TestCase):
 
     def test_external_bridge_requires_two_strong_directbridge_anchors(self):
         strong = dict(bp=2000, mapq=30, identity=0.95, clip_mode="exact")
+        long_mid_mq = dict(bp=4000, mapq=20, identity=0.95, clip_mode="exact")
 
         def certified(anchors, tool="degap", **overrides):
             bridge = dict(bridge_method="external_contig_bridge", confidence_tier="assembly_dual_anchor",
@@ -442,13 +443,20 @@ class RefinementAdmissionTests(unittest.TestCase):
 
         pair = [strong, dict(strong, clip_mode="tolerant_clip")]
         self.assertTrue(certified(pair))
+        self.assertTrue(certified([long_mid_mq, long_mid_mq]))
+        self.assertTrue(certified([long_mid_mq, strong]))
+        # 20 <= MAPQ < 30 requires BOTH anchors to be exact and the mid-MAPQ anchor to be >= 4000 bp.
+        self.assertFalse(certified([dict(long_mid_mq, bp=3999), strong]))
+        self.assertFalse(certified([long_mid_mq, dict(strong, clip_mode="tolerant_clip")]))
+        self.assertFalse(certified([dict(long_mid_mq, clip_mode="tolerant_clip"), strong]))
+        self.assertFalse(certified([dict(long_mid_mq, mapq=19), strong]))
         self.assertFalse(certified(pair, tool="quartet"))
         self.assertFalse(certified(pair, bridge_method="spanning_read_single"))
         self.assertFalse(certified(pair, confidence_tier="single_molecule"))
         self.assertFalse(certified(pair, source=None))
         for anchors in (None, [], [strong], pair + [strong], [strong, None], {"L": strong, "R": strong}):
             self.assertFalse(certified(anchors))
-        for field, bad in (("bp", 1999), ("mapq", 29), ("mapq", 255), ("identity", 0.9499),
+        for field, bad in (("bp", 1999), ("mapq", 19), ("mapq", 29), ("mapq", 255), ("identity", 0.9499),
                            ("identity", float("nan")), ("identity", True), ("mapq", "60"),
                            ("clip_mode", "repeat_tail"), ("clip_mode", "unknown")):
             with self.subTest(field=field, bad=bad):
@@ -463,7 +471,7 @@ class RefinementAdmissionTests(unittest.TestCase):
         rng = random.Random(244)
         left, right = ("".join(rng.choices("ACGT", k=5000)) for _ in range(2))
 
-        def screen(fill, anchors=None, *, tool="degap", flanks=(left, right)):
+        def screen(fill, anchors=None, *, tool="degap", flanks=(left, right), clip_mode="exact"):
             l, r = flanks
             baseline = Genome("chr", l + "N" * 100 + r)
             catalog = _MemoryCatalog({("patch", "fill"): fill})
@@ -472,7 +480,7 @@ class RefinementAdmissionTests(unittest.TestCase):
             if anchors:
                 ev["bridge"] = dict(bridge_method="external_contig_bridge", confidence_tier="assembly_dual_anchor",
                                     support_reads=0, source={"anchors": [
-                                        dict(bp=bp, mapq=mq, identity=ident, clip_mode="exact")
+                                        dict(bp=bp, mapq=mq, identity=ident, clip_mode=clip_mode)
                                         for bp, mq, ident in anchors]})
             edit = Edit("id", tool, "chr", len(l), len(l) + 100, rep, ("g",), "job", ev)
             return filter_tandem_repeat_collapses([edit], baseline, catalog)
@@ -487,8 +495,16 @@ class RefinementAdmissionTests(unittest.TestCase):
         monomer = "".join(rng.choices("ACGT", k=232))
         sat = monomer * 24
         array = (monomer * 1032)[:239216]
+        # 07_mhaESC CM115065.1.1: dual exact >=4kb anchors with DirectBridge floor MAPQ 21/27 -> admitted.
         mouse = [(5145, 21, 0.96174757), (4184, 27, 0.96140432)]
-        self.assertEqual(screen(array, mouse, flanks=(sat, sat))[1][0]["reason"], TANDEM_REPEAT_COLLAPSE)
+        self.assertEqual(len(screen(array, mouse, flanks=(sat, sat))[0]), 1)
+        # Weak MAPQ (<20), repeat_tail, or short mid-MAPQ (<4000 bp) stay rejected.
+        self.assertEqual(screen(array, [(5145, 19, 0.96174757), (4184, 27, 0.96140432)], flanks=(sat, sat))[1][0]["reason"],
+                         TANDEM_REPEAT_COLLAPSE)
+        self.assertEqual(screen(array, mouse, flanks=(sat, sat), clip_mode="repeat_tail")[1][0]["reason"],
+                         TANDEM_REPEAT_COLLAPSE)
+        self.assertEqual(screen(array, [(3500, 21, 0.96174757), (4184, 27, 0.96140432)], flanks=(sat, sat))[1][0]["reason"],
+                         TANDEM_REPEAT_COLLAPSE)
         strong = [(bp, 30, ident) for bp, _, ident in mouse]
         self.assertEqual(len(screen(array, strong, flanks=(sat, sat))[0]), 1)
         for n in (12, 752, 2442):
