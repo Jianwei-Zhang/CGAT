@@ -1089,7 +1089,7 @@ class WorkerLimitTests(unittest.TestCase):
             self.assertEqual(worker_limit("DEGAP", 2, None), 2)
 
 
-class TwoPhaseDegapTests(unittest.TestCase):
+class ConcurrentDegapTests(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root = self.folder / "job"
@@ -1117,69 +1117,28 @@ class TwoPhaseDegapTests(unittest.TestCase):
             self.root, self.groups, threads, tools=tools, max_parallel_tools=max_parallel_tools
         )
 
-    def test_two_phase_all_tools_runs_fast_tools_then_full_node_degap(self):
-        avail = len(os.sched_getaffinity(0))
-        threads = 6 if avail >= 6 else max(2, avail)
-        width = 3 if threads >= 6 else 2
-        expected_fast_width = min(width, 3)
-        expected_fast_slots = threads // expected_fast_width
-        calls = []
-        real_supervise = batch.supervise
-
-        def spy_supervise(tmp_root, tool_list, t, w, prepare, finish, verify, **kwargs):
-            calls.append((list(tool_list), t, w))
-            return real_supervise(tmp_root, tool_list, t, w, prepare, finish, verify, **kwargs)
-
-        with patch.object(batch, "supervise", side_effect=spy_supervise):
-            result = self._run_batch({}, tools="all", threads=threads, max_parallel_tools=width)
-
+    def test_long_running_tools_share_first_two_lanes_and_fold_in_canonical_order(self):
+        threads = min(6, len(os.sched_getaffinity(0)))
+        if threads < 2:
+            self.skipTest("requires two lanes")
+        # Neither tool can finish if the other is held behind a phase barrier.
+        scenario = {"degap": {"wait": "lrgapcloser.finished"}, "lrgapcloser": {"wait": "degap.started"}}
+        with patch.object(batch, "supervise", wraps=batch.supervise) as spy:
+            result = self._run_batch(scenario, tools="all", threads=threads, max_parallel_tools=2)
         self.assertEqual(result["exit_code"], 0, result["batch"])
-        self.assertEqual(
-            calls,
-            [
-                (["tgsgapcloser", "quartet", "lrgapcloser"], threads, expected_fast_width),
-                (["degap"], threads, 1),
-            ],
-        )
-        # Canonical publication/report order is preserved despite Phase 1 finishing first.
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(spy.call_args.args[1:4], (["degap", "lrgapcloser", "tgsgapcloser", "quartet"], threads, 2))
         expected_order = ["degap", "tgsgapcloser", "quartet", "lrgapcloser"]
         self.assertEqual(self.reports, expected_order)
         self.assertEqual(list(result["staged_results"]), expected_order)
+        for tool in expected_order:
+            self.assertEqual(int((self.root / f"{tool}.started").read_text()), threads // 2)
+            self.assertEqual(len(json.loads((self.root / f"{tool}.cpus").read_text())), threads // 2)
+        degap = set(json.loads((self.root / "degap.cpus").read_text()))
+        lr = set(json.loads((self.root / "lrgapcloser.cpus").read_text()))
+        self.assertFalse(degap & lr)
 
-        # Verify actual worker subprocesses received full threads & full CPU affinity for degap,
-        # and Phase-1 fast tools split threads/CPUs cleanly across expected_fast_width lanes.
-        self.assertEqual(int((self.root / "degap.started").read_text()), threads)
-        degap_cpus = json.loads((self.root / "degap.cpus").read_text())
-        self.assertEqual(len(degap_cpus), threads)
-        self.assertEqual(degap_cpus, sorted(os.sched_getaffinity(0))[:threads])
-        for fast in ("tgsgapcloser", "quartet", "lrgapcloser"):
-            self.assertEqual(int((self.root / f"{fast}.started").read_text()), expected_fast_slots)
-            fast_cpus = json.loads((self.root / f"{fast}.cpus").read_text())
-            self.assertEqual(len(fast_cpus), expected_fast_slots)
-            # Phase-1 fast tools finished before degap started.
-            self.assertLessEqual(
-                (self.root / f"{fast}.finished").stat().st_mtime_ns,
-                (self.root / "degap.started").stat().st_mtime_ns,
-            )
-
-        # Two-tool case (degap + one fast tool): Phase 1 uses min(width, 1)=1 so both get full threads.
-        calls.clear()
-        self.reports.clear()
-        for p in self.root.glob("*.started"):
-            p.unlink()
-        for p in self.root.glob("*.cpus"):
-            p.unlink()
-        t2 = 4 if avail >= 4 else max(2, avail)
-        with patch.object(batch, "supervise", side_effect=spy_supervise):
-            res2 = self._run_batch({}, tools="degap,tgsgapcloser", threads=t2, max_parallel_tools=2)
-        self.assertEqual(res2["exit_code"], 0, res2["batch"])
-        self.assertEqual(calls, [(["tgsgapcloser"], t2, 1), (["degap"], t2, 1)])
-        self.assertEqual(int((self.root / "tgsgapcloser.started").read_text()), t2)
-        self.assertEqual(int((self.root / "degap.started").read_text()), t2)
-        self.assertEqual(len(json.loads((self.root / "degap.cpus").read_text())), t2)
-        self.assertEqual(self.reports, ["degap", "tgsgapcloser"])
-
-    def test_two_phase_phase1_failure_isolation_runs_degap_at_full_threads(self):
+    def test_concurrent_failure_isolation_and_telemetry(self):
         avail = len(os.sched_getaffinity(0))
         threads = 4 if avail >= 4 else max(2, avail)
         calls = []
@@ -1206,16 +1165,16 @@ class TwoPhaseDegapTests(unittest.TestCase):
         self.assertEqual(result["batch"]["status"], "partial_failure")
         self.assertEqual(
             calls,
-            [(["tgsgapcloser", "quartet", "lrgapcloser"], threads, 2), (["degap"], threads, 1)],
+            [(["degap", "lrgapcloser", "tgsgapcloser", "quartet"], threads, 2)],
         )
-        # Canonical order preserved for surviving tools; degap ran at full threads & full affinity.
+        # Canonical order preserved for surviving tools, even after a sibling failure.
         self.assertEqual(self.reports, ["degap", "quartet", "lrgapcloser"])
         self.assertEqual(list(result["staged_results"]), ["degap", "quartet", "lrgapcloser"])
         self.assertEqual(result["batch"]["tools"]["tgsgapcloser"]["status"], "failed")
-        self.assertEqual(int((self.root / "degap.started").read_text()), threads)
-        self.assertEqual(len(json.loads((self.root / "degap.cpus").read_text())), threads)
+        self.assertEqual(int((self.root / "degap.started").read_text()), threads // 2)
+        self.assertEqual(len(json.loads((self.root / "degap.cpus").read_text())), threads // 2)
 
-        # Shared telemetry intervals emit complete outcomes across both phases.
+        # Shared telemetry intervals emit complete outcomes across concurrent attempts.
         metrics_path = self.root / ".runtime/metrics/stage_resources.json"
         until(metrics_path.exists)
         profile = json.loads(metrics_path.read_bytes())["resource_profile"]
@@ -1225,18 +1184,18 @@ class TwoPhaseDegapTests(unittest.TestCase):
         for ok_tool in ("gap.degap", "gap.quartet", "gap.lrgapcloser"):
             self.assertEqual(rows[ok_tool][0]["status"], "success")
 
-        # Phase-2 failure also preserves Phase-1 staged outputs.
+        # DEGAP failure also preserves sibling staged outputs.
         self.reports.clear()
-        res_p2_fail = self._run_batch(
+        degap_failure = self._run_batch(
             {"degap": {"fail": True}},
             tools="degap,tgsgapcloser",
             threads=threads,
             max_parallel_tools=2,
         )
-        self.assertEqual(res_p2_fail["exit_code"], 1)
-        self.assertEqual(res_p2_fail["batch"]["status"], "partial_failure")
-        self.assertEqual(list(res_p2_fail["staged_results"]), ["tgsgapcloser"])
-        self.assertTrue(Path(res_p2_fail["staged_results"]["tgsgapcloser"]["staging"]).is_dir())
+        self.assertEqual(degap_failure["exit_code"], 1)
+        self.assertEqual(degap_failure["batch"]["status"], "partial_failure")
+        self.assertEqual(list(degap_failure["staged_results"]), ["tgsgapcloser"])
+        self.assertTrue(Path(degap_failure["staged_results"]["tgsgapcloser"]["staging"]).is_dir())
 
     def test_broker_env_keeps_single_concurrent_supervise(self):
         avail = len(os.sched_getaffinity(0))
@@ -1304,7 +1263,7 @@ class TwoPhaseDegapTests(unittest.TestCase):
         self.assertEqual(res_w1["exit_code"], 0, res_w1["batch"])
         self.assertEqual(calls, [(["degap", "tgsgapcloser"], threads, 1)])
 
-        # 4. quartet_noop + degap: Phase 1 skips spawning quartet worker; Phase 2 runs degap at full threads.
+        # 4. quartet_noop reserves no native lane, leaving all CPUs to degap.
         calls.clear()
         self.reports.clear()
         for name in ("quartet.started", "degap.started", "degap.cpus"):
@@ -1331,7 +1290,7 @@ class TwoPhaseDegapTests(unittest.TestCase):
             telemetry.close_session(client, res_noop["exit_code"] if "res_noop" in locals() else 1)
 
         self.assertEqual(res_noop["exit_code"], 0, res_noop["batch"])
-        self.assertEqual(calls, [(["quartet"], threads, 1), (["degap"], threads, 1)])
+        self.assertEqual(calls, [(["degap", "quartet"], threads, 1)])
         self.assertFalse((self.root / "quartet.started").exists())
         self.assertEqual(noop_writer.call_count, 1)
         self.assertFalse(res_noop["batch"]["tools"]["quartet"]["native_executed"])
@@ -1348,11 +1307,11 @@ class TwoPhaseDegapTests(unittest.TestCase):
         )
         self.assertEqual(profile["unit_metrics"]["gap.degap"][0]["status"], "success")
 
-    def test_phase2_interrupt_and_resume_reuses_phase1_and_gives_degap_full_threads(self):
+    def test_concurrent_interrupt_and_resume_reuses_completed_sibling(self):
         avail = len(os.sched_getaffinity(0))
         threads = 4 if avail >= 4 else max(2, avail)
 
-        # Part A: Real subprocess SIGTERM during Phase 2 after Phase 1 completed, then resume.
+        # Part A: Real subprocess SIGTERM after a peer completed, then resume.
         with self.assertRaises(downstream.Terminated):
             self._run_batch(
                 {"degap": {"cancel": "tgsgapcloser"}},
@@ -1366,7 +1325,7 @@ class TwoPhaseDegapTests(unittest.TestCase):
         self.assertEqual(interrupted["status"], "interrupted")
         self.assertEqual(interrupted["tools"]["tgsgapcloser"]["status"], "native_completed")
         self.assertEqual(interrupted["tools"]["degap"]["status"], "interrupted")
-        self.assertEqual(int((self.root / "degap.started").read_text()), threads)
+        self.assertEqual(int((self.root / "degap.started").read_text()), threads // 2)
         stat = Path("/proc") / (self.root / "grandchild").read_text() / "stat"
         until(lambda: not stat.exists() or stat.read_text().rsplit(") ", 1)[1].startswith("Z"))
 
@@ -1387,39 +1346,38 @@ class TwoPhaseDegapTests(unittest.TestCase):
             resumed = self._run_batch({}, tools="degap,tgsgapcloser", threads=threads, max_parallel_tools=2)
 
         self.assertEqual(resumed["exit_code"], 0, resumed["batch"])
-        self.assertEqual(calls, [(["tgsgapcloser"], threads, 1), (["degap"], threads, 1)])
-        self.assertFalse((self.root / "tgsgapcloser.started").exists(), "Phase-1 completed tool must be reused")
+        self.assertEqual(calls, [(["degap", "tgsgapcloser"], threads, 2)])
+        self.assertFalse((self.root / "tgsgapcloser.started").exists(), "Completed peer must be reused")
         self.assertEqual(resumed["batch"]["tools"]["tgsgapcloser"]["reused_from"], prior_tgs["run_id"])
-        self.assertEqual(int((self.root / "degap.started").read_text()), threads)
-        self.assertEqual(len(json.loads((self.root / "degap.cpus").read_text())), threads)
+        self.assertEqual(int((self.root / "degap.started").read_text()), threads // 2)
+        self.assertEqual(len(json.loads((self.root / "degap.cpus").read_text())), threads // 2)
         self.assertEqual(self.reports, ["degap", "tgsgapcloser"])
 
-        # Part B: Direct KeyboardInterrupt during Phase 2 persists interrupted journal & resumes cleanly;
-        # KeyboardInterrupt during Phase 1 marks degap not_started and never invokes Phase 2.
+        # Part B: A long-running DEGAP can be interrupted after both siblings finish.
         for path in (self.root / ".runtime/refinement/batches").glob("*.json"):
             path.unlink()
 
-        def interrupt_phase2(tmp_root, tool_list, t, w, prepare, finish, verify, **kwargs):
-            for tool in tool_list:
-                attempt = hashlib.md5(f"p2ki-{tool}".encode()).hexdigest()
+        def interrupt_after_peers(tmp_root, tool_list, t, w, prepare, finish, verify, **kwargs):
+            prepare("degap", hashlib.md5(b"degap").hexdigest())
+            for tool in tool_list[1:]:
+                attempt = hashlib.md5(tool.encode()).hexdigest()
                 task, cached = prepare(tool, attempt)
-                if tool == "degap":
-                    raise KeyboardInterrupt("simulated Phase-2 interrupt")
                 res = cached if task is None else staged(self.root, tool, attempt)
                 finish(tool, res, None, task is None)
+            raise KeyboardInterrupt("interrupted while DEGAP is running")
 
-        with patch.object(batch, "supervise", side_effect=interrupt_phase2):
+        with patch.object(batch, "supervise", side_effect=interrupt_after_peers):
             with self.assertRaises(KeyboardInterrupt):
                 self._run_batch({}, tools="degap,tgsgapcloser,lrgapcloser", threads=8, max_parallel_tools=2)
 
-        p2_journal = json.loads(next((self.root / ".runtime/refinement/batches").glob("*.json")).read_bytes())
-        self.assertEqual(p2_journal["status"], "interrupted")
-        self.assertEqual(p2_journal["tools"]["tgsgapcloser"]["status"], "native_completed")
-        self.assertEqual(p2_journal["tools"]["lrgapcloser"]["status"], "native_completed")
-        self.assertEqual(p2_journal["tools"]["degap"]["status"], "interrupted")
+        journal = json.loads(next((self.root / ".runtime/refinement/batches").glob("*.json")).read_bytes())
+        self.assertEqual(journal["status"], "interrupted")
+        self.assertEqual(journal["tools"]["tgsgapcloser"]["status"], "native_completed")
+        self.assertEqual(journal["tools"]["lrgapcloser"]["status"], "native_completed")
+        self.assertEqual(journal["tools"]["degap"]["status"], "interrupted")
 
-        cached_phase1 = {
-            t: json.loads(Path(p2_journal["tools"][t]["completion"]).read_bytes())["result"]
+        cached_peers = {
+            t: json.loads(Path(journal["tools"][t]["completion"]).read_bytes())["result"]
             for t in ("tgsgapcloser", "lrgapcloser")
         }
         resumed_phases = []
@@ -1437,37 +1395,36 @@ class TwoPhaseDegapTests(unittest.TestCase):
             resumed_phases.append((list(tool_list), t, w, launched))
 
         with (
-            patch.object(batch, "find_completed", side_effect=lambda _r, tool, _g: cached_phase1.get(tool)),
+            patch.object(batch, "find_completed", side_effect=lambda _r, tool, _g: cached_peers.get(tool)),
             patch.object(batch, "supervise", side_effect=resume_supervise),
         ):
-            resumed_p2 = self._run_batch({}, tools="degap,tgsgapcloser,lrgapcloser", threads=8, max_parallel_tools=2)
+            restarted = self._run_batch({}, tools="degap,tgsgapcloser,lrgapcloser", threads=8, max_parallel_tools=2)
 
-        self.assertEqual(resumed_p2["exit_code"], 0, resumed_p2["batch"])
+        self.assertEqual(restarted["exit_code"], 0, restarted["batch"])
         self.assertEqual(
             resumed_phases,
             [
-                (["tgsgapcloser", "lrgapcloser"], 8, 2, []),
-                (["degap"], 8, 1, [("degap", 8, 1)]),
+                (["degap", "lrgapcloser", "tgsgapcloser"], 8, 2, [("degap", 8, 2)]),
             ],
         )
 
-        # Phase-1 KeyboardInterrupt must NOT enter Phase 2 and must mark degap not_started.
+        # An interrupt before the second dispatch must mark the peer not_started.
         for path in (self.root / ".runtime/refinement/batches").glob("*.json"):
             path.unlink()
-        p1_calls = []
+        early_calls = []
 
-        def interrupt_phase1(tmp_root, tool_list, t, w, prepare, finish, verify, **kwargs):
-            p1_calls.append(list(tool_list))
+        def interrupt_early(tmp_root, tool_list, t, w, prepare, finish, verify, **kwargs):
+            early_calls.append(list(tool_list))
             attempt = hashlib.md5(b"p1ki").hexdigest()
             prepare(tool_list[0], attempt)
-            raise KeyboardInterrupt("simulated Phase-1 interrupt")
+            raise KeyboardInterrupt("simulated early interrupt")
 
-        with patch.object(batch, "supervise", side_effect=interrupt_phase1):
+        with patch.object(batch, "supervise", side_effect=interrupt_early):
             with self.assertRaises(KeyboardInterrupt):
                 self._run_batch({}, tools="degap,tgsgapcloser", threads=8, max_parallel_tools=2)
 
-        self.assertEqual(p1_calls, [["tgsgapcloser"]])
-        p1_journal = json.loads(next((self.root / ".runtime/refinement/batches").glob("*.json")).read_bytes())
-        self.assertEqual(p1_journal["status"], "interrupted")
-        self.assertEqual(p1_journal["tools"]["tgsgapcloser"]["status"], "interrupted")
-        self.assertEqual(p1_journal["tools"]["degap"]["status"], "not_started")
+        self.assertEqual(early_calls, [["degap", "tgsgapcloser"]])
+        early_journal = json.loads(next((self.root / ".runtime/refinement/batches").glob("*.json")).read_bytes())
+        self.assertEqual(early_journal["status"], "interrupted")
+        self.assertEqual(early_journal["tools"]["degap"]["status"], "interrupted")
+        self.assertEqual(early_journal["tools"]["tgsgapcloser"]["status"], "not_started")
