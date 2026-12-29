@@ -15,6 +15,7 @@ import run_orchestration as orchestration
 import test_refinement_commit as fixture
 import test_highcopy_fallback as highcopy
 import job_final_catalog as catalog
+import post_lgz_refinement as worker
 import refinement_batch as batch
 import refinement_commit as live_commit
 import refinement_delivery as delivery
@@ -162,6 +163,64 @@ class Publication(unittest.TestCase):
         with patch.object(commit, '_sync_file', side_effect=OSError('flush')), self.assertRaisesRegex(OSError, 'flush'):
             commit.sync_tree(root)
 
+    def test_many_small_files_immutable_delivery_hardlinks_and_single_pass_digest(self):
+        h, assembly = publication(self)
+        gen = 'a' * 64
+        imm = h.root / '.runtime/refinement/delivery/degap' / h.result['run_id'] / gen
+        imm.mkdir(parents=True)
+        for src in h.delivery.iterdir():
+            (imm / src.name).write_bytes(src.read_bytes())
+        light = imm / 'light'
+        light.mkdir()
+        n_small = 120
+        for i in range(n_small):
+            (light / f'item_{i:04d}.json').write_text(json.dumps({'i': i}))
+        h.delivery = imm
+        with patch.object(commit, 'digest', wraps=commit.digest) as calls:
+            receipt = h.publish()
+        delivery_calls = [c.args[0] for c in calls.call_args_list if 'item_' in Path(c.args[0]).name]
+        if not verification.strict_verify():
+            self.assertEqual(len(delivery_calls), n_small)
+        else:
+            self.assertGreaterEqual(len(delivery_calls), n_small * 2)
+        self.assertTrue((light / 'item_0000.json').samefile(h.root / '07_delivery/01_degap/light/item_0000.json'))
+        self.assertNotIn('large_file_stats', receipt['areas']['delivery'])
+        # Releasing staging right after commit reuses verified 5-tuple stamps (0 digests in fast mode).
+        receipt['delivery_validation']['generation_sha256'] = gen
+        with patch.object(commit, 'digest', wraps=commit.digest) as rel_calls:
+            commit.release_published_stages(
+                WorkspaceLayout.detect(h.root), 'degap', h.result, {'report': h.report},
+                receipt, imm, {'batch_id': 'c' * 32},
+            )
+        self.assertFalse(imm.exists())
+        if not verification.strict_verify():
+            self.assertEqual([c.args[0] for c in rel_calls.call_args_list if 'item_' in Path(c.args[0]).name], [])
+        self.assertTrue((h.root / '07_delivery/01_degap/light/item_0000.json').is_file())
+
+    def test_small_file_restored_mtime_tamper_rejected_during_prepare(self):
+        h, _ = publication(self)
+        gen = 'd' * 64
+        imm = h.root / '.runtime/refinement/delivery/degap' / h.result['run_id'] / gen
+        imm.mkdir(parents=True)
+        for src in h.delivery.iterdir():
+            (imm / src.name).write_bytes(src.read_bytes())
+        victim = imm / 'small.json'
+        victim.write_text('{"v": 1}')
+        h.delivery = imm
+        stage = commit._stage_tree
+
+        def tamper(*args):
+            stamps = stage(*args)
+            if args[1].name == 'delivery':
+                st = victim.stat()
+                victim.write_text('{"v": 2}')
+                os.utime(victim, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return stamps
+
+        with patch.object(commit, '_stage_tree', side_effect=tamper), self.assertRaisesRegex(ValueError, 'changed'):
+            h.publish()
+        self.assertIsNone(commit.current_publication(h.root, 'degap'))
+
 
 class Catalog(unittest.TestCase):
     def setUp(self):
@@ -214,6 +273,26 @@ class Catalog(unittest.TestCase):
         os.utime(self.public, ns=(st.st_atime_ns, st.st_mtime_ns))
         with self.assertRaisesRegex(live_commit.PublicationError, 'modified'):
             catalog.publish_catalog(self.root, self.lock, 'bad', {})
+
+    def test_same_size_valid_header_swap_with_restored_mtime_rejected(self):
+        st = self.public.stat()
+        fake = self.public.with_suffix('.fake')
+        fake.write_bytes(self.public.read_bytes()[:100] + b'Z' + self.public.read_bytes()[101:])
+        os.utime(fake, ns=(st.st_atime_ns, st.st_mtime_ns))
+        fake.replace(self.public)
+        with self.assertRaisesRegex(live_commit.PublicationError, 'modified'):
+            catalog.publish_catalog(self.root, self.lock, 'swap', {})
+
+    def test_valid_copied_inode_escalates_to_hash_and_succeeds(self):
+        st = self.public.stat()
+        copied = self.public.with_suffix('.copy')
+        copied.write_bytes(self.public.read_bytes())
+        os.utime(copied, ns=(st.st_atime_ns, st.st_mtime_ns))
+        copied.replace(self.public)
+        with patch.object(catalog, 'sha256_file', wraps=catalog.sha256_file) as digest:
+            catalog.publish_catalog(self.root, self.lock, 'moved', {})
+        self.assertGreaterEqual(sum(c.args[0] == self.public for c in digest.call_args_list), 1)
+        self.assertTrue(self.public.samefile(self.source))
 
 
 class Fallback(unittest.TestCase):
@@ -276,6 +355,39 @@ class Fallback(unittest.TestCase):
             os.utime(self.q3, ns=(0, proof['fasta_stat'][1]))
             self.assertFalse(fallback._verified_fasta(self.q3, sha, proof['fasta_stat']))
 
+    def test_mismatched_step3_checkpoint_stamp_not_trusted(self):
+        write_large(self.q3)
+        sha = common.sha256_file(self.q3)
+        checkpoint = self.layout.path('grt/checkpoints/step3.json')
+        commit.durable_json(checkpoint, {'output_hashes': {'grt/q/q3.fa': sha}})
+        verification.write_stage_stamps(self.layout.root, 'step3', checkpoint, ['grt/q/q3.fa'])
+        other_sha = 'f' * 64
+        self.assertIsNone(fallback._baseline_stamp(self.layout, expected_sha=other_sha))
+        self.assertFalse(fallback._verified_fasta(self.q3, other_sha, fallback._baseline_stamp(self.layout, expected_sha=other_sha)))
+
+    def test_sibling_dedup_copy_fallback_on_link_error(self):
+        case = highcopy.HighCopy()
+        case.setUp()
+        doc = case.collect()
+        records = [('before', 'CA'*51), ('C', case.seq), ('after', 'G'*161)]
+        common.write_fasta(self.q3, records)
+        sha = common.sha256_file(self.q3)
+        refined = self.tmp / 'assembly.fa'
+        refined.write_bytes(self.q3.read_bytes())
+        path = self.tmp / 'final_path.json'
+        lift = dict(kind='retained', baseline_start=0, baseline_end=len(case.seq), output_start=0)
+        path.write_text(json.dumps(dict(original_gaps=[dict(gap_id='g', chromosome='C', start=1200, end=1300)],
+                                        edits=[], chromosomes=[dict(chr='C', coordinate_lift=[lift])])))
+        proof = dict(baseline={'assembly_sha256': sha}, artifacts={'assembly.fa': sha, 'final_path.json': common.sha256_file(path)},
+                     fasta_stat=verification.file_stat_stamp(refined))
+        with patch.object(fallback, '_sidecars', return_value={fallback.GAP: (doc, '1'*64, sha)}), \
+                patch('lgz_core.stage_io.source_catalog', return_value={('D', 'd'): case.donors['t']}), \
+                patch.object(fallback.os, 'link', side_effect=OSError(errno.EPERM, 'no hardlinks')):
+            _, public = fallback.stage(self.layout, 'batch', {'degap': (refined, proof)}, self.tmp)
+        self.assertEqual(public['lgz']['sha256'], public['degap']['sha256'])
+        directory = self.tmp / fallback.GAP
+        self.assertEqual((directory / 'lgz.provisional.fa').read_bytes(), (directory / 'degap.provisional.fa').read_bytes())
+
     def test_refined_index_hint_preserves_irregular_wrapping(self):
         for wrap in (60, 47):
             self.q3.write_text('>first\n' + 'C'*wrap + '\n' + 'A'*(101-wrap) + '\n>tail\nG\n')
@@ -299,10 +411,10 @@ class Batch(unittest.TestCase):
         barriers = {k: threading.Barrier(2, timeout=5) for k in ('evidence', 'report', 'delivery')}
 
         def stage(root, tool, groups, threads, *, run_id):
-            return dict(tool=tool, run_id=run_id, staging=str(root / tool), provenance={})
+            return dict(tool=tool, run_id=run_id, staging=str(root / tool), provenance={'accepted_edit_count': 0})
 
         def evidence(root, result, threads):
-            self.assertEqual(threads, 1)
+            self.assertEqual(threads, 2)
             barriers['evidence'].wait()
             return result['tool']
 
@@ -340,3 +452,79 @@ class Batch(unittest.TestCase):
             self.assertEqual(endpoints, [('gap.'+name, 'success', 'computed') for name in names])
             self.assertNotIn('overview', answer['batch'])
             overview.assert_not_called()
+
+    def test_heavy_source_evidence_preserves_batch_threads_and_serializes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'job'
+        groups, _, _ = workspace(root)
+        active = 0
+        max_active = 0
+        seen_threads = []
+        guard = threading.Lock()
+        report_barrier = threading.Barrier(2, timeout=5)
+
+        def stage(root, tool, groups, threads, *, run_id):
+            return dict(tool=tool, run_id=run_id, staging=str(root / tool), provenance={'accepted_edit_count': 3})
+
+        def evidence(root, result, threads):
+            nonlocal active, max_active
+            with guard:
+                active += 1
+                max_active = max(max_active, active)
+                seen_threads.append(threads)
+            time.sleep(0.05)
+            with guard:
+                active -= 1
+            return {'tool': result['tool'], 'threads': threads}
+
+        use_barrier = False
+
+        def report(root, result):
+            if use_barrier:
+                report_barrier.wait()
+            return {'tool': result['source_evidence']['tool']}
+
+        with patch.object(batch, 'sync_workspace'), patch.object(batch, 'find_completed', return_value=None), \
+                patch.object(batch, 'stage_refinement', side_effect=stage), \
+                patch.object(batch, 'build_source_evidence', side_effect=evidence), \
+                patch.object(batch, 'build_tool_report', side_effect=report), \
+                patch.object(batch, 'render_overview'):
+            single = batch.execute_batch(root, groups, 4, tools='degap', render_overview_now=False)
+            use_barrier = True
+            multi = batch.execute_batch(root, groups, 4, tools='degap,tgsgapcloser', render_overview_now=False)
+        self.assertEqual(single['exit_code'], 0)
+        self.assertEqual(multi['exit_code'], 0)
+        self.assertEqual(seen_threads, [4, 4, 4])
+        self.assertEqual(max_active, 1)
+
+    def test_worker_renders_overview_once_with_and_without_fallbacks(self):
+        from refinement_config import save_request
+        for has_fb in (False, True):
+            with self.subTest(has_fb=has_fb):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'job'
+                groups, _, _ = workspace(root)
+                layout = WorkspaceLayout.detect(root)
+                layout.path('metadata/prepare_options.tsv').write_text('key\tvalue\nthreads\t1\n')
+                lock = WorkspaceLock(root, 'w5-ov')
+                lock.acquire()
+                self.addCleanup(lock.release)
+                req = save_request(root, {'--gapfill-tools': [['none']]}, 'r' + str(int(has_fb)))
+                fake_batch = {'schema': 'cgat.refinement-batch', 'schema_version': 1, 'batch_id': 'e' * 32,
+                              'status': 'not_requested', 'tools': {}, 'exit_code': 0}
+                overview_file = layout.path('06_report/report.html')
+                def fake_overview(r, b, s):
+                    for rel in worker.overview_members(layout, b):
+                        p = layout.path(rel)
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text('<html></html>' if rel.endswith('.html') else '{}')
+                    return {'report': str(overview_file)}
+                with patch.object(worker, '_fast_lgz_ready'), patch('lgz_contract.validate_contract'), \
+                        patch.object(worker, 'publish_baseline'), \
+                        patch.object(worker, 'execute_batch', return_value={'batch': dict(fake_batch), 'staged_results': {}, 'exit_code': 0}), \
+                        patch.object(worker, 'publish_batch', side_effect=lambda r, l, br, **kw: (self.assertFalse(kw.get('render_overview_now')), br)[1]), \
+                        patch('lgz_core.highcopy_fallback.publish_fallbacks', side_effect=(lambda l, b, i: b.update(highcopy_fallback={'ok': True})) if has_fb else (lambda l, b, i: None)), \
+                        patch.object(worker, 'render_overview', side_effect=fake_overview) as ov, \
+                        patch.object(worker, 'automatic_overview_digest', return_value='0' * 64), \
+                        patch.object(worker, 'write_automatic_index', return_value=None):
+                    rc = worker.run(root, lock, req)
+                self.assertEqual(rc, 0)
+                self.assertEqual(ov.call_count, 1)

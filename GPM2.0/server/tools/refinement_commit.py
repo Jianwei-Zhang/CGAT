@@ -6,6 +6,7 @@ and supplies the versioned App-delivery validator; no public CLI bypass exists.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -14,6 +15,7 @@ import re
 import shutil
 import stat
 import sys
+import threading
 import uuid
 
 try:
@@ -30,6 +32,33 @@ except ModuleNotFoundError:
 SCHEMA = "cgat.refinement-commit"
 AREAS = ("final", "report", "delivery")
 FAST_VERIFY_MIN_BYTES = 16 << 20
+_COMMITTED_STAMPS_LIMIT = 64
+_COMMITTED_STAMPS: OrderedDict[str, tuple[dict, dict]] = OrderedDict()
+_COMMITTED_STAMPS_LOCK = threading.RLock()
+
+
+def _remember_committed_stamps(transaction, source_stamps, installed):
+    with _COMMITTED_STAMPS_LOCK:
+        _COMMITTED_STAMPS[transaction] = (
+            {area: dict(vals) for area, vals in source_stamps.items()},
+            {area: dict(vals) for area, vals in installed.items()},
+        )
+        _COMMITTED_STAMPS.move_to_end(transaction)
+        while len(_COMMITTED_STAMPS) > _COMMITTED_STAMPS_LIMIT:
+            _COMMITTED_STAMPS.popitem(last=False)
+
+
+def _get_committed_stamps(transaction):
+    with _COMMITTED_STAMPS_LOCK:
+        entry = _COMMITTED_STAMPS.get(transaction)
+        if entry is not None:
+            _COMMITTED_STAMPS.move_to_end(transaction)
+        return entry
+
+
+def _forget_committed_stamps(transaction):
+    with _COMMITTED_STAMPS_LOCK:
+        _COMMITTED_STAMPS.pop(transaction, None)
 
 
 class PublicationError(ValueError):
@@ -66,12 +95,17 @@ def inventory(directory, *, precomputed=None, capture=None):
             directories.append(rel)
         else:
             files[rel] = known[rel] if rel in known else digest(path)
-            if capture is not None and st.st_size >= FAST_VERIFY_MIN_BYTES:
+            if capture is not None:
                 capture[rel] = stat_identity(st)
     return {"files": files, "directories": directories}
 
 
-def _stage_tree(source, destination, stamps):
+def _is_immutable_delivery_stage(layout, tool, run_id, path):
+    parent = layout.path(f".runtime/refinement/delivery/{tool}/{run_id}")
+    return path.parent == parent and bool(re.fullmatch(r"[0-9a-f]{64}", path.name))
+
+
+def _stage_tree(source, destination, stamps, link_all_regular=False):
     """Share sealed payloads only. Reports and small control files can be rewritten in place."""
     destination.mkdir(mode=0o700)
     staged = {}
@@ -88,10 +122,14 @@ def _stage_tree(source, destination, stamps):
             # Two delivery paths can refer to the same source inode. Linking
             # the first changes ctime; don't inherit trust across that change.
             stamps.pop(rel)
-        if rel in stamps and (destination.name == "delivery" or rel == "assembly.fa"):
+        can_link = rel in stamps and (
+            link_all_regular
+            or (st.st_size >= FAST_VERIFY_MIN_BYTES and (destination.name == "delivery" or rel == "assembly.fa"))
+        )
+        if can_link:
             try:
                 os.link(path, target, follow_symlinks=False)
-            except OSError:
+            except (OSError, NotImplementedError):
                 pass
             else:
                 # Only link-count/ctime may have changed. Include the new
@@ -147,16 +185,23 @@ def matches(directory, expected, *, fast: bool = False, stamps=None, capture=Non
             if rel not in files:
                 return False
             seen.add(rel)
-            # Transaction-local stamps include inode identity. A different inode
-            # (including EXDEV copies) always requires exact byte verification.
+            # Transaction-local 5-tuple stamps include (dev, ino, size, mtime_ns, ctime_ns).
+            # An exact match proves this verified inode was neither written,
+            # replaced, nor utime-restored; any mismatch (including EXDEV copies)
+            # escalates to exact byte verification.
+            current_id = stat_identity(st)
             stamp = (stamps or {}).get(rel, ())
             if isinstance(stamp, tuple) and len(stamp) == 5:
-                stamp = stamp[2:4] if stamp == stat_identity(st) else ()
+                if stamp == current_id:
+                    if capture is not None:
+                        capture[rel] = current_id
+                    continue
+                stamp = ()
             if not verify_sealed_file(path, files[rel], stamp=stamp or (), min_bytes=FAST_VERIFY_MIN_BYTES,
                                       check_header=True, allow_symlink=False, hasher=digest):
                 return False
-            if capture is not None and st.st_size >= FAST_VERIFY_MIN_BYTES:
-                capture[rel] = stat_identity(st)
+            if capture is not None:
+                capture[rel] = current_id
         return directories == expected.get("directories") and seen == files.keys()
     except (OSError, ValueError):
         return False
@@ -199,7 +244,7 @@ def read_json(path):
     return value
 
 
-def current_publication(root, tool, *, verify=True):
+def current_publication(root, tool, *, verify=True, _stamps=None):
     layout = WorkspaceLayout.detect(Path(root))
     pointer = pointer_path(layout, tool)
     if not pointer.exists():
@@ -224,7 +269,7 @@ def current_publication(root, tool, *, verify=True):
     if verify:
         fast = not strict_verify()
         for name, target in targets(layout, tool).items():
-            stamps = _receipt_stamps(journal, name)
+            stamps = _stamps[name] if _stamps is not None else _receipt_stamps(journal, name)
             if not matches(target, journal["areas"][name]["new"], fast=fast, stamps=stamps):
                 raise PublicationError("published " + name + " changed or is incomplete")
     return journal
@@ -277,13 +322,19 @@ def release_published_stages(layout, tool, result, record, receipt, delivery, ba
     result["staging"] = record["final_staging"] = str(live["final"])
     record["report"].update(directory=str(live["report"]), report=str(live["report"] / "report.html"))
     durable_json(layout.path(f".runtime/refinement/batches/{batch['batch_id']}.json"),batch)
+    fast = not strict_verify()
+    tx_stamps = _get_committed_stamps(receipt["transaction"]) if fast else None
     for area, path in private.items():
         if selected.get(area) != path or path == live[area] or not path.exists():
             continue
         expected = receipt["areas"][area]["new"]
-        stamps = _receipt_stamps(receipt, area)
-        fast = not strict_verify()
-        if matches(path, expected, fast=fast, stamps=stamps) and matches(live[area], expected, fast=fast, stamps=stamps):
+        receipt_stamps = _receipt_stamps(receipt, area)
+        live_stamps = tx_stamps[1][area] if tx_stamps else receipt_stamps
+        live_capture = {} if (fast and not tx_stamps) else None
+        if not matches(live[area], expected, fast=fast, stamps=live_stamps, capture=live_capture):
+            continue
+        path_stamps = tx_stamps[0][area] if tx_stamps else ({**receipt_stamps, **live_capture} if live_capture else receipt_stamps)
+        if matches(path, expected, fast=fast, stamps=path_stamps):
             try:
                 shutil.rmtree(path)
                 sync_directories(path.parent)
@@ -363,6 +414,7 @@ def _rollback(layout, journal):
         if not restored:
             raise PublicationError("could not restore previous publication: " + area)
     journal["state"] = "rolled_back"
+    _forget_committed_stamps(journal["transaction"])
     _save(layout, journal)
     durable_json(pointer_path(layout, journal["tool"]), journal["previous_pointer"] or
                  {"schema": SCHEMA, "tool": journal["tool"], "status": "none"})
@@ -477,7 +529,9 @@ def publish_result(root, lock, result, report, delivery, validate_delivery, *, v
             stamps = _receipt_stamps(previous, area)
         else:
             prepared = private / "prepared" / area
-            stamps = _stage_tree(source[area], prepared, source_stamps[area])
+            link_all = area == "delivery" and _is_immutable_delivery_stage(layout, tool, run_id, source[area])
+            stamps = (_stage_tree(source[area], prepared, source_stamps[area], True) if link_all
+                      else _stage_tree(source[area], prepared, source_stamps[area]))
         if not matches(prepared, expected, fast=fast, stamps=stamps, capture=installed[area]):
             raise PublicationError("publication staging changed during preparation")
         if not unchanged:
@@ -489,7 +543,7 @@ def publish_result(root, lock, result, report, delivery, validate_delivery, *, v
             journal["fasta_stat"] = [st.st_size, st.st_mtime_ns]
         row = journal["areas"][area] = {"new": expected, "previous": old, "unchanged": unchanged}
         extra = {rel: list(stamp[2:4]) for rel, stamp in installed[area].items()
-                 if area != "final" or rel != "assembly.fa"}
+                 if stamp[2] >= FAST_VERIFY_MIN_BYTES and (area != "final" or rel != "assembly.fa")}
         if extra:
             row["large_file_stats"] = extra
         ensure_directory(current[area].parent)
@@ -530,4 +584,6 @@ def publish_result(root, lock, result, report, delivery, validate_delivery, *, v
             _save(layout, journal)
             _rollback(layout, journal)
         raise
-    return current_publication(root, tool)
+    if fast:
+        _remember_committed_stamps(transaction, source_stamps, installed)
+    return current_publication(root, tool, _stamps=installed if fast else None)

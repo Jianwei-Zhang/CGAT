@@ -38,6 +38,15 @@ def _snapshot(path):
         return None
 
 
+def _is_valid_inode(value):
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) == 2
+        and type(value[0]) is int
+        and type(value[1]) is int
+    )
+
+
 def _inspect_entry(layout, name, expected, source):
     target = layout.path('05_final/' + name)
     owner = layout.path(f'{OWNERS}/{name}.json')
@@ -49,10 +58,12 @@ def _inspect_entry(layout, name, expected, source):
     if exists and not shared:
         _regular(target)
         stamp = state.get('fasta_stat')
+        inode = state.get('fasta_inode')
+        inode_ok = not _is_valid_inode(inode) or list(before[0][:2]) == list(inode)
         # A write-ahead receipt's stamp belongs only to next. Before replace,
         # the old file may still be present; identify it by its exact digest.
         if (not strict_verify() and name.endswith('.fa') and is_valid_stat_stamp(stamp)
-                and stamp[0] >= FAST_VERIFY_MIN_BYTES and 'previous' not in state):
+                and stamp[0] >= FAST_VERIFY_MIN_BYTES and 'previous' not in state and inode_ok):
             if not verify_sealed_file(target, state.get('next'), stamp=stamp, min_bytes=FAST_VERIFY_MIN_BYTES,
                                       check_header=True, allow_symlink=False, hasher=sha256_file):
                 raise PublicationError(f'refusing to replace unowned or modified job result: {target}')
@@ -82,9 +93,10 @@ def _owned_entry(layout, name, expected, *, source=None, contents=None, fallback
     ensure_directory(target.parent)
     committed = {'next': expected}
     if source is not None:
-        stamp = file_stat_stamp(_regular(source))
-        if stamp[0] >= FAST_VERIFY_MIN_BYTES:
-            committed['fasta_stat'] = stamp
+        st = _regular(source).stat()
+        if st.st_size >= FAST_VERIFY_MIN_BYTES:
+            committed['fasta_stat'] = [st.st_size, st.st_mtime_ns]
+            committed['fasta_inode'] = [st.st_dev, st.st_ino]
     if fallback:
         committed['fallback'] = fallback
     if exists and actual == expected and (source is None or shared):

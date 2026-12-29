@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 
 try:
@@ -36,13 +37,32 @@ def _verified_fasta(path, sha, stamp):
                               check_header=True, allow_symlink=False, hasher=sha256_file)
 
 
-def _baseline_stamp(layout):
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+    except (OSError, NotImplementedError):
+        shutil.copy2(src, dst)
+
+
+def _baseline_stamp(layout, expected_sha=None):
     if strict_verify():
         return None
     checkpoint = layout.path('grt/checkpoints/step3.json')
     stamps = read_stage_stamps(layout.root, 'step3', checkpoint, hasher=sha256_file)
+    if not stamps:
+        return None
     logical = 'grt/q/q3.fa'
-    return stamps.get(logical, stamps.get(layout.relative(logical)))
+    rel = layout.relative(logical)
+    if expected_sha is not None:
+        try:
+            cp = json.loads(checkpoint.read_text(encoding='utf-8'))
+            hashes = cp.get('output_hashes') if isinstance(cp, dict) else None
+            bound = hashes.get(logical, hashes.get(rel)) if isinstance(hashes, dict) else None
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        if bound != expected_sha:
+            return None
+    return stamps.get(logical, stamps.get(rel))
 
 
 def _catalog(directory, path, chromosomes, *, dataset='input', wrap=60):
@@ -54,8 +74,11 @@ def _catalog(directory, path, chromosomes, *, dataset='input', wrap=60):
         return IndexedSourceCatalog([(dataset, path, None)])
     offset, rows = 0, []
     for chrom in chromosomes:
-        name, length = chrom['chr'], chrom.get('q4_length' if dataset == 'q3' else 'length')
-        if type(length) is not int or length <= 0 or re.search(r'\s', name):
+        if not isinstance(chrom, dict):
+            return IndexedSourceCatalog([(dataset, path, None)])
+        name = chrom.get('chr')
+        length = chrom.get('q4_length' if dataset == 'q3' else 'length')
+        if not isinstance(name, str) or not name or type(length) is not int or length <= 0 or re.search(r'\s', name):
             return IndexedSourceCatalog([(dataset, path, None)])
         offset += len(name.encode()) + 2
         width = min(wrap, length)
@@ -126,7 +149,7 @@ def stage(layout, batch_id, inputs, directory, *, tel_parent=None):
         return {}, {}
     baseline = layout.path('grt/q/q3.fa')
     q3 = next(iter(sealed.values()))[2]
-    if not _verified_fasta(baseline, q3, _baseline_stamp(layout)) or any(v[2] != q3 for v in sealed.values()):
+    if not _verified_fasta(baseline, q3, _baseline_stamp(layout, expected_sha=q3)) or any(v[2] != q3 for v in sealed.values()):
         raise ValueError('fallback Q3 binding changed')
     mode = 'post_telomere_refinement' if tel_parent else 'post_refinement' if inputs else 'lgz_only'
     if not tel_parent:
@@ -190,7 +213,7 @@ def stage(layout, batch_id, inputs, directory, *, tel_parent=None):
                     if identity in written:
                         prior, sha = written[identity]
                         source.parent.mkdir(exist_ok=True)
-                        os.link(prior, source)
+                        _link_or_copy(prior, source)
                     else:
                         sha = write_fasta_and_sha256(source, _ordered_records(genome, records))
                         written[identity] = source, sha
@@ -198,7 +221,7 @@ def stage(layout, batch_id, inputs, directory, *, tel_parent=None):
                         dest = directory / family / filename
                         if dest != source:
                             dest.parent.mkdir(exist_ok=True)
-                            os.link(source, dest)
+                            _link_or_copy(source, dest)
                         results[family]['versions'][name].update(
                             fasta=f'05_final/{family}/{batch_id}/{filename}', sha256=sha)
                     st = source.stat()

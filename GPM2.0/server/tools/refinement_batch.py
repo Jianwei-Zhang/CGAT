@@ -24,6 +24,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import sys
 import uuid
@@ -637,28 +638,43 @@ def _failure(root, tool, record, error):
 
 def _parallel_reports(root, batch, staged, target):
     # Workers own distinct tool directories. Only the coordinator touches the
-    # batch, telemetry, or staged result mappings. Split the alignment budget.
+    # batch, telemetry, or staged result mappings. Preserve batch["threads"]
+    # for source_evidence so its thread-bound recipe stays cache-compatible
+    # across single-tool, partial-failure, and multi-tool runs.
     workers = min(len(staged), batch["threads"], 4)
     if not workers:
         return
-    budget = batch["threads"] // workers
+    threads = batch["threads"]
+    # Serialize source_evidence calls that may spawn multithreaded minimap2/
+    # cen_scan subprocesses; zero-patch measurements are pure single-threaded
+    # Python and run concurrently, and all tool reports run concurrently.
+    heavy_evidence = threading.Semaphore(1)
+
+    def prepare_tool(result):
+        accepted = result.get("provenance", {}).get("accepted_edit_count")
+        if isinstance(accepted, int) and accepted == 0:
+            ev = build_source_evidence(root, result, threads)
+        else:
+            with heavy_evidence:
+                ev = build_source_evidence(root, result, threads)
+        enriched = {**result, "source_evidence": ev}
+        try:
+            rep = build_tool_report(root, enriched)
+        except Exception as error:
+            return ev, None, error
+        return ev, rep, None
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        evidence = {tool: pool.submit(build_source_evidence, root, result, budget)
-                    for tool, result in staged.items()}
-        reports = {}
-        for tool, future in evidence.items():
+        futures = {tool: pool.submit(prepare_tool, result) for tool, result in staged.items()}
+        for tool, future in futures.items():
             record = batch["tools"][tool]
             try:
-                staged[tool]["source_evidence"] = record["source_evidence"] = future.result()
+                ev, rep, report_error = future.result()
+                staged[tool]["source_evidence"] = record["source_evidence"] = ev
                 record["phase"] = "report"
-                reports[tool] = pool.submit(build_tool_report, root, staged[tool])
-            except Exception as error:
-                _failure(root, tool, record, error)
-            atomic_json(target, batch)
-        for tool, future in reports.items():
-            record = batch["tools"][tool]
-            try:
-                record.update(report=future.result(), phase="staged", status="staged")
+                if report_error is not None:
+                    raise report_error
+                record.update(report=rep, phase="staged", status="staged")
             except Exception as error:
                 _failure(root, tool, record, error)
             atomic_json(target, batch)
