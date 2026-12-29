@@ -17,7 +17,10 @@ TOOLS = PROJECT / "server/tools"
 LGZ_ONLY = {"lgz_mummer_prewarm.py", "lgz_compat.py", "lgz_display_schedule.py", "lgz_final.py"}
 LGZ_CORE_ONLY = {
     "donor_assignment_policy",
+    "final_fallback",
     "flank_pairs",
+    "highcopy_fallback",
+    "lgz_reads_assist",
     "memory_scope",
     "raw_cache",
     "mummer_attempt",
@@ -35,6 +38,7 @@ LGZ_CORE_ONLY = {
     "source_store",
     "splice",
     "splice_proof",
+    "telomere_fallback",
 }
 sys.path.insert(0, str(TOOLS))
 
@@ -46,6 +50,7 @@ class LgzCompatibilityTests(unittest.TestCase):
                 continue
             suffix = ".".join(path.relative_to(TOOLS / "lgz_core").with_suffix("").parts)
             if suffix in LGZ_CORE_ONLY:
+                importlib.import_module("server.tools.lgz_core." + suffix)
                 self.assertFalse((TOOLS / "grt_core" / path.relative_to(TOOLS / "lgz_core")).exists(), suffix)
                 continue
             with self.subTest(module=suffix):
