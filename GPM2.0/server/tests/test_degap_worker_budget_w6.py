@@ -35,9 +35,12 @@ class WorkerBudgetTests(unittest.TestCase):
                     self.assertLessEqual(expected[0] * expected[1], threads)
 
     def test_missing_memory_and_gap_count_still_bound_workers(self):
-        for unknown in (None, 0, -1):
-            self.assertEqual(self.budget(unknown), (4, 18))
-            self.assertEqual(self.budget(unknown, 24), (3, 8))
+        self.assertEqual(self.budget(None), (4, 18))
+        self.assertEqual(self.budget(None, 24), (3, 8))
+        # Known zero or negative live memory must clamp to 1 worker, never widen to 4.
+        for exhausted in (0, -1):
+            self.assertEqual(self.budget(exhausted), (1, 72))
+            self.assertEqual(self.budget(exhausted, 24), (1, 24))
         self.assertEqual(self.budget(440 * GIB, 24, min_threads_per_worker=4), (6, 4))
         self.baseline.write_text(">chr\n" + ("A" + "n" * 100) * 2 + "C\n")
         self.assertEqual(self.budget(None), (2, 36))
@@ -61,7 +64,7 @@ class WorkerBudgetTests(unittest.TestCase):
                         recipes.worker_limit(name, 72, 2)
 
     def test_broker_and_grant_validation_precedes_serial_shortcut(self):
-        for bad in ("", "bad", "0", "7"):
+        for bad in ("", "bad", "0", "7", " 8", "8_0", "８"):
             with patch.dict(os.environ, CGAT_REFINE_GRANTED_CPU=bad), self.assertRaises(recipes.ToolError):
                 self.budget(440 * GIB, 8)
         with patch.dict(os.environ, CGAT_RESOURCE_BROKER="/fixture/broker"):
@@ -180,7 +183,7 @@ class MemoryDiscoveryTests(unittest.TestCase):
 
     def test_corrupt_counters_and_missing_or_denied_finite_usage_fail_closed(self):
         self.member.write_text("0::/job\n")
-        for limit, used in (("oops", 0), (32 * GIB, "-1"), (32 * GIB, 32 * GIB), (32 * GIB, None)):
+        for limit, used in (("oops", 0), ("-1", 0), (0, 0), (32 * GIB, "-1"), (32 * GIB, None)):
             group = self.group("job", limit, used)
             if used is None:
                 (group / "memory.current").unlink(missing_ok=True)
@@ -194,4 +197,79 @@ class MemoryDiscoveryTests(unittest.TestCase):
             return read(path)
 
         with patch.object(Path, "read_text", denied), self.assertRaises(recipes.ToolError):
+            self.available()
+
+    def test_exhausted_live_memory_clamps_to_one_worker_instead_of_crashing_or_widening(self):
+        # Transient cache/writeback pressure at memory.max returns 0 -> workers=1, not ToolError or 4.
+        baseline = self.proc.parent / "baseline.fa"
+        baseline.write_text(">chr\n" + ("A" + "N" * 100) * 22 + "C\n")
+        real_available = recipes._available_memory_bytes
+        self.member.write_text("0::/job\n")
+        leaf = self.group("job", 64 * GIB, 64 * GIB)
+        (leaf / "memory.stat").write_text(f"inactive_file {48 * GIB}\nfile_dirty {48 * GIB}\n")
+        self.assertEqual(self.available(), 0)
+        with patch.object(recipes, "_available_memory_bytes", side_effect=lambda: real_available(proc=self.proc, cgroup_root=self.cg)):
+            self.assertEqual(recipes.degap_worker_budget(baseline, 72), (1, 72))
+        # Host MemAvailable: 0 kB also clamps to 0 -> workers=1.
+        self.member.unlink()
+        self.meminfo.write_text("MemAvailable: 0 kB\n")
+        self.assertEqual(self.available(), 0)
+        with patch.object(recipes, "_available_memory_bytes", side_effect=lambda: real_available(proc=self.proc, cgroup_root=self.cg)):
+            self.assertEqual(recipes.degap_worker_budget(baseline, 72), (1, 72))
+
+    def test_cgroup_v1_unlimited_minus_one_reclaimable_and_hybrid_v1_v2(self):
+        # Hybrid v1+v2: v1 memory controller + systemd-only v2 without memory.max.
+        self.member.write_text("4:memory:/job\n0::/system.slice/job.scope\n\n")
+        self.group("memory", "-1", 0, v2=False)
+        leaf = self.group("memory/job", 80 * GIB, 40 * GIB, v2=False)
+        (leaf / "memory.stat").write_text(
+            f"total_inactive_file {24 * GIB}\n"
+            f"total_active_file {8 * GIB}\n"
+            f"total_mapped_file {4 * GIB}\n"
+            f"total_dirty {4 * GIB}\n"
+        )
+        # reclaimable = (24 + 8) - (4 + 4) = 24 GiB -> used_net = 16 GiB -> headroom = 64 GiB
+        self.assertEqual(self.available(), 64 * GIB)
+        # If v2 also has a tighter finite bound, hybrid takes the intersection.
+        self.group("system.slice/job.scope", 48 * GIB, 16 * GIB, v2=True)
+        self.assertEqual(self.available(), 32 * GIB)
+        # Cgroup v1 literal "0" limit fails closed; "max" is invalid on v1.
+        for bad_v1 in (0, "max"):
+            self.group("memory/job", bad_v1, 0, v2=False)
+            with self.subTest(bad_v1=bad_v1), self.assertRaises(recipes.ToolError):
+                self.available()
+
+    def test_pbs_sge_fractional_units_sentinels_and_malformed_suffix(self):
+        for env, expected in (
+            ({"SGE_H_VMEM": "1.5G"}, (3 * GIB) // 2),
+            ({"PBS_RESC_MEM": "2.5gb"}, (5 * GIB) // 2),
+            ({"SGE_H_VMEM": "NONE"}, 440 * GIB),
+            ({"PBS_RESC_MEM": "unlimited"}, 440 * GIB),
+            ({"SLURM_MEM_PER_CPU": "4096"}, 4 * GIB),  # conservative 1-CPU fallback without SLURM_CPUS_ON_NODE
+        ):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                self.assertEqual(self.available(), expected)
+        for key in ("PBS_RESC_MEM", "SGE_H_VMEM"):
+            for bad in ("", "0", "0G", "64IB", "-1G", "bogus"):
+                with self.subTest(key=key, bad=bad), patch.dict(os.environ, {key: bad}), \
+                        self.assertRaises(recipes.ToolError):
+                    self.available()
+
+    def test_missing_degap_core_and_lgz_core_fall_back_without_import_error(self):
+        real_import = __import__
+
+        def block_optional(name, globals=None, locals=None, fromlist=(), level=0):
+            if "degap_core" in name or "lgz_core" in name:
+                raise ModuleNotFoundError(name)
+            return real_import(name, globals, locals, fromlist, level)
+
+        self.member.write_text("0::/job\n")
+        leaf = self.group("job", 80 * GIB, 32 * GIB)
+        (leaf / "memory.stat").write_text(f"inactive_file {20 * GIB}\nfile_dirty {4 * GIB}\n")
+        with patch("builtins.__import__", side_effect=block_optional), \
+                patch.dict(os.environ, GPM_REFINEMENT_MEMORY_BYTES=str(96 * GIB)):
+            self.assertEqual(self.available(), 64 * GIB)
+        with patch("builtins.__import__", side_effect=block_optional), \
+                patch.dict(os.environ, GPM_REFINEMENT_MEMORY_BYTES="invalid"), \
+                self.assertRaises(recipes.ToolError):
             self.available()

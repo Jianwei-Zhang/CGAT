@@ -176,10 +176,10 @@ def worker_limit(name, threads, requested=None):
             return min(4, threads, 4 if requested is None else requested)
         raise ToolError("broker-configured native work requires an attempt lease")
     if "CGAT_REFINE_GRANTED_CPU" in os.environ:
-        try:
-            granted = int(os.environ["CGAT_REFINE_GRANTED_CPU"])
-        except ValueError as exc:
-            raise ToolError("invalid attempt CPU grant") from exc
+        raw_granted = os.environ["CGAT_REFINE_GRANTED_CPU"]
+        if not raw_granted.isascii() or not raw_granted.isdecimal():
+            raise ToolError("invalid attempt CPU grant")
+        granted = int(raw_granted)
         if not 0 < threads <= granted:
             raise ToolError("requested threads exceed attempt lease")
         return min(threads, requested) if requested is not None else threads
@@ -191,11 +191,103 @@ DEGAP_WORKER_RAM_BYTES = 24 * 1024**3
 DEGAP_DEFAULT_MAX_WORKERS = 12
 
 
+def _fallback_cgroup_reclaimable_bytes(stat_path, *, v2):
+    """Fallback clean unmapped file cache estimate if degap_core is not importable."""
+    try:
+        if not stat_path.is_file():
+            return 0
+        stats = {}
+        for line in stat_path.read_text().splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                try:
+                    stats[parts[0]] = int(parts[1])
+                except ValueError:
+                    continue
+        if v2:
+            file_lru = stats.get("inactive_file", 0) + stats.get("active_file", 0)
+            non_reclaim = stats.get("file_mapped", 0) + stats.get("file_dirty", 0) + stats.get("file_writeback", 0)
+        else:
+            inactive = stats.get("total_inactive_file", stats.get("inactive_file", 0))
+            active = stats.get("total_active_file", stats.get("active_file", 0))
+            mapped = stats.get("total_mapped_file", stats.get("mapped_file", 0))
+            dirty = stats.get("total_dirty", stats.get("dirty", 0))
+            writeback = stats.get("total_writeback", stats.get("writeback", 0))
+            file_lru = inactive + active
+            non_reclaim = mapped + dirty + writeback
+        return max(0, file_lru - non_reclaim)
+    except OSError:
+        return 0
+
+
+def _fallback_declared_memory_cap_bytes(env=None):
+    """Fallback declared allocation ceiling parser if degap_core is not importable."""
+    env = os.environ if env is None else env
+
+    def positive(key):
+        value = str(env.get(key, "")).strip()
+        return int(value) if re.fullmatch(r"[0-9]{1,20}", value) else 0
+
+    explicit = []
+    for key in ("GPM_JOB_MEMORY_LIMIT_BYTES", "GPM_REFINEMENT_MEMORY_BYTES"):
+        if key in env:
+            val = positive(key)
+            if not val:
+                return 0
+            explicit.append(val)
+    lsf_units = {
+        "KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30,
+        "TB": 1 << 40, "PB": 1 << 50, "EB": 1 << 60,
+    }
+    lsf_mem = positive("LSB_DJOB_MEMLIMIT")
+    lsf_cap = 0
+    if lsf_mem:
+        lsf_unit = (str(env.get("LSF_UNIT_FOR_LIMITS", "")).strip() or "KB").upper()
+        if lsf_unit not in lsf_units:
+            return 0
+        lsf_cap = lsf_mem * lsf_units[lsf_unit]
+    slurm_mem_per_cpu = positive("SLURM_MEM_PER_CPU")
+    slurm_per_cpu_cap = (
+        (slurm_mem_per_cpu * (positive("SLURM_CPUS_ON_NODE") or 1)) << 20
+        if slurm_mem_per_cpu
+        else 0
+    )
+    caps = (
+        *explicit,
+        positive("PBS_JOB_MEMORY_LIMIT_BYTES"),
+        positive("SGE_JOB_MEMORY_LIMIT_BYTES"),
+        positive("SLURM_MEM_PER_NODE") << 20,
+        slurm_per_cpu_cap,
+        lsf_cap,
+    )
+    return min((cap for cap in caps if cap), default=None)
+
+
+def _direct_bridge_memory_helpers():
+    """Reuse pinned DirectBridge memory helpers when bundled; fall back cleanly if absent."""
+    try:
+        if __package__:
+            from .degap_core.bin.DirectBridge import (
+                _cgroup_reclaimable_bytes,
+                _declared_memory_cap_bytes,
+            )
+        else:
+            from degap_core.bin.DirectBridge import (
+                _cgroup_reclaimable_bytes,
+                _declared_memory_cap_bytes,
+            )
+        return _declared_memory_cap_bytes, _cgroup_reclaimable_bytes
+    except ModuleNotFoundError:
+        return _fallback_declared_memory_cap_bytes, _fallback_cgroup_reclaimable_bytes
+
+
 def _host_available_bytes(proc):
     try:
         for row in (proc / "meminfo").read_text().splitlines():
             if row.startswith("MemAvailable:"):
-                return int(row.split()[1]) * 1024
+                val = int(row.split()[1])
+                if val >= 0:
+                    return val * 1024
     except (OSError, ValueError, IndexError):
         pass
     try:
@@ -209,16 +301,21 @@ def _host_available_bytes(proc):
 
 def _memory_groups(proc, root):
     """Include the visible root even with a namespace-relative /../ membership."""
-    if __package__:
-        from .lgz_core.memory_scope import mount_scope
-    else:
-        from lgz_core.memory_scope import mount_scope
+    try:
+        if __package__:
+            from .lgz_core.memory_scope import mount_scope
+        else:
+            from lgz_core.memory_scope import mount_scope
+    except ModuleNotFoundError:
+        mount_scope = None
 
     try:
         rows = (proc / "self/cgroup").read_text().splitlines()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return
     for row in rows:
+        if not row:
+            continue
         _, controllers, member = row.split(":", 2)
         v2 = not controllers
         if not v2 and "memory" not in controllers.split(","):
@@ -227,13 +324,15 @@ def _memory_groups(proc, root):
             raise ValueError("invalid cgroup path")
         # Retain any visible prefix, but never traverse above a mount.
         member = re.split(r"/\.\.(?:/|$)", member, maxsplit=1)[0] or "/"
-        try:
-            mounts = list(mount_scope(proc, v2, member))
-        except (PermissionError, FileNotFoundError):
-            mounts = []
+        mounts = []
+        if mount_scope is not None:
+            try:
+                mounts = list(mount_scope(proc, v2, member))
+            except (PermissionError, FileNotFoundError):
+                mounts = []
         if not mounts:
             roots = [root if v2 else root / "memory"]
-            if "," in controllers and "/" not in controllers:
+            if "," in controllers and "/" not in controllers and ".." not in controllers:
                 roots.append(root / controllers)
             mounts = [(base, base / member.lstrip("/"), None) for base in roots]
         for base, leaf, _ in mounts:
@@ -245,35 +344,31 @@ def _memory_groups(proc, root):
 
 def _declared_memory_bytes():
     """Use DirectBridge's allocation ceilings plus unit-bearing PBS/SGE exports."""
-    if __package__:
-        from .degap_core.bin.DirectBridge import _declared_memory_cap_bytes
-    else:
-        from degap_core.bin.DirectBridge import _declared_memory_cap_bytes
-
-    declared = _declared_memory_cap_bytes()
+    declared_cap_fn, _ = _direct_bridge_memory_helpers()
+    declared = declared_cap_fn()
     if declared == 0:
         raise ToolError("invalid explicit memory limit or LSF unit")
     bounds = [] if declared is None else [declared]
     for key in ("PBS_RESC_MEM", "SGE_H_VMEM"):
         if key in os.environ:
             value = os.environ[key].strip().upper()
-            if value in ("UNLIMITED", "INFINITY"):
+            if value in ("UNLIMITED", "INFINITY", "NONE"):
                 continue
-            match = re.fullmatch(r"([0-9]{1,20})([KMGTPE]?)(?:I?B)?", value)
-            if not match or not int(match[1]):
+            match = re.fullmatch(r"([0-9]{1,20})(?:\.([0-9]{1,6}))?(?:([KMGTPE])(?:I?B)?|B)?", value)
+            if not match:
                 raise ToolError(f"invalid {key} memory limit")
-            power = ("", "K", "M", "G", "T", "P", "E").index(match[2])
-            bounds.append(int(match[1]) << (10 * power))
+            whole, frac, unit = match[1], match[2] or "", match[3] or ""
+            power = ("", "K", "M", "G", "T", "P", "E").index(unit)
+            size = (int(whole + frac) << (10 * power)) // (10 ** len(frac))
+            if size < 1:
+                raise ToolError(f"invalid {key} memory limit")
+            bounds.append(size)
     return min(bounds, default=None)
 
 
 def _available_memory_bytes(*, proc=Path("/proc"), cgroup_root=Path("/sys/fs/cgroup")):
     """Launch estimate only: unlike broker admission this needs no job ID or owner probe."""
-    if __package__:
-        from .degap_core.bin.DirectBridge import _cgroup_reclaimable_bytes
-    else:
-        from degap_core.bin.DirectBridge import _cgroup_reclaimable_bytes
-
+    _, reclaimable_fn = _direct_bridge_memory_helpers()
     bounds = [n for n in (_declared_memory_bytes(), _host_available_bytes(proc)) if n is not None]
     try:
         for group, v2 in _memory_groups(proc, cgroup_root):
@@ -282,11 +377,13 @@ def _available_memory_bytes(*, proc=Path("/proc"), cgroup_root=Path("/sys/fs/cgr
                 value = limit.read_text().strip()
             except (PermissionError, FileNotFoundError):
                 continue  # A hidden ancestor must not mask a readable root or leaf.
-            if value == "max":
+            if (v2 and value == "max") or (not v2 and value == "-1"):
                 continue
             if not value.isascii() or not value.isdecimal():
                 raise ValueError(f"invalid limit: {limit}")
             maximum = int(value)
+            if maximum == 0:
+                raise ValueError(f"zero limit: {limit}")
             if maximum >= 1 << 60:
                 continue
             # Once a finite limit is known, missing usage is not an unlimited layer.
@@ -295,12 +392,9 @@ def _available_memory_bytes(*, proc=Path("/proc"), cgroup_root=Path("/sys/fs/cgr
             if not value.isascii() or not value.isdecimal():
                 raise ValueError(f"invalid usage: {usage}")
             used = int(value)
-            reclaimable = _cgroup_reclaimable_bytes(group / "memory.stat", v2=v2)
+            reclaimable = reclaimable_fn(group / "memory.stat", v2=v2)
             headroom = maximum - max(0, used - reclaimable)
-            if headroom <= 0:
-                # An exhausted finite controller is not missing visibility.
-                raise ValueError(f"no memory remaining: {limit}")
-            bounds.append(headroom)
+            bounds.append(max(0, headroom))
     except (OSError, ValueError, IndexError) as exc:
         raise ToolError(f"cannot determine cgroup memory headroom: {exc}") from exc
     return min(bounds, default=None)
@@ -326,8 +420,10 @@ def degap_worker_budget(
         requested = min(requested, max_workers)
     cap = worker_limit("DEGAP", threads, requested)
     available = _available_memory_bytes()
-    if available is None or available <= 0:
+    if available is None:
         mem_cap = 4
+    elif available <= 0:
+        mem_cap = 1
     else:
         usable = available * 4 // 5  # keep 20% free for other processes and estimation error
         mem_cap = max(1, usable // DEGAP_WORKER_RAM_BYTES)
