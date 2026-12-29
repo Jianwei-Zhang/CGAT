@@ -82,27 +82,52 @@ REF_RSS_MULTIPLIER = 10
 REF_HEADROOM_FRACTION = 0.80
 
 
-def _idle_refinement_family(layout):
-    """Best-effort hints only. Both workers still validate and publish normally."""
-    from refinement_batch import baseline_has_gap
-    from lgz_step3 import load_locked_telomere_rules, read_tsv
-    from post_lgz_telseeker import plan
+def _degap_presets_current(layout):
+    """Do not predict a cache hit if the worker's sync_workspace could change its presets."""
+    import refinement_presets as presets
+
+    binding = presets.regular_bytes(layout.path(".prepare_lib/server-tools.path"))
+    if binding is None:
+        return True
+    installed = Path(os.fsdecode(binding).rstrip("\n"))
+    if not installed.is_absolute():
+        return False
+    if not (installed / "run.sh").is_file():
+        return True
+    source = presets.regular_bytes(installed / "tools" / presets.FILENAME)
+    if source is None or presets._is_legacy_default_template(source):
+        source = presets.TEMPLATE.read_bytes()
+    return presets.regular_bytes(presets.workspace_file(layout)) == source
+
+
+def _idle_refinement_family(layout, gap_request=None, tel_request=None):
+    """Read-only scheduling hint. Never bypass either worker's validation/publication."""
+    from refinement_batch import baseline_has_gap, find_completed, freeze_reads
 
     try:
         final = json.loads(layout.path("metadata/grt_final_path.json").read_text())
         if not baseline_has_gap(layout, final):
             return "gap"
-    except (OSError, ValueError, KeyError, TypeError):
+    except (Exception, SystemExit):
+        return None
+    try:
+        selected = gap_request["selected"] if gap_request else []
+        if selected and ("degap" not in selected or _degap_presets_current(layout)):
+            groups, _, _, _ = freeze_reads(gap_request["groups"], selected)
+            if all(find_completed(layout.root, tool, groups) is not None for tool in selected):
+                return "gap"
+    except (Exception, SystemExit):
+        # A cache lookup error is not a hit. The other family can still be idle.
         pass
     try:
-        # census() only targets unresolved ends. A complete, locked Step 3
-        # table with none cannot gain targets in the LGZ-only pairing.
-        rows = read_tsv(layout.path("grt/evidence/step3/terminal_status.tsv"))
-        _, unresolved, _, _ = plan(rows, load_locked_telomere_rules(layout.root))
-        if not unresolved:
+        from telomere_batch import can_skip_native
+        if (tel_request and {"degap", "telseeker"}.intersection(tel_request["selected"])
+                and not _degap_presets_current(layout)):
+            tel_request = None  # Census skips remain valid, tool reuse is uncertain.
+        if can_skip_native(layout, layout.path(final["q4_relpath"]), tel_request):
             return "telomere"
-    except (OSError, ValueError, KeyError, TypeError, csv.Error, SystemExit):
-        # LGZ table readers use SystemExit for missing or invalid evidence.
+    except (Exception, SystemExit):
+        # Includes LGZ readers that use SystemExit for missing/invalid evidence.
         pass
     return None
 
@@ -917,8 +942,9 @@ class Runner:
             layout = WorkspaceLayout.detect(self.server_dir)
             request = load_record(layout, self.run_id)
             gap, tel, _ = refinement_plan(request["baseline"])
+            gap_request = load_request(self.server_dir, self.run_id)
             if (gap.dependencies != tel.dependencies or not request["selected"]
-                    or not load_request(self.server_dir, self.run_id)["selected"]):
+                    or not gap_request["selected"]):
                 return None
         except (OSError, ValueError, KeyError, TypeError):
             # Missing or invalid requests cannot authorize fan-out. The regular
@@ -934,17 +960,14 @@ class Runner:
         peak = int(os.environ.get("CGAT_REFINE_ATTEMPT_PEAK_BYTES", "0"))
         if peak > 0 and room is not None and 2 * peak > room:
             return None
-        # A native tool's -t is fixed at launch: unused affinity alone cannot
-        # return idle threads. Leave one thread for skip receipts and the join.
-        idle = _idle_refinement_family(layout)
+        # Use the normal sequential path, not an N-1 lane: a single reserved
+        # core costs a whole eight-thread DEGAP worker at exact multiples of 8.
+        # Both units still run, with no split memory cap or publication pipe.
+        if _idle_refinement_family(layout, gap_request, request):
+            return None
         tel_threads = max(1, total_threads // 4)
         gap_mem = (3 * room) // 4 if room else None
         tel_mem = room // 4 if room else None
-        if idle:
-            tel_threads = total_threads - 1 if idle == "gap" else 1
-            if room:
-                tel_mem = room * tel_threads // total_threads
-                gap_mem = room - tel_mem
         gap_threads = total_threads - tel_threads
         if peak > 0 and room and min(gap_mem, tel_mem) < peak:
             tel_mem = min(room - peak, max(peak, tel_mem))
